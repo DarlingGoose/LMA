@@ -61,7 +61,10 @@ func (s DurableLoginService) setSessionCookie(w http.ResponseWriter, u *user.Use
 		AuthMethods: methods,
 		Issuer:      s.PublicHost,
 		Audience:    []string{s.PublicHost},
-		Domain:      s.PublicHost,
+		// Leave Domain empty so the cookie is host-only for the responding API
+		// host (e.g. lma-api.darlinggoose.com). Setting Domain to the UI host
+		// causes browsers to silently reject the Set-Cookie header.
+		Domain: "",
 	}
 	if err := session.SetSessionCookieWithKeyRing(w, data, s.SessionKeys); err != nil {
 		return err

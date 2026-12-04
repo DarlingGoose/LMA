@@ -4,8 +4,14 @@ export default defineNuxtRouteMiddleware(async (to) => {
     return
   }
 
-  const { user, fetchUser } = useAuth()
+  const { user, authLoaded, fetchUser } = useAuth()
   await fetchUser()
+
+  // On SSR with a separate API origin, the session cookie lives on the API host
+  // and is not visible to Nitro SSR. Defer the auth redirect to client hydration.
+  if (import.meta.server && !authLoaded.value) {
+    return
+  }
 
   const isLoginPage = to.path === '/login'
   const isPublicPage =

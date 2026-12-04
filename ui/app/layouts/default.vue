@@ -54,21 +54,39 @@ function dismissOnboarding() {
   }
 }
 
-onMounted(async () => {
-  if (user.value) {
-    const list = await refreshConnectors()
-    await refreshWorkspaces()
-    connectEvents()
-    try {
-      const dismissed = localStorage.getItem(`lma-onboarding-dismissed:${user.value.id}`) === '1'
-      if (!dismissed && list.length === 0) {
-        onboardingOpen.value = true
-      }
-    } catch {
-      // Ignore storage failures.
+let initializedForUserId = ''
+
+async function initAuthenticatedState() {
+  if (!user.value || initializedForUserId === user.value.id) return
+  initializedForUserId = user.value.id
+  const list = await refreshConnectors()
+  await refreshWorkspaces()
+  connectEvents()
+  try {
+    const dismissed = localStorage.getItem(`lma-onboarding-dismissed:${user.value.id}`) === '1'
+    if (!dismissed && list.length === 0) {
+      onboardingOpen.value = true
     }
+  } catch {
+    // Ignore storage failures.
   }
+}
+
+onMounted(async () => {
+  await initAuthenticatedState()
 })
+
+watch(
+  () => user.value?.id,
+  async (id) => {
+    if (id) {
+      await initAuthenticatedState()
+    } else {
+      initializedForUserId = ''
+      disconnectEvents()
+    }
+  },
+)
 
 onBeforeUnmount(() => {
   disconnectEvents()

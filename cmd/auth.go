@@ -441,7 +441,35 @@ func loginCLI(cmd *cobra.Command, selectedServer, profile string, noBrowser bool
 		case resultCh <- result{code: code}:
 		default:
 		}
-		_, _ = io.WriteString(w, "Approval received. You can close this tab.")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Device Approved — Local Model Anywhere</title>
+<style>
+  :root { --bg:#f3f5f4; --surface:#fbfcfb; --border:rgba(27,32,34,.14); --text:#1b2022; --muted:#515d5a; --primary:#2d6a57; --muted-bg:#e8ecea; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#151719; --surface:#202428; --border:rgba(231,233,231,.14); --text:#e7e9e7; --muted:#a8b1b0; --primary:#8ac6ac; --muted-bg:#1a1d20; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:1.25rem; background:var(--bg); color:var(--text); font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; }
+  .card { width:100%; max-width:24rem; background:var(--surface); border:1px solid var(--border); border-radius:0.9rem; padding:1.75rem; text-align:center; }
+  .badge { display:inline-block; font-size:0.75rem; font-weight:600; color:var(--primary); background:var(--muted-bg); padding:0.25rem 0.65rem; border-radius:999px; margin-bottom:0.85rem; }
+  h1 { margin:0 0 0.5rem; font-size:1.25rem; }
+  p { margin:0; font-size:0.9rem; color:var(--muted); }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">Local Model Anywhere · CLI</div>
+    <h1>Approval received</h1>
+    <p>Your CLI is signed in. You can close this tab and return to your terminal.</p>
+  </main>
+  <script>setTimeout(function(){ window.close(); }, 600);</script>
+</body>
+</html>`)
 	})
 	callback.Handler = mux
 	go func() { _ = callback.Serve(listener) }()
