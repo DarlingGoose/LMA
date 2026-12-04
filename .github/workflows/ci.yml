@@ -1,5 +1,8 @@
 name: CI
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 on:
   push:
     branches: [main, master]

@@ -63,4 +63,4 @@ Source of reusable patterns: `/home/n9s/go/src/github.com/DarlingGoose/jpn-learn
 13. **Optional web research MCP:** 18.
 14. **Optional speech and future media:** 19.
 
-Tasks 00–12, 21, and 23 are in `completed/`. The remaining tasks are open. The Apache-2.0 project license is present; the DarlingGoose upstream license gaps recorded in `docs/THIRD_PARTY.md` remain release gates.
+Tasks 00–24 are in `completed/`. Follow-up work can be added as new task files in `tasks/`. The Apache-2.0 project license is present; the DarlingGoose upstream license gaps recorded in `docs/THIRD_PARTY.md` remain release gates.
