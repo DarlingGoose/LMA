@@ -513,7 +513,7 @@ func (s *Server) CallMCP(ctx context.Context, actorID, toolName string, args map
 			ToolName:        "fetch",
 			CatalogRevision: 1,
 			Result: mcp.CallToolResult{
-				Content: []mcp.ContentBlock{{Type: "text", Text: b.String()}},
+				Content: []map[string]any{{"type": "text", "text": b.String()}},
 			},
 		}, nil
 
@@ -540,7 +540,7 @@ func (s *Server) CallMCP(ctx context.Context, actorID, toolName string, args map
 			ToolName:        "search",
 			CatalogRevision: 1,
 			Result: mcp.CallToolResult{
-				Content: []mcp.ContentBlock{{Type: "text", Text: strings.TrimSpace(b.String())}},
+				Content: []map[string]any{{"type": "text", "text": strings.TrimSpace(b.String())}},
 			},
 		}, nil
 

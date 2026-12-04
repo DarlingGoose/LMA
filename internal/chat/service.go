@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -53,6 +54,7 @@ type Service struct {
 	RepoRoot           string
 	WebSearchURL       string
 	WebHTTPClient      *http.Client
+	WebLookupIP        func(string) ([]net.IP, error)
 
 	mu            sync.Mutex
 	activeTurns   map[string]activeTurnEntry
@@ -523,10 +525,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		conv             datastore.Conversation
 		history          []datastore.Message
 		latestCP         *datastore.CompactionCheckpoint
-		userInst         datastore.UserInstructions
-		recalledMemories []datastore.MemoryRecord
-		memoryOptIn      bool
-		instRevID        string
+		userInst             datastore.UserInstructions
+		recalledMemories     []datastore.MemoryRecord
+		memoryOptIn          bool
+		memoryAutoConfirm    bool
+		memoryExtractorModel string
+		instRevID            string
 	)
 
 	if !unsaved && backend != nil {
@@ -581,6 +585,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		userInst, _ = backend.GetInstructions(r.Context(), userID)
 		if retPol, err := backend.GetRetentionPolicy(r.Context(), userID); err == nil && retPol.MemoryOptIn {
 			memoryOptIn = true
+			memoryAutoConfirm = retPol.MemoryAutoConfirm
+			memoryExtractorModel = retPol.MemoryExtractorModel
 			recalledMemories = recallMemoriesForTurn(r.Context(), backend, projID, req.Content, 5)
 		}
 	}
@@ -680,8 +686,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Detect online file connectors owned by this user so the model can list/read
-	// authorized sandboxed files directly when a files connector is online.
-	filesConnIDs, filesConnLabels := s.resolveUserFilesConnectors(r.Context(), userID, connRec)
+	// (and write when allow_write is enabled) authorized sandboxed files directly.
+	filesConnIDs, filesConnLabels, writableFilesConns := s.resolveUserFilesConnectors(r.Context(), userID, connRec)
 	defaultFilesConnID := ""
 	if len(filesConnIDs) > 0 {
 		defaultFilesConnID = filesConnIDs[0]
@@ -750,6 +756,39 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 		})
+
+		if len(writableFilesConns) > 0 {
+			defaultWriteConnID := defaultFilesConnID
+			if !writableFilesConns[defaultWriteConnID] {
+				for _, id := range filesConnIDs {
+					if writableFilesConns[id] {
+						defaultWriteConnID = id
+						break
+					}
+				}
+			}
+			toolMap["lma_files__write"] = allowedToolSpec{
+				ServerID:    "lma_files",
+				ToolName:    "write",
+				ConnectorID: defaultWriteConnID,
+			}
+			ollamaTools = append(ollamaTools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "lma_files__write",
+					"description": "Create or overwrite a text/markdown/json/csv file inside the user's connected writable sandboxed directory (e.g. 'notes/summary.md').",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"file":         map[string]any{"type": "string", "description": "Relative file path inside the sandbox (include the directory label prefix when multiple directories are mounted, e.g. 'notes/summary.md')"},
+							"content":      map[string]any{"type": "string", "description": "UTF-8 text content to write to the file"},
+							"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple writable file connectors are online"},
+						},
+						"required": []string{"file", "content"},
+					},
+				},
+			})
+		}
 	}
 
 	turnCtx, cancelTurn := context.WithCancel(baseExecCtx)
@@ -927,7 +966,31 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				toolErr error
 			)
 			if spec.ServerID == BuiltinServerID {
-				toolOut, toolErr = s.invokeBuiltinTool(turnCtx, spec, tc.Function.Arguments)
+				toolOut, toolErr = s.invokeBuiltinTool(turnCtx, builtinToolContext{
+					backend:   backend,
+					projectID: projID,
+					unsaved:   unsaved,
+				}, spec, tc.Function.Arguments)
+			} else if spec.ServerID == "lma_files" && spec.ToolName == "write" && s.Files != nil {
+				fileKey, _ := tc.Function.Arguments["file"].(string)
+				fileContent, _ := tc.Function.Arguments["content"].(string)
+				fileKey = strings.TrimSpace(fileKey)
+				targetConnID := spec.ConnectorID
+				if reqConn, _ := tc.Function.Arguments["connector_id"].(string); strings.TrimSpace(reqConn) != "" {
+					if writableFilesConns[strings.TrimSpace(reqConn)] {
+						targetConnID = strings.TrimSpace(reqConn)
+					}
+				}
+				if fileKey == "" || targetConnID == "" || !writableFilesConns[targetConnID] {
+					toolErr = errors.New("write access is not enabled for the selected file connector")
+				} else {
+					writtenEntry, ferr := s.Files.WriteFileForTool(turnCtx, actor, targetConnID, fileKey, fileContent, conv.ID)
+					if ferr != nil {
+						toolErr = ferr
+					} else {
+						toolOut = fmt.Sprintf("Wrote %s (%d bytes).", writtenEntry.Path, writtenEntry.SizeBytes)
+					}
+				}
 			} else if spec.ServerID == "lma_files" && spec.ToolName == "list" && s.Files != nil {
 				targetConnID := defaultFilesConnID
 				if reqConn, _ := tc.Function.Arguments["connector_id"].(string); strings.TrimSpace(reqConn) != "" {
@@ -999,7 +1062,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
-			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, spec, tc.Function.Arguments); handled {
+			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments); handled {
 				toolOut, toolErr = out, berr
 			} else {
 				toolOut, toolErr = s.invokeMCPTool(turnCtx, actor, spec, tc.Function.Arguments)
@@ -1083,7 +1146,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			_ = s.FollowUps.PauseAll(saveCtx, conv.ID, userID, "previous turn "+interruptWhy)
 		}
 		if !interrupted && memoryOptIn && strings.TrimSpace(assistantMsg.Content) != "" {
-			go s.autoCaptureMemoryCandidates(actor, backend, projID, userID, conv.ID, assistantMsg.ID, req.Content, assistantMsg.Content, activeConnectorID)
+			go s.autoCaptureMemoryCandidates(actor, backend, projID, userID, conv.ID, assistantMsg.ID, req.Content, assistantMsg.Content, activeConnectorID, memoryExtractorModel, memoryAutoConfirm)
 		}
 	}
 
@@ -1385,9 +1448,9 @@ func buildPromptMessages(
 		}
 	}
 	if !unsaved {
-		sysParts = append(sysParts, "You have access to the `lma_chat__search_history` tool to search the user's earlier conversations in this project when they ask about past discussions. If long-term memory tools (`lma_memory__search`, `lma_memory__remember`) are available, use them to recall or propose durable preferences.")
+		sysParts = append(sysParts, "You have access to `lma_chat__search_history` and `lma_chat__read_conversation` to search and read the user's earlier conversations in this project when they ask about past discussions. If long-term memory tools (`lma_memory__search`, `lma_memory__remember`) are available, use them to recall or save durable preferences.")
 	}
-	if memBlock := FormatUntrustedMemories(recalledMemories); memBlock != "" {
+	if memBlock := FormatUntrustedMemoriesForUser(recalledMemories, userInst.UserID); memBlock != "" {
 		sysParts = append(sysParts, memBlock)
 	}
 	if latestCP != nil && strings.TrimSpace(latestCP.Summary) != "" {
@@ -1913,10 +1976,12 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ProjectID           string `json:"project_id"`
-		ChatRetentionDays   *int   `json:"chat_retention_days"`
-		MemoryRetentionDays *int   `json:"memory_retention_days"`
-		MemoryOptIn         bool   `json:"memory_opt_in"`
+		ProjectID            string `json:"project_id"`
+		ChatRetentionDays    *int   `json:"chat_retention_days"`
+		MemoryRetentionDays  *int   `json:"memory_retention_days"`
+		MemoryOptIn          bool   `json:"memory_opt_in"`
+		MemoryAutoConfirm    bool   `json:"memory_auto_confirm"`
+		MemoryExtractorModel string `json:"memory_extractor_model"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -1941,10 +2006,12 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved, err := backend.SaveRetentionPolicy(r.Context(), datastore.RetentionPolicy{
-		UserID:              userID,
-		ChatRetentionDays:   req.ChatRetentionDays,
-		MemoryRetentionDays: req.MemoryRetentionDays,
-		MemoryOptIn:         req.MemoryOptIn,
+		UserID:               userID,
+		ChatRetentionDays:    req.ChatRetentionDays,
+		MemoryRetentionDays:  req.MemoryRetentionDays,
+		MemoryOptIn:          req.MemoryOptIn,
+		MemoryAutoConfirm:    req.MemoryAutoConfirm,
+		MemoryExtractorModel: strings.TrimSpace(req.MemoryExtractorModel),
 	})
 	if err != nil {
 		writeErrForStore(w, err)

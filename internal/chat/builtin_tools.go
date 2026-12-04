@@ -779,12 +779,14 @@ func connectorHasService(rec tunnel.ConnectorRecord, name string) bool {
 }
 
 // resolveUserFilesConnectors returns online connector IDs (and human-readable labels)
-// owned by userID that advertise the "files" service, preferring activeConn first.
-func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string, activeConn *tunnel.ConnectorRecord) ([]string, []string) {
+// owned by userID that advertise the "files" service, preferring activeConn first,
+// plus the subset of connector IDs that allow writes.
+func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string, activeConn *tunnel.ConnectorRecord) ([]string, []string, map[string]bool) {
 	if s.Files == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	seen := make(map[string]bool)
+	writable := make(map[string]bool)
 	var ids, labels []string
 
 	addConn := func(rec tunnel.ConnectorRecord) {
@@ -799,6 +801,9 @@ func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string,
 		}
 		seen[rec.ID] = true
 		ids = append(ids, rec.ID)
+		if rec.Capabilities.Files != nil && rec.Capabilities.Files.AllowWrite {
+			writable[rec.ID] = true
+		}
 		label := rec.DeviceName
 		if label == "" {
 			label = rec.ID
@@ -818,7 +823,259 @@ func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string,
 			}
 		}
 	}
-	return ids, labels
+	return ids, labels, writable
+}
+
+var (
+	reFetchScript = regexp.MustCompile(`(?is)<(script|style|noscript)[^>]*>.*?</(script|style|noscript)>`)
+	reFetchTitle  = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+)
+
+func isPrivateOrLocalIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+func (s *Service) validatePublicWebURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, errors.New("url must be a valid http:// or https:// URL")
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		if isPrivateOrLocalIP(ip) {
+			return nil, errors.New("fetching loopback, private, or metadata IP addresses is blocked")
+		}
+		return u, nil
+	}
+	lookup := s.WebLookupIP
+	if lookup == nil {
+		lookup = net.LookupIP
+	}
+	ips, err := lookup(host)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("could not resolve host %s: %w", host, err)
+	}
+	for _, ip := range ips {
+		if isPrivateOrLocalIP(ip) {
+			return nil, errors.New("target resolves to a private, loopback, or metadata IP address")
+		}
+	}
+	return u, nil
+}
+
+func (s *Service) runBuiltinWebFetch(ctx context.Context, args map[string]any) (string, error) {
+	rawURL, _ := args["url"].(string)
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return "", errors.New("url is required")
+	}
+	maxChars := 8000
+	if rawMax, ok := args["max_chars"]; ok {
+		switch v := rawMax.(type) {
+		case float64:
+			maxChars = int(v)
+		case int:
+			maxChars = v
+		}
+	}
+	if maxChars < 500 {
+		maxChars = 500
+	}
+	if maxChars > 16000 {
+		maxChars = 16000
+	}
+
+	u, err := s.validatePublicWebURL(rawURL)
+	if err != nil {
+		return "", err
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var cli http.Client
+	if s.WebHTTPClient != nil {
+		cli = *s.WebHTTPClient
+	} else {
+		cli = http.Client{
+			Timeout: 10 * time.Second,
+			Transport: &http.Transport{
+				Proxy: nil,
+			},
+		}
+	}
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		_, verr := s.validatePublicWebURL(req.URL.String())
+		return verr
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; LMA-BuiltinWebFetch/1.0)")
+	req.Header.Set("Accept", "text/html,text/plain,application/json;q=0.9,*/*;q=0.5")
+
+	resp, err := cli.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("web fetch failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("web fetch returned HTTP %d", resp.StatusCode)
+	}
+
+	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxWebResponseBytes))
+	if err != nil {
+		return "", fmt.Errorf("read web page: %w", err)
+	}
+
+	bodyStr := string(rawBytes)
+	title := ""
+	if m := reFetchTitle.FindStringSubmatch(bodyStr); len(m) > 1 {
+		title = stripHTML(m[1])
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	text := bodyStr
+	if strings.Contains(ct, "html") || strings.Contains(strings.ToLower(bodyStr[:min(len(bodyStr), 512)]), "<html") {
+		text = stripHTML(reFetchScript.ReplaceAllString(bodyStr, " "))
+	} else {
+		text = strings.TrimSpace(bodyStr)
+	}
+
+	truncated := false
+	if len(text) > maxChars {
+		text = text[:maxChars]
+		truncated = true
+	}
+
+	var b strings.Builder
+	if title != "" {
+		fmt.Fprintf(&b, "Title: %s\n", title)
+	}
+	fmt.Fprintf(&b, "URL: %s\n\n%s", resp.Request.URL.String(), text)
+	if truncated {
+		b.WriteString("\n\n...(truncated)")
+	}
+	return b.String(), nil
+}
+
+func (s *Service) runBuiltinCurrentTime(args map[string]any) (string, error) {
+	tzName, _ := args["timezone"].(string)
+	tzName = strings.TrimSpace(tzName)
+	loc := time.UTC
+	if tzName != "" && !strings.EqualFold(tzName, "UTC") {
+		loaded, err := time.LoadLocation(tzName)
+		if err != nil {
+			return "", fmt.Errorf("invalid timezone %q: %w", tzName, err)
+		}
+		loc = loaded
+	}
+	now := time.Now().In(loc)
+	return fmt.Sprintf(
+		"Current time (%s): %s (%s)\nISO-8601: %s\nUTC: %s\nUnix: %d",
+		loc.String(),
+		now.Format("2006-01-02 15:04:05 MST"),
+		now.Weekday().String(),
+		now.Format(time.RFC3339),
+		now.UTC().Format(time.RFC3339),
+		now.Unix(),
+	), nil
+}
+
+func (s *Service) runBuiltinChatSearch(ctx context.Context, bctx builtinToolContext, args map[string]any) (string, error) {
+	if bctx.unsaved || bctx.backend == nil {
+		return "Chat search is unavailable while running in unsaved offline browser-session mode.", nil
+	}
+	query, _ := args["query"].(string)
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return "", errors.New("query is required")
+	}
+	limit := 5
+	if rawLim, ok := args["limit"]; ok {
+		switch v := rawLim.(type) {
+		case float64:
+			limit = int(v)
+		case int:
+			limit = v
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 15 {
+		limit = 15
+	}
+
+	hits, err := bctx.backend.SearchMessages(ctx, datastore.SearchQuery{
+		ProjectID: bctx.projectID,
+		Query:     query,
+		Limit:     limit,
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(hits) == 0 {
+		return fmt.Sprintf("No prior chat messages in this project matched %q.", query), nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Found %d matching prior chat message(s) for %q:\n\n", len(hits), query)
+	for i, h := range hits {
+		title := h.ConversationTitle
+		if title == "" {
+			title = h.ConversationID
+		}
+		fmt.Fprintf(&b, "%d. [%s] (%s)\n   %s\n\n", i+1, title, h.CreatedAt.UTC().Format("2006-01-02"), strings.TrimSpace(h.Snippet))
+	}
+	return strings.TrimSpace(b.String()), nil
+}
+
+func (s *Service) runBuiltinMemorySearch(ctx context.Context, bctx builtinToolContext, args map[string]any) (string, error) {
+	if bctx.unsaved || bctx.backend == nil {
+		return "Memory search is unavailable while running in unsaved offline browser-session mode.", nil
+	}
+	query, _ := args["query"].(string)
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return "", errors.New("query is required")
+	}
+	limit := 5
+	if rawLim, ok := args["limit"]; ok {
+		switch v := rawLim.(type) {
+		case float64:
+			limit = int(v)
+		case int:
+			limit = v
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 15 {
+		limit = 15
+	}
+
+	mems, err := bctx.backend.SearchMemories(ctx, bctx.projectID, query, limit)
+	if err != nil {
+		return "", err
+	}
+	if len(mems) == 0 {
+		return fmt.Sprintf("No saved project memories matched %q.", query), nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Found %d saved project memor(ies) for %q:\n\n", len(mems), query)
+	for i, m := range mems {
+		fmt.Fprintf(&b, "%d. %s (updated %s)\n", i+1, strings.TrimSpace(m.Content), m.UpdatedAt.UTC().Format("2006-01-02"))
+	}
+	return strings.TrimSpace(b.String()), nil
 }
 
 func stripHTML(s string) string {

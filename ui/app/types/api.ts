@@ -378,6 +378,8 @@ export interface RetentionPolicy {
   chat_retention_days: number
   memory_retention_days: number
   memory_opt_in: boolean
+  memory_auto_confirm?: boolean
+  memory_extractor_model?: string
   next_chat_expiry?: string
   next_memory_expiry?: string
 }

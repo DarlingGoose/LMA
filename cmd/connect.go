@@ -14,6 +14,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/webmcp"
 	"github.com/spf13/cobra"
 )
 
@@ -82,8 +83,26 @@ func newConnectCommand() *cobra.Command {
 				}
 			}
 
-			if !enableOllama && !enableFiles && !enableData && !enableMCP {
-				return fmt.Errorf("no services enabled; enable --ollama, --files, --data, and/or --mcp-config")
+			// Web MCP (direct or local FlareSolverr): enabled explicitly via --web/--web-config,
+			// or auto-enabled when ~/.config/lma/web.yaml exists and has enabled: true.
+			webCfgPath := strings.TrimSpace(v.GetString("web-config"))
+			webExplicit := cmd.Flags().Changed("web") || webCfgPath != ""
+			enableWeb := v.GetBool("web") || webCfgPath != ""
+			if !webExplicit {
+				if defPath, err := webmcp.DefaultConfigPath(); err == nil && fileExists(defPath) {
+					if wcfg, lerr := webmcp.LoadConfig(defPath); lerr == nil && wcfg.Enabled {
+						enableWeb = true
+						webCfgPath = defPath
+					}
+				}
+			} else if enableWeb && webCfgPath == "" {
+				if defPath, err := webmcp.DefaultConfigPath(); err == nil {
+					webCfgPath = defPath
+				}
+			}
+
+			if !enableOllama && !enableFiles && !enableData && !enableMCP && !enableWeb {
+				return fmt.Errorf("no services enabled; enable --ollama, --files, --data, --web, and/or --mcp-config")
 			}
 
 			configPath, credPath, err := configFiles()
@@ -173,6 +192,21 @@ func newConnectCommand() *cobra.Command {
 				activeServices = append(activeServices, "data")
 			}
 
+			var webSrv *webmcp.Server
+			if enableWeb && webCfgPath != "" {
+				webCfg, err := webmcp.LoadConfig(webCfgPath)
+				if err != nil {
+					return fmt.Errorf("load web config: %w", err)
+				}
+				if webCfg.Enabled {
+					webSrv, err = webmcp.NewServer(webCfg, nil, nil)
+					if err != nil {
+						return fmt.Errorf("initialize web MCP server: %w", err)
+					}
+					activeServices = append(activeServices, fmt.Sprintf("web(%s)", webCfg.Mode))
+				}
+			}
+
 			agent, err := connector.NewAgent(connector.AgentConfig{
 				ServerURL:         serverURL,
 				ConnectorID:       cred.ConnectorID,
@@ -187,6 +221,7 @@ func newConnectCommand() *cobra.Command {
 				AllowRemoteOllama: v.GetBool("allow-remote-ollama"),
 				FileSandbox:       sb,
 				MCPManager:        mgr,
+				WebMCP:            webSrv,
 				DataStore:         ls,
 			})
 			if err != nil {
@@ -210,6 +245,8 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().String("mcp-config", "", "optional YAML file defining approved local MCP servers")
 	cmd.Flags().Bool("data", false, "enable personal local private data store (auto-enabled when ~/.config/lma/data.yaml exists)")
 	cmd.Flags().String("data-config", "", "optional path to data.yaml when --data is enabled")
+	cmd.Flags().Bool("web", false, "enable local web search/fetch MCP server (direct or FlareSolverr; auto-enabled when ~/.config/lma/web.yaml has enabled: true)")
+	cmd.Flags().String("web-config", "", "optional path to web.yaml")
 	cmd.Flags().String("profile", "", "local profile name")
 	cmd.Flags().String("server", "", "API base URL override (must match profile credential origin)")
 	cmd.Flags().String("device-name", "", "display name for this connector")
@@ -220,6 +257,7 @@ func newConnectCommand() *cobra.Command {
 		"files", "files-config",
 		"mcp", "mcp-config",
 		"data", "data-config",
+		"web", "web-config",
 		"profile", "server", "device-name", "capacity", "heartbeat-interval",
 	} {
 		_ = v.BindPFlag(key, cmd.Flags().Lookup(key))

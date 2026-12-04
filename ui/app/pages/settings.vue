@@ -82,6 +82,21 @@ const retention = ref<RetentionPolicy>({
   chat_retention_days: 90,
   memory_retention_days: 180,
   memory_opt_in: false,
+  memory_auto_confirm: false,
+  memory_extractor_model: '',
+})
+const pendingMemoryCount = computed(() =>
+  memories.value.filter(m => m.status === 'candidate').length,
+)
+const extractorModelChoices = computed(() => {
+  const seen = new Set<string>()
+  for (const c of connectors.value) {
+    for (const m of c.capabilities?.ollama?.models ?? []) {
+      const name = typeof m === 'string' ? m : m?.name
+      if (name) seen.add(name)
+    }
+  }
+  return Array.from(seen).sort()
 })
 const savingRetention = ref(false)
 const purgeScope = ref<'chats' | 'memories' | 'all'>('chats')
@@ -154,6 +169,8 @@ async function saveRetention() {
         chat_retention_days: Number(retention.value.chat_retention_days),
         memory_retention_days: Number(retention.value.memory_retention_days),
         memory_opt_in: retention.value.memory_opt_in,
+        memory_auto_confirm: Boolean(retention.value.memory_auto_confirm),
+        memory_extractor_model: retention.value.memory_extractor_model || '',
       },
     })
     toast.add({ title: 'Retention & memory preferences saved', color: 'success' })
@@ -742,12 +759,21 @@ onMounted(async () => {
         role="tab"
         :aria-selected="activeTab === tab.id"
         :icon="tab.icon"
-        :label="tab.label"
         size="sm"
         :color="activeTab === tab.id ? 'primary' : 'neutral'"
         :variant="activeTab === tab.id ? 'soft' : 'ghost'"
         @click="activeTab = tab.id"
-      />
+      >
+        <span>{{ tab.label }}</span>
+        <UBadge
+          v-if="tab.id === 'memory' && pendingMemoryCount > 0"
+          color="warning"
+          variant="soft"
+          size="xs"
+        >
+          {{ pendingMemoryCount }} to review
+        </UBadge>
+      </UButton>
     </div>
 
     <!-- 1. Appearance & Themes -->
@@ -937,6 +963,36 @@ onMounted(async () => {
         </template>
 
         <div class="space-y-4">
+          <!-- Memory extraction model & auto-confirm controls -->
+          <div class="grid gap-3 sm:grid-cols-2 rounded-lg border border-muted bg-muted/30 p-3 text-xs">
+            <UFormField
+              label="Memory extraction model"
+              hint="Optional small/fast local model for background memory extraction."
+            >
+              <select
+                v-model="retention.memory_extractor_model"
+                aria-label="Memory extraction model"
+                class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+              >
+                <option value="">Lightweight heuristic (no extra GPU call)</option>
+                <option v-for="m in extractorModelChoices" :key="m" :value="m">
+                  {{ m }}
+                </option>
+              </select>
+            </UFormField>
+
+            <div class="flex flex-col justify-between gap-2">
+              <USwitch
+                v-model="retention.memory_auto_confirm"
+                label="Auto-confirm extracted memories"
+                description="Skip manual candidate review and activate new memories immediately."
+              />
+              <div class="flex justify-end">
+                <UButton size="xs" color="primary" variant="soft" :loading="savingRetention" label="Save memory settings" @click="saveRetention" />
+              </div>
+            </div>
+          </div>
+
           <form class="flex gap-2" @submit.prevent="loadMemories">
             <UInput
               v-model="memorySearch"
