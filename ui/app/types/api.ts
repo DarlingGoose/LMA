@@ -56,7 +56,7 @@ export interface WorkspaceInvitationRecord {
 
 export interface ConnectorCapabilities {
   ollama?: {
-    models?: string[]
+    models?: Array<string | OllamaModelInfo>
     gpu_info?: string
   }
   mcp?: {

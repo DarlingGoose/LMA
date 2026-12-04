@@ -187,7 +187,7 @@ async function loadMemories() {
 async function updateMemoryStatus(id: string, status: 'confirmed' | 'rejected') {
   try {
     await api.request(`/v1/chat/memories/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
+      method: 'PUT',
       body: { status, project_id: activeProjectId.value || undefined },
     })
     toast.add({ title: `Memory ${status}`, color: 'success' })
@@ -341,7 +341,7 @@ async function toggleDiscoverable(next: boolean) {
   savingDiscoverable.value = true
   try {
     const res = await api.request<{ discoverable: boolean }>('/v1/user/privacy', {
-      method: 'PATCH',
+      method: 'PUT',
       body: { discoverable: next },
     })
     discoverable.value = res.discoverable
@@ -526,7 +526,7 @@ async function registerApp() {
 async function toggleAppInstructions(grant: ExternalAppGrantUI) {
   try {
     await api.request(`/v1/apps/grants/${encodeURIComponent(grant.id)}`, {
-      method: 'PATCH',
+      method: 'PUT',
       body: { allow_instructions: !grant.allow_instructions },
     })
     await loadApps()

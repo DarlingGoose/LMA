@@ -324,6 +324,15 @@ body {
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
+/* Prevent iOS Safari / mobile browsers from auto-zooming on focus (<16px inputs). */
+@media (max-width: 767px) {
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
 .lma-panel {
   background: var(--ui-bg-elevated);
   border: 1px solid var(--ui-border-muted);

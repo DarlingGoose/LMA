@@ -219,7 +219,7 @@ defineExpose({
           ? 'Type a follow-up to queue while the model finishes… (Enter to queue)'
           : 'Message your local model… (Enter to send, Shift+Enter for newline)'"
         aria-label="Chat message composer"
-        class="w-full resize-none bg-transparent text-sm text-default placeholder:text-dimmed focus:outline-none"
+        class="w-full resize-none bg-transparent text-base sm:text-sm text-default placeholder:text-dimmed focus:outline-none"
         @keydown="handleKeydown"
       />
 

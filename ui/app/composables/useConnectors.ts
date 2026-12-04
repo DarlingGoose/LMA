@@ -43,8 +43,8 @@ export function useConnectors() {
   async function refresh(): Promise<ConnectorSummary[]> {
     loading.value = true
     try {
-      const data = await api.request<{ connectors?: ConnectorSummary[] } | ConnectorSummary[]>('/v1/connectors')
-      const list = Array.isArray(data) ? data : (data.connectors ?? [])
+      const data = await api.request<{ items?: ConnectorSummary[]; connectors?: ConnectorSummary[] } | ConnectorSummary[]>('/v1/connectors')
+      const list = Array.isArray(data) ? data : (data.items ?? data.connectors ?? [])
       connectors.value = list
       stale.value = false
       lastUpdatedAt.value = new Date().toISOString()
@@ -60,6 +60,31 @@ export function useConnectors() {
   function connectEvents() {
     if (!import.meta.client || eventSource) return
 
+    const handleEventData = (raw: string) => {
+      try {
+        const payload = JSON.parse(raw)
+        const list = Array.isArray(payload.items)
+          ? payload.items
+          : Array.isArray(payload.connectors)
+            ? payload.connectors
+            : null
+        if (list) {
+          connectors.value = list
+        } else if (payload.connector) {
+          const idx = connectors.value.findIndex(c => c.id === payload.connector.id)
+          if (idx >= 0) {
+            connectors.value[idx] = payload.connector
+          } else {
+            connectors.value.push(payload.connector)
+          }
+        }
+        stale.value = false
+        lastUpdatedAt.value = new Date().toISOString()
+      } catch {
+        // Ignore malformed SSE heartbeats.
+      }
+    }
+
     const openStream = () => {
       try {
         eventSource = new EventSource(api.resolveUrl('/v1/connectors/events'), {
@@ -70,24 +95,12 @@ export function useConnectors() {
           stale.value = false
         }
 
+        eventSource.addEventListener('connectors.snapshot', (ev) => {
+          handleEventData((ev as MessageEvent).data)
+        })
+
         eventSource.onmessage = (ev) => {
-          try {
-            const payload = JSON.parse(ev.data)
-            if (Array.isArray(payload.connectors)) {
-              connectors.value = payload.connectors
-            } else if (payload.connector) {
-              const idx = connectors.value.findIndex(c => c.id === payload.connector.id)
-              if (idx >= 0) {
-                connectors.value[idx] = payload.connector
-              } else {
-                connectors.value.push(payload.connector)
-              }
-            }
-            stale.value = false
-            lastUpdatedAt.value = new Date().toISOString()
-          } catch {
-            // Ignore malformed SSE heartbeats.
-          }
+          handleEventData(ev.data)
         }
 
         eventSource.onerror = () => {

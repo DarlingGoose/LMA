@@ -25,6 +25,7 @@ const { activeProjectId, isLocalOffline, refreshAll: refreshWorkspaces } = useWo
 
 // Sidebar & mobile drawer
 const mobileHistoryOpen = ref(false)
+const mobileControlsOpen = ref(false)
 const conversations = ref<ConversationSummary[]>([])
 const activeConversationId = ref<string>('')
 const messages = ref<ChatMessage[]>([])
@@ -416,8 +417,9 @@ async function loadModelsForConnector(connectorId: string) {
     const seen = new Map<string, OllamaModelInfo>()
     for (const c of onlineConnectors.value) {
       for (const m of c.capabilities?.ollama?.models ?? []) {
-        if (!seen.has(m)) {
-          seen.set(m, { name: m })
+        const info: OllamaModelInfo = typeof m === 'string' ? { name: m } : m
+        if (info.name && !seen.has(info.name)) {
+          seen.set(info.name, info)
         }
       }
     }
@@ -429,10 +431,10 @@ async function loadModelsForConnector(connectorId: string) {
     return
   }
   try {
-    const res = await api.request<{ models?: OllamaModelInfo[] } | OllamaModelInfo[]>(
+    const res = await api.request<{ items?: OllamaModelInfo[]; models?: OllamaModelInfo[] } | OllamaModelInfo[]>(
       `/v1/connectors/${encodeURIComponent(connectorId)}/models`,
     )
-    availableModels.value = Array.isArray(res) ? res : (res.models ?? [])
+    availableModels.value = Array.isArray(res) ? res : (res.items ?? res.models ?? [])
     if (!selectedModel.value && availableModels.value.length > 0) {
       selectedModel.value = availableModels.value[0]?.name ?? ''
     }
@@ -444,11 +446,11 @@ async function loadModelsForConnector(connectorId: string) {
 
 async function loadMetadata() {
   const [mcpRes, instRes] = await Promise.allSettled([
-    api.request<{ servers?: MCPServerRecord[] } | MCPServerRecord[]>('/v1/mcp/servers'),
+    api.request<{ items?: MCPServerRecord[]; servers?: MCPServerRecord[] } | MCPServerRecord[]>('/v1/mcp/servers'),
     api.request<UserInstructions>('/v1/chat/instructions'),
   ])
   if (mcpRes.status === 'fulfilled') {
-    mcpServers.value = Array.isArray(mcpRes.value) ? mcpRes.value : (mcpRes.value.servers ?? [])
+    mcpServers.value = Array.isArray(mcpRes.value) ? mcpRes.value : (mcpRes.value.items ?? mcpRes.value.servers ?? [])
   }
   if (instRes.status === 'fulfilled') {
     globalInstructions.value = instRes.value
@@ -1012,134 +1014,179 @@ onMounted(async () => {
 
     <!-- Main Chat Area -->
     <section class="flex-1 flex flex-col min-w-0 min-h-0">
-      <!-- Chat Toolbar: connector/model picker, MCP tools, instructions override, Compact now -->
-      <div class="border-b border-muted bg-elevated/40 px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-2 min-w-0">
+      <!-- Chat Toolbar: compact 1-row toggle on mobile; full controls on sm+ or when expanded -->
+      <div class="border-b border-muted bg-elevated/40 px-3 sm:px-5 py-2 sm:py-2.5 space-y-2">
+        <!-- Mobile compact header row -->
+        <div class="flex sm:hidden items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <UButton
+              icon="i-lucide-panel-left"
+              color="neutral"
+              variant="outline"
+              size="xs"
+              aria-label="Open chat history"
+              @click="mobileHistoryOpen = true"
+            />
+            <button
+              type="button"
+              class="min-w-0 text-left flex items-center gap-1.5 text-xs truncate"
+              @click="mobileControlsOpen = !mobileControlsOpen"
+            >
+              <span class="font-mono font-medium text-highlighted truncate">
+                {{ selectedModel || 'Select model' }}
+              </span>
+              <UBadge v-if="selectedToolKeys.length > 0" color="primary" variant="soft" size="xs">
+                {{ selectedToolKeys.length }} tools
+              </UBadge>
+              <UBadge v-if="unsavedSession || isLocalOffline" color="warning" variant="soft" size="xs">
+                Unsaved
+              </UBadge>
+            </button>
+          </div>
           <UButton
-            class="lg:hidden"
-            icon="i-lucide-panel-left"
-            color="neutral"
-            variant="outline"
             size="xs"
-            aria-label="Open chat history"
-            @click="mobileHistoryOpen = true"
+            :color="mobileControlsOpen ? 'primary' : 'neutral'"
+            :variant="mobileControlsOpen ? 'soft' : 'outline'"
+            icon="i-lucide-sliders-horizontal"
+            :trailing-icon="mobileControlsOpen ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+            label="Model &amp; tools"
+            @click="mobileControlsOpen = !mobileControlsOpen"
           />
-
-          <select
-            v-model="selectedConnectorId"
-            aria-label="Select Ollama connector"
-            class="rounded-md border border-default bg-elevated px-2.5 py-1 text-xs text-default max-w-48"
-          >
-            <option value="auto">Auto (best permitted)</option>
-            <option v-for="c in connectors" :key="c.id" :value="c.id">
-              {{ c.device_name || c.id }} {{ c.connected ? '' : '(Offline)' }}
-            </option>
-          </select>
-
-          <select
-            v-model="selectedModel"
-            aria-label="Select model"
-            class="rounded-md border border-default bg-elevated px-2.5 py-1 text-xs font-mono text-default max-w-48"
-          >
-            <option value="" disabled>Select model…</option>
-            <option v-for="m in availableModels" :key="m.name" :value="m.name">
-              {{ m.name }}
-            </option>
-          </select>
-
-          <!-- MCP tool allowlist -->
-          <UPopover :content="{ align: 'start', sideOffset: 6 }">
-            <UButton
-              size="xs"
-              color="neutral"
-              variant="outline"
-              icon="i-lucide-wrench"
-              :label="`Tools (${selectedToolKeys.length})`"
-            />
-            <template #content>
-              <div class="w-72 p-3 space-y-2">
-                <p class="text-xs font-semibold text-highlighted">Allowed MCP tools for this chat</p>
-                <p v-if="allAvailableTools.length === 0" class="text-xs text-muted">
-                  No MCP tools available. Configure servers in <NuxtLink to="/mcp" class="text-primary underline">MCP</NuxtLink>.
-                </p>
-                <div v-else class="space-y-1.5 max-h-56 overflow-y-auto">
-                  <label
-                    v-for="tool in allAvailableTools"
-                    :key="tool.key"
-                    class="flex items-center gap-2 text-xs text-default cursor-pointer"
-                  >
-                    <input
-                      v-model="selectedToolKeys"
-                      type="checkbox"
-                      :value="tool.key"
-                      class="rounded border-default"
-                    >
-                    <span class="truncate">{{ tool.label }}</span>
-                  </label>
-                </div>
-              </div>
-            </template>
-          </UPopover>
-
-          <!-- Per-chat Custom Instructions override/disable -->
-          <UPopover :content="{ align: 'start', sideOffset: 6 }">
-            <UButton
-              size="xs"
-              color="neutral"
-              variant="outline"
-              icon="i-lucide-sliders-horizontal"
-              label="Instructions"
-            />
-            <template #content>
-              <div class="w-80 p-3.5 space-y-3">
-                <div class="flex items-center justify-between">
-                  <p class="text-xs font-semibold text-highlighted">Per-chat instructions</p>
-                  <USwitch v-model="chatInstructionsDisabled" label="Disable" size="xs" />
-                </div>
-                <UTextarea
-                  v-model="chatInstructionOverride"
-                  :disabled="chatInstructionsDisabled"
-                  :rows="3"
-                  size="xs"
-                  placeholder="Optional instruction override for this conversation…"
-                  class="w-full"
-                />
-                <NuxtLink to="/settings?tab=instructions" class="block text-xs text-primary hover:underline">
-                  Edit global custom instructions →
-                </NuxtLink>
-              </div>
-            </template>
-          </UPopover>
         </div>
 
-        <div class="flex items-center gap-2">
-          <UBadge v-if="unsavedSession || isLocalOffline" color="warning" variant="soft" size="xs">
-            Unsaved session
-          </UBadge>
-          <UButton
-            size="xs"
-            color="neutral"
-            variant="outline"
-            icon="i-lucide-git-branch"
-            label="Divided work"
-            @click="dividedModalOpen = true"
-          />
-          <UButton
-            size="xs"
-            color="neutral"
-            variant="outline"
-            icon="i-lucide-layers"
-            label="Compact now"
-            :disabled="!activeConversationId || unsavedSession"
-            @click="openCompactPreview"
-          />
+        <!-- Full controls: always visible on sm+, collapsible on mobile -->
+        <div
+          class="flex-wrap items-center justify-between gap-2"
+          :class="mobileControlsOpen ? 'flex' : 'hidden sm:flex'"
+        >
+          <div class="flex flex-wrap items-center gap-2 min-w-0">
+            <UButton
+              class="hidden sm:inline-flex lg:hidden"
+              icon="i-lucide-panel-left"
+              color="neutral"
+              variant="outline"
+              size="xs"
+              aria-label="Open chat history"
+              @click="mobileHistoryOpen = true"
+            />
+
+            <select
+              v-model="selectedConnectorId"
+              aria-label="Select Ollama connector"
+              class="rounded-md border border-default bg-elevated px-2.5 py-1 text-xs text-default max-w-48"
+            >
+              <option value="auto">Auto (best permitted)</option>
+              <option v-for="c in connectors" :key="c.id" :value="c.id">
+                {{ c.device_name || c.id }} {{ c.connected ? '' : '(Offline)' }}
+              </option>
+            </select>
+
+            <select
+              v-model="selectedModel"
+              aria-label="Select model"
+              class="rounded-md border border-default bg-elevated px-2.5 py-1 text-xs font-mono text-default max-w-48"
+            >
+              <option value="" disabled>Select model…</option>
+              <option v-for="m in availableModels" :key="m.name" :value="m.name">
+                {{ m.name }}
+              </option>
+            </select>
+
+            <!-- MCP tool allowlist -->
+            <UPopover :content="{ align: 'start', sideOffset: 6 }">
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="outline"
+                icon="i-lucide-wrench"
+                :label="`Tools (${selectedToolKeys.length})`"
+              />
+              <template #content>
+                <div class="w-72 p-3 space-y-2">
+                  <p class="text-xs font-semibold text-highlighted">Allowed MCP tools for this chat</p>
+                  <p v-if="allAvailableTools.length === 0" class="text-xs text-muted">
+                    No MCP tools available. Configure servers in <NuxtLink to="/mcp" class="text-primary underline">MCP</NuxtLink>.
+                  </p>
+                  <div v-else class="space-y-1.5 max-h-56 overflow-y-auto">
+                    <label
+                      v-for="tool in allAvailableTools"
+                      :key="tool.key"
+                      class="flex items-center gap-2 text-xs text-default cursor-pointer"
+                    >
+                      <input
+                        v-model="selectedToolKeys"
+                        type="checkbox"
+                        :value="tool.key"
+                        class="rounded border-default"
+                      >
+                      <span class="truncate">{{ tool.label }}</span>
+                    </label>
+                  </div>
+                </div>
+              </template>
+            </UPopover>
+
+            <!-- Per-chat Custom Instructions override/disable -->
+            <UPopover :content="{ align: 'start', sideOffset: 6 }">
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="outline"
+                icon="i-lucide-sliders-horizontal"
+                label="Instructions"
+              />
+              <template #content>
+                <div class="w-80 p-3.5 space-y-3">
+                  <div class="flex items-center justify-between">
+                    <p class="text-xs font-semibold text-highlighted">Per-chat instructions</p>
+                    <USwitch v-model="chatInstructionsDisabled" label="Disable" size="xs" />
+                  </div>
+                  <UTextarea
+                    v-model="chatInstructionOverride"
+                    :disabled="chatInstructionsDisabled"
+                    :rows="3"
+                    size="xs"
+                    placeholder="Optional instruction override for this conversation…"
+                    class="w-full"
+                  />
+                  <NuxtLink to="/settings?tab=instructions" class="block text-xs text-primary hover:underline">
+                    Edit global custom instructions →
+                  </NuxtLink>
+                </div>
+              </template>
+            </UPopover>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <UBadge v-if="unsavedSession || isLocalOffline" color="warning" variant="soft" size="xs" class="hidden sm:inline-flex">
+              Unsaved session
+            </UBadge>
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-git-branch"
+              label="Divided work"
+              @click="dividedModalOpen = true"
+            />
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-layers"
+              label="Compact now"
+              :disabled="!activeConversationId || unsavedSession"
+              @click="openCompactPreview"
+            />
+          </div>
         </div>
       </div>
 
       <!-- Effective route preview & optional faster loaded-model suggestion -->
       <div
         v-if="routePreview"
-        class="border-b border-muted bg-muted/25 px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+        class="border-b border-muted bg-muted/25 px-3 sm:px-5 py-1.5 flex-wrap items-center justify-between gap-2 text-xs"
+        :class="mobileControlsOpen || routePreview.decision.loaded_suggestion ? 'flex' : 'hidden sm:flex'"
       >
         <span class="text-muted">
           <span class="font-medium text-default">Effective route:</span>
