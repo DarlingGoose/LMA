@@ -190,6 +190,7 @@ type RegistrationInvite struct {
 
 type RegistrationService struct {
 	DB               *sql.DB
+	Users            user.Store
 	Mode             string
 	AllowedUsernames map[string]struct{}
 	Policy           authz.Policy
@@ -226,9 +227,10 @@ func (s RegistrationService) HandlePolicy(w http.ResponseWriter, _ *http.Request
 }
 
 type registrationRequestBody struct {
-	Username   string `json:"username"`
-	Password   string `json:"password"`
-	InviteCode string `json:"invite_code,omitempty"`
+	Username     string `json:"username"`
+	Password     string `json:"password"`
+	InviteCode   string `json:"invite_code,omitempty"`
+	Discoverable bool   `json:"discoverable,omitempty"`
 }
 
 type statusCapturingWriter struct {
@@ -351,6 +353,12 @@ func (s RegistrationService) HandleRegister(w http.ResponseWriter, r *http.Reque
 			`UPDATE lma_registration_invites SET used_count = GREATEST(used_count - 1, 0) WHERE code_hash = ?`,
 			claimedInviteHash,
 		)
+	}
+
+	if rec.status >= 200 && rec.status < 300 && s.Users != nil {
+		if created, err := s.Users.GetUserByUsername(r.Context(), username); err == nil && created != nil {
+			_ = SetUserDiscoverable(r.Context(), s.DB, created.ID, created.Username, req.Discoverable)
+		}
 	}
 
 	for k, vals := range rec.header {

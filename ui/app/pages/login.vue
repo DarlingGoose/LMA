@@ -5,16 +5,24 @@ definePageMeta({
   layout: 'auth',
 })
 
-usePageSeo({
-  title: 'Sign in — Local Model Anywhere',
-  description: 'Sign in or create an account to reach your local Ollama models, MCP tools, and private data stores.',
-  path: '/login',
-  type: 'website',
-})
-
 const route = useRoute()
 const { login, register, verifyTotp, registrationPolicy, fetchRegistrationPolicy } = useAuth()
 const { activeTheme, themes, setTheme } = useTheme()
+
+const hasInviteParam = computed(() =>
+  typeof route.query.invite === 'string' && route.query.invite.trim().length > 0,
+)
+
+usePageSeo({
+  title: () => hasInviteParam.value
+    ? "You're invited to Local Model Anywhere"
+    : 'Sign in — Local Model Anywhere',
+  description: () => hasInviteParam.value
+    ? 'Use this invite link to create your account on Local Model Anywhere and reach shared local Ollama models, MCP tools, and workspaces.'
+    : 'Sign in or create an account to reach your local Ollama models, MCP tools, and private data stores.',
+  path: '/login',
+  type: 'website',
+})
 
 const initialInvite = typeof route.query.invite === 'string' ? route.query.invite.trim() : ''
 const mode = ref<'login' | 'register' | 'totp'>(
@@ -23,6 +31,7 @@ const mode = ref<'login' | 'register' | 'totp'>(
 const username = ref('')
 const password = ref('')
 const inviteCode = ref(initialInvite)
+const discoverable = ref(false)
 const totpCode = ref('')
 const challengeToken = ref('')
 const submitting = ref(false)
@@ -93,7 +102,7 @@ async function handleSubmit() {
       return
     }
     if (mode.value === 'register') {
-      await register(username.value.trim(), password.value, inviteCode.value)
+      await register(username.value.trim(), password.value, inviteCode.value, discoverable.value)
       await navigateTo(redirectTarget.value)
       return
     }
@@ -226,6 +235,15 @@ async function handleSubmit() {
         <UCard class="lma-panel">
           <form class="space-y-4" @submit.prevent="handleSubmit">
             <UAlert
+              v-if="mode === 'register' && hasInviteParam && !errorMessage"
+              color="primary"
+              variant="soft"
+              icon="i-lucide-ticket"
+              title="You've been invited!"
+              description="Your invite code is pre-filled below. Pick a username and password to finish creating your account."
+            />
+
+            <UAlert
               v-if="errorMessage"
               color="error"
               variant="soft"
@@ -304,6 +322,14 @@ async function handleSubmit() {
               >
                 Registration on this server is restricted to pre-approved usernames.
               </p>
+
+              <div v-if="mode === 'register'" class="rounded-lg border border-muted bg-default/60 p-3">
+                <UCheckbox
+                  v-model="discoverable"
+                  label="Allow others on this server to find me by @username"
+                  description="Off by default. Lets people search for you when sharing a device. You can change this anytime in Settings."
+                />
+              </div>
 
               <UButton
                 type="submit"

@@ -2,8 +2,11 @@ package cmd
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -16,6 +19,52 @@ import (
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/spf13/cobra"
 )
+
+var errSetupCanceled = errors.New("setup canceled")
+
+// promptLine reads one line while honoring context cancellation (Ctrl+C),
+// EOF (Ctrl+D), and explicit 'q' / 'quit' input.
+func promptLine(ctx context.Context, r *bufio.Reader, out io.Writer, prompt string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", errSetupCanceled
+	}
+	fmt.Fprint(out, prompt)
+
+	type readResult struct {
+		line string
+		err  error
+	}
+	ch := make(chan readResult, 1)
+	go func() {
+		line, err := r.ReadString('\n')
+		ch <- readResult{line: line, err: err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		fmt.Fprintln(out)
+		return "", errSetupCanceled
+	case res := <-ch:
+		trimmed := strings.TrimSpace(res.line)
+		if res.err != nil {
+			if errors.Is(res.err, io.EOF) && trimmed == "" {
+				fmt.Fprintln(out)
+				return "", errSetupCanceled
+			}
+			if !errors.Is(res.err, io.EOF) {
+				return "", res.err
+			}
+		}
+		lower := strings.ToLower(trimmed)
+		if lower == "q" || lower == "quit" {
+			return "", errSetupCanceled
+		}
+		return trimmed, nil
+	}
+}
 
 func newFilesCommand() *cobra.Command {
 	cmd := &cobra.Command{
@@ -116,9 +165,11 @@ func newFilesSetupCommand() *cobra.Command {
 
 			if !nonInteractive && cfg.RootDir == "" {
 				reader := bufio.NewReader(cmd.InOrStdin())
-				fmt.Fprint(cmd.OutOrStdout(), "Absolute directory path to expose (required): ")
-				line, _ := reader.ReadString('\n')
-				line = strings.TrimSpace(line)
+				fmt.Fprintln(cmd.OutOrStdout(), "Guided file connector setup (press Ctrl+C or enter 'q' to cancel).")
+				line, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), "Absolute directory path to expose (required): ")
+				if err != nil {
+					return err
+				}
 				if line != "" {
 					abs, err := filepath.Abs(line)
 					if err != nil {
@@ -126,15 +177,21 @@ func newFilesSetupCommand() *cobra.Command {
 					}
 					cfg.RootDir = abs
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Max total bytes [%d]: ", cfg.MaxTotalBytes)
-				if szLine, _ := reader.ReadString('\n'); strings.TrimSpace(szLine) != "" {
-					if n, err := strconv.ParseInt(strings.TrimSpace(szLine), 10, 64); err == nil {
+				szLine, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), fmt.Sprintf("Max total bytes [%d]: ", cfg.MaxTotalBytes))
+				if err != nil {
+					return err
+				}
+				if szLine != "" {
+					if n, err := strconv.ParseInt(szLine, 10, 64); err == nil {
 						cfg.MaxTotalBytes = n
 					}
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Execution mode (none|docker|kubernetes) [%s]: ", cfg.ExecuteMode)
-				if exLine, _ := reader.ReadString('\n'); strings.TrimSpace(exLine) != "" {
-					cfg.ExecuteMode = strings.ToLower(strings.TrimSpace(exLine))
+				exLine, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), fmt.Sprintf("Execution mode (none|docker|kubernetes) [%s]: ", cfg.ExecuteMode))
+				if err != nil {
+					return err
+				}
+				if exLine != "" {
+					cfg.ExecuteMode = strings.ToLower(exLine)
 				}
 			}
 

@@ -1,9 +1,21 @@
 export interface AuthUser {
   id: string
   username: string
+  avatar_url?: string
   is_admin?: boolean
+  discoverable?: boolean
   personal_workspace_id?: string
   default_project_id?: string
+}
+
+export interface ProjectPresenceMember {
+  project_id: string
+  user_id: string
+  username: string
+  avatar_url?: string
+  conversation_id?: string
+  activity: 'viewing' | 'prompting' | 'idle'
+  updated_at: string
 }
 
 export type RegistrationMode = 'invite' | 'allowlist' | 'closed' | 'open'
@@ -26,6 +38,20 @@ export interface RegistrationInvite {
   revoked_at?: string
   created_at: string
   active: boolean
+}
+
+export interface WorkspaceInvitationRecord {
+  id: string
+  workspace_id: string
+  workspace_name?: string
+  inviter_user_id: string
+  inviter_username?: string
+  invitee_user_id: string
+  role: string
+  all_projects_access?: boolean
+  status: string
+  expires_at?: string
+  created_at: string
 }
 
 export interface ConnectorCapabilities {

@@ -2,9 +2,14 @@ package cmd
 
 import (
 	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
+	"github.com/DarlingGoose/lma/internal/connector"
 	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/speech"
 	"github.com/DarlingGoose/lma/internal/webmcp"
@@ -65,7 +70,82 @@ func newOpenCodeCommand() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(setup, status)
+	connect := &cobra.Command{
+		Use:   "connect",
+		Short: "Connect the configured OpenCode coding workspace to LMA over an outbound tunnel",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfgPath, err := opencode.DefaultConfigPath()
+			if err != nil {
+				return err
+			}
+			cfg, err := opencode.LoadConfig(cfgPath)
+			if err != nil {
+				return fmt.Errorf("load opencode.yaml (run 'lma opencode setup --repo <abs-path>' first): %w", err)
+			}
+			if repoFlag, _ := cmd.Flags().GetString("repo"); strings.TrimSpace(repoFlag) != "" {
+				abs, err := filepath.Abs(repoFlag)
+				if err != nil {
+					return err
+				}
+				cfg.RepoPath = abs
+			}
+			if execFlag, _ := cmd.Flags().GetString("execute"); strings.TrimSpace(execFlag) != "" {
+				cfg.ExecuteMode = strings.ToLower(strings.TrimSpace(execFlag))
+			}
+
+			configPath, credPath, err := configFiles()
+			if err != nil {
+				return err
+			}
+			profiles, err := loadProfiles(configPath)
+			if err != nil {
+				return err
+			}
+			serverFlag, _ := cmd.Flags().GetString("server")
+			profileFlag, _ := cmd.Flags().GetString("profile")
+			if profileFlag == "" {
+				profileFlag = cfg.Profile
+			}
+			serverURL, profile, err := resolveServerURL(serverFlag, os.Getenv("LMA_SERVER_URL"), profileFlag, profiles)
+			if err != nil {
+				return err
+			}
+			cred, err := loadBoundCredential(credPath, profile, serverURL)
+			if err != nil {
+				return err
+			}
+
+			mgr, err := opencode.NewWorkspaceManager(cfg)
+			if err != nil {
+				return err
+			}
+			defer mgr.Close()
+
+			host, _ := os.Hostname()
+			agent, err := connector.NewAgent(connector.AgentConfig{
+				ServerURL:         serverURL,
+				ConnectorID:       cred.ConnectorID,
+				Token:             cred.AccessToken,
+				DeviceName:        host + "-opencode",
+				ClientVersion:     Version,
+				OpenCodeWorkspace: mgr,
+				Logger:            slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil)),
+			})
+			if err != nil {
+				return err
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			fmt.Fprintf(cmd.OutOrStdout(), "Connecting OpenCode workspace (%s, execute=%s) to %s (profile=%s)...\n", filepath.Base(cfg.RepoPath), cfg.ExecuteMode, serverURL, profile)
+			return agent.Run(ctx)
+		},
+	}
+	connect.Flags().String("repo", "", "override absolute Git repository path")
+	connect.Flags().String("execute", "", "override sandbox execution mode (none|docker|kubernetes)")
+	connect.Flags().String("server", "", "LMA server URL override")
+	connect.Flags().String("profile", "", "named server profile")
+
+	cmd.AddCommand(setup, connect, status)
 	return cmd
 }
 

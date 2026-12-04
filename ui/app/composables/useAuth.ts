@@ -74,8 +74,8 @@ export function useAuth() {
     await fetchUser(true)
   }
 
-  async function register(username: string, password: string, inviteCode?: string): Promise<void> {
-    const body: Record<string, string> = { username, password }
+  async function register(username: string, password: string, inviteCode?: string, discoverable = false): Promise<void> {
+    const body: Record<string, unknown> = { username, password, discoverable }
     if (inviteCode && inviteCode.trim()) {
       body.invite_code = inviteCode.trim()
     }

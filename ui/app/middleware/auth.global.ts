@@ -8,14 +8,15 @@ export default defineNuxtRouteMiddleware(async (to) => {
   await fetchUser()
 
   const isLoginPage = to.path === '/login'
-  const isPublicDocPage =
+  const isPublicPage =
     to.path === '/about'
     || to.path === '/doc'
     || to.path.startsWith('/doc/')
     || to.path === '/docs'
     || to.path.startsWith('/docs/')
+    || to.path === '/workspaces/join'
 
-  if (!user.value && !isLoginPage && !isPublicDocPage) {
+  if (!user.value && !isLoginPage && !isPublicPage) {
     return navigateTo({
       path: '/login',
       query: to.fullPath !== '/' ? { redirect: to.fullPath } : undefined,

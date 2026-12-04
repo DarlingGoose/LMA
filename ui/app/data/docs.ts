@@ -63,14 +63,14 @@ Local Model Anywhere (LMA) uses a single Go binary (\`lma\`) for both the server
 ## Basic CLI Flow
 
 \`\`\`sh
-# Build the CLI from source (Go 1.27.4+)
-go build -o ./bin/lma .
+# Install the CLI (Go 1.27.4+)
+go install github.com/DarlingGoose/lma@latest
 
 # Authenticate this device against your LMA server
-./bin/lma auth login --server http://localhost:8079
+lma auth login --server http://localhost:8080
 
 # Connect your local Ollama instance
-./bin/lma ollama connect
+lma ollama connect
 \`\`\`
 
 ## Next Steps
@@ -245,21 +245,133 @@ LMA is designed so the hardware owner decides who may use each connected model o
   {
     slug: 'self-hosting',
     title: 'Self-Hosting & Deployment',
-    summary: 'Run the Go API server, MariaDB, and Nuxt 4 UI locally with Docker Compose or deploy to your own infrastructure.',
+    summary: 'Run Local Model Anywhere with Docker Compose, standalone Docker containers, or Kubernetes (and Helm-friendly manifests).',
     category: 'Sharing & Hosting',
     icon: 'i-lucide-server',
-    status: 'stub',
-    readingTime: '4 min stub',
-    plannedTopics: [
-      'Bootstrapping the initial admin account via env vars or secret files',
-      'Configuring registration modes: invite (default), allowlist, closed, or open',
-      'Local Docker Compose stack with optional Ollama profile',
-      'TLS/reverse proxy setup and running the Nuxt UI frontend',
-      'Multi-replica API routing and container images',
-    ],
-    markdown: `## Bootstrap Admin & Registration Policy
+    status: 'ready',
+    readingTime: '6 min read',
+    plannedTopics: [],
+    markdown: `## Container Images
 
-Self-hosted LMA servers default to **invite-only** registration (\`LMA_REGISTRATION_MODE=invite\`). Set an initial platform admin via environment variables (or a secret file) so the account is created idempotently on first boot without overwriting passwords on later restarts:
+LMA publishes two container images to GitHub Container Registry:
+
+- \`ghcr.io/darlinggoose/lma-api:<version>\` — Go API server (\`lma serve\`) and CLI connector binary
+- \`ghcr.io/darlinggoose/lma:<version>\` — Nuxt 4 web UI
+
+---
+
+## Option 1: Docker Compose (Fastest way to test)
+
+Requires Docker Compose and OpenSSL. This builds and starts MariaDB, two Go API pods (\`api-1\`, \`api-2\`), the Nuxt 4 UI (\`ui\`), and a Caddy reverse proxy on \`http://localhost:8080\`:
+
+\`\`\`sh
+git clone https://github.com/DarlingGoose/LMA.git
+cd LMA
+
+# Generate local secrets into .env.compose (mode 0600, gitignored)
+sh scripts/init-compose-env.sh
+
+# Start MariaDB + 2 API pods + Nuxt UI + Caddy proxy
+docker compose --env-file .env.compose up --build -d
+
+# Verify API readiness through the proxy
+curl http://localhost:8080/readyz
+\`\`\`
+
+To also run a local Ollama container (listens on \`127.0.0.1:11434\`):
+
+\`\`\`sh
+docker compose --env-file .env.compose --profile ollama up --build -d
+\`\`\`
+
+Open \`http://localhost:8080\` in your browser, then connect a local machine with the CLI:
+
+\`\`\`sh
+go install github.com/DarlingGoose/lma@latest
+lma auth login --server http://localhost:8080
+lma ollama connect
+\`\`\`
+
+> To pull prebuilt images instead of building locally, set \`LMA_REGISTRY=ghcr.io/darlinggoose\` and \`LMA_IMAGE_TAG=<version>\` in \`.env.compose\` and run \`docker compose --env-file .env.compose up -d\`.
+
+---
+
+## Option 2: Standalone Docker (\`docker run\`)
+
+If you prefer running containers directly without Compose, create a bridge network and start MariaDB, the API, and the Nuxt UI:
+
+\`\`\`sh
+docker network create lma-net
+
+# 1. Start MariaDB
+docker run -d --name lma-db --network lma-net \\
+  -e MARIADB_ROOT_PASSWORD=rootpass \\
+  -e MARIADB_DATABASE=lma \\
+  -e MARIADB_USER=lma \\
+  -e MARIADB_PASSWORD=lmapass \\
+  mariadb:11.8
+
+# Grant lma user access to lma_rbac and lma_oauth databases
+docker exec lma-db mariadb -uroot -prootpass -e \\
+  "GRANT ALL PRIVILEGES ON lma_rbac.* TO 'lma'@'%'; GRANT ALL PRIVILEGES ON lma_oauth.* TO 'lma'@'%'; FLUSH PRIVILEGES;"
+
+# 2. Start the Go API server
+docker run -d --name lma-api --network lma-net -p 127.0.0.1:8079:8079 \\
+  -e LMA_DB_DSN='lma:lmapass@tcp(lma-db:3306)/lma' \\
+  -e LMA_SESSION_SECRET="$(openssl rand -hex 32)" \\
+  -e LMA_PEER_SECRET="$(openssl rand -hex 32)" \\
+  -e LMA_PUBLIC_URL='http://localhost:3000' \\
+  -e LMA_BOOTSTRAP_ADMIN_USERNAME='admin' \\
+  -e LMA_BOOTSTRAP_ADMIN_PASSWORD='change-me-now' \\
+  ghcr.io/darlinggoose/lma-api:latest
+
+# 3. Start the Nuxt 4 UI
+docker run -d --name lma-ui --network lma-net -p 127.0.0.1:3000:3000 \\
+  -e NUXT_PUBLIC_API_BASE='http://localhost:8079' \\
+  ghcr.io/darlinggoose/lma:latest
+\`\`\`
+
+---
+
+## Option 3: Kubernetes & Helm
+
+LMA ships production-ready Kubernetes manifests in \`deploy/k8s/lma-stack.yaml\` (two-pod \`StatefulSet\` for \`lma-api\` with peer DNS routing, \`lma-ui\` Deployment, readiness/liveness probes, and streaming-safe Ingress annotations) plus \`deploy/k8s/headless-connector.yaml\` for headless GPU nodes.
+
+### Deploy with \`kubectl\`
+
+\`\`\`sh
+kubectl create namespace lma
+
+kubectl -n lma create secret generic lma-secrets \\
+  --from-literal=db_dsn='lma:<password>@tcp(<db-host>:3306)/lma' \\
+  --from-literal=session_secret="$(openssl rand -hex 32)" \\
+  --from-literal=peer_secret="$(openssl rand -hex 32)"
+
+# Review hostnames and image tags in deploy/k8s/lma-stack.yaml, then apply:
+kubectl apply -f deploy/k8s/lma-stack.yaml
+\`\`\`
+
+### Using with Helm
+
+An official published Helm chart is not yet packaged separately; you can deploy the Kubernetes stack directly alongside your existing Helm releases (for example Bitnami MariaDB + \`ingress-nginx\`) or wrap \`deploy/k8s/lma-stack.yaml\` in a local umbrella chart:
+
+\`\`\`sh
+# Example: install MariaDB via Helm in the same namespace, then apply LMA
+helm upgrade --install lma-db oci://registry-1.docker.io/bitnamicharts/mariadb \\
+  -n lma --create-namespace \\
+  --set auth.database=lma \\
+  --set auth.username=lma
+
+kubectl apply -f deploy/k8s/lma-stack.yaml
+\`\`\`
+
+For headless GPU nodes in Kubernetes, apply \`deploy/k8s/headless-connector.yaml\` and enroll via \`lma auth login --device-code\`.
+
+---
+
+## Bootstrap Admin & Registration Policy
+
+Self-hosted LMA servers default to **invite-only** registration (\`LMA_REGISTRATION_MODE=invite\`). Set an initial platform admin via environment variables (or a mounted secret file) so the account is created idempotently on first boot without overwriting passwords on later restarts:
 
 \`\`\`sh
 export LMA_BOOTSTRAP_ADMIN_USERNAME=admin
@@ -273,25 +385,7 @@ export LMA_REGISTRATION_MODE=invite
 # export LMA_ALLOWED_USERNAMES=alice,bob
 \`\`\`
 
-Once signed in as the admin, open **Settings → Admin & Invites** to generate single-use or multi-use invite links (optionally pinned to a specific username) and revoke active invites.
-
-## Local Stack with Docker Compose
-
-You can build and run the API and MariaDB locally without pulling prebuilt application images:
-
-\`\`\`sh
-sh scripts/init-compose-env.sh
-docker compose --env-file .env.compose up --build -d
-curl http://localhost:8079/readyz
-\`\`\`
-
-To include a local Ollama container as well:
-
-\`\`\`sh
-docker compose --env-file .env.compose --profile ollama up --build -d
-\`\`\`
-
-> _Documentation stub — production reverse proxy, container registry images, and Kubernetes deployment guides will be added here._`,
+Once signed in as the admin, open **Settings → Admin & Invites** to generate single-use or multi-use invite links (optionally pinned to a specific username) and revoke active invites.`,
     relatedSlugs: ['getting-started', 'ollama-connector'],
   },
 ]

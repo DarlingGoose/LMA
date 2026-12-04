@@ -699,11 +699,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	var activeStream *ActiveTurnStream
 	if !unsaved && conv.ID != "" {
 		activeStream = &ActiveTurnStream{
-			TurnID:  turnID,
-			ConvID:  conv.ID,
-			UserID:  userID,
-			Running: true,
-			Cancel:  cancelTurn,
+			TurnID:    turnID,
+			ConvID:    conv.ID,
+			ProjectID: projID,
+			UserID:    userID,
+			Running:   true,
+			Cancel:    cancelTurn,
 		}
 		s.mu.Lock()
 		if s.activeStreams == nil {
@@ -1813,6 +1814,7 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleBulkPurge handles POST /v1/chat/retention/purge.
+// Supports dry_run=true to preview how many chats and memories would be deleted.
 func (s *Service) HandleBulkPurge(w http.ResponseWriter, r *http.Request) {
 	userID, ok := s.requireBrowserUser(w, r)
 	if !ok {
@@ -1822,7 +1824,10 @@ func (s *Service) HandleBulkPurge(w http.ResponseWriter, r *http.Request) {
 		ProjectID      string     `json:"project_id"`
 		ChatsBefore    *time.Time `json:"chats_before"`
 		MemoriesBefore *time.Time `json:"memories_before"`
+		Scope          string     `json:"scope"`
+		OlderThanDays  *int       `json:"older_than_days"`
 		ApplyPolicy    bool       `json:"apply_policy"`
+		DryRun         bool       `json:"dry_run"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -1843,11 +1848,85 @@ func (s *Service) HandleBulkPurge(w http.ResponseWriter, r *http.Request) {
 		writeErrForStore(w, err)
 		return
 	}
+
+	now := time.Now().UTC()
+	chatsBefore := req.ChatsBefore
+	memoriesBefore := req.MemoriesBefore
+	if chatsBefore == nil && memoriesBefore == nil && req.OlderThanDays != nil && !req.ApplyPolicy {
+		days := *req.OlderThanDays
+		if days < 0 {
+			days = 0
+		}
+		cutoff := now.Add(-time.Duration(days) * 24 * time.Hour)
+		switch strings.ToLower(strings.TrimSpace(req.Scope)) {
+		case "chats":
+			chatsBefore = &cutoff
+		case "memories":
+			memoriesBefore = &cutoff
+		case "all", "":
+			chatsBefore = &cutoff
+			memoriesBefore = &cutoff
+		}
+	}
+
+	if req.DryRun {
+		if req.ApplyPolicy {
+			if pol, err := backend.GetRetentionPolicy(r.Context(), userID); err == nil {
+				if pol.ChatRetentionDays != nil && *pol.ChatRetentionDays > 0 {
+					c := now.Add(-time.Duration(*pol.ChatRetentionDays) * 24 * time.Hour)
+					chatsBefore = &c
+				}
+				if pol.MemoryRetentionDays != nil && *pol.MemoryRetentionDays > 0 {
+					m := now.Add(-time.Duration(*pol.MemoryRetentionDays) * 24 * time.Hour)
+					memoriesBefore = &m
+				}
+			}
+		}
+		estChats := 0
+		if chatsBefore != nil {
+			convs, err := backend.ListConversations(r.Context(), projID, true, 500, 0)
+			if err != nil {
+				writeErrForStore(w, err)
+				return
+			}
+			for _, c := range convs {
+				if c.LastActivityAt.Before(*chatsBefore) {
+					estChats++
+				}
+			}
+		}
+		estMemories := 0
+		if memoriesBefore != nil {
+			mems, err := backend.ListMemories(r.Context(), projID, "")
+			if err != nil {
+				writeErrForStore(w, err)
+				return
+			}
+			for _, m := range mems {
+				ts := m.UpdatedAt
+				if m.ConfirmedAt != nil {
+					ts = *m.ConfirmedAt
+				}
+				if ts.Before(*memoriesBefore) {
+					estMemories++
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"dry_run":               true,
+			"deleted_conversations": estChats,
+			"deleted_memories":      estMemories,
+			"chats_before":          chatsBefore,
+			"memories_before":       memoriesBefore,
+		})
+		return
+	}
+
 	var rep datastore.DeleteReport
 	if req.ApplyPolicy {
-		rep, err = backend.ApplyRetention(r.Context(), userID, projID, time.Now().UTC())
+		rep, err = backend.ApplyRetention(r.Context(), userID, projID, now)
 	} else {
-		rep, err = backend.BulkDeleteBefore(r.Context(), userID, projID, req.ChatsBefore, req.MemoriesBefore)
+		rep, err = backend.BulkDeleteBefore(r.Context(), userID, projID, chatsBefore, memoriesBefore)
 	}
 	if err != nil {
 		writeErrForStore(w, err)

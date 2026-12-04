@@ -7,21 +7,32 @@ const { refresh: refreshConnectors, connectEvents, disconnectEvents } = useConne
 const { storageMode, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
 
 const mobileNavOpen = ref(false)
+const onboardingOpen = useState<boolean>('lma-onboarding-open', () => false)
 
 const navItems = [
   { label: 'Chat', to: '/', icon: 'i-lucide-message-square' },
   { label: 'Devices', to: '/devices', icon: 'i-lucide-laptop' },
   { label: 'MCP', to: '/mcp', icon: 'i-lucide-wrench' },
   { label: 'Files', to: '/files', icon: 'i-lucide-folder-open' },
+  { label: 'OpenCode', to: '/opencode', icon: 'i-lucide-terminal' },
   { label: 'Workspaces', to: '/workspaces', icon: 'i-lucide-layers' },
   { label: 'Settings', to: '/settings', icon: 'i-lucide-settings' },
+  { label: 'Docs', to: '/doc', icon: 'i-lucide-book-open' },
 ]
+
+function isNavActive(to: string): boolean {
+  if (to === '/doc') {
+    return route.path === '/doc' || route.path.startsWith('/doc/')
+  }
+  return route.path === to
+}
 
 const accountMenuItems = computed(() => [
   [
     { label: user.value?.username ? `Signed in as ${user.value.username}` : 'Account', disabled: true },
   ],
   [
+    { label: 'Setup guide', icon: 'i-lucide-rocket', onSelect: () => { onboardingOpen.value = true } },
     { label: 'Custom instructions', icon: 'i-lucide-sliders-horizontal', to: '/settings?tab=instructions' },
     { label: 'Sharing & Apps', icon: 'i-lucide-share-2', to: '/settings?tab=sharing' },
     { label: 'Theme & Appearance', icon: 'i-lucide-palette', to: '/settings?tab=appearance' },
@@ -33,10 +44,29 @@ const accountMenuItems = computed(() => [
   ],
 ])
 
+function dismissOnboarding() {
+  if (import.meta.client && user.value?.id) {
+    try {
+      localStorage.setItem(`lma-onboarding-dismissed:${user.value.id}`, '1')
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+}
+
 onMounted(async () => {
   if (user.value) {
-    await Promise.allSettled([refreshConnectors(), refreshWorkspaces()])
+    const list = await refreshConnectors()
+    await refreshWorkspaces()
     connectEvents()
+    try {
+      const dismissed = localStorage.getItem(`lma-onboarding-dismissed:${user.value.id}`) === '1'
+      if (!dismissed && list.length === 0) {
+        onboardingOpen.value = true
+      }
+    } catch {
+      // Ignore storage failures.
+    }
   }
 })
 
@@ -80,8 +110,8 @@ watch(() => route.path, () => {
               :icon="item.icon"
               :label="item.label"
               size="sm"
-              :color="route.path === item.to ? 'primary' : 'neutral'"
-              :variant="route.path === item.to ? 'soft' : 'ghost'"
+              :color="isNavActive(item.to) ? 'primary' : 'neutral'"
+              :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
             />
           </nav>
         </div>
@@ -109,6 +139,8 @@ watch(() => route.path, () => {
             </UBadge>
           </NuxtLink>
 
+          <NotificationsPopover />
+
           <ConnectorActivityIndicator />
 
           <UDropdownMenu v-if="user" :items="accountMenuItems">
@@ -116,19 +148,12 @@ watch(() => route.path, () => {
               color="neutral"
               variant="ghost"
               size="sm"
-              icon="i-lucide-user-circle"
-              :label="user.username"
-              class="hidden sm:inline-flex"
+              class="gap-2"
               aria-label="Account menu"
-            />
-            <UButton
-              color="neutral"
-              variant="ghost"
-              size="sm"
-              icon="i-lucide-user-circle"
-              class="sm:hidden"
-              aria-label="Account menu"
-            />
+            >
+              <UserAvatar :username="user.username" :avatar-url="user.avatar_url" size="xs" />
+              <span class="hidden sm:inline text-xs font-medium">{{ user.username }}</span>
+            </UButton>
           </UDropdownMenu>
         </div>
       </div>
@@ -146,8 +171,8 @@ watch(() => route.path, () => {
             :label="item.label"
             block
             class="justify-start"
-            :color="route.path === item.to ? 'primary' : 'neutral'"
-            :variant="route.path === item.to ? 'soft' : 'ghost'"
+            :color="isNavActive(item.to) ? 'primary' : 'neutral'"
+            :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
           />
         </nav>
 
@@ -180,5 +205,10 @@ watch(() => route.path, () => {
     <main class="flex-1 flex flex-col min-h-0">
       <slot />
     </main>
+
+    <OnboardingChecklist
+      v-model:open="onboardingOpen"
+      @dismiss="dismissOnboarding"
+    />
   </div>
 </template>

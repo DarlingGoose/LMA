@@ -53,8 +53,10 @@ jobs:
         id: meta
         run: |
           TAG="${GITHUB_REF_NAME}"
+          PLAIN_TAG="${TAG#v}"
           SHORT_SHA="sha-$(echo "${GITHUB_SHA}" | cut -c1-12)"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "plain_tag=${PLAIN_TAG}" >> "$GITHUB_OUTPUT"
           echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
       - name: Build and push ghcr.io/darlinggoose/lma-api
         uses: docker/build-push-action@v6
@@ -64,6 +66,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/darlinggoose/lma-api:${{ steps.meta.outputs.tag }}
+            ghcr.io/darlinggoose/lma-api:${{ steps.meta.outputs.plain_tag }}
             ghcr.io/darlinggoose/lma-api:${{ steps.meta.outputs.sha }}
             ghcr.io/darlinggoose/lma-api:latest
       - name: Build and push ghcr.io/darlinggoose/lma
@@ -74,5 +77,6 @@ jobs:
           push: true
           tags: |
             ghcr.io/darlinggoose/lma:${{ steps.meta.outputs.tag }}
+            ghcr.io/darlinggoose/lma:${{ steps.meta.outputs.plain_tag }}
             ghcr.io/darlinggoose/lma:${{ steps.meta.outputs.sha }}
             ghcr.io/darlinggoose/lma:latest

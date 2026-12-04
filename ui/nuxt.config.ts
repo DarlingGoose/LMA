@@ -41,6 +41,7 @@ export default defineNuxtConfig({
   },
 
   routeRules: {
+    '/api/**': { proxy: 'http://127.0.0.1:8079/**' },
     '/user': { proxy: 'http://127.0.0.1:8079/user' },
     '/user/**': { proxy: 'http://127.0.0.1:8079/user/**' },
     '/v1/**': { proxy: 'http://127.0.0.1:8079/v1/**' },

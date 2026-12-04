@@ -125,6 +125,11 @@ func requestLogMiddleware(logger *slog.Logger, metrics *Metrics) func(http.Handl
 					metrics.httpClientErrors.Add(1)
 				}
 			}
+			// Avoid flooding logs with successful Kubernetes liveness/readiness probes;
+			// still log them if they return an error status (>= 400).
+			if (r.URL.Path == "/readyz" || r.URL.Path == "/healthz") && status < 400 {
+				return
+			}
 			logger.Info("http_request",
 				"request_id", reqID,
 				"method", r.Method,

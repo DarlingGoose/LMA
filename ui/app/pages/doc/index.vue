@@ -136,6 +136,13 @@ const howItWorksSteps = [
           label="Quickstart guide"
         />
         <UButton
+          to="/doc/self-hosting"
+          color="neutral"
+          variant="ghost"
+          icon="i-lucide-server"
+          label="Self-Host (Docker / K8s)"
+        />
+        <UButton
           :to="GITHUB_REPO_URL"
           target="_blank"
           rel="noopener noreferrer"

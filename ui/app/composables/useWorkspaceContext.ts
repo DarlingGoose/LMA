@@ -1,10 +1,11 @@
-import type { ProjectRecord, StorageModeResponse, WorkspaceRecord } from '~/types/api'
+import type { ProjectRecord, StorageModeResponse, WorkspaceInvitationRecord, WorkspaceRecord } from '~/types/api'
 
 export function useWorkspaceContext() {
   const api = useApi()
   const { user } = useAuth()
 
   const workspaces = useState<WorkspaceRecord[]>('lma-workspaces', () => [])
+  const pendingInvitations = useState<WorkspaceInvitationRecord[]>('lma-pending-workspace-invitations', () => [])
   const projects = useState<ProjectRecord[]>('lma-projects', () => [])
   const activeProjectId = useState<string>('lma-active-project-id', () => '')
   const storageMode = useState<StorageModeResponse | null>('lma-storage-mode', () => null)
@@ -35,12 +36,13 @@ export function useWorkspaceContext() {
     loading.value = true
     try {
       const [wsRes, projRes] = await Promise.allSettled([
-        api.request<{ workspaces?: WorkspaceRecord[] } | WorkspaceRecord[]>('/v1/workspaces'),
+        api.request<{ workspaces?: WorkspaceRecord[]; pending_invitations?: WorkspaceInvitationRecord[] } | WorkspaceRecord[]>('/v1/workspaces'),
         api.request<{ projects?: ProjectRecord[] } | ProjectRecord[]>('/v1/projects'),
       ])
 
       if (wsRes.status === 'fulfilled') {
         workspaces.value = Array.isArray(wsRes.value) ? wsRes.value : (wsRes.value.workspaces ?? [])
+        pendingInvitations.value = Array.isArray(wsRes.value) ? [] : (wsRes.value.pending_invitations ?? [])
       }
       if (projRes.status === 'fulfilled') {
         projects.value = Array.isArray(projRes.value) ? projRes.value : (projRes.value.projects ?? [])
@@ -75,8 +77,24 @@ export function useWorkspaceContext() {
     await refreshStorageMode()
   }
 
+  async function respondToWorkspaceInvitation(
+    workspaceId: string,
+    invitationId: string,
+    decision: 'accept' | 'decline',
+  ) {
+    await api.request(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/invitations/${encodeURIComponent(invitationId)}/respond`,
+      {
+        method: 'POST',
+        body: { decision },
+      },
+    )
+    await refreshAll()
+  }
+
   return {
     workspaces,
+    pendingInvitations,
     projects,
     activeProjectId,
     activeProject,
@@ -87,5 +105,6 @@ export function useWorkspaceContext() {
     refreshAll,
     refreshStorageMode,
     selectProject,
+    respondToWorkspaceInvitation,
   }
 }

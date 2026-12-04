@@ -18,7 +18,7 @@ func pathVar(r *http.Request, name string) string {
 	if v := strings.TrimSpace(mux.Vars(r)[name]); v != "" {
 		return v
 	}
-	return strings.TrimSpace(pathVar(r, name))
+	return strings.TrimSpace(r.PathValue(name))
 }
 
 type AuditCallback func(ctx context.Context, actorUserID, operation, scopeKind, scopeID, targetID, decision string, statusCode int)
@@ -27,6 +27,7 @@ type Service struct {
 	Store       Store
 	Connectors  tunnel.Store
 	Users       user.Store
+	PublicURL   string
 	SessionUser func(*http.Request) (*session.UserSessionData, error)
 	OnAudit     AuditCallback
 }

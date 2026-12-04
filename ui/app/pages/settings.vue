@@ -4,7 +4,7 @@ import type { MemoryRecord, RegistrationInvite, RetentionPolicy, UserInstruction
 const route = useRoute()
 const api = useApi()
 const toast = useToast()
-const { user } = useAuth()
+const { user, fetchUser } = useAuth()
 const { themes, activeTheme, setTheme, resetToSystemDefault } = useTheme()
 const { storageMode, activeProjectId, refreshStorageMode } = useWorkspaceContext()
 
@@ -24,6 +24,44 @@ const tabItems = computed<Array<{ id: SettingsTab; label: string; icon: string }
   }
   return base
 })
+
+const uploadingAvatar = ref(false)
+
+async function handleAvatarUpload(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  uploadingAvatar.value = true
+  try {
+    const form = new FormData()
+    form.append('file', file)
+    const resp = await fetch(api.resolveUrl('/v1/user/avatar'), {
+      method: 'PUT',
+      credentials: 'include',
+      body: form,
+    })
+    if (!resp.ok) {
+      throw new Error(await resp.text() || `Upload failed (${resp.status})`)
+    }
+    await fetchUser(true)
+    toast.add({ title: 'Profile picture updated', color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Avatar upload failed', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  } finally {
+    uploadingAvatar.value = false
+    input.value = ''
+  }
+}
+
+async function removeAvatar() {
+  try {
+    await api.request('/v1/user/avatar', { method: 'DELETE' })
+    await fetchUser(true)
+    toast.add({ title: 'Profile picture removed', color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Remove failed', description: String(e), color: 'error' })
+  }
+}
 
 // Custom instructions state
 const instructions = ref<UserInstructions>({
@@ -49,6 +87,14 @@ const savingRetention = ref(false)
 const purgeScope = ref<'chats' | 'memories' | 'all'>('chats')
 const purgeOlderThanDays = ref(30)
 const purging = ref(false)
+const loadingPurgePreview = ref(false)
+const purgePreview = ref<{
+  deleted_conversations: number
+  deleted_memories: number
+  chats_before?: string
+  memories_before?: string
+} | null>(null)
+let purgePreviewTimer: ReturnType<typeof setTimeout> | null = null
 
 async function loadInstructions() {
   try {
@@ -164,23 +210,68 @@ async function forgetMemory(id: string) {
   }
 }
 
-async function runBulkPurge() {
-  purging.value = true
+async function loadPurgePreview() {
+  loadingPurgePreview.value = true
   try {
-    await api.request('/v1/chat/retention/purge', {
+    purgePreview.value = await api.request<{
+      deleted_conversations: number
+      deleted_memories: number
+      chats_before?: string
+      memories_before?: string
+    }>('/v1/chat/retention/purge', {
       method: 'POST',
       body: {
         project_id: activeProjectId.value || undefined,
         scope: purgeScope.value,
-        older_than_days: Number(purgeOlderThanDays.value),
+        older_than_days: Math.max(0, Number(purgeOlderThanDays.value) || 0),
+        dry_run: true,
       },
     })
+  } catch {
+    purgePreview.value = null
+  } finally {
+    loadingPurgePreview.value = false
+  }
+}
+
+watch([purgeScope, purgeOlderThanDays, activeProjectId], () => {
+  if (purgePreviewTimer) {
+    clearTimeout(purgePreviewTimer)
+  }
+  purgePreviewTimer = setTimeout(() => {
+    loadPurgePreview()
+  }, 200)
+})
+
+const purgePreviewTotal = computed(() =>
+  (purgePreview.value?.deleted_conversations || 0) + (purgePreview.value?.deleted_memories || 0),
+)
+
+const purgeCutoffLabel = computed(() => {
+  const raw = purgePreview.value?.chats_before || purgePreview.value?.memories_before
+  if (!raw) return ''
+  return new Date(raw).toLocaleString()
+})
+
+async function runBulkPurge() {
+  purging.value = true
+  try {
+    const rep = await api.request<{ deleted_conversations?: number; deleted_memories?: number }>('/v1/chat/retention/purge', {
+      method: 'POST',
+      body: {
+        project_id: activeProjectId.value || undefined,
+        scope: purgeScope.value,
+        older_than_days: Math.max(0, Number(purgeOlderThanDays.value) || 0),
+      },
+    })
+    const deletedChats = rep?.deleted_conversations ?? 0
+    const deletedMems = rep?.deleted_memories ?? 0
     toast.add({
       title: 'Bulk deletion completed',
-      description: `Purged ${purgeScope.value} older than ${purgeOlderThanDays.value} days.`,
+      description: `Deleted ${deletedChats} chat${deletedChats === 1 ? '' : 's'} and ${deletedMems} memor${deletedMems === 1 ? 'y' : 'ies'}.`,
       color: 'success',
     })
-    await loadMemories()
+    await Promise.allSettled([loadMemories(), loadPurgePreview()])
   } catch (e) {
     toast.add({ title: 'Bulk deletion failed', description: String(e), color: 'error' })
   } finally {
@@ -213,6 +304,8 @@ interface ShareRecordUI {
   daily_runtime_minutes?: number
   max_concurrency: number
   recipient_priority: number
+  active_requests?: number
+  daily_used_seconds?: number
 }
 
 const { connectors, refresh: refreshConnectors } = useConnectors()
@@ -227,8 +320,85 @@ const shareMaxConcurrency = ref(1)
 const sharePriority = ref(50)
 const shareAllowAppUse = ref(false)
 const creatingShare = ref(false)
+const refreshingShares = ref(false)
+
+// Opt-in @username discoverability & autocomplete search
+const discoverable = ref(Boolean(user.value?.discoverable))
+const savingDiscoverable = ref(false)
+const userSearchResults = ref<Array<{ username: string }>>([])
+const searchingUsers = ref(false)
+let userSearchTimer: ReturnType<typeof setTimeout> | null = null
+
+watch(
+  () => user.value?.discoverable,
+  (val) => {
+    discoverable.value = Boolean(val)
+  },
+  { immediate: true },
+)
+
+async function toggleDiscoverable(next: boolean) {
+  savingDiscoverable.value = true
+  try {
+    const res = await api.request<{ discoverable: boolean }>('/v1/user/privacy', {
+      method: 'PATCH',
+      body: { discoverable: next },
+    })
+    discoverable.value = res.discoverable
+    if (user.value) {
+      user.value = { ...user.value, discoverable: res.discoverable }
+    }
+    toast.add({
+      title: res.discoverable ? 'Profile is now discoverable by @username' : 'Profile hidden from @username search',
+      color: 'success',
+    })
+  } catch (e) {
+    discoverable.value = !next
+    toast.add({ title: 'Failed to update privacy setting', description: String(e), color: 'error' })
+  } finally {
+    savingDiscoverable.value = false
+  }
+}
+
+function handleRecipientInput() {
+  const raw = shareRecipient.value.trim()
+  if (userSearchTimer) {
+    clearTimeout(userSearchTimer)
+  }
+  const clean = raw.replace(/^@/, '')
+  if (!clean) {
+    userSearchResults.value = []
+    return
+  }
+  userSearchTimer = setTimeout(async () => {
+    searchingUsers.value = true
+    try {
+      const res = await api.request<{ users?: Array<{ username: string }> }>('/v1/users/search', {
+        query: { q: clean },
+      })
+      userSearchResults.value = res.users ?? []
+    } catch {
+      userSearchResults.value = []
+    } finally {
+      searchingUsers.value = false
+    }
+  }, 180)
+}
+
+function selectRecipientSuggestion(username: string) {
+  shareRecipient.value = `@${username}`
+  userSearchResults.value = []
+}
+
+function formatUsedMinutes(seconds?: number): string {
+  const s = Number(seconds || 0)
+  if (s <= 0) return '0m'
+  if (s < 60) return `${s}s`
+  return `${(s / 60).toFixed(1)}m`
+}
 
 async function loadShares() {
+  refreshingShares.value = true
   try {
     const res = await api.request<{ outgoing?: ShareRecordUI[]; incoming?: ShareRecordUI[] }>('/v1/shares')
     outgoingShares.value = res.outgoing ?? []
@@ -236,6 +406,8 @@ async function loadShares() {
   } catch {
     outgoingShares.value = []
     incomingShares.value = []
+  } finally {
+    refreshingShares.value = false
   }
 }
 
@@ -537,6 +709,7 @@ onMounted(async () => {
     loadApps(),
     loadItemShares(),
     loadAdminInvites(),
+    loadPurgePreview(),
   ])
 })
 </script>
@@ -568,6 +741,47 @@ onMounted(async () => {
 
     <!-- 1. Appearance & Themes -->
     <section v-if="activeTab === 'appearance'" class="space-y-4">
+      <UCard class="lma-panel">
+        <div class="flex flex-wrap items-center justify-between gap-4">
+          <div class="flex items-center gap-3.5">
+            <UserAvatar :username="user?.username" :avatar-url="user?.avatar_url" size="lg" />
+            <div>
+              <h2 class="text-sm font-semibold text-highlighted">Profile Picture</h2>
+              <p class="text-xs text-muted">
+                PNG, JPEG, or WebP up to 2 MiB. Shown in your account menu and shared project presence.
+              </p>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <label class="inline-flex">
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                class="sr-only"
+                :disabled="uploadingAvatar"
+                @change="handleAvatarUpload"
+              >
+              <UButton
+                as="span"
+                color="primary"
+                size="xs"
+                icon="i-lucide-upload"
+                :loading="uploadingAvatar"
+                label="Upload picture"
+                class="cursor-pointer"
+              />
+            </label>
+            <UButton
+              v-if="user?.avatar_url"
+              size="xs"
+              color="error"
+              variant="ghost"
+              label="Remove"
+              @click="removeAvatar"
+            />
+          </div>
+        </div>
+      </UCard>
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 class="text-base font-semibold text-highlighted">Color Themes</h2>
@@ -852,9 +1066,27 @@ onMounted(async () => {
               variant="soft"
               size="sm"
               :loading="purging"
+              :disabled="loadingPurgePreview || (purgePreview !== null && purgePreviewTotal === 0)"
               label="Purge now"
               @click="runBulkPurge"
             />
+          </div>
+
+          <div class="rounded-lg border border-muted bg-default/70 px-3 py-2 text-xs text-muted flex items-center justify-between gap-2">
+            <span v-if="loadingPurgePreview">Estimating records to delete…</span>
+            <span v-else-if="purgePreview">
+              <template v-if="purgePreviewTotal === 0">
+                Estimated impact: <strong class="text-highlighted">0 records</strong> older than {{ purgeOlderThanDays }} day{{ purgeOlderThanDays === 1 ? '' : 's' }}.
+              </template>
+              <template v-else>
+                Will delete
+                <strong class="text-highlighted">{{ purgePreview.deleted_conversations }} chat{{ purgePreview.deleted_conversations === 1 ? '' : 's' }}</strong>
+                and
+                <strong class="text-highlighted">{{ purgePreview.deleted_memories }} memor{{ purgePreview.deleted_memories === 1 ? 'y' : 'ies' }}</strong>
+                <span v-if="purgeCutoffLabel"> (before {{ purgeCutoffLabel }})</span>.
+              </template>
+            </span>
+            <span v-else>Preview unavailable while storage is offline.</span>
           </div>
         </div>
       </UCard>
@@ -881,8 +1113,35 @@ onMounted(async () => {
             </select>
           </UFormField>
 
-          <UFormField label="Recipient username">
-            <UInput v-model="shareRecipient" placeholder="Existing LMA username" size="sm" class="w-full" />
+          <UFormField
+            label="Recipient username"
+            hint="Type @username to search opted-in users, or enter any exact username."
+          >
+            <div class="relative">
+              <UInput
+                v-model="shareRecipient"
+                placeholder="@username or exact username"
+                size="sm"
+                class="w-full"
+                autocomplete="off"
+                @input="handleRecipientInput"
+              />
+              <div
+                v-if="userSearchResults.length > 0"
+                class="mt-1 rounded-lg border border-muted bg-elevated shadow-sm divide-y divide-muted overflow-hidden"
+              >
+                <button
+                  v-for="u in userSearchResults"
+                  :key="u.username"
+                  type="button"
+                  class="w-full text-left px-2.5 py-1.5 text-xs hover:bg-muted/60 flex items-center justify-between gap-2"
+                  @click="selectRecipientSuggestion(u.username)"
+                >
+                  <span class="font-medium text-highlighted">@{{ u.username }}</span>
+                  <span class="text-muted">Discoverable</span>
+                </button>
+              </div>
+            </div>
           </UFormField>
 
           <UFormField label="Allowed models (comma-separated)" hint="Empty list grants no models.">
@@ -908,7 +1167,18 @@ onMounted(async () => {
         </form>
 
         <div class="mt-5 pt-4 border-t border-muted space-y-2 text-xs">
-          <p class="font-semibold text-highlighted">Outgoing Shares ({{ outgoingShares.length }})</p>
+          <div class="flex items-center justify-between gap-2">
+            <p class="font-semibold text-highlighted">Outgoing Shares ({{ outgoingShares.length }})</p>
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              icon="i-lucide-refresh-cw"
+              :loading="refreshingShares"
+              label="Refresh usage"
+              @click="loadShares"
+            />
+          </div>
           <p v-if="outgoingShares.length === 0" class="text-muted">No outgoing shares yet.</p>
           <ul v-else class="space-y-2">
             <li
@@ -916,12 +1186,34 @@ onMounted(async () => {
               :key="s.id"
               class="rounded border border-muted bg-default p-2.5 flex items-center justify-between gap-2"
             >
-              <div class="min-w-0">
-                <p class="font-medium text-highlighted truncate">
-                  {{ s.connector_name || s.connector_id }} → {{ s.recipient_username || 'recipient' }}
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <p class="font-medium text-highlighted truncate">
+                    {{ s.connector_name || s.connector_id }} → @{{ s.recipient_username || 'recipient' }}
+                  </p>
+                  <UBadge
+                    v-if="(s.active_requests || 0) > 0"
+                    color="primary"
+                    variant="soft"
+                    size="xs"
+                    class="animate-pulse"
+                  >
+                    In use ({{ s.active_requests }} active)
+                  </UBadge>
+                  <UBadge
+                    v-else-if="s.status === 'active'"
+                    color="neutral"
+                    variant="subtle"
+                    size="xs"
+                  >
+                    Idle
+                  </UBadge>
+                </div>
+                <p class="text-muted">
+                  {{ s.status }} · used today: {{ formatUsedMinutes(s.daily_used_seconds) }} / {{ s.daily_runtime_minutes ? `${s.daily_runtime_minutes}m` : '∞' }} ({{ s.timezone }})
                 </p>
                 <p class="text-muted">
-                  {{ s.status }} · models: {{ s.model_allowlist.join(', ') || 'none' }} · {{ s.daily_runtime_minutes || '∞' }} min/day ({{ s.timezone }})
+                  models: {{ s.model_allowlist.join(', ') || 'none' }}
                 </p>
               </div>
               <UButton
@@ -938,6 +1230,32 @@ onMounted(async () => {
       </UCard>
 
       <div class="space-y-6">
+        <UCard class="lma-panel">
+          <template #header>
+            <div class="flex items-center justify-between gap-2">
+              <h2 class="text-base font-semibold text-highlighted">Profile Discoverability</h2>
+              <UBadge :color="discoverable ? 'success' : 'neutral'" variant="soft" size="xs">
+                {{ discoverable ? 'Discoverable' : 'Private' }}
+              </UBadge>
+            </div>
+          </template>
+
+          <div class="flex items-center justify-between gap-3 text-xs">
+            <div class="space-y-0.5">
+              <p class="font-medium text-highlighted">Allow others to find me by @{{ user?.username }}</p>
+              <p class="text-muted">
+                Off by default. When enabled, other signed-in users on this server can search for your @username when sharing a device.
+              </p>
+            </div>
+            <USwitch
+              :model-value="discoverable"
+              :disabled="savingDiscoverable"
+              aria-label="Allow others to find me by username"
+              @update:model-value="toggleDiscoverable"
+            />
+          </div>
+        </UCard>
+
         <UCard class="lma-panel">
           <template #header>
             <h2 class="text-base font-semibold text-highlighted">Incoming Shared Connectors</h2>

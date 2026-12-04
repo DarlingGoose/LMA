@@ -1,4 +1,10 @@
 :8080 {
+	handle_path /api/* {
+		reverse_proxy api-1:8079 api-2:8079 {
+			flush_interval -1
+		}
+	}
+
 	handle /user* {
 		reverse_proxy api-1:8079 api-2:8079 {
 			flush_interval -1
