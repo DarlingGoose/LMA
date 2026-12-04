@@ -25,9 +25,11 @@ import (
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/itemshares"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/media"
 	"github.com/DarlingGoose/lma/internal/models"
 	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/peerauth"
+	"github.com/DarlingGoose/lma/internal/presence"
 	"github.com/DarlingGoose/lma/internal/scheduler"
 	"github.com/DarlingGoose/lma/internal/shares"
 	"github.com/DarlingGoose/lma/internal/tunnel"
@@ -110,6 +112,8 @@ type Runtime struct {
 	ItemShares  itemshares.Service
 	Apps        apps.Service
 	Scheduler   scheduler.Service
+	Media       media.Service
+	Presence    presence.Service
 	Chat        *chat.Service
 	Audit       *AuditStore
 	Metrics     *Metrics
@@ -163,6 +167,16 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, fmt.Errorf("parse db-dsn: %w", err)
 	}
 	dsn.ParseTime = true
+	if dsn.DBName != "" && databaseName.MatchString(dsn.DBName) {
+		bootstrapDSN := *dsn
+		bootstrapDSN.DBName = ""
+		if bdb, berr := sql.Open("mysql", bootstrapDSN.FormatDSN()); berr == nil {
+			bctx, bcancel := context.WithTimeout(ctx, 10*time.Second)
+			_, _ = bdb.ExecContext(bctx, "CREATE DATABASE IF NOT EXISTS `"+dsn.DBName+"`")
+			bcancel()
+			_ = bdb.Close()
+		}
+	}
 	db, err := sql.Open("mysql", dsn.FormatDSN())
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
@@ -231,6 +245,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := MigrateUserDiscoverability(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := BootstrapAdminAccount(ctx, store, manager, cfg.BootstrapAdminUsername, cfg.BootstrapAdminPassword, cfg.BootstrapAdminPasswordFile, cfg.Logger); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -285,6 +303,16 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 	followUpStore := chat.FollowUpQueueStore{DB: db}
 	if err := followUpStore.EnsureSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	mediaStore := media.Store{DB: db}
+	if err := mediaStore.EnsureSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	presenceStore := presence.Store{DB: db}
+	if err := presenceStore.EnsureSchema(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -525,6 +553,21 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			})
 		},
 	}
+	mediaSvc := media.Service{
+		Store: mediaStore,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+	}
+	presenceSvc := presence.Service{
+		Store:      presenceStore,
+		Workspaces: workspaceSvc.Store,
+		Avatars:    mediaStore,
+		Users:      store,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+	}
 	chatSvc := &chat.Service{
 		DataStore:  dataSvc,
 		Workspaces: workspaceSvc.Store,
@@ -551,7 +594,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	s.AddMiddleware(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Body != nil {
-				r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+				r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 			}
 			next.ServeHTTP(w, r)
 		})
@@ -565,6 +608,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	cfg.RegistrationMode = regMode
 	registrationSvc := RegistrationService{
 		DB:               db,
+		Users:            store,
 		Mode:             regMode,
 		AllowedUsernames: NormalizeAllowedUsernames(cfg.AllowedUsernames),
 		Policy:           policy,
@@ -572,10 +616,16 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		InnerRegister:    identity.RegisterHandler,
 		Audit:            auditStore,
 	}
+	privacySvc := UserPrivacyService{
+		DB:    db,
+		Users: store,
+	}
 
 	if err := s.AddEndpoints(ctx,
 		&mserve.Endpoint{Path: "/user/registration-policy", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandlePolicy},
 		&mserve.Endpoint{Path: "/user/register", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandleRegister},
+		&mserve.Endpoint{Path: "/v1/user/privacy", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: privacySvc.HandleUpdatePrivacy},
+		&mserve.Endpoint{Path: "/v1/users/search", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: privacySvc.HandleSearchUsers},
 		&mserve.Endpoint{Path: "/v1/admin/invites", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: registrationSvc.HandleListInvites},
 		&mserve.Endpoint{Path: "/v1/admin/invites", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: registrationSvc.HandleCreateInvite},
 		&mserve.Endpoint{Path: "/v1/admin/invites/{id}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: registrationSvc.HandleRevokeInvite},
@@ -606,9 +656,13 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 				return
 			}
 			resp := map[string]any{
-				"id":       u.ID,
-				"username": u.Username,
-				"is_admin": registrationSvc.IsPlatformAdmin(r.Context(), u.ID),
+				"id":           u.ID,
+				"username":     u.Username,
+				"is_admin":     registrationSvc.IsPlatformAdmin(r.Context(), u.ID),
+				"discoverable": GetUserDiscoverable(r.Context(), db, u.ID),
+			}
+			if etag := mediaStore.GetAvatarETag(r.Context(), u.ID); etag != "" {
+				resp["avatar_url"] = fmt.Sprintf("/v1/users/%s/avatar?v=%s", u.ID, etag)
 			}
 			if ws, defProj, err := workspaceSvc.Store.EnsurePersonalWorkspace(r.Context(), u.ID); err == nil {
 				resp["personal_workspace_id"] = ws.ID
@@ -699,6 +753,11 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/projects/{projectId}/members", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListProjectMembers},
 		&mserve.Endpoint{Path: "/v1/projects/{projectId}/members/{memberUserId}", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleSetProjectMember},
 		&mserve.Endpoint{Path: "/v1/projects/{projectId}/members/{memberUserId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleRemoveProjectMember},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}/presence", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: presenceSvc.HandleListPresence},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}/presence", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: presenceSvc.HandleUpdatePresence},
+		&mserve.Endpoint{Path: "/v1/user/avatar", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mediaSvc.HandleUploadAvatar},
+		&mserve.Endpoint{Path: "/v1/user/avatar", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mediaSvc.HandleDeleteAvatar},
+		&mserve.Endpoint{Path: "/v1/users/{userId}/avatar", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mediaSvc.HandleGetUserAvatar},
 		&mserve.Endpoint{Path: "/v1/storage/mode", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: dataSvc.HandleGetStorageMode},
 		&mserve.Endpoint{Path: "/v1/storage/mode", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: dataSvc.HandleSetStorageMode},
 		&mserve.Endpoint{Path: "/v1/storage/export", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: dataSvc.HandleExportStorage},
@@ -765,6 +824,8 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		ItemShares:  itemShareSvc,
 		Apps:        appSvc,
 		Scheduler:   schedSvc,
+		Media:       mediaSvc,
+		Presence:    presenceSvc,
 		Chat:        chatSvc,
 		Audit:       auditStore,
 		Metrics:     metrics,

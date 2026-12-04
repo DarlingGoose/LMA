@@ -58,6 +58,7 @@ type ActiveTurnStream struct {
 	mu          sync.Mutex
 	TurnID      string
 	ConvID      string
+	ProjectID   string
 	UserID      string
 	Running     bool
 	Events      []ReplayEvent
@@ -510,8 +511,19 @@ func (s *Service) HandleActiveTurnStatus(w http.ResponseWriter, r *http.Request)
 	s.mu.Lock()
 	var stream *ActiveTurnStream
 	if s.activeStreams != nil {
-		if st := s.activeStreams[convID]; st != nil && st.UserID == userID {
-			stream = st
+		if st := s.activeStreams[convID]; st != nil {
+			if st.UserID == userID {
+				stream = st
+			} else if st.ProjectID != "" {
+				// Allow shared-project members to watch live turns in shared projects only.
+				if _, err := s.Workspaces.CheckProjectAccess(r.Context(), userID, st.ProjectID); err == nil {
+					if proj, perr := s.Workspaces.GetProject(r.Context(), st.ProjectID); perr == nil {
+						if ws, werr := s.Workspaces.GetWorkspace(r.Context(), proj.WorkspaceID); werr == nil && ws.Kind == "shared" {
+							stream = st
+						}
+					}
+				}
+			}
 		}
 	}
 	s.mu.Unlock()

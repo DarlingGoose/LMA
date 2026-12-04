@@ -60,6 +60,8 @@ type ShareRecord struct {
 	UpdatedAt              time.Time                  `json:"updated_at"`
 	AcceptedAt             *time.Time                 `json:"accepted_at,omitempty"`
 	RevokedAt              *time.Time                 `json:"revoked_at,omitempty"`
+	ActiveRequests         int                        `json:"active_requests"`
+	DailyUsedSeconds       int64                      `json:"daily_used_seconds"`
 }
 
 type DailyUsage struct {

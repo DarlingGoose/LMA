@@ -13,6 +13,7 @@ import type {
   MCPServerRecord,
   OllamaModelInfo,
   PendingFollowUp,
+  ProjectPresenceMember,
   RoutePreviewResponse,
   UserInstructions,
 } from '~/types/api'
@@ -66,6 +67,81 @@ const abortController = ref<AbortController | null>(null)
 const activityEvents = ref<ActivityEventItem[]>([])
 const unsavedSession = ref(false)
 const savingUnsaved = ref(false)
+
+// Shared project live presence & live-watch (opt-in, shared projects only)
+const { user } = useAuth()
+const isSharedProject = ref(false)
+const presenceMembers = ref<ProjectPresenceMember[]>([])
+const hideMyPresence = ref(false)
+let presenceTimer: ReturnType<typeof setInterval> | null = null
+
+async function syncPresence() {
+  if (!activeProjectId.value) return
+  try {
+    await api.request(`/v1/projects/${encodeURIComponent(activeProjectId.value)}/presence`, {
+      method: 'PUT',
+      body: {
+        conversation_id: activeConversationId.value || '',
+        activity: streaming.value ? 'prompting' : 'viewing',
+        hidden: hideMyPresence.value,
+      },
+    })
+    const res = await api.request<{ shared: boolean; members?: ProjectPresenceMember[] }>(
+      `/v1/projects/${encodeURIComponent(activeProjectId.value)}/presence`,
+    )
+    isSharedProject.value = Boolean(res.shared)
+    presenceMembers.value = res.members ?? []
+  } catch {
+    isSharedProject.value = false
+    presenceMembers.value = []
+  }
+}
+
+async function watchSharedConversation(conversationId: string) {
+  if (!conversationId) return
+  await openConversation(conversationId)
+  // Reattach to live SSE stream if another member has an active turn in this shared conversation.
+  try {
+    const resp = await fetch(
+      api.resolveUrl(`/v1/chat/conversations/${encodeURIComponent(conversationId)}/active?stream=1`),
+      { credentials: 'include' },
+    )
+    if (!resp.ok || !resp.body) return
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    let liveMsg: ChatMessage | null = null
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const lines = buf.split(/\r?\n/)
+      buf = lines.pop() ?? ''
+      let curEv = ''
+      for (const line of lines) {
+        if (line.startsWith('event:')) curEv = line.slice(6).trim()
+        else if (line.startsWith('data:')) {
+          try {
+            const payload = JSON.parse(line.slice(5).trim())
+            if (curEv === 'text_delta') {
+              if (!liveMsg) {
+                liveMsg = { id: `watch-${Date.now()}`, role: 'assistant', content: '' }
+                messages.value.push(liveMsg)
+              }
+              liveMsg.content += String(payload.delta ?? '')
+            } else if (curEv === 'final') {
+              await openConversation(conversationId)
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore stream close
+  }
+}
 
 // Pending follow-ups & draft attachments
 const pendingFollowUps = ref<PendingFollowUp[]>([])
@@ -782,11 +858,24 @@ watch(selectedModel, () => {
 watch(activeProjectId, () => {
   startNewChat()
   loadConversations()
+  syncPresence()
+})
+
+watch([activeConversationId, streaming, hideMyPresence], () => {
+  syncPresence()
+})
+
+onBeforeUnmount(() => {
+  if (presenceTimer) clearInterval(presenceTimer)
 })
 
 onMounted(async () => {
   await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata()])
   await loadConversations()
+  await syncPresence()
+  if (import.meta.client) {
+    presenceTimer = setInterval(() => { syncPresence() }, 15000)
+  }
 
   if (!selectedConnectorId.value && onlineConnectors.value.length > 0) {
     selectedConnectorId.value = onlineConnectors.value[0]?.id ?? ''
@@ -1065,6 +1154,41 @@ onMounted(async () => {
           :label="`Switch to loaded ${routePreview.decision.loaded_suggestion.model} (${routePreview.decision.loaded_suggestion.device_name})`"
           @click="applyLoadedSuggestion"
         />
+      </div>
+
+      <!-- Shared project live presence bar (shared projects only) -->
+      <div
+        v-if="isSharedProject"
+        class="border-b border-muted bg-elevated/30 px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-medium text-highlighted flex items-center gap-1.5">
+            <span class="size-2 rounded-full bg-success" aria-hidden="true" />
+            Active in shared project:
+          </span>
+          <span v-if="presenceMembers.length === 0" class="text-muted">Only you right now</span>
+          <div
+            v-for="m in presenceMembers"
+            :key="m.user_id"
+            class="inline-flex items-center gap-1.5 rounded-full border border-muted bg-default px-2 py-0.5"
+          >
+            <UserAvatar :username="m.username" :avatar-url="m.avatar_url" size="xs" />
+            <span class="font-medium text-default">{{ m.username }}</span>
+            <span class="text-muted">
+              {{ m.activity === 'prompting' ? 'asking model…' : 'viewing' }}
+            </span>
+            <UButton
+              v-if="m.user_id !== user?.id && m.conversation_id"
+              size="xs"
+              color="primary"
+              variant="link"
+              :label="m.activity === 'prompting' ? 'Watch live' : 'Open'"
+              @click="watchSharedConversation(m.conversation_id)"
+            />
+          </div>
+        </div>
+
+        <USwitch v-model="hideMyPresence" label="Appear offline" size="xs" />
       </div>
 
       <!-- Storage / offline / shared contributor notices -->

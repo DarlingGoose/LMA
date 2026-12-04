@@ -58,6 +58,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s Service) enrichNames(ctx context.Context, list []ShareRecord) []ShareRecord {
+	now := time.Now().UTC()
 	for i := range list {
 		if s.Users != nil {
 			if u, err := s.Users.GetUserByID(ctx, list[i].OwnerUserID); err == nil && u != nil {
@@ -69,6 +70,11 @@ func (s Service) enrichNames(ctx context.Context, list []ShareRecord) []ShareRec
 		}
 		if rec, err := s.Connectors.GetConnector(ctx, list[i].ConnectorID); err == nil {
 			list[i].ConnectorName = rec.DeviceName
+		}
+		usageDate := UsageDateInTimezone(now, list[i].Timezone)
+		if usage, err := s.Store.GetDailyUsage(ctx, list[i].ID, usageDate); err == nil {
+			list[i].ActiveRequests = usage.ActiveRequests
+			list[i].DailyUsedSeconds = usage.ActiveSeconds
 		}
 	}
 	return list
@@ -223,8 +229,9 @@ func (s Service) HandleCreateShare(w http.ResponseWriter, r *http.Request) {
 	}
 
 	recipientID := strings.TrimSpace(req.RecipientUserID)
-	if recipientID == "" && strings.TrimSpace(req.RecipientUsername) != "" && s.Users != nil {
-		u, err := s.Users.GetUserByUsername(r.Context(), strings.TrimSpace(req.RecipientUsername))
+	recipientName := strings.TrimPrefix(strings.TrimSpace(req.RecipientUsername), "@")
+	if recipientID == "" && recipientName != "" && s.Users != nil {
+		u, err := s.Users.GetUserByUsername(r.Context(), recipientName)
 		if err != nil || u == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "recipient account not found"})
 			return

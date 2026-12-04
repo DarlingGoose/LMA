@@ -1,9 +1,21 @@
 export interface AuthUser {
   id: string
   username: string
+  avatar_url?: string
   is_admin?: boolean
+  discoverable?: boolean
   personal_workspace_id?: string
   default_project_id?: string
+}
+
+export interface ProjectPresenceMember {
+  project_id: string
+  user_id: string
+  username: string
+  avatar_url?: string
+  conversation_id?: string
+  activity: 'viewing' | 'prompting' | 'idle'
+  updated_at: string
 }
 
 export type RegistrationMode = 'invite' | 'allowlist' | 'closed' | 'open'

@@ -23,6 +23,7 @@ const mode = ref<'login' | 'register' | 'totp'>(
 const username = ref('')
 const password = ref('')
 const inviteCode = ref(initialInvite)
+const discoverable = ref(false)
 const totpCode = ref('')
 const challengeToken = ref('')
 const submitting = ref(false)
@@ -93,7 +94,7 @@ async function handleSubmit() {
       return
     }
     if (mode.value === 'register') {
-      await register(username.value.trim(), password.value, inviteCode.value)
+      await register(username.value.trim(), password.value, inviteCode.value, discoverable.value)
       await navigateTo(redirectTarget.value)
       return
     }
@@ -304,6 +305,14 @@ async function handleSubmit() {
               >
                 Registration on this server is restricted to pre-approved usernames.
               </p>
+
+              <div v-if="mode === 'register'" class="rounded-lg border border-muted bg-default/60 p-3">
+                <UCheckbox
+                  v-model="discoverable"
+                  label="Allow others on this server to find me by @username"
+                  description="Off by default. Lets people search for you when sharing a device. You can change this anytime in Settings."
+                />
+              </div>
 
               <UButton
                 type="submit"
