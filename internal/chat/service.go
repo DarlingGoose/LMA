@@ -40,6 +40,7 @@ type Service struct {
 	MCPStore           mcp.Store
 	Files              *files.Service
 	Shares             *shares.Service
+	FollowUps          FollowUpQueueStore
 	Hub                *tunnel.Hub
 	Policy             authz.Policy
 	SessionUser        func(*http.Request) (*session.UserSessionData, error)
@@ -49,8 +50,9 @@ type Service struct {
 	OnAudit            AuditCallback
 	OnItemDeleted      func(ctx context.Context, ownerID, itemKind, itemID string)
 
-	mu          sync.Mutex
-	activeTurns map[string]activeTurnEntry
+	mu            sync.Mutex
+	activeTurns   map[string]activeTurnEntry
+	activeStreams map[string]*ActiveTurnStream
 }
 
 type activeTurnEntry struct {
@@ -693,6 +695,35 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	s.registerTurn(turnID, userID, cancelTurn)
 	defer s.unregisterTurn(turnID)
 
+	// For persisted chats, register an ActiveTurnStream so reloading or returning tabs can reattach.
+	var activeStream *ActiveTurnStream
+	if !unsaved && conv.ID != "" {
+		activeStream = &ActiveTurnStream{
+			TurnID:  turnID,
+			ConvID:  conv.ID,
+			UserID:  userID,
+			Running: true,
+			Cancel:  cancelTurn,
+		}
+		s.mu.Lock()
+		if s.activeStreams == nil {
+			s.activeStreams = make(map[string]*ActiveTurnStream)
+		}
+		s.activeStreams[conv.ID] = activeStream
+		s.mu.Unlock()
+		defer func() {
+			activeStream.Finish()
+		}()
+	}
+
+	origSendEvent := sendEvent
+	sendEvent = func(event string, payload map[string]any) {
+		if activeStream != nil {
+			activeStream.Publish(event, payload)
+		}
+		origSendEvent(event, payload)
+	}
+
 	var (
 		assistantText   strings.Builder
 		toolRecords     []datastore.ToolCallRecord
@@ -908,6 +939,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		defer cancelSave()
 		if saved, err := backend.AppendMessage(saveCtx, assistantMsg); err == nil {
 			assistantMsg = saved
+		}
+		if interrupted && s.FollowUps.DB != nil && conv.ID != "" {
+			_ = s.FollowUps.PauseAll(saveCtx, conv.ID, userID, "previous turn "+interruptWhy)
 		}
 	}
 

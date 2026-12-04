@@ -69,6 +69,7 @@ const savingUnsaved = ref(false)
 
 // Pending follow-ups & draft attachments
 const pendingFollowUps = ref<PendingFollowUp[]>([])
+const queuePaused = ref(false)
 const draftAttachments = ref<AttachmentRef[]>([])
 
 // Manual compaction preview modal
@@ -565,7 +566,22 @@ async function sendMessage(content: string) {
     if (!unsavedSession.value) {
       await loadConversations()
     }
+    // Sequential FIFO dispatch: send exactly one next queued follow-up after a successful reply.
+    if (!assistantMsg.interrupted && !queuePaused.value && pendingFollowUps.value.length > 0) {
+      const next = pendingFollowUps.value.shift()
+      if (next) {
+        if (next.attachments?.length) {
+          draftAttachments.value = [...next.attachments]
+        }
+        nextTick(() => sendMessage(next.content))
+      }
+    } else if (assistantMsg.interrupted && pendingFollowUps.value.length > 0) {
+      queuePaused.value = true
+    }
   } catch (e) {
+    if (pendingFollowUps.value.length > 0) {
+      queuePaused.value = true
+    }
     if ((e as Error)?.name !== 'AbortError') {
       pushActivity('error', 'Stream failed', e instanceof Error ? e.message : String(e), 'failed')
       toast.add({
@@ -593,15 +609,66 @@ async function stopGeneration() {
   }
 }
 
-// Pending follow-up queue handlers (editable while streaming; Task 24 wires auto-dispatch)
-function queueFollowUp(content: string) {
-  pendingFollowUps.value.push({
+// Pending follow-up queue handlers (editable while streaming; FIFO sequential dispatch)
+async function queueFollowUp(content: string) {
+  const localItem: PendingFollowUp = {
     id: `fu-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     content,
     attachments: [...draftAttachments.value],
+    connector_id: selectedConnectorId.value,
+    model: selectedModel.value,
+    status: queuePaused.value ? 'paused' : 'waiting',
     createdAt: new Date().toISOString(),
-  })
+  }
   draftAttachments.value = []
+  if (activeConversationId.value && !unsavedSession.value && !isLocalOffline.value) {
+    try {
+      const saved = await api.request<PendingFollowUp>(
+        `/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue`,
+        {
+          method: 'POST',
+          body: {
+            project_id: activeProjectId.value || undefined,
+            content,
+            attachments: localItem.attachments,
+            connector_id: selectedConnectorId.value,
+            model: selectedModel.value,
+          },
+        },
+      )
+      pendingFollowUps.value.push({ ...localItem, id: saved.id, turn_id: saved.turn_id })
+      return
+    } catch {
+      // Fall back to session queue if offline.
+    }
+  }
+  pendingFollowUps.value.push(localItem)
+}
+
+async function pauseFollowUpQueue() {
+  queuePaused.value = true
+  if (activeConversationId.value && !unsavedSession.value) {
+    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/pause`, { method: 'POST' }).catch(() => {})
+  }
+}
+
+async function resumeFollowUpQueue() {
+  queuePaused.value = false
+  if (activeConversationId.value && !unsavedSession.value) {
+    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/resume`, { method: 'POST' }).catch(() => {})
+  }
+  if (!streaming.value && pendingFollowUps.value.length > 0) {
+    const next = pendingFollowUps.value.shift()
+    if (next) sendMessage(next.content)
+  }
+}
+
+async function clearFollowUpQueue() {
+  pendingFollowUps.value = []
+  queuePaused.value = false
+  if (activeConversationId.value && !unsavedSession.value) {
+    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue`, { method: 'DELETE' }).catch(() => {})
+  }
 }
 
 function updateFollowUp(id: string, content: string) {
@@ -1111,6 +1178,7 @@ onMounted(async () => {
           <ChatComposer
             :streaming="streaming"
             :pending-follow-ups="pendingFollowUps"
+            :queue-paused="queuePaused"
             :draft-attachments="draftAttachments"
             :effective-instructions-preview="effectiveInstructionsPreview"
             @send="sendMessage"
@@ -1118,6 +1186,9 @@ onMounted(async () => {
             @update-follow-up="updateFollowUp"
             @remove-follow-up="removeFollowUp"
             @move-follow-up="moveFollowUp"
+            @pause-queue="pauseFollowUpQueue"
+            @resume-queue="resumeFollowUpQueue"
+            @clear-queue="clearFollowUpQueue"
             @stop="stopGeneration"
             @remove-attachment="(fid) => draftAttachments = draftAttachments.filter(a => a.file_id !== fid)"
             @open-attach="navigateTo('/files')"

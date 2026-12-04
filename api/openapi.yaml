@@ -1503,6 +1503,32 @@ paths:
       operationId: pollDeviceToken
       responses:
         '200': { description: Origin-bound connector credential issued once after owner approval }
+  /v1/chat/conversations/{conversationId}/queue:
+    get:
+      operationId: listConversationFollowUps
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Ordered pending follow-up messages for this conversation }
+    post:
+      operationId: enqueueConversationFollowUp
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Pending follow-up message queued }
+    delete:
+      operationId: clearConversationFollowUps
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Pending follow-up queue cleared }
+  /v1/chat/conversations/{conversationId}/active:
+    get:
+      operationId: getOrReattachActiveTurn
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Active turn status or SSE replay/reattach stream when stream=1 }
 components:
   securitySchemes:
     browserSession:

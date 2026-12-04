@@ -13,7 +13,7 @@ usePageSeo({
   type: 'website',
 })
 
-const { user } = useAuth()
+const { user, registrationPolicy } = useAuth()
 
 const goals = [
   {
@@ -120,6 +120,7 @@ const howItWorksSteps = [
             label="Sign in"
           />
           <UButton
+            v-if="registrationPolicy.registration_enabled"
             to="/login?mode=register"
             color="neutral"
             variant="outline"

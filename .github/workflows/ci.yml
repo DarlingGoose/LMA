@@ -13,7 +13,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run unit tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Run Go tests
         run: go test -short -count=1 ./...
       - name: Run go vet
         run: go vet ./...
@@ -21,3 +26,10 @@ jobs:
         run: sh scripts/check-license.sh
       - name: Verify cross-platform CLI builds
         run: OUT_DIR=/tmp/lma-dist sh scripts/build-release.sh
+      - name: Verify Nuxt UI typecheck, build, and theme parity
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          node tests/verify-themes.mjs

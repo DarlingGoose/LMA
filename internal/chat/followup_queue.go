@@ -1,0 +1,570 @@
+package chat
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/google/uuid"
+)
+
+const (
+	MaxFollowUpQueuePerChat = 20
+	MaxFollowUpItemBytes    = 32 << 10  // 32 KiB
+	MaxFollowUpTotalBytes   = 256 << 10 // 256 KiB
+	MaxFollowUpAttachments  = 10
+)
+
+var (
+	ErrQueueLimitExceeded = errors.New("follow-up queue limit exceeded")
+	ErrQueueItemNotFound  = errors.New("queued follow-up not found")
+)
+
+type FollowUpItem struct {
+	ID                  string                    `json:"id"`
+	ConversationID      string                    `json:"conversation_id"`
+	ProjectID           string                    `json:"project_id"`
+	OwnerUserID         string                    `json:"owner_user_id"`
+	TurnID              string                    `json:"turn_id"`
+	Content             string                    `json:"content"`
+	Attachments         []datastore.AttachmentRef `json:"attachments,omitempty"`
+	ConnectorID         string                    `json:"connector_id,omitempty"`
+	Model               string                    `json:"model,omitempty"`
+	FollowChatSelection bool                      `json:"follow_chat_selection"`
+	Position            int                       `json:"position"`
+	Status              string                    `json:"status"` // waiting | sending | paused | failed | dispatched | cancelled
+	PauseReason         string                    `json:"pause_reason,omitempty"`
+	CreatedAt           time.Time                 `json:"created_at"`
+	UpdatedAt           time.Time                 `json:"updated_at"`
+}
+
+// ReplayEvent stores one SSE event emitted by an active background turn so returning
+// tabs or reloaded browsers can reattach without duplicating persisted messages.
+type ReplayEvent struct {
+	Seq     int    `json:"seq"`
+	Event   string `json:"event"`
+	Payload []byte `json:"payload"`
+}
+
+type ActiveTurnStream struct {
+	mu          sync.Mutex
+	TurnID      string
+	ConvID      string
+	UserID      string
+	Running     bool
+	Events      []ReplayEvent
+	Subscribers map[chan ReplayEvent]struct{}
+	Cancel      context.CancelFunc
+}
+
+func (a *ActiveTurnStream) Publish(event string, payload any) {
+	b, _ := json.Marshal(payload)
+	a.mu.Lock()
+	ev := ReplayEvent{Seq: len(a.Events) + 1, Event: event, Payload: b}
+	a.Events = append(a.Events, ev)
+	for ch := range a.Subscribers {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	a.mu.Unlock()
+}
+
+func (a *ActiveTurnStream) Finish() {
+	a.mu.Lock()
+	a.Running = false
+	for ch := range a.Subscribers {
+		close(ch)
+		delete(a.Subscribers, ch)
+	}
+	a.mu.Unlock()
+}
+
+func (a *ActiveTurnStream) Subscribe() ([]ReplayEvent, chan ReplayEvent, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	snapshot := append([]ReplayEvent(nil), a.Events...)
+	if !a.Running {
+		return snapshot, nil, false
+	}
+	ch := make(chan ReplayEvent, 64)
+	if a.Subscribers == nil {
+		a.Subscribers = make(map[chan ReplayEvent]struct{})
+	}
+	a.Subscribers[ch] = struct{}{}
+	return snapshot, ch, true
+}
+
+func (a *ActiveTurnStream) Unsubscribe(ch chan ReplayEvent) {
+	if ch == nil {
+		return
+	}
+	a.mu.Lock()
+	delete(a.Subscribers, ch)
+	a.mu.Unlock()
+}
+
+// FollowUpQueueStore persists ordered follow-up items in MySQL for hosted conversations
+// with per-chat single-active-turn claim and bounded size/count enforcement.
+type FollowUpQueueStore struct {
+	DB *sql.DB
+}
+
+func (q FollowUpQueueStore) EnsureSchema(ctx context.Context) error {
+	if q.DB == nil {
+		return nil
+	}
+	_, err := q.DB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS lma_chat_followup_queue (
+		id VARCHAR(64) PRIMARY KEY,
+		conversation_id VARCHAR(64) NOT NULL,
+		project_id VARCHAR(64) NOT NULL,
+		owner_user_id VARCHAR(64) NOT NULL,
+		turn_id VARCHAR(64) NOT NULL,
+		content MEDIUMTEXT NOT NULL,
+		attachments_json TEXT NOT NULL,
+		connector_id VARCHAR(64) NOT NULL DEFAULT '',
+		model VARCHAR(255) NOT NULL DEFAULT '',
+		follow_chat_selection TINYINT(1) NOT NULL DEFAULT 0,
+		position INT NOT NULL,
+		status VARCHAR(24) NOT NULL,
+		pause_reason VARCHAR(255) NOT NULL DEFAULT '',
+		created_at DATETIME(6) NOT NULL,
+		updated_at DATETIME(6) NOT NULL,
+		UNIQUE INDEX idx_fu_turn (turn_id),
+		INDEX idx_fu_conv (conversation_id, status, position)
+	)`)
+	return err
+}
+
+func (q FollowUpQueueStore) List(ctx context.Context, convID, ownerUserID string) ([]FollowUpItem, error) {
+	rows, err := q.DB.QueryContext(ctx,
+		`SELECT id, conversation_id, project_id, owner_user_id, turn_id, content, attachments_json,
+		        connector_id, model, follow_chat_selection, position, status, pause_reason, created_at, updated_at
+		 FROM lma_chat_followup_queue
+		 WHERE conversation_id=? AND owner_user_id=? AND status IN ('waiting','sending','paused','failed')
+		 ORDER BY position ASC, created_at ASC`,
+		convID, ownerUserID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []FollowUpItem{}
+	for rows.Next() {
+		var it FollowUpItem
+		var attStr string
+		if err := rows.Scan(
+			&it.ID, &it.ConversationID, &it.ProjectID, &it.OwnerUserID, &it.TurnID, &it.Content, &attStr,
+			&it.ConnectorID, &it.Model, &it.FollowChatSelection, &it.Position, &it.Status, &it.PauseReason, &it.CreatedAt, &it.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(attStr), &it.Attachments)
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (q FollowUpQueueStore) Enqueue(ctx context.Context, it FollowUpItem) (FollowUpItem, error) {
+	if len(it.Content) == 0 || len(it.Content) > MaxFollowUpItemBytes {
+		return FollowUpItem{}, fmt.Errorf("%w: content must be 1..%d bytes", ErrQueueLimitExceeded, MaxFollowUpItemBytes)
+	}
+	if len(it.Attachments) > MaxFollowUpAttachments {
+		return FollowUpItem{}, fmt.Errorf("%w: too many attachments (max %d)", ErrQueueLimitExceeded, MaxFollowUpAttachments)
+	}
+	existing, err := q.List(ctx, it.ConversationID, it.OwnerUserID)
+	if err != nil {
+		return FollowUpItem{}, err
+	}
+	if len(existing) >= MaxFollowUpQueuePerChat {
+		return FollowUpItem{}, fmt.Errorf("%w: queue full (max %d items)", ErrQueueLimitExceeded, MaxFollowUpQueuePerChat)
+	}
+	totalBytes := len(it.Content)
+	maxPos := 0
+	for _, ex := range existing {
+		totalBytes += len(ex.Content)
+		if ex.Position > maxPos {
+			maxPos = ex.Position
+		}
+	}
+	if totalBytes > MaxFollowUpTotalBytes {
+		return FollowUpItem{}, fmt.Errorf("%w: total pending queue bytes exceed %d", ErrQueueLimitExceeded, MaxFollowUpTotalBytes)
+	}
+
+	if it.ID == "" {
+		it.ID = uuid.NewString()
+	}
+	if it.TurnID == "" {
+		it.TurnID = uuid.NewString()
+	}
+	it.Position = maxPos + 1
+	it.Status = "waiting"
+	now := time.Now().UTC()
+	it.CreatedAt = now
+	it.UpdatedAt = now
+	attJSON, _ := json.Marshal(it.Attachments)
+	_, err = q.DB.ExecContext(ctx,
+		`INSERT INTO lma_chat_followup_queue
+		 (id, conversation_id, project_id, owner_user_id, turn_id, content, attachments_json,
+		  connector_id, model, follow_chat_selection, position, status, pause_reason, created_at, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		it.ID, it.ConversationID, it.ProjectID, it.OwnerUserID, it.TurnID, it.Content, string(attJSON),
+		it.ConnectorID, it.Model, it.FollowChatSelection, it.Position, it.Status, it.PauseReason, it.CreatedAt, it.UpdatedAt,
+	)
+	if err != nil {
+		return FollowUpItem{}, err
+	}
+	return it, nil
+}
+
+// ClaimNext atomically claims the earliest 'waiting' item for a conversation only if
+// no other item for that conversation is currently 'sending' (single-active-turn claim).
+func (q FollowUpQueueStore) ClaimNext(ctx context.Context, convID, ownerUserID string) (*FollowUpItem, error) {
+	tx, err := q.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var sendingCount int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM lma_chat_followup_queue WHERE conversation_id=? AND status='sending' FOR UPDATE`, convID,
+	).Scan(&sendingCount); err != nil {
+		return nil, err
+	}
+	if sendingCount > 0 {
+		_ = tx.Commit()
+		return nil, nil
+	}
+
+	var it FollowUpItem
+	var attStr string
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, conversation_id, project_id, owner_user_id, turn_id, content, attachments_json,
+		        connector_id, model, follow_chat_selection, position, status, pause_reason, created_at, updated_at
+		 FROM lma_chat_followup_queue
+		 WHERE conversation_id=? AND owner_user_id=? AND status='waiting'
+		 ORDER BY position ASC, created_at ASC
+		 LIMIT 1 FOR UPDATE`,
+		convID, ownerUserID,
+	).Scan(
+		&it.ID, &it.ConversationID, &it.ProjectID, &it.OwnerUserID, &it.TurnID, &it.Content, &attStr,
+		&it.ConnectorID, &it.Model, &it.FollowChatSelection, &it.Position, &it.Status, &it.PauseReason, &it.CreatedAt, &it.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = tx.Commit()
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(attStr), &it.Attachments)
+	now := time.Now().UTC()
+	if _, err := tx.ExecContext(ctx, `UPDATE lma_chat_followup_queue SET status='sending', updated_at=? WHERE id=?`, now, it.ID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	it.Status = "sending"
+	it.UpdatedAt = now
+	return &it, nil
+}
+
+func (q FollowUpQueueStore) MarkStatus(ctx context.Context, itemID, ownerUserID, status, reason string) error {
+	_, err := q.DB.ExecContext(ctx,
+		`UPDATE lma_chat_followup_queue SET status=?, pause_reason=?, updated_at=? WHERE id=? AND owner_user_id=?`,
+		status, reason, time.Now().UTC(), itemID, ownerUserID,
+	)
+	return err
+}
+
+func (q FollowUpQueueStore) PauseAll(ctx context.Context, convID, ownerUserID, reason string) error {
+	_, err := q.DB.ExecContext(ctx,
+		`UPDATE lma_chat_followup_queue SET status='paused', pause_reason=?, updated_at=?
+		 WHERE conversation_id=? AND owner_user_id=? AND status='waiting'`,
+		reason, time.Now().UTC(), convID, ownerUserID,
+	)
+	return err
+}
+
+func (q FollowUpQueueStore) ResumeAll(ctx context.Context, convID, ownerUserID string) error {
+	_, err := q.DB.ExecContext(ctx,
+		`UPDATE lma_chat_followup_queue SET status='waiting', pause_reason='', updated_at=?
+		 WHERE conversation_id=? AND owner_user_id=? AND status IN ('paused','failed')`,
+		time.Now().UTC(), convID, ownerUserID,
+	)
+	return err
+}
+
+func (q FollowUpQueueStore) UpdateItem(ctx context.Context, convID, itemID, ownerUserID, content string, position *int) (FollowUpItem, error) {
+	items, err := q.List(ctx, convID, ownerUserID)
+	if err != nil {
+		return FollowUpItem{}, err
+	}
+	var target *FollowUpItem
+	for i := range items {
+		if items[i].ID == itemID {
+			target = &items[i]
+			break
+		}
+	}
+	if target == nil || (target.Status != "waiting" && target.Status != "paused" && target.Status != "failed") {
+		return FollowUpItem{}, ErrQueueItemNotFound
+	}
+	if strings.TrimSpace(content) != "" {
+		if len(content) > MaxFollowUpItemBytes {
+			return FollowUpItem{}, ErrQueueLimitExceeded
+		}
+		target.Content = content
+	}
+	if position != nil && *position >= 1 {
+		target.Position = *position
+	}
+	target.UpdatedAt = time.Now().UTC()
+	_, err = q.DB.ExecContext(ctx,
+		`UPDATE lma_chat_followup_queue SET content=?, position=?, updated_at=? WHERE id=? AND owner_user_id=?`,
+		target.Content, target.Position, target.UpdatedAt, target.ID, ownerUserID,
+	)
+	return *target, err
+}
+
+func (q FollowUpQueueStore) DeleteItem(ctx context.Context, convID, itemID, ownerUserID string) error {
+	res, err := q.DB.ExecContext(ctx,
+		`DELETE FROM lma_chat_followup_queue WHERE id=? AND conversation_id=? AND owner_user_id=? AND status IN ('waiting','paused','failed')`,
+		itemID, convID, ownerUserID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrQueueItemNotFound
+	}
+	return nil
+}
+
+func (q FollowUpQueueStore) ClearAll(ctx context.Context, convID, ownerUserID string) error {
+	_, err := q.DB.ExecContext(ctx,
+		`DELETE FROM lma_chat_followup_queue WHERE conversation_id=? AND owner_user_id=? AND status IN ('waiting','paused','failed')`,
+		convID, ownerUserID,
+	)
+	return err
+}
+
+// HTTP handlers on chat.Service for the per-chat follow-up queue and live turn reattach.
+func (s *Service) HandleListFollowUpQueue(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	items, err := s.FollowUps.List(r.Context(), convID, userID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "queue_error", err.Error())
+		return
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Position != items[j].Position {
+			return items[i].Position < items[j].Position
+		}
+		return items[i].CreatedAt.Before(items[j].CreatedAt)
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Service) HandleEnqueueFollowUp(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	var req struct {
+		ProjectID           string                    `json:"project_id"`
+		Content             string                    `json:"content"`
+		Attachments         []datastore.AttachmentRef `json:"attachments"`
+		ConnectorID         string                    `json:"connector_id"`
+		Model               string                    `json:"model"`
+		FollowChatSelection bool                      `json:"follow_chat_selection"`
+		TurnID              string                    `json:"turn_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON")
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	// Never persist follow-ups to hosted MySQL if the project's local data store is offline!
+	if _, _, _, bErr := s.DataStore.ResolveBackend(r.Context(), userID, projID); errors.Is(bErr, datastore.ErrConnectorOffline) {
+		writeErr(w, http.StatusServiceUnavailable, "local_storage_offline", "local data store is offline; pending follow-ups remain browser-session-only")
+		return
+	}
+	item, err := s.FollowUps.Enqueue(r.Context(), FollowUpItem{
+		ConversationID:      convID,
+		ProjectID:           projID,
+		OwnerUserID:         userID,
+		TurnID:              req.TurnID,
+		Content:             req.Content,
+		Attachments:         req.Attachments,
+		ConnectorID:         req.ConnectorID,
+		Model:               req.Model,
+		FollowChatSelection: req.FollowChatSelection,
+	})
+	if errors.Is(err, ErrQueueLimitExceeded) {
+		writeErr(w, http.StatusBadRequest, "queue_limit_exceeded", err.Error())
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "queue_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, item)
+}
+
+func (s *Service) HandleUpdateFollowUp(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	itemID := pathVar(r, "itemId")
+	var req struct {
+		Content  string `json:"content"`
+		Position *int   `json:"position"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON")
+		return
+	}
+	updated, err := s.FollowUps.UpdateItem(r.Context(), convID, itemID, userID, req.Content, req.Position)
+	if errors.Is(err, ErrQueueItemNotFound) {
+		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Service) HandleDeleteFollowUp(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	itemID := pathVar(r, "itemId")
+	if itemID == "" {
+		_ = s.FollowUps.ClearAll(r.Context(), convID, userID)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err := s.FollowUps.DeleteItem(r.Context(), convID, itemID, userID); err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) HandlePauseFollowUpQueue(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	_ = s.FollowUps.PauseAll(r.Context(), convID, userID, "paused by user")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "paused"})
+}
+
+func (s *Service) HandleResumeFollowUpQueue(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	_ = s.FollowUps.ResumeAll(r.Context(), convID, userID)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "waiting"})
+}
+
+// HandleActiveTurnStatus serves GET /v1/chat/conversations/{conversationId}/active
+// and supports ?stream=1 SSE reattach/replay for background turns.
+func (s *Service) HandleActiveTurnStatus(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	s.mu.Lock()
+	var stream *ActiveTurnStream
+	if s.activeStreams != nil {
+		if st := s.activeStreams[convID]; st != nil && st.UserID == userID {
+			stream = st
+		}
+	}
+	s.mu.Unlock()
+
+	pending, _ := s.FollowUps.List(r.Context(), convID, userID)
+
+	if r.URL.Query().Get("stream") != "1" {
+		running := stream != nil && stream.Running
+		turnID := ""
+		if stream != nil {
+			turnID = stream.TurnID
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"conversation_id": convID,
+			"running":         running,
+			"turn_id":         turnID,
+			"pending_count":   len(pending),
+		})
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming_unsupported", "streaming not supported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	if stream == nil {
+		_, _ = fmt.Fprintf(w, "event: idle\ndata: {\"conversation_id\":%q}\n\n", convID)
+		flusher.Flush()
+		return
+	}
+	snapshot, ch, alive := stream.Subscribe()
+	defer stream.Unsubscribe(ch)
+	for _, ev := range snapshot {
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, ev.Payload)
+		flusher.Flush()
+	}
+	if !alive || ch == nil {
+		return
+	}
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, more := <-ch:
+			if !more {
+				return
+			}
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, ev.Payload)
+			flusher.Flush()
+		}
+	}
+}

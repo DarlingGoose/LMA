@@ -1,0 +1,75 @@
+name: Release Container Images
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  release-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Go unit tests, vet, and license checks
+        run: |
+          go test -short -count=1 ./...
+          go vet ./...
+          sh scripts/check-license.sh
+      - name: UI typecheck, build, and theme verification
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          node tests/verify-themes.mjs
+
+  publish-images:
+    needs: release-gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Derive immutable version and commit tags
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          SHORT_SHA="sha-$(echo "${GITHUB_SHA}" | cut -c1-12)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+      - name: Build and push ghcr.io/darlinggoose/lma-api
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.api
+          push: true
+          tags: |
+            ghcr.io/darlinggoose/lma-api:${{ steps.meta.outputs.tag }}
+            ghcr.io/darlinggoose/lma-api:${{ steps.meta.outputs.sha }}
+            ghcr.io/darlinggoose/lma-api:latest
+      - name: Build and push ghcr.io/darlinggoose/lma
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.ui
+          push: true
+          tags: |
+            ghcr.io/darlinggoose/lma:${{ steps.meta.outputs.tag }}
+            ghcr.io/darlinggoose/lma:${{ steps.meta.outputs.sha }}
+            ghcr.io/darlinggoose/lma:latest

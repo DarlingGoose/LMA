@@ -50,14 +50,15 @@ export const DOC_GUIDES: DocGuide[] = [
     status: 'stub',
     readingTime: '3 min stub',
     plannedTopics: [
-      'Creating an account and enabling optional TOTP two-factor sign-in',
+      'Bootstrapping the initial admin account or redeeming an invite link',
+      'Enabling optional TOTP two-factor sign-in',
       'Installing the lma CLI binary or building from source',
       'Running lma auth login and approving the device in Devices',
       'Sending your first chat prompt through a connected local model',
     ],
     markdown: `## Overview
 
-Local Model Anywhere (LMA) uses a single Go binary (\`lma\`) for both the server and outbound device connectors. Once you have an account, you can link your local machine without opening inbound ports on your home network.
+Local Model Anywhere (LMA) uses a single Go binary (\`lma\`) for both the server and outbound device connectors. New servers default to **invite-only** registration — sign in with your bootstrapped admin account, or register using an invite link (\`/login?mode=register&invite=...\`) generated in **Settings → Admin & Invites**.
 
 ## Basic CLI Flow
 
@@ -250,12 +251,31 @@ LMA is designed so the hardware owner decides who may use each connected model o
     status: 'stub',
     readingTime: '4 min stub',
     plannedTopics: [
+      'Bootstrapping the initial admin account via env vars or secret files',
+      'Configuring registration modes: invite (default), allowlist, closed, or open',
       'Local Docker Compose stack with optional Ollama profile',
-      'Environment variables, secrets initialization, and TLS/reverse proxy setup',
-      'Running the Nuxt UI frontend against the Go API',
+      'TLS/reverse proxy setup and running the Nuxt UI frontend',
       'Multi-replica API routing and container images',
     ],
-    markdown: `## Local Stack with Docker Compose
+    markdown: `## Bootstrap Admin & Registration Policy
+
+Self-hosted LMA servers default to **invite-only** registration (\`LMA_REGISTRATION_MODE=invite\`). Set an initial platform admin via environment variables (or a secret file) so the account is created idempotently on first boot without overwriting passwords on later restarts:
+
+\`\`\`sh
+export LMA_BOOTSTRAP_ADMIN_USERNAME=admin
+export LMA_BOOTSTRAP_ADMIN_PASSWORD='<strong-initial-password>'
+# Or mount a Docker/Kubernetes secret file instead:
+# export LMA_BOOTSTRAP_ADMIN_PASSWORD_FILE=/run/secrets/lma_admin_password
+
+# Registration mode: invite (default), allowlist, closed, or open
+export LMA_REGISTRATION_MODE=invite
+# For allowlist mode:
+# export LMA_ALLOWED_USERNAMES=alice,bob
+\`\`\`
+
+Once signed in as the admin, open **Settings → Admin & Invites** to generate single-use or multi-use invite links (optionally pinned to a specific username) and revoke active invites.
+
+## Local Stack with Docker Compose
 
 You can build and run the API and MariaDB locally without pulling prebuilt application images:
 

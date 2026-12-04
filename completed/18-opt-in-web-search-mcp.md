@@ -24,3 +24,16 @@ Let a user enable a web research MCP server for their own LMA connector. The use
 
 - [FlareSolverr API and local deployment](https://github.com/FlareSolverr/FlareSolverr)
 - [MCP reference servers and transports](https://github.com/modelcontextprotocol/servers)
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/webmcp/webmcp.go`, `webmcp_test.go`: Implemented the disabled-by-default web search & fetch MCP server with versioned `web.yaml`, explicit `direct` or local `flaresolverr` retrieval modes (never silently switching modes on failure), optional configured `search_endpoint` (keeping `web.search` disabled if unconfigured), strict domain allowlisting, SSRF/loopback/private/link-local/metadata IP blocking (including across redirects, with proxy env vars disabled), HTML-to-text sanitization, bounded response size, rate limiting, and local audit logging without storing page bodies.
+- `cmd/optional.go`, `cmd/root.go`: Added `lma web setup --flaresolverr-url ... --allow-domain ...` and `lma web disable`.
+
+### Verification
+- `go test -v -count=1 ./internal/webmcp ./cmd` — passed.
+- `go vet ./... && sh scripts/check-license.sh` — passed.
+- 6-platform cross-compilation (`sh scripts/build-release.sh`) — passed.

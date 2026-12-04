@@ -26,6 +26,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/itemshares"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/models"
+	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/peerauth"
 	"github.com/DarlingGoose/lma/internal/scheduler"
 	"github.com/DarlingGoose/lma/internal/shares"
@@ -282,6 +283,11 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	followUpStore := chat.FollowUpQueueStore{DB: db}
+	if err := followUpStore.EnsureSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	metrics := NewMetrics()
 	auditStore := &AuditStore{DB: db, Metrics: metrics}
@@ -404,6 +410,14 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
 		},
 	}
+	openAISvc := opencode.OpenAIAdapterService{
+		Connectors: tunnel.Store{DB: db},
+		Hub:        hub,
+		Policy:     policy,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+	}
 	modelSvc := models.Service{
 		Store:       models.Store{DB: db},
 		Connectors:  tunnel.Store{DB: db},
@@ -518,6 +532,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		MCPStore:   mcpStore,
 		Files:      &filesSvc,
 		Shares:     &shareSvc,
+		FollowUps:  followUpStore,
 		Hub:        hub,
 		Policy:     policy,
 		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
@@ -652,6 +667,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/oauth/token", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleToken},
 		&mserve.Endpoint{Path: "/v1/ext/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleExternalConnectors},
 		&mserve.Endpoint{Path: "/v1/ext/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleExternalInferenceStream},
+		&mserve.Endpoint{Path: "/v1/openai/v1/chat/completions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openAISvc.HandleChatCompletions},
 		&mserve.Endpoint{Path: "/v1/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleInferenceStream},
 		&mserve.Endpoint{Path: "/v1/mcp/servers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServers},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleUpdateServer},
@@ -694,6 +710,14 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/messages", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleStreamTurn},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/compact/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCompactPreview},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/compact/apply", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCompactApply},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleListFollowUpQueue},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleEnqueueFollowUp},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDeleteFollowUp},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue/pause", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandlePauseFollowUpQueue},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue/resume", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleResumeFollowUpQueue},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue/{itemId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUpdateFollowUp},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue/{itemId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDeleteFollowUp},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/active", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleActiveTurnStatus},
 		&mserve.Endpoint{Path: "/v1/chat/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleStreamTurn},
 		&mserve.Endpoint{Path: "/v1/chat/divided", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDividedTask},
 		&mserve.Endpoint{Path: "/v1/routing/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleRoutePreview},

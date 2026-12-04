@@ -5,6 +5,7 @@ const props = defineProps<{
   streaming: boolean
   disabled?: boolean
   pendingFollowUps: PendingFollowUp[]
+  queuePaused?: boolean
   draftAttachments: AttachmentRef[]
   effectiveInstructionsPreview?: string
 }>()
@@ -15,6 +16,9 @@ const emit = defineEmits<{
   updateFollowUp: [id: string, content: string]
   removeFollowUp: [id: string]
   moveFollowUp: [index: number, direction: -1 | 1]
+  pauseQueue: []
+  resumeQueue: []
+  clearQueue: []
   stop: []
   removeAttachment: [fileId: string]
   openAttach: []
@@ -71,12 +75,37 @@ defineExpose({
       class="rounded-lg border border-muted bg-muted/40 p-2.5 space-y-2"
       aria-label="Pending follow-up messages"
     >
-      <div class="flex items-center justify-between text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span class="font-medium text-highlighted flex items-center gap-1.5">
           <UIcon name="i-lucide-list-ordered" class="size-3.5 text-primary" />
           Pending follow-ups ({{ pendingFollowUps.length }})
+          <UBadge v-if="queuePaused" color="warning" variant="soft" size="xs">Paused</UBadge>
         </span>
-        <span class="text-muted">Editable in order while response streams</span>
+        <div class="flex items-center gap-1.5">
+          <UButton
+            v-if="queuePaused"
+            size="xs"
+            color="primary"
+            variant="soft"
+            label="Resume"
+            @click="emit('resumeQueue')"
+          />
+          <UButton
+            v-else
+            size="xs"
+            color="neutral"
+            variant="outline"
+            label="Pause"
+            @click="emit('pauseQueue')"
+          />
+          <UButton
+            size="xs"
+            color="error"
+            variant="ghost"
+            label="Clear all"
+            @click="emit('clearQueue')"
+          />
+        </div>
       </div>
 
       <ol class="space-y-1.5">

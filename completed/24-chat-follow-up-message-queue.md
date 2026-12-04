@@ -23,3 +23,16 @@ Let a user write and enqueue one or more follow-up messages while the assistant 
 - A failed, cancelled, or interrupted turn pauses the remaining queue. The user can remove or edit a pending message, resume it, and see exactly which model/connector will receive it.
 - Reloading, switching tabs, or routing through a second API pod does not duplicate persisted queue items or active turns. A local-mode chat/queue with its data connector offline stays only in the current browser session, does not run detached after disconnect, and creates no server database rows or logs containing its text.
 - Revoked project, model, or attachment access blocks dispatch (and cancels active work if revoked mid-turn) with an actionable state. Queue length and content limits reject excess work without losing earlier queued items.
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/chat/followup_queue.go`, `internal/chat/service.go`, `internal/apiserver/server.go`, `api/openapi.yaml`: Added `lma_chat_followup_queue` (bounded per-chat count, item bytes, attachment count, and total pending bytes; stable `turn_id` and single-active-turn transactional `ClaimNext`), `ActiveTurnStream` replay/reattach buffer (`GET /v1/chat/conversations/{conversationId}/active?stream=1`), automatic pause on cancelled/interrupted turns, refusal to persist to hosted DB when local storage is offline, and `/v1/chat/conversations/{conversationId}/queue*` CRUD + pause/resume endpoints.
+- `ui/app/types/api.ts`, `ui/app/components/ChatComposer.vue`, `ui/app/pages/index.vue`: Wired composer queuing during streaming, FIFO sequential auto-dispatch after successful turn completion, automatic pause on stop/failure, editable/reorderable pending items, Pause/Resume & Clear All controls, and backend queue persistence.
+- `internal/apiserver/followup_queue_integration_test.go`: Live two-pod MariaDB integration test verifying FIFO enqueue across pods, edit, pause/resume, single-active-turn `ClaimNext` exclusion, active status reporting, and delete.
+
+### Verification
+- `go test -v ./internal/apiserver -run TestFollowUpQueueTwoPodFIFOEditPauseResumeAndLimits` — passed.
+- `cd ui && npm run typecheck && npm run build` — passed.

@@ -355,8 +355,14 @@ export interface RetentionPolicy {
 
 export interface PendingFollowUp {
   id: string
+  turn_id?: string
   content: string
   attachments: AttachmentRef[]
+  connector_id?: string
+  model?: string
+  follow_chat_selection?: boolean
+  status?: 'waiting' | 'sending' | 'paused' | 'failed'
+  pause_reason?: string
   createdAt: string
 }
 

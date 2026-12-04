@@ -28,3 +28,17 @@ Let a signed-in user choose a local Git repository, connect an OpenCode coding s
 - [OpenCode permissions](https://opencode.ai/docs/permissions)
 - [OpenCode tools and shell behavior](https://opencode.ai/docs/tools)
 - [OpenCode custom providers](https://opencode.ai/docs/providers/)
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/opencode/config.go`, `workspace.go`, `service.go`, `opencode_test.go`: Implemented versioned `opencode.yaml` (requiring explicit canonical Git repository path, never inferring CWD), `WorkspaceManager` (isolated worktree/session management, `.git`/`.gitmodules`/`.env`/traversal protection, reviewable diff proposal & fail-closed audited apply, unconditional `git push` denial, single-use **Allow once / Reject** command approvals bound to session & policy version with hardened Docker isolation args), and the authenticated OpenAI-compatible `POST /v1/openai/v1/chat/completions` adapter in `internal/apiserver/server.go`.
+- `internal/authz/policy.go`: Added owner-only `coding.workspace` capability (not delegated by model shares or external app grants).
+- `cmd/optional.go`, `cmd/root.go`: Added `lma opencode setup --repo <path>` and `lma opencode status`.
+
+### Verification
+- `go test -v -count=1 ./internal/opencode ./internal/authz ./cmd` — passed.
+- `go vet ./... && sh scripts/check-license.sh` — passed.
+- 6-platform cross-compilation (`sh scripts/build-release.sh`) — passed.

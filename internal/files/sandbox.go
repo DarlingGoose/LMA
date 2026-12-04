@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -164,10 +163,7 @@ func (s *Sandbox) checkRegularNoHardLink(info fs.FileInfo) error {
 	if !info.Mode().IsRegular() {
 		return ErrHardLinkRejected
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
-		return ErrHardLinkRejected
-	}
-	return nil
+	return checkPlatformHardLink(info)
 }
 
 func (s *Sandbox) isAllowedMIME(filename, detected string) (string, bool) {

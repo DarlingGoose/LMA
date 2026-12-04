@@ -1,0 +1,35 @@
+# Local Model Anywhere — User Guide
+
+## 1. Install the CLI
+
+Download the archive for your OS/architecture from GitHub Releases and verify `SHA256SUMS`:
+- Linux (`amd64`, `arm64`), macOS (`amd64`, `arm64`), Windows (`amd64`, `arm64`).
+
+## 2. Sign In (`lma auth login`)
+
+- **Desktop browser flow**: `lma auth login --server https://lma.darlinggoose.com --profile default`
+- **Headless server / Kubernetes (RFC 8628)**: `lma auth login --device --server https://lma.darlinggoose.com --profile prod` — open the printed URL on any signed-in device and approve the one-time user code.
+
+## 3. Connect Local Services
+
+- **Ollama models**: `lma connect --ollama` (or `lma ollama connect`)
+- **MCP servers & local gateway**: `lma mcp add ...`, `lma connect --mcp`, and `lma mcp serve` for local IDE/agent consumption.
+- **Sandboxed local files**: `lma files setup` -> `lma files connect` -> inspect local tamper-evident audit with `lma files audit --verify`.
+- **Private local data store**: `lma data setup --encrypt` -> `lma data connect` (or `lma connect --data`). Back up with `lma data backup` and restore with `lma data restore`. Note that backups created before a retention expiry or manual deletion may still contain older data until you rotate or delete those backup files.
+
+## 4. Chat, Routing, Sharing, & Retention
+
+- **Model & Connector Routing**: Pin a specific connector/model or select `Auto (best permitted)` for verified-digest capacity fallback. Use **Divided work** for multi-model sequential/parallel roles with provenance.
+- **Queued Follow-Ups**: Keep typing while a reply streams to enqueue ordered follow-ups; pause, resume, edit, reorder, or clear at any time.
+- **Sharing**: Share selected connector capabilities in **Settings → Sharing & Apps**, or share exact conversations/memories (hosted or local live view).
+- **External Apps**: Register and authorize OAuth + PKCE apps (such as `jpn-learning`) with per-app model allowlists, daily runtime budgets, and independent custom-instruction visibility.
+- **Retention & Deletion**: Configure separate chat and memory retention periods and run bulk purges in **Settings → Storage & Retention**.
+
+## 5. Supported CLI / API Version Matrix
+
+| Component | Protocol / Schema Version | Compatibility |
+| --- | --- | --- |
+| Connector Tunnel Protocol | `v1` (`StreamModel` `0x01` .. `StreamData` `0x07`) | Forward-negotiated via `supported_versions` |
+| MCP Protocol | `2025-03-26` (accepts `2024-11-05`) | Stdio & loopback Streamable HTTP |
+| `files.yaml` / `data.yaml` | `version: 1` | Strict schema validation (`KnownFields`) |
+| HTTP API | `/v1/*` (`api/openapi.yaml`) | Cookie browser auth + `lma_app_*` external OAuth |

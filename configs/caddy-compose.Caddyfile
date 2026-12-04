@@ -1,0 +1,25 @@
+:8080 {
+	handle /user* {
+		reverse_proxy api-1:8079 api-2:8079 {
+			flush_interval -1
+		}
+	}
+
+	handle /v1/* {
+		reverse_proxy api-1:8079 api-2:8079 {
+			flush_interval -1
+		}
+	}
+
+	handle /healthz {
+		reverse_proxy api-1:8079 api-2:8079
+	}
+
+	handle /readyz {
+		reverse_proxy api-1:8079 api-2:8079
+	}
+
+	handle {
+		reverse_proxy ui:3000
+	}
+}

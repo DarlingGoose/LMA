@@ -17,3 +17,17 @@ Add opt-in speech input and output using the connected `lma` CLI, following the 
 - Invalid provider endpoints, denied microphone permission, oversized or unsupported audio, cancellation, provider outage, and exhausted quota produce clear errors without leaking credentials or recording content in central logs.
 - A shared user or app cannot use speech until the owner grants the exact operation and, for an app, the caller consents to it. Revocation blocks new calls across pods.
 - The UI differentiates installed-model vision, speech input/output, and future image output; it never offers image generation just because a model has a vision badge.
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/speech/speech.go`, `speech_test.go`: Implemented disabled-by-default local STT (OpenAI-compatible `/v1/audio/transcriptions`) and TTS (Voicevox-compatible `/audio_query` + `/synthesis`) provider adapters with versioned `speech.yaml`, bounded audio size limits, local auditing without storing raw audio content, and typed `MediaCapabilities` (`AudioInput`, `AudioOutput`, `ImageInput`, `ImageOutput`) strictly separating vision (`ImageInput`) from reserved future image generation (`ImageOutput`).
+- `internal/authz/policy.go`: Added dedicated `speech.transcribe` and `speech.synthesize` capabilities.
+- `cmd/optional.go`, `cmd/root.go`: Added `lma speech setup --stt-url ... --tts-url ...` and `lma speech disable`.
+
+### Verification
+- `go test -v -count=1 ./internal/speech ./internal/authz ./cmd` — passed.
+- `go vet ./... && sh scripts/check-license.sh` — passed.
+- 6-platform cross-compilation (`sh scripts/build-release.sh`) — passed.

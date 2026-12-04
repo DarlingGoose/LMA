@@ -2,10 +2,16 @@
 import { DOC_CATEGORIES, GITHUB_REPO_URL, getGuidesByCategory } from '~/data/docs'
 
 const route = useRoute()
-const { user } = useAuth()
+const { user, registrationPolicy, fetchRegistrationPolicy } = useAuth()
 const { activeTheme, themes, setTheme } = useTheme()
 
 const mobileNavOpen = ref(false)
+
+onMounted(() => {
+  if (!user.value) {
+    fetchRegistrationPolicy()
+  }
+})
 
 const isAboutActive = computed(() =>
   route.path === '/doc' || route.path === '/about' || route.path === '/docs',
@@ -104,12 +110,13 @@ watch(() => route.path, () => {
           <template v-else>
             <UButton
               to="/login"
-              color="neutral"
-              variant="ghost"
+              :color="registrationPolicy.registration_enabled ? 'neutral' : 'primary'"
+              :variant="registrationPolicy.registration_enabled ? 'ghost' : 'solid'"
               size="sm"
               label="Sign in"
             />
             <UButton
+              v-if="registrationPolicy.registration_enabled"
               to="/login?mode=register"
               color="primary"
               variant="solid"

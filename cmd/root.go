@@ -21,6 +21,9 @@ func NewRootCommand() *cobra.Command {
 	root.AddCommand(newMCPCommand())
 	root.AddCommand(newDataCommand())
 	root.AddCommand(newFilesCommand())
+	root.AddCommand(newOpenCodeCommand())
+	root.AddCommand(newWebCommand())
+	root.AddCommand(newSpeechCommand())
 	root.AddCommand(newConnectCommand())
 	root.AddCommand(newVersionCommand())
 	return root

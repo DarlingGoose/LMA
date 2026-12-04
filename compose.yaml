@@ -1,5 +1,15 @@
 name: lma-dev
 
+x-api-env: &api-env
+  LMA_DB_DSN: lma:${LMA_DB_PASSWORD:?Run sh scripts/init-compose-env.sh first}@tcp(db:3306)/lma
+  LMA_SESSION_SECRET: ${LMA_SESSION_SECRET:?Run sh scripts/init-compose-env.sh first}
+  LMA_PEER_SECRET: ${LMA_PEER_SECRET:?Run sh scripts/init-compose-env.sh first}
+  LMA_PUBLIC_URL: ${LMA_PUBLIC_URL:-http://localhost:8080}
+  LMA_REGISTRATION_MODE: ${LMA_REGISTRATION_MODE:-invite}
+  LMA_ALLOWED_USERNAMES: ${LMA_ALLOWED_USERNAMES:-}
+  LMA_BOOTSTRAP_ADMIN_USERNAME: ${LMA_BOOTSTRAP_ADMIN_USERNAME:-}
+  LMA_BOOTSTRAP_ADMIN_PASSWORD: ${LMA_BOOTSTRAP_ADMIN_PASSWORD:-}
+
 services:
   db:
     image: mariadb:11.8
@@ -18,25 +28,56 @@ services:
       retries: 30
     restart: unless-stopped
 
-  api:
+  api-1:
     build:
       context: .
       dockerfile: Dockerfile.api
-    image: lma-api:local
+    image: ${LMA_REGISTRY:-ghcr.io/darlinggoose}/lma-api:${LMA_IMAGE_TAG:-latest}
     environment:
-      LMA_DB_DSN: lma:${LMA_DB_PASSWORD:?Run sh scripts/init-compose-env.sh first}@tcp(db:3306)/lma
-      LMA_SESSION_SECRET: ${LMA_SESSION_SECRET:?Run sh scripts/init-compose-env.sh first}
-      LMA_PEER_SECRET: ${LMA_PEER_SECRET:?Run sh scripts/init-compose-env.sh first}
-      LMA_PUBLIC_URL: http://localhost:8079
-      LMA_REGISTRATION_MODE: ${LMA_REGISTRATION_MODE:-invite}
-      LMA_ALLOWED_USERNAMES: ${LMA_ALLOWED_USERNAMES:-}
-      LMA_BOOTSTRAP_ADMIN_USERNAME: ${LMA_BOOTSTRAP_ADMIN_USERNAME:-}
-      LMA_BOOTSTRAP_ADMIN_PASSWORD: ${LMA_BOOTSTRAP_ADMIN_PASSWORD:-}
-    ports:
-      - "127.0.0.1:8079:8079"
+      <<: *api-env
+      LMA_POD_ID: api-1
+      LMA_PEER_URL: http://api-1:8079
     depends_on:
       db:
         condition: service_healthy
+    restart: unless-stopped
+
+  api-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: ${LMA_REGISTRY:-ghcr.io/darlinggoose}/lma-api:${LMA_IMAGE_TAG:-latest}
+    environment:
+      <<: *api-env
+      LMA_POD_ID: api-2
+      LMA_PEER_URL: http://api-2:8079
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    image: ${LMA_REGISTRY:-ghcr.io/darlinggoose}/lma:${LMA_IMAGE_TAG:-latest}
+    environment:
+      NUXT_PUBLIC_API_BASE: ""
+    depends_on:
+      - api-1
+      - api-2
+    restart: unless-stopped
+
+  proxy:
+    image: caddy:2.9-alpine
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./configs/caddy-compose.Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - api-1
+      - api-2
+      - ui
     restart: unless-stopped
 
   ollama:

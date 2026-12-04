@@ -1,0 +1,207 @@
+# Production-style two-API-pod + one-UI-pod Kubernetes deployment for LMA.
+# Defaults to GHCR images:
+#   - ghcr.io/darlinggoose/lma-api:<version>
+#   - ghcr.io/darlinggoose/lma:<version>
+# Create Secret `lma-secrets` separately (never commit secrets to manifests).
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lma-api-headless
+  namespace: lma
+spec:
+  clusterIP: None
+  selector:
+    app: lma-api
+  ports:
+    - name: http
+      port: 8079
+      targetPort: 8079
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lma-api
+  namespace: lma
+spec:
+  selector:
+    app: lma-api
+  ports:
+    - name: http
+      port: 8079
+      targetPort: 8079
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: lma-api
+  namespace: lma
+spec:
+  serviceName: lma-api-headless
+  replicas: 2
+  selector:
+    matchLabels:
+      app: lma-api
+  template:
+    metadata:
+      labels:
+        app: lma-api
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: lma-api
+          image: ghcr.io/darlinggoose/lma-api:latest
+          ports:
+            - containerPort: 8079
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: LMA_POD_ID
+              value: "$(POD_NAME)"
+            - name: LMA_PEER_URL
+              value: "http://$(POD_NAME).lma-api-headless.lma.svc.cluster.local:8079"
+            - name: LMA_PUBLIC_URL
+              value: "https://lma.darlinggoose.com"
+            - name: LMA_DB_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: lma-secrets
+                  key: db_dsn
+            - name: LMA_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: lma-secrets
+                  key: session_secret
+            - name: LMA_PEER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: lma-secrets
+                  key: peer_secret
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8079
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8079
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lma-ui
+  namespace: lma
+spec:
+  selector:
+    app: lma-ui
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lma-ui
+  namespace: lma
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lma-ui
+  template:
+    metadata:
+      labels:
+        app: lma-ui
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: lma-ui
+          image: ghcr.io/darlinggoose/lma:latest
+          ports:
+            - containerPort: 3000
+          readinessProbe:
+            httpGet:
+              path: /login
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: lma-ingress
+  namespace: lma
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+spec:
+  rules:
+    - host: lma.darlinggoose.com
+      http:
+        paths:
+          - path: /user
+            pathType: Prefix
+            backend:
+              service:
+                name: lma-api
+                port:
+                  number: 8079
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: lma-api
+                port:
+                  number: 8079
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: lma-ui
+                port:
+                  number: 3000
