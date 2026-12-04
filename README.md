@@ -1,89 +1,109 @@
 # Local Model Anywhere (LMA)
 
+Local Model Anywhere (LMA) is an open source, self-hostable service and Nuxt 4 web app for using remote Ollama models, MCP tools, and sandboxed local files through one authenticated Go CLI. The same `lma` binary runs the API server (`lma serve`) and acts as the outbound local connector on your machines.
+
 ## Goals
 
-- Use a GPU at home from anywhere through an authenticated, outbound connection.
-- Keep model inference and local files under the owner's control, with a self-hostable service instead of requiring a third-party model provider.
-- Offer optional storage on the user's own device for private chats, memories, and personal instructions.
-- Keep chats and memories organized in personal projects and intentionally shared workspaces.
+- Use a GPU at home from anywhere through an authenticated, outbound connection—no inbound port forwarding required.
+- Keep model inference, MCP tools, and local files under the owner's control instead of requiring a third-party model provider.
+- Offer optional storage on the user's own device for private chats, memories, search indexes, and personal instructions.
+- Organize chats and memories in personal projects and intentionally shared workspaces.
 - Let the owner decide which people and apps may use each connected model or tool, and under what limits.
-- Make the same service useful from a browser, CLI, and other applications.
+- Make the same service useful from a browser, CLI, and external applications.
 
-## Summary
+## What's implemented
 
-LMA is an open source service for connecting a local Ollama instance to a remote website. One Go binary runs the API server or acts as an outbound Ollama/MCP connector. The API supports browser sign-in, device approval, revocation, connector presence, model management, MCP registration and calls, and routing across API pods. A Nuxt 4 and Nuxt UI frontend, chat, files, and sharing are being built. The [task board](tasks/README.md) distinguishes completed work from planned features.
+Core server, CLI, and web UI functionality is implemented across [completed tasks 00–12, 21, and 23](completed/):
 
-## Inspiration
-
-This started while I was working on a Japanese translation app, [`jpn-learning`](https://github.com/DarlingGoose/jpn-learning). I wanted to use my GPU at home while away from the house without sending my data to an outside model provider. The Ollama tunnel built for that app suggested a more general tool: connect my own models to a site I can use from anywhere, then let me choose when to share them with friends or other apps. `jpn-learning` is a design reference; see [third-party reuse notes](docs/THIRD_PARTY.md).
+- **Web app & chat** — Nuxt 4 + Nuxt UI v4 app with theme parity, streaming SSE chat, live operational activity timeline, completed-turn generation speed (`tok/s`) and rolling averages, stop/cancel, automatic and manual context compaction, full-text chat search, global and per-chat custom instructions, opt-in memory, and per-user retention/deletion controls.
+- **Replicated connector hub & routing** — Multi-pod Go API server with outbound WebSocket tunnels, presence and ownership across pods, Auto vs. pinned connector routing with verified model digest/capability checks, pre-output fallback, and optional sequential/parallel Divided Work mode.
+- **Ollama model management** — Connector discovery, model catalog UI and APIs, loaded-model visibility, and model pull/delete operations.
+- **MCP tools & local gateway** — Local MCP server registration (`lma mcp connect`), shared tool registry, per-chat tool allowlists, and a local MCP gateway (`lma mcp serve`; see [MCP gateway guide](docs/MCP_GATEWAY.md)).
+- **Workspaces & projects** — Personal workspace with a Default project, additional personal projects, and shareable workspaces with project-scoped chats, memories, instructions, and explicit storage location visibility.
+- **Optional local private data store** — Run `lma data connect` to keep chat history, search, memory, and instructions on your own device instead of the hosted database. When local mode is selected and its connector is offline, new chats stay strictly in the current browser session (visibly labeled unsaved) and are never persisted server-side.
+- **Sandboxed local files** — Configure one approved local directory with `lma files setup` and `lma files connect`, enforcing type, quota, and operation policies with inline chat attachments/previews, a protected local audit log, and opt-in isolated execution (see [files threat model](docs/FILES_THREAT_MODEL.md)).
 
 ## Build and run locally
 
-### API with Docker Compose
+### Full stack with Docker Compose
 
-Requires Docker Compose and OpenSSL. These commands build the Go API image and start MariaDB; no published container image is needed:
+Requires Docker Compose and OpenSSL. The Compose stack builds and starts MariaDB, two Go API pods (`api-1`, `api-2`), the Nuxt 4 UI (`ui`), and a Caddy reverse proxy on `http://localhost:8080`:
 
 ```sh
 sh scripts/init-compose-env.sh
 docker compose --env-file .env.compose up --build -d
-curl http://localhost:8079/readyz
+curl http://localhost:8080/readyz
 ```
 
-To include a local Ollama container, start with `docker compose --env-file .env.compose --profile ollama up --build -d`. Ollama listens on `127.0.0.1:11434` and uses a named volume for models. The optional container does not request a GPU by default. The API is available only on the host's loopback port 8079. Local secrets are generated into an ignored, user-only `.env.compose` file.
+To include a local Ollama container, start with:
+
+```sh
+docker compose --env-file .env.compose --profile ollama up --build -d
+```
+
+Ollama listens on `127.0.0.1:11434` and stores models in a named volume (without requesting a GPU by default). Local secrets are generated into an ignored, user-only `.env.compose` file.
 
 ### CLI from source
 
-Requires Go 1.27.4 or newer. With the API running, build the same binary for connector use:
+Requires Go 1.27.4 or newer. With the API running, build the binary and connect your machine:
 
 ```sh
 go build -o ./bin/lma .
 ./bin/lma version
-./bin/lma auth login --server http://localhost:8079
+./bin/lma auth login --server http://localhost:8080
 ./bin/lma ollama connect
 ```
 
-Create a local account before `auth login` using the steps in the [development guide](docs/DEVELOPMENT.md). Browser approval saves a connector credential to a private file on the CLI machine. `ollama connect` needs Ollama running locally, either through the Compose profile above or another local installation. Press Ctrl+C to disconnect. The browser chat UI and model-management pages are still pending.
+Additional connector subcommands available on the same binary:
 
-For a native API run, database setup, sign-in, and checks, see [local development](docs/DEVELOPMENT.md). Server settings, CLI profiles, and file policy have separate [example configs](configs/).
+- `./bin/lma mcp connect` / `./bin/lma mcp serve` — expose local MCP servers or connect a local MCP client to remote tools.
+- `./bin/lma data connect` — run a personal local data store connector.
+- `./bin/lma files setup` / `./bin/lma files connect` — configure and expose a sandboxed local directory.
+- `./bin/lma connect` — multiplex connectors in one process.
 
-## Planned feature stubs
+For native API setup (default port `8079`), account creation, TOTP login, and tests, see [local development](docs/DEVELOPMENT.md). Example configs live in [configs/](configs/).
 
-### Web app and chat
+### Nuxt UI development
 
-_Stub — Nuxt 4 UI, saved chat, activity, model picker, and memory are tracked in [tasks 09–11](tasks/README.md). Queued follow-up messages are tracked in [task 24](tasks/24-chat-follow-up-message-queue.md)._
+```sh
+cd ui
+npm install
+npm run dev
+```
 
-### Model catalog UI
+## Open roadmap
 
-_Stub — model management APIs are implemented in [completed task 05](completed/05-ollama-model-api.md); the browser experience is tracked in [task 10](tasks/10-nuxt-ui-and-theme.md)._
+Remaining work is tracked in [`tasks/`](tasks/README.md):
 
-### MCP tools and local files
-
-_Stub — MCP registration, shared registry, and the local MCP gateway (`lma mcp serve`, see [MCP gateway guide](docs/MCP_GATEWAY.md)) are implemented in [completed tasks 06–08](completed/). Sandboxed local files are tracked in [task 12](tasks/12-sandboxed-files-and-execution.md)._
-
-### Sharing and external apps
-
-_Stub — grants for friends, app consent, limits, and queue priority are tracked in [tasks 13–15](tasks/README.md). Invited sharing of exact chats and memories is tracked separately in [task 22](tasks/22-private-chat-and-memory-sharing.md)._
-
-### Workspaces and projects
-
-_Stub — each account will have a private Default project, with additional personal projects and selected projects in shareable workspaces. Chats and memories will follow project boundaries. See [task 23](tasks/23-workspaces-and-projects.md)._
-
-### Headless GPU connector
-
-_Stub — browser approval from another machine for a Kubernetes or server connector is tracked in [task 20](tasks/20-headless-connector-enrollment.md)._
-
-### Optional local private data
-
-_Stub — a CLI data connector for user-owned chat history, search, memory, and instructions is tracked in [task 21](tasks/21-local-private-data-store.md). Users may choose hosted storage instead. If local mode is selected and its connector is offline, new chat remains only in the current browser session and disappears on refresh; the server does not save it._
-
-### Optional integrations
-
-_Stub — remote coding, web research, and speech are tracked in [tasks 17–19](tasks/README.md)._
+| Task | Scope |
+| --- | --- |
+| [24 — Chat follow-up queue & background turns](tasks/24-chat-follow-up-message-queue.md) | Queue follow-up messages during streaming, per-conversation UI state isolation, detached server-side turn continuation, and cross-pod live reattach |
+| [13 — Connector sharing](tasks/13-connector-sharing.md) | Invite friends to use selected models, tools, or files with time windows, lifespan, and daily runtime limits |
+| [14 — External apps & OAuth](tasks/14-external-apps-and-oauth.md) | Delegated app consent and scoped external inference/tool API |
+| [15 — Capacity queue & model residency](tasks/15-capacity-queue-and-model-residency.md) | Bounded cross-pod connector queue, owner priorities, fairness, and loaded-model recommendations |
+| [22 — Private chat & memory sharing](tasks/22-private-chat-and-memory-sharing.md) | Invite another account to view exact chats or use selected memories as context |
+| [20 — Headless connector enrollment](tasks/20-headless-connector-enrollment.md) | Device-code browser approval from another machine for Kubernetes or headless GPU hosts |
+| [16 — Deployment & release](tasks/16-deployment-and-release.md) | Production Kubernetes/Helm packaging, two-pod validation, and GHCR release automation |
+| [17–19 — Optional integrations](tasks/README.md#order) | [OpenCode remote coding](tasks/17-opencode-remote-coding-workspace.md), [opt-in web search MCP](tasks/18-opt-in-web-search-mcp.md), and [optional speech & media](tasks/19-optional-speech-and-media.md) |
 
 ## Release plan
 
-The two planned GitHub Container Registry images are `ghcr.io/darlinggoose/lma-api` for Go and `ghcr.io/darlinggoose/lma` for Nuxt. The CLI will also be a downloadable binary. The local [API Dockerfile](Dockerfile.api) and [Compose stack](compose.yaml) are available now; publishing and production deployment are tracked in [task 16](tasks/16-deployment-and-release.md).
+Planned GitHub Container Registry images are `ghcr.io/darlinggoose/lma-api` (Go API) and `ghcr.io/darlinggoose/lma` (Nuxt UI), alongside downloadable CLI binaries. Both Dockerfiles ([`Dockerfile.api`](Dockerfile.api), [`Dockerfile.ui`](Dockerfile.ui)) and the local multi-pod [Compose stack](compose.yaml) are in place; image publishing and production deployment are tracked in [task 16](tasks/16-deployment-and-release.md).
+
+## Inspiration
+
+This started while building a Japanese translation app, [`jpn-learning`](https://github.com/DarlingGoose/jpn-learning), to use a home GPU from anywhere without sending data to a third-party model provider. The Ollama tunnel built there grew into a general self-hostable tool for connecting local models, MCP tools, and files—and selectively sharing them with friends or other apps. See [third-party reuse notes](docs/THIRD_PARTY.md).
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Local development](docs/DEVELOPMENT.md)
+- [Connector protocol](docs/CONNECTOR_PROTOCOL.md)
+- [MCP gateway](docs/MCP_GATEWAY.md)
+- [Files threat model](docs/FILES_THREAT_MODEL.md)
+- [Chat parity](docs/CHAT_PARITY.md) & [Theme parity](docs/THEME_PARITY.md)
+- [OpenAPI specification](api/openapi.yaml)
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [local development](docs/DEVELOPMENT.md). New LMA source is licensed under [Apache-2.0](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). New LMA source is licensed under [Apache-2.0](LICENSE).
