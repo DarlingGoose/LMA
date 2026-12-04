@@ -32,11 +32,13 @@ export function useAuth() {
     }
     if (import.meta.server) {
       const cookieHeader = useRequestHeaders(['cookie']).cookie || ''
-      // Without a session cookie or an explicit external apiBase, never loopback-fetch
-      // `/user` into Nitro's own SSR router (prevents infinite SSR recursion).
+      // Without a session cookie on the UI host or without an external apiBase,
+      // skip SSR loopback fetch. When an external apiBase is configured (e.g.
+      // https://lma-api.example.com), the session cookie lives on the API host
+      // and must be verified client-side with credentials: 'include'.
       if (!cookieHeader.includes('session=') || !api.apiBase.value) {
         user.value = null
-        authLoaded.value = Boolean(!cookieHeader.includes('session='))
+        authLoaded.value = !api.apiBase.value && !cookieHeader.includes('session=')
         return null
       }
     }

@@ -14,14 +14,7 @@ const { connectors } = useConnectors()
 const onlineCount = computed(() => connectors.value.filter(c => c.connected && c.healthy).length)
 const isConnected = computed(() => onlineCount.value > 0)
 
-const serverOrigin = computed(() => {
-  if (import.meta.client && window.location?.origin) {
-    return window.location.origin
-  }
-  return 'https://lma.darlinggoose.com'
-})
-
-const loginCmd = computed(() => `lma auth login --server ${serverOrigin.value}`)
+const loginCmd = 'lma auth login'
 const connectCmd = 'lma connect --ollama'
 
 async function copyCmd(cmd: string) {
@@ -76,7 +69,7 @@ function finish() {
               </div>
               <pre class="rounded bg-default border border-muted px-2.5 py-1.5 font-mono text-[11px] overflow-x-auto text-default">{{ loginCmd }}</pre>
               <p class="text-muted">
-                Approves this device in your browser with a private token. On a headless GPU server or Kubernetes pod, add <code class="font-mono">--device</code>.
+                Approves this device in your browser with a private token. For a self-hosted server, add <code class="font-mono">--server &lt;api-url&gt;</code>; on a headless GPU server or Kubernetes pod, add <code class="font-mono">--device</code>.
               </p>
             </div>
 

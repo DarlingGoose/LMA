@@ -66,8 +66,8 @@ Local Model Anywhere (LMA) uses a single Go binary (\`lma\`) for both the server
 # Install the CLI (Go 1.27.4+)
 go install github.com/DarlingGoose/lma@latest
 
-# Authenticate this device against your LMA server
-lma auth login --server http://localhost:8080
+# Authenticate this device (add --server <api-url> if self-hosting)
+lma auth login
 
 # Connect your local Ollama instance
 lma ollama connect
@@ -365,7 +365,7 @@ helm upgrade --install lma-db oci://registry-1.docker.io/bitnamicharts/mariadb \
 kubectl apply -f deploy/k8s/lma-stack.yaml
 \`\`\`
 
-For headless GPU nodes in Kubernetes, apply \`deploy/k8s/headless-connector.yaml\` and enroll via \`lma auth login --device-code\`.
+For headless GPU nodes in Kubernetes, apply \`deploy/k8s/headless-connector.yaml\` and enroll via \`lma auth login --device\`.
 
 ---
 
