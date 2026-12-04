@@ -28,6 +28,10 @@ services:
       LMA_SESSION_SECRET: ${LMA_SESSION_SECRET:?Run sh scripts/init-compose-env.sh first}
       LMA_PEER_SECRET: ${LMA_PEER_SECRET:?Run sh scripts/init-compose-env.sh first}
       LMA_PUBLIC_URL: http://localhost:8079
+      LMA_REGISTRATION_MODE: ${LMA_REGISTRATION_MODE:-invite}
+      LMA_ALLOWED_USERNAMES: ${LMA_ALLOWED_USERNAMES:-}
+      LMA_BOOTSTRAP_ADMIN_USERNAME: ${LMA_BOOTSTRAP_ADMIN_USERNAME:-}
+      LMA_BOOTSTRAP_ADMIN_PASSWORD: ${LMA_BOOTSTRAP_ADMIN_PASSWORD:-}
     ports:
       - "127.0.0.1:8079:8079"
     depends_on:

@@ -12,10 +12,11 @@ import (
 )
 
 type AccessRequest struct {
-	Action authz.Action
-	Model  string
-	Tool   string // "serverId/toolName"
-	ViaApp bool
+	Action          authz.Action
+	Model           string
+	Tool            string // "serverId/toolName"
+	ViaApp          bool
+	SkipConcurrency bool
 }
 
 type AccessDecision struct {
@@ -206,8 +207,8 @@ func EvaluateAccess(now time.Time, rec ShareRecord, usage DailyUsage, req Access
 		}
 	}
 
-	// 7. Check concurrency limit (for execution actions, not read-only discovery).
-	if req.Action != authz.ConnectorRead && rec.MaxConcurrency > 0 && usage.ActiveRequests >= rec.MaxConcurrency {
+	// 7. Check concurrency limit (for execution actions at admission, not re-checks after slot acquisition).
+	if !req.SkipConcurrency && req.Action != authz.ConnectorRead && rec.MaxConcurrency > 0 && usage.ActiveRequests >= rec.MaxConcurrency {
 		return AccessDecision{
 			Allowed: false,
 			ShareID: rec.ID,
@@ -238,8 +239,9 @@ func (s Store) AllowedShare(ctx context.Context, recipientUserID, ownerUserID, c
 		usageDate := UsageDateInTimezone(now, rec.Timezone)
 		usage, _ := s.GetDailyUsage(ctx, rec.ID, usageDate)
 		dec := EvaluateAccess(now, rec, usage, AccessRequest{
-			Action: action,
-			ViaApp: viaApp,
+			Action:          action,
+			ViaApp:          viaApp,
+			SkipConcurrency: true,
 		})
 		if dec.Allowed {
 			return true, nil

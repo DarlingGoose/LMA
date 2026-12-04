@@ -4,6 +4,16 @@ listen: 0.0.0.0:8079
 public-url: https://lma.darlinggoose.com
 rbac-database: lma_rbac
 oauth-database: lma_oauth
+# Registration policy: invite (default), allowlist, closed, or open
+registration-mode: invite
+# allowed-usernames:
+#   - alice
+#   - bob
+#
+# Keep database credentials, signing secrets, and bootstrap admin password in environment variables.
 # LMA_DB_DSN='lma_user:...@tcp(db:3306)/lma'
 # LMA_SESSION_SECRET='<at least 32 random bytes, identical on every API pod>'
 # LMA_PEER_SECRET='<at least 32 random bytes, identical on every API pod>'
+# LMA_BOOTSTRAP_ADMIN_USERNAME='admin'
+# LMA_BOOTSTRAP_ADMIN_PASSWORD='<strong initial password>'
+# LMA_BOOTSTRAP_ADMIN_PASSWORD_FILE='/run/secrets/lma_admin_password'

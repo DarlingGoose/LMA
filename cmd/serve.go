@@ -44,12 +44,17 @@ func newServeCommand() *cobra.Command {
 			return apiserver.Run(cmd.Context(), apiserver.Config{
 				Listen: flags.GetString("listen"), Port: port,
 				PublicURL: origin, DSN: flags.GetString("db-dsn"),
-				RBACDatabase:  flags.GetString("rbac-database"),
-				OAuthDatabase: flags.GetString("oauth-database"),
-				SessionSecret: flags.GetString("session-secret"),
-				PeerSecret:    flags.GetString("peer-secret"),
-				PodID:         flags.GetString("pod-id"),
-				PeerURL:       flags.GetString("peer-url"),
+				RBACDatabase:               flags.GetString("rbac-database"),
+				OAuthDatabase:              flags.GetString("oauth-database"),
+				SessionSecret:              flags.GetString("session-secret"),
+				PeerSecret:                 flags.GetString("peer-secret"),
+				PodID:                      flags.GetString("pod-id"),
+				PeerURL:                    flags.GetString("peer-url"),
+				RegistrationMode:           flags.GetString("registration-mode"),
+				AllowedUsernames:           flags.GetStringSlice("allowed-usernames"),
+				BootstrapAdminUsername:     flags.GetString("bootstrap-admin-username"),
+				BootstrapAdminPassword:     flags.GetString("bootstrap-admin-password"),
+				BootstrapAdminPasswordFile: flags.GetString("bootstrap-admin-password-file"),
 			})
 		},
 	}
@@ -70,7 +75,17 @@ func newServeCommand() *cobra.Command {
 	cmd.Flags().String("peer-secret", "", "shared internal peer HMAC secret (prefer LMA_PEER_SECRET)")
 	cmd.Flags().String("pod-id", "", "unique replica/pod identifier (defaults to hostname + random suffix)")
 	cmd.Flags().String("peer-url", "", "private internal HTTP base URL for peer pod forwarding")
-	for _, key := range []string{"config", "listen", "public-url", "db-dsn", "rbac-database", "oauth-database", "session-secret", "peer-secret", "pod-id", "peer-url"} {
+	cmd.Flags().String("registration-mode", apiserver.DefaultRegistrationMode, "account registration mode: invite (default), allowlist, closed, or open")
+	cmd.Flags().StringSlice("allowed-usernames", nil, "comma-separated usernames allowed to register when registration-mode=allowlist")
+	cmd.Flags().String("bootstrap-admin-username", "", "optional initial platform admin username created on startup if missing")
+	cmd.Flags().String("bootstrap-admin-password", "", "password for the bootstrap admin (prefer LMA_BOOTSTRAP_ADMIN_PASSWORD)")
+	cmd.Flags().String("bootstrap-admin-password-file", "", "path to file containing the bootstrap admin password")
+	for _, key := range []string{
+		"config", "listen", "public-url", "db-dsn", "rbac-database", "oauth-database",
+		"session-secret", "peer-secret", "pod-id", "peer-url",
+		"registration-mode", "allowed-usernames",
+		"bootstrap-admin-username", "bootstrap-admin-password", "bootstrap-admin-password-file",
+	} {
 		_ = flags.BindPFlag(key, cmd.Flags().Lookup(key))
 	}
 	return cmd

@@ -1,8 +1,31 @@
 export interface AuthUser {
   id: string
   username: string
+  is_admin?: boolean
   personal_workspace_id?: string
   default_project_id?: string
+}
+
+export type RegistrationMode = 'invite' | 'allowlist' | 'closed' | 'open'
+
+export interface RegistrationPolicy {
+  registration_mode: RegistrationMode
+  invite_required: boolean
+  registration_enabled: boolean
+}
+
+export interface RegistrationInvite {
+  id: string
+  code_prefix: string
+  allowed_username?: string
+  note?: string
+  max_uses: number
+  used_count: number
+  created_by: string
+  expires_at?: string
+  revoked_at?: string
+  created_at: string
+  active: boolean
 }
 
 export interface ConnectorCapabilities {

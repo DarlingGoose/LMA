@@ -23,3 +23,17 @@ The existing `lma auth login --no-browser` still uses a loopback callback inside
 
 - [OAuth 2.0 Device Authorization Grant (RFC 8628)](https://www.rfc-editor.org/rfc/rfc8628)
 - [Kubernetes Secrets](https://kubernetes.io/docs/concepts/configuration/secret/)
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/deviceauth/rfc8628.go`, `internal/deviceauth/device.go`, `internal/apiserver/server.go`, `api/openapi.yaml`: Implemented RFC 8628 Device Authorization (`POST /v1/auth/device/authorize`, `GET/POST /v1/auth/device/verify`, `POST /v1/auth/device/token`) backed by `lma_device_authorizations`. Issues short-lived, single-use, rate-limited `XXXX-XXXX` user codes (never usable as bearer credentials), displays connector name/capabilities/origin to the signing-in owner, atomically consumes approved device codes to issue connector-bound `lma_devices` credentials, and enforces revocation across all pods.
+- `cmd/auth.go`, `cmd/credfile.go`, `cmd/credfile_test.go`: Added `lma auth login --device --server <url> --profile <name>` (no browser or loopback listener, never logging the final credential) and `LoadCredentialFile` for read-only projected Kubernetes Secrets (strict regular-file check, rejects world-accessible or group-writable modes, enforces canonical `server_origin` and expiry, and reloads across atomic `..data` symlink rotations without `subPath`).
+- `deploy/k8s/headless-connector.yaml`, `docs/HEADLESS_ENROLLMENT.md`: Added non-root Kubernetes manifests using the single `lma-api` image overridden to `lma ollama connect` (outbound-only, no inbound Service, `replicas: 1`, `strategy: Recreate`, PVC & projected Secret modes) and lifecycle/rotation/revocation runbook.
+- `internal/apiserver/device_enrollment_integration_test.go`: Live two-pod MariaDB integration test verifying headless RFC 8628 start -> `authorization_pending` -> browser owner approval on Pod B -> token poll on Pod A -> replay rejection & `user_code` rejected as tunnel token -> WebSocket connect + pod-restart reconnect with same connector identity -> owner revocation blocking authentication across pods.
+
+### Verification
+- `go test -count=1 ./...` — passed across all 18 Go packages.
+- `go vet ./...` & `sh scripts/check-license.sh` — passed.

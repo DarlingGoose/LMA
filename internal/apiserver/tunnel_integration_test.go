@@ -171,6 +171,7 @@ func startTunnelPod(t *testing.T, dsn, podID, sessionSecret, peerSecret string, 
 		PeerURL:           peerURL,
 		HeartbeatInterval: 200 * time.Millisecond,
 		LeaseTTL:          leaseTTL,
+		RegistrationMode:  RegistrationModeOpen,
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
 	if err != nil {

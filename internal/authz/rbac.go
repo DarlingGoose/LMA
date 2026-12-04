@@ -14,6 +14,7 @@ const (
 	RoleWorkspaceViewer      = "lma.workspace.viewer"
 	RolePlatformAuditor      = "lma.platform.auditor"
 	RolePlatformAppRegistrar = "lma.platform.app_registrar"
+	RolePlatformAdmin        = "lma.platform.admin"
 )
 
 type rbacManager interface {
@@ -82,6 +83,12 @@ var defaultRoles = []roleSpec{
 		description: "Register and manage third-party LMA applications",
 		scope:       PlatformScope,
 		actions:     []Action{AppRegister},
+	},
+	{
+		name:        RolePlatformAdmin,
+		description: "Full LMA platform administration including registration invites, audit logs, and app registration",
+		scope:       PlatformScope,
+		actions:     []Action{InviteManage, AuditRead, AppRegister},
 	},
 }
 

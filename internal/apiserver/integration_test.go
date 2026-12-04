@@ -138,15 +138,16 @@ func startTestPod(t *testing.T, dsn, publicOrigin, sessionSecret, peerSecret str
 	t.Cleanup(cancel)
 
 	rt, err := Build(ctx, Config{
-		Listen:        fmt.Sprintf("0.0.0.0:%d", port),
-		Port:          port,
-		PublicURL:     origin,
-		DSN:           dsn,
-		RBACDatabase:  "lma_rbac",
-		OAuthDatabase: "lma_oauth",
-		SessionSecret: sessionSecret,
-		PeerSecret:    peerSecret,
-		Logger:        logger,
+		Listen:           fmt.Sprintf("0.0.0.0:%d", port),
+		Port:             port,
+		PublicURL:        origin,
+		DSN:              dsn,
+		RBACDatabase:     "lma_rbac",
+		OAuthDatabase:    "lma_oauth",
+		SessionSecret:    sessionSecret,
+		PeerSecret:       peerSecret,
+		RegistrationMode: RegistrationModeOpen,
+		Logger:           logger,
 	})
 	if err != nil {
 		t.Fatalf("Build pod: %v", err)

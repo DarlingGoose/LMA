@@ -13,24 +13,37 @@ usePageSeo({
 })
 
 const route = useRoute()
-const { login, register, verifyTotp } = useAuth()
+const { login, register, verifyTotp, registrationPolicy, fetchRegistrationPolicy } = useAuth()
 const { activeTheme, themes, setTheme } = useTheme()
 
+const initialInvite = typeof route.query.invite === 'string' ? route.query.invite.trim() : ''
 const mode = ref<'login' | 'register' | 'totp'>(
-  route.query.mode === 'register' ? 'register' : 'login',
+  route.query.mode === 'register' || initialInvite ? 'register' : 'login',
 )
 const username = ref('')
 const password = ref('')
+const inviteCode = ref(initialInvite)
 const totpCode = ref('')
 const challengeToken = ref('')
 const submitting = ref(false)
 const errorMessage = ref('')
 
+onMounted(async () => {
+  const policy = await fetchRegistrationPolicy()
+  if (!policy.registration_enabled && mode.value === 'register') {
+    mode.value = 'login'
+  }
+})
+
 watch(
-  () => route.query.mode,
-  (nextMode) => {
+  () => [route.query.mode, route.query.invite] as const,
+  ([nextMode, nextInvite]) => {
+    if (typeof nextInvite === 'string' && nextInvite.trim()) {
+      inviteCode.value = nextInvite.trim()
+    }
     if (mode.value !== 'totp') {
-      mode.value = nextMode === 'register' ? 'register' : 'login'
+      const wantsRegister = nextMode === 'register' || (typeof nextInvite === 'string' && nextInvite.trim().length > 0)
+      mode.value = wantsRegister && registrationPolicy.value.registration_enabled ? 'register' : 'login'
     }
   },
 )
@@ -80,7 +93,7 @@ async function handleSubmit() {
       return
     }
     if (mode.value === 'register') {
-      await register(username.value.trim(), password.value)
+      await register(username.value.trim(), password.value, inviteCode.value)
       await navigateTo(redirectTarget.value)
       return
     }
@@ -270,6 +283,28 @@ async function handleSubmit() {
                 />
               </UFormField>
 
+              <UFormField
+                v-if="mode === 'register' && registrationPolicy.invite_required"
+                label="Invite code"
+                name="invite_code"
+                required
+                description="This server is invite-only. Ask the server admin for an invite code."
+              >
+                <UInput
+                  v-model="inviteCode"
+                  autocomplete="off"
+                  placeholder="lma_inv_..."
+                  class="w-full font-mono"
+                />
+              </UFormField>
+
+              <p
+                v-else-if="mode === 'register' && registrationPolicy.registration_mode === 'allowlist'"
+                class="text-xs text-muted"
+              >
+                Registration on this server is restricted to pre-approved usernames.
+              </p>
+
               <UButton
                 type="submit"
                 color="primary"
@@ -278,15 +313,20 @@ async function handleSubmit() {
                 :label="mode === 'register' ? 'Create account' : 'Sign in'"
               />
 
-              <div class="text-center text-xs text-muted pt-1">
+              <div v-if="registrationPolicy.registration_enabled" class="text-center text-xs text-muted pt-1">
                 <button
                   type="button"
                   class="text-primary hover:underline focus-visible:outline-2 focus-visible:outline-primary rounded"
                   @click="mode = mode === 'login' ? 'register' : 'login'; errorMessage = ''"
                 >
-                  {{ mode === 'login' ? 'Need an account? Register' : 'Already have an account? Sign in' }}
+                  {{ mode === 'login'
+                    ? (registrationPolicy.invite_required ? 'Have an invite? Create account' : 'Need an account? Register')
+                    : 'Already have an account? Sign in' }}
                 </button>
               </div>
+              <p v-else class="text-center text-xs text-muted pt-1">
+                Self-registration is disabled on this server.
+              </p>
             </template>
           </form>
         </UCard>

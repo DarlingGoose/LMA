@@ -1,10 +1,30 @@
-import type { AuthUser } from '~/types/api'
+import type { AuthUser, RegistrationPolicy } from '~/types/api'
 
 export function useAuth() {
   const api = useApi()
   const user = useState<AuthUser | null>('lma-auth-user', () => null)
   const authLoaded = useState<boolean>('lma-auth-loaded', () => false)
   const loading = useState<boolean>('lma-auth-loading', () => false)
+  const registrationPolicy = useState<RegistrationPolicy>('lma-registration-policy', () => ({
+    registration_mode: 'invite',
+    invite_required: true,
+    registration_enabled: true,
+  }))
+
+  async function fetchRegistrationPolicy(): Promise<RegistrationPolicy> {
+    if (import.meta.server && !api.apiBase.value) {
+      return registrationPolicy.value
+    }
+    try {
+      const policy = await api.request<RegistrationPolicy>('/user/registration-policy')
+      if (policy && policy.registration_mode) {
+        registrationPolicy.value = policy
+      }
+    } catch {
+      // Keep default invite-only policy if backend is unreachable.
+    }
+    return registrationPolicy.value
+  }
 
   async function fetchUser(force = false): Promise<AuthUser | null> {
     if (authLoaded.value && !force) {
@@ -54,10 +74,14 @@ export function useAuth() {
     await fetchUser(true)
   }
 
-  async function register(username: string, password: string): Promise<void> {
+  async function register(username: string, password: string, inviteCode?: string): Promise<void> {
+    const body: Record<string, string> = { username, password }
+    if (inviteCode && inviteCode.trim()) {
+      body.invite_code = inviteCode.trim()
+    }
     await api.request('/user/register', {
       method: 'POST',
-      body: { username, password },
+      body,
     })
     await login(username, password)
   }
@@ -77,7 +101,9 @@ export function useAuth() {
     user,
     authLoaded,
     loading,
+    registrationPolicy,
     fetchUser,
+    fetchRegistrationPolicy,
     login,
     verifyTotp,
     register,

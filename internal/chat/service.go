@@ -47,6 +47,7 @@ type Service struct {
 	ContextBudgetChars int
 	KeepRecentMessages int
 	OnAudit            AuditCallback
+	OnItemDeleted      func(ctx context.Context, ownerID, itemKind, itemID string)
 
 	mu          sync.Mutex
 	activeTurns map[string]activeTurnEntry
@@ -385,6 +386,9 @@ func (s *Service) HandleDeleteConversation(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		writeErrForStore(w, err)
 		return
+	}
+	if s.OnItemDeleted != nil {
+		s.OnItemDeleted(r.Context(), userID, "conversation", convID)
 	}
 	writeJSON(w, http.StatusOK, rep)
 }
@@ -1663,6 +1667,9 @@ func (s *Service) HandleForgetMemory(w http.ResponseWriter, r *http.Request) {
 	if err := backend.ForgetMemory(r.Context(), projID, memID); err != nil {
 		writeErrForStore(w, err)
 		return
+	}
+	if s.OnItemDeleted != nil {
+		s.OnItemDeleted(r.Context(), userID, "memory", memID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

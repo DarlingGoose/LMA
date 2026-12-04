@@ -161,14 +161,20 @@ func randomAuthString() (string, error) {
 func newAuthCommand() *cobra.Command {
 	cmd := &cobra.Command{Use: "auth", Short: "Manage browser-approved CLI sign-in"}
 	var server, profile string
-	var noBrowser bool
+	var noBrowser, deviceFlow bool
 	login := &cobra.Command{
 		Use: "login", Short: "Approve this CLI in a browser and save its device token",
-		RunE: func(cmd *cobra.Command, _ []string) error { return loginCLI(cmd, server, profile, noBrowser) },
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if deviceFlow {
+				return loginDeviceRFC8628(cmd, server, profile)
+			}
+			return loginCLI(cmd, server, profile, noBrowser)
+		},
 	}
 	login.Flags().StringVar(&server, "server", "", "API base URL (overrides LMA_SERVER_URL, profile config, and default https://lma.darlinggoose.com/api)")
 	login.Flags().StringVar(&profile, "profile", "", "local profile name (defaults to active_profile or 'default')")
 	login.Flags().BoolVar(&noBrowser, "no-browser", false, "print the authorization URL without opening a browser")
+	login.Flags().BoolVar(&deviceFlow, "device", false, "use headless RFC 8628 device authorization (no browser or loopback port required)")
 	cmd.AddCommand(login)
 	var logoutProfile string
 	logout := &cobra.Command{Use: "logout", Short: "Revoke this device token and remove its local credential", RunE: func(cmd *cobra.Command, _ []string) error {
@@ -260,6 +266,114 @@ func newAuthCommand() *cobra.Command {
 	status.Flags().StringVar(&statusProfile, "profile", "", "local profile name (defaults to active_profile)")
 	cmd.AddCommand(status)
 	return cmd
+}
+
+func loginDeviceRFC8628(cmd *cobra.Command, serverFlag, profileFlag string) error {
+	cfgPath, credPath, err := configFiles()
+	if err != nil {
+		return err
+	}
+	profiles, err := loadProfiles(cfgPath)
+	if err != nil {
+		return err
+	}
+	serverURL, targetProfile, err := resolveServerURL(serverFlag, os.Getenv("LMA_SERVER_URL"), profileFlag, profiles)
+	if err != nil {
+		return err
+	}
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "headless-connector"
+	}
+	reqBody, _ := json.Marshal(map[string]any{
+		"device_name":  host,
+		"capabilities": []string{"ollama"},
+	})
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Post(strings.TrimRight(serverURL, "/")+"/v1/auth/device/authorize", "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		return fmt.Errorf("start device authorization: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("device authorize failed (%d)", resp.StatusCode)
+	}
+	var start struct {
+		DeviceCode      string `json:"device_code"`
+		UserCode        string `json:"user_code"`
+		VerificationURI string `json:"verification_uri"`
+		ExpiresIn       int    `json:"expires_in"`
+		Interval        int    `json:"interval"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&start); err != nil {
+		return err
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "Open %s on any signed-in device and enter code: %s\n", start.VerificationURI, start.UserCode)
+	interval := time.Duration(start.Interval) * time.Second
+	if interval < time.Second {
+		interval = 2 * time.Second
+	}
+	deadline := time.Now().Add(time.Duration(start.ExpiresIn) * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-cmd.Context().Done():
+			return cmd.Context().Err()
+		case <-time.After(interval):
+		}
+		pollBody, _ := json.Marshal(map[string]string{
+			"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
+			"device_code": start.DeviceCode,
+		})
+		pResp, err := client.Post(strings.TrimRight(serverURL, "/")+"/v1/auth/device/token", "application/json", bytes.NewReader(pollBody))
+		if err != nil {
+			continue
+		}
+		var payload struct {
+			AccessToken string `json:"access_token"`
+			ConnectorID string `json:"connector_id"`
+			ExpiresAt   string `json:"expires_at"`
+			Error       string `json:"error"`
+		}
+		_ = json.NewDecoder(pResp.Body).Decode(&payload)
+		_ = pResp.Body.Close()
+		if pResp.StatusCode == http.StatusOK && payload.AccessToken != "" {
+			creds, err := loadCredentials(credPath)
+			if err != nil {
+				return err
+			}
+			creds.Profiles[targetProfile] = deviceCredential{
+				ServerURL:   serverURL,
+				ConnectorID: payload.ConnectorID,
+				AccessToken: payload.AccessToken,
+				ExpiresAt:   payload.ExpiresAt,
+			}
+			credBytes, _ := json.MarshalIndent(creds, "", "  ")
+			if err := atomicPrivateFile(credPath, credBytes); err != nil {
+				return err
+			}
+			profiles.ActiveProfile = targetProfile
+			profiles.Profiles[targetProfile] = struct {
+				ServerURL string `yaml:"server_url"`
+			}{ServerURL: serverURL}
+			profBytes, _ := yaml.Marshal(profiles)
+			if err := atomicPrivateFile(cfgPath, profBytes); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Headless connector enrolled (profile=%s, connector_id=%s).\n", targetProfile, payload.ConnectorID)
+			return nil
+		}
+		switch payload.Error {
+		case "authorization_pending":
+			continue
+		case "slow_down":
+			interval += time.Second
+		case "access_denied":
+			return errors.New("device authorization was denied by owner")
+		case "expired_token":
+			return errors.New("device authorization code expired")
+		}
+	}
+	return errors.New("device authorization timed out")
 }
 
 func loginCLI(cmd *cobra.Command, selectedServer, profile string, noBrowser bool) error {

@@ -23,9 +23,11 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/deviceauth"
 	"github.com/DarlingGoose/lma/internal/files"
+	"github.com/DarlingGoose/lma/internal/itemshares"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/models"
 	"github.com/DarlingGoose/lma/internal/peerauth"
+	"github.com/DarlingGoose/lma/internal/scheduler"
 	"github.com/DarlingGoose/lma/internal/shares"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/DarlingGoose/lma/internal/workspace"
@@ -37,6 +39,11 @@ import (
 type Config struct {
 	Listen, DSN, RBACDatabase, OAuthDatabase, SessionSecret string
 	PeerSecret, PodID, PeerURL                              string
+	RegistrationMode                                        string
+	AllowedUsernames                                        []string
+	BootstrapAdminUsername                                  string
+	BootstrapAdminPassword                                  string
+	BootstrapAdminPasswordFile                              string
 	Port                                                    int
 	PublicURL                                               *url.URL
 	SessionRotationInterval                                 time.Duration
@@ -78,6 +85,9 @@ func (c Config) Validate() error {
 	if host, _, err := net.SplitHostPort(c.Listen); err != nil || (host != "" && host != "0.0.0.0" && host != "::") {
 		return errors.New("mserve requires listen address 0.0.0.0:port or :port")
 	}
+	if _, err := NormalizeRegistrationMode(c.RegistrationMode); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -96,7 +106,9 @@ type Runtime struct {
 	DataStore   datastore.Service
 	Files       files.Service
 	Shares      shares.Service
+	ItemShares  itemshares.Service
 	Apps        apps.Service
+	Scheduler   scheduler.Service
 	Chat        *chat.Service
 	Audit       *AuditStore
 	Metrics     *Metrics
@@ -214,6 +226,14 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := MigrateRegistrationInvites(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := BootstrapAdminAccount(ctx, store, manager, cfg.BootstrapAdminUsername, cfg.BootstrapAdminPassword, cfg.BootstrapAdminPasswordFile, cfg.Logger); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := MigrateAudit(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -249,6 +269,16 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 	appStore := apps.Store{DB: db}
 	if err := appStore.EnsureSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	itemShareStore := itemshares.Store{DB: db}
+	if err := itemShareStore.EnsureSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	schedStore := scheduler.Store{DB: db}
+	if err := schedStore.EnsureSchema(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -366,6 +396,14 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			})
 		},
 	}
+	schedSvc := scheduler.Service{
+		Store:      schedStore,
+		Connectors: tunnel.Store{DB: db},
+		Policy:     policy,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+	}
 	modelSvc := models.Service{
 		Store:       models.Store{DB: db},
 		Connectors:  tunnel.Store{DB: db},
@@ -452,6 +490,27 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
 		},
 	}
+	itemShareSvc := itemshares.Service{
+		Store:      itemShareStore,
+		DataStore:  dataSvc,
+		Workspaces: workspaceSvc.Store,
+		Users:      store,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		OnAudit: func(ctx context.Context, actorUserID, operation, targetID, decision string, statusCode int) {
+			auditStore.Record(ctx, deviceauth.AuditEvent{
+				ActorKind:  string(authz.BrowserPrincipal),
+				ActorID:    actorUserID,
+				ScopeKind:  string(authz.UserScope),
+				ScopeID:    actorUserID,
+				Operation:  operation,
+				TargetID:   targetID,
+				Decision:   decision,
+				StatusCode: statusCode,
+			})
+		},
+	}
 	chatSvc := &chat.Service{
 		DataStore:  dataSvc,
 		Workspaces: workspaceSvc.Store,
@@ -465,6 +524,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
 		},
 		Speed: chat.NewSpeedTracker(),
+		OnItemDeleted: func(ctx context.Context, ownerID, itemKind, itemID string) {
+			_ = itemShareStore.CloseForDeletedItem(ctx, ownerID, itemKind, itemID)
+		},
 	}
 
 	s := mserve.NewServer("lma", manager, nil, sessions, mserve.SSLConfig{Port: cfg.Port, DefaultHostName: cfg.PublicURL.Hostname()})
@@ -480,8 +542,28 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		})
 	})
 
+	regMode, err := NormalizeRegistrationMode(cfg.RegistrationMode)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	cfg.RegistrationMode = regMode
+	registrationSvc := RegistrationService{
+		DB:               db,
+		Mode:             regMode,
+		AllowedUsernames: NormalizeAllowedUsernames(cfg.AllowedUsernames),
+		Policy:           policy,
+		PublicURL:        cfg.PublicURL.String(),
+		InnerRegister:    identity.RegisterHandler,
+		Audit:            auditStore,
+	}
+
 	if err := s.AddEndpoints(ctx,
-		&mserve.Endpoint{Path: "/user/register", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: identity.RegisterHandler},
+		&mserve.Endpoint{Path: "/user/registration-policy", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandlePolicy},
+		&mserve.Endpoint{Path: "/user/register", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandleRegister},
+		&mserve.Endpoint{Path: "/v1/admin/invites", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: registrationSvc.HandleListInvites},
+		&mserve.Endpoint{Path: "/v1/admin/invites", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: registrationSvc.HandleCreateInvite},
+		&mserve.Endpoint{Path: "/v1/admin/invites/{id}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: registrationSvc.HandleRevokeInvite},
 		&mserve.Endpoint{Path: "/user/login", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: durableLogin.LoginPasswordHandler},
 		&mserve.Endpoint{Path: "/user/login/totp", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: durableLogin.LoginTOTPHandler},
 		&mserve.Endpoint{Path: "/user/logout", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: func(w http.ResponseWriter, _ *http.Request) {
@@ -508,7 +590,11 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 				http.Error(w, "user unavailable", http.StatusUnauthorized)
 				return
 			}
-			resp := map[string]string{"id": u.ID, "username": u.Username}
+			resp := map[string]any{
+				"id":       u.ID,
+				"username": u.Username,
+				"is_admin": registrationSvc.IsPlatformAdmin(r.Context(), u.ID),
+			}
 			if ws, defProj, err := workspaceSvc.Store.EnsurePersonalWorkspace(r.Context(), u.ID); err == nil {
 				resp["personal_workspace_id"] = ws.ID
 				resp["default_project_id"] = defProj.ID
@@ -521,6 +607,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/auth/cli/token", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.Token},
 		&mserve.Endpoint{Path: "/v1/auth/cli/token", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.RevokeSelf},
 		&mserve.Endpoint{Path: "/v1/auth/cli/token/rotate", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.RotateToken},
+		&mserve.Endpoint{Path: "/v1/auth/device/authorize", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.DeviceAuthorize},
+		&mserve.Endpoint{Path: "/v1/auth/device/verify", Methods: []string{http.MethodGet, http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: devices.DeviceVerify},
+		&mserve.Endpoint{Path: "/v1/auth/device/token", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.DeviceToken},
 		&mserve.Endpoint{Path: "/v1/devices", Methods: []string{http.MethodGet, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: devices.Devices},
 		&mserve.Endpoint{Path: "/v1/connectors/tunnel", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: hub.HandleTunnelWS},
 		&mserve.Endpoint{Path: "/v1/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleListConnectors},
@@ -531,6 +620,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull/preflight", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePreflight},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePullModel},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/{modelName}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleDeleteModel},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/queue/policy", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: schedSvc.HandleGetPolicy},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/queue/policy", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: schedSvc.HandleSavePolicy},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/queue", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: schedSvc.HandleGetQueue},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/queue/{itemId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: schedSvc.HandleCancelQueueItem},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleList},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleDelete},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/quota", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleQuota},
@@ -545,6 +638,12 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/shares/{shareId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleUpdateShare},
 		&mserve.Endpoint{Path: "/v1/shares/{shareId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleRevokeShare},
 		&mserve.Endpoint{Path: "/v1/shares/{shareId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleRespondShare},
+		&mserve.Endpoint{Path: "/v1/item-shares", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: itemShareSvc.HandleList},
+		&mserve.Endpoint{Path: "/v1/item-shares", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: itemShareSvc.HandleCreate},
+		&mserve.Endpoint{Path: "/v1/item-shares/{shareId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: itemShareSvc.HandleRespond},
+		&mserve.Endpoint{Path: "/v1/item-shares/{shareId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: itemShareSvc.HandleRevoke},
+		&mserve.Endpoint{Path: "/v1/item-shares/{shareId}/conversations/{conversationId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: itemShareSvc.HandleReadSharedConversation},
+		&mserve.Endpoint{Path: "/v1/item-shares/memories/recall", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: itemShareSvc.HandleRecallSharedMemories},
 		&mserve.Endpoint{Path: "/v1/apps", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: appSvc.HandleListAppsAndGrants},
 		&mserve.Endpoint{Path: "/v1/apps", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: appSvc.HandleRegisterApp},
 		&mserve.Endpoint{Path: "/v1/apps/grants/{grantId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: appSvc.HandleUpdateGrant},
@@ -639,7 +738,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		DataStore:   dataSvc,
 		Files:       filesSvc,
 		Shares:      shareSvc,
+		ItemShares:  itemShareSvc,
 		Apps:        appSvc,
+		Scheduler:   schedSvc,
 		Chat:        chatSvc,
 		Audit:       auditStore,
 		Metrics:     metrics,
@@ -672,6 +773,19 @@ func isNativeBearerPath(r *http.Request) bool {
 	if r.Method == http.MethodPost &&
 		strings.HasPrefix(path, "/v1/mcp/servers/") &&
 		strings.HasSuffix(path, "/call") &&
+		strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") &&
+		r.Header.Get("Origin") == "" {
+		return true
+	}
+	// External app OAuth token endpoint and bearer-authenticated /v1/ext/* APIs
+	// do not use browser cookies; browser requests with cross-site Origin are still blocked.
+	if path == "/v1/oauth/token" && r.Header.Get("Origin") == "" {
+		return true
+	}
+	if (path == "/v1/auth/device/authorize" || path == "/v1/auth/device/token") && r.Header.Get("Origin") == "" {
+		return true
+	}
+	if strings.HasPrefix(path, "/v1/ext/") &&
 		strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") &&
 		r.Header.Get("Origin") == "" {
 		return true

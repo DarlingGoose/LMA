@@ -1,0 +1,113 @@
+# Headless LMA Ollama Connector for Kubernetes (RFC 8628 + Non-Root + Outbound Only)
+# Uses the single lma-api image with command overridden to `lma ollama connect`.
+# No inbound Service or public port is exposed.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lma-connector-creds
+  namespace: lma-connector
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 128Mi
+---
+# Mode A: One-time headless RFC 8628 enrollment Job (writes private 0600 credentials into PVC).
+# Inspect `kubectl logs job/lma-connector-enroll` to read ONLY the one-time user_code & URL;
+# the final bearer credential is never printed to logs.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lma-connector-enroll
+  namespace: lma-connector
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: enroll
+          image: ghcr.io/darlinggoose/lma-api:latest
+          command: ["lma", "auth", "login", "--device", "--server", "https://lma.darlinggoose.com", "--profile", "prod"]
+          env:
+            - name: XDG_CONFIG_HOME
+              value: /var/lib/lma-creds
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: creds
+              mountPath: /var/lib/lma-creds
+      volumes:
+        - name: creds
+          persistentVolumeClaim:
+            claimName: lma-connector-creds
+---
+# Single-replica Deployment (1 active owner per logical connector credential).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lma-ollama-connector
+  namespace: lma-connector
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: lma-ollama-connector
+  template:
+    metadata:
+      labels:
+        app: lma-ollama-connector
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: connector
+          image: ghcr.io/darlinggoose/lma-api:latest
+          command:
+            - lma
+            - ollama
+            - connect
+            - --profile
+            - prod
+            - --ollama-url
+            - http://ollama.lma-connector.svc.cluster.local:11434
+          env:
+            - name: XDG_CONFIG_HOME
+              value: /var/lib/lma-creds
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: creds
+              mountPath: /var/lib/lma-creds
+      volumes:
+        - name: creds
+          persistentVolumeClaim:
+            claimName: lma-connector-creds
+---
+# Mode B Alternative: Projected Kubernetes Secret mount (NO subPath so kubelet atomic symlink rotation works!).
+# Mount `secretName: lma-connector-secret` at `/run/secrets/lma` (defaultMode: 0440) and pass
+# `--credential-file /run/secrets/lma/credential.json`. Never put tokens in Helm values or env vars.

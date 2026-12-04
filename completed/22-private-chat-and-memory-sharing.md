@@ -21,3 +21,18 @@ Project membership from task 23 is the preferred way to share an ongoing set of 
 - B can view a live shared chat and use only an explicitly recall-enabled shared memory in B's own chat. B cannot follow an unshared source-chat link or reshare the content through an app.
 - Revocation, source deletion, expiration, or local data connector disconnect blocks new live reads and recall through either API pod. The service does not claim it can erase content B already saw, exported, or incorporated into B's own answers.
 - A local-mode share leaves content on A's device at rest and does not create transcript or memory rows in the hosted database. A hosted-mode share follows the hosted retention and authorization policy.
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/itemshares/store.go`, `internal/itemshares/itemshares_test.go`: Added `lma_item_shares` storing only grant metadata and exact opaque item IDs (never private chat transcripts or memory text), supporting owner-created / recipient-accepted invitations for exact conversations, memories, or memory collections, read-only `live` or `snapshot` modes, separate `can_view_chat`, `can_view_memory`, and `can_recall_memory` permissions, default no-reshare / no-app-use enforcement, start/end expiry, and `CloseForDeletedItem` automatic closure when an owner deletes a source chat or memory.
+- `internal/itemshares/service.go`, `internal/apiserver/server.go`, `internal/chat/service.go`, `api/openapi.yaml`: Wired `/v1/item-shares`, `/v1/item-shares/{shareId}/respond`, `/v1/item-shares/{shareId}`, `/v1/item-shares/{shareId}/conversations/{conversationId}`, and `/v1/item-shares/memories/recall`. Routes live reads to hosted MySQL or the owner's online local data connector via `DataStore.ResolveBackend` (returning `503` with zero hosted copies when local storage is offline), attributes recalled memories without exposing unshared source conversations or the owner's search index, and hooks `chat.Service.OnItemDeleted` to close shares on owner deletion.
+- `internal/apiserver/itemshares_integration_test.go`: Live two-pod MariaDB integration test verifying both hosted and local data-connector modes: exact-item isolation (Bob sees only granted chat and recall-enabled memory; Carol sees none), view-only vs recall-enabled separation, `source_conversation_shared: false` for unshared source chats, automatic closure on owner deletion, zero hosted MySQL rows for local-mode shared chats, and `503` unavailable when the owner's local data connector disconnects.
+- `ui/app/pages/settings.vue`: Added **Share Selected Chats & Memories** UI for sending exact-item invitations, accepting/declining incoming shares, viewing storage mode (`hosted` vs `local`) & online status, and revoking shares.
+
+### Verification
+- `go test -count=1 ./...` — passed across all 17 Go packages (`cmd`, `internal/apiserver`, `internal/apps`, `internal/authz`, `internal/chat`, `internal/connector`, `internal/datastore`, `internal/deviceauth`, `internal/files`, `internal/itemshares`, `internal/mcp`, `internal/models`, `internal/peerauth`, `internal/routing`, `internal/shares`, `internal/tunnel`, `internal/workspace`).
+- `go vet ./...` & `sh scripts/check-license.sh` — passed.
+- `cd ui && npm run typecheck && npm run build` — passed.

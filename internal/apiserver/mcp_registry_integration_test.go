@@ -40,6 +40,7 @@ func startMCPRegistryPod(t *testing.T, dsn, podID, sessionSecret, peerSecret str
 		HeartbeatInterval:  200 * time.Millisecond,
 		LeaseTTL:           1500 * time.Millisecond,
 		MCPRateLimitPerMin: rateLimit,
+		RegistrationMode:   RegistrationModeOpen,
 		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
 	if err != nil {

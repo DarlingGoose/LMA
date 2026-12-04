@@ -21,3 +21,20 @@ Add an **Apps** section so a user can authorize a registered third-party applica
 - Tests reject redirect mismatch, PKCE mismatch, reused codes, expired or rotated tokens, token use for another app/user, forged scope changes, cross-user discovery, and attempts to use a CLI device token as an app token.
 - An end-to-end `jpn-learning` test links a user's LMA account, selects that user's permitted connector/model, and streams a response through LMA's API. Its production provider does not connect to LMA's private tunnel or use another user's credentials; the old direct path is removed only after the migration is verified.
 - A consented app cannot call a model outside its allowlist or run outside its approved time window. Its own runtime and the underlying shared connector's runtime are both charged; exhausting either stops the request. The app cannot raise the connector owner's priority setting.
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/apps/store.go`: Added shared MySQL tables (`lma_oauth_apps`, `lma_oauth_grants`, `lma_oauth_codes`, `lma_oauth_tokens`, `lma_oauth_daily_usage`) supporting public & confidential app registration (SHA-256 hashed secrets), strict HTTPS / loopback-only redirect URI validation, single-use short-lived PKCE authorization codes, hashed `lma_app_*` access tokens and `lma_rfr_*` refresh tokens with atomic rotation & replay detection, and per-grant daily active-runtime/concurrency tracking.
+- `internal/apps/policy.go`, `internal/apps/apps_test.go`: Implemented RFC 9700 S256 PKCE verification, `EvaluateAppGrant` (scope, model/tool allowlist, IANA daily window, expiry/lifespan, daily runtime budget, concurrency), `AllowedApp` (`authz.AppGrantChecker`), and `ActiveTracker` for immediate stream cancellation on grant revocation.
+- `internal/apps/service.go`, `internal/apiserver/server.go`, `api/openapi.yaml`: Wired `policy.AppGrants = appStore`, registered `/v1/apps`, `/v1/apps/grants/{grantId}`, `/v1/oauth/authorize`, `/v1/oauth/token`, `/v1/ext/connectors`, and `/v1/ext/inference/stream`. Enforces strict intersection of app grant + user ownership or owner's `allow_app_use` share, charges BOTH app runtime and underlying share runtime, rejects CLI device tokens (`lma_dev_*`) on `/v1/ext/*`, and keeps private global chat instructions excluded by default unless `allow_instructions=true`.
+- `docs/EXTERNAL_APPS_INTEGRATION.md`: Documented the OAuth 2.0 + PKCE flow, public `/v1/ext/*` API contract, and staged `jpn-learning` provider migration & rollback plan (changes to the separate `jpn-learning` repository remain scoped to that repository).
+- `internal/apiserver/apps_integration_test.go`: Live two-pod MariaDB integration test verifying confidential app registration, redirect URI mismatch rejection, PKCE mismatch & single-use code reuse rejection, refresh token rotation & replay rejection, CLI device token rejection on `/v1/ext/*`, model/connector allowlist isolation, shared connector `allow_app_use` intersection & instant revocation across pods, and a `jpn-learning` end-to-end streaming fixture.
+- `ui/app/pages/settings.vue`: Implemented the **Connected Apps & OAuth Consent** UI for registering apps, inspecting connected app grants, toggling per-app custom-instruction visibility independently, and one-click revocation.
+
+### Verification
+- `go test -count=1 ./...` — passed across all 16 Go packages (`cmd`, `internal/apiserver`, `internal/apps`, `internal/authz`, `internal/chat`, `internal/connector`, `internal/datastore`, `internal/deviceauth`, `internal/files`, `internal/mcp`, `internal/models`, `internal/peerauth`, `internal/routing`, `internal/shares`, `internal/tunnel`, `internal/workspace`).
+- `go vet ./...` & `sh scripts/check-license.sh` — passed.
+- `cd ui && npm run typecheck && npm run build` — passed.

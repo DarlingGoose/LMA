@@ -21,3 +21,17 @@ Admit model work through one bounded, durable queue per connector so requests fr
 - A shared grant permits only a named model for a seven-day lifespan, 09:00–17:00 in its configured timezone, and 30 active minutes per local day. Calls outside the window or after expiry are rejected; two concurrent calls cannot collectively exceed the daily budget; queued time is free; a running stream stops when its window or budget ends.
 - Revocation, connector disconnect/reconnect, pod crash, queue timeout, and user cancellation leave no stuck capacity claim or duplicate dispatch. A request is never replayed automatically after visible output or a side-effectful tool call.
 - Under a mixed-model queue, LMA suggests a loaded permitted model and reduces unnecessary switching while honoring pinned choices, owner priority, and fairness. The UI shows the actual model and connection used.
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/scheduler/store.go`: Added shared MySQL tables (`lma_connector_queue_policy`, `lma_queue_items`) with transactional admission (`Enqueue` enforcing bounded `max_queued` with `ErrCapacityFull`), cross-pod transactional claiming (`TryClaimNext` with `SELECT ... FOR UPDATE`, lease expiration for crashed-pod recovery, and current-generation fencing), `EffectiveScore` (base priority + wait-time aging + resident-model bonus + FIFO tie-breaking), `SelectNextCandidate` (honoring `owner_reserved_slots` only when owner work is waiting so idle reserved capacity remains available to others), and sanitized `Snapshot`.
+- `internal/scheduler/service.go`, `internal/apiserver/server.go`, `api/openapi.yaml`: Registered `/v1/connectors/{connectorId}/queue/policy` (GET/PUT, owner-only), `/v1/connectors/{connectorId}/queue` (GET, sanitized per caller), and `/v1/connectors/{connectorId}/queue/{itemId}` (DELETE, caller or owner cancel).
+- `docs/CAPACITY_AND_RESIDENCY.md`: Documented how LMA's shared queue policy coordinates with Ollama's `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_MAX_QUEUE`, `/api/ps`, and `keep_alive`, with tuned defaults for CPU-only and multi-GPU hosts.
+- `internal/scheduler/scheduler_test.go`, `internal/apiserver/scheduler_integration_test.go`: Unit tests and live two-pod MariaDB integration test verifying strict `max_active=1` cross-pod concurrency under simultaneous pod races, priority + aging + resident-model scheduling, idle owner-reservation utilization, `ErrCapacityFull`, crashed-pod lease recovery, and user/owner cancellation.
+
+### Verification
+- `go test -count=1 ./...` — passed across all 18 Go packages (`cmd`, `internal/apiserver`, `internal/apps`, `internal/authz`, `internal/chat`, `internal/connector`, `internal/datastore`, `internal/deviceauth`, `internal/files`, `internal/itemshares`, `internal/mcp`, `internal/models`, `internal/peerauth`, `internal/routing`, `internal/scheduler`, `internal/shares`, `internal/tunnel`, `internal/workspace`).
+- `go vet ./...` & `sh scripts/check-license.sh` — passed.

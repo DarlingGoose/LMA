@@ -33,6 +33,7 @@ const (
 	AppRegister       Action = "app.register"
 	AppAuthorize      Action = "app.authorize"
 	AppRevoke         Action = "app.revoke"
+	InviteManage      Action = "invite.manage"
 )
 
 var actions = map[Action]struct{}{
@@ -41,6 +42,7 @@ var actions = map[Action]struct{}{
 	FilesRead: {}, FilesWrite: {}, FilesDelete: {}, FilesExecute: {}, FilesAudit: {},
 	ChatRead: {}, ChatWrite: {}, AuditRead: {}, WorkspaceManage: {},
 	ShareRead: {}, ShareManage: {}, AppRegister: {}, AppAuthorize: {}, AppRevoke: {},
+	InviteManage: {},
 }
 
 // shareableActions are the only capabilities an owner may delegate via a

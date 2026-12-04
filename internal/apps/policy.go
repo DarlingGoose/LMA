@@ -185,6 +185,7 @@ func (s Store) AllowedApp(ctx context.Context, userID, appID, connectorID string
 	now := time.Now().UTC()
 	for _, g := range grants {
 		usage, _ := s.GetDailyUsage(ctx, g.ID, UsageDateInTZ(now, g.Timezone))
+		usage.ActiveRequests = 0 // Concurrency slot is enforced at admission, not policy re-check.
 		if EvaluateAppGrant(now, g, usage, action, "", "").Allowed {
 			return true, nil
 		}

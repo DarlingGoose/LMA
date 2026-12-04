@@ -55,6 +55,7 @@ func startModelsPod(t *testing.T, dsn, podID, sessionSecret, peerSecret string, 
 		HeartbeatInterval: 200 * time.Millisecond,
 		LeaseTTL:          5 * time.Second,
 		ModelEstimator:    est,
+		RegistrationMode:  RegistrationModeOpen,
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
 	if err != nil {

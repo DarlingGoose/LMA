@@ -1420,6 +1420,89 @@ paths:
       operationId: streamExternalAppInference
       responses:
         '200': { description: Streamed NDJSON inference through LMA for an authorized external app }
+  /v1/item-shares:
+    get:
+      operationId: listItemShares
+      responses:
+        '200': { description: Outgoing and incoming conversation/memory item shares with storage mode and online status }
+    post:
+      operationId: createItemShare
+      responses:
+        '201': { description: Pending invitation created for exact conversation or memory IDs }
+  /v1/item-shares/{shareId}/respond:
+    post:
+      operationId: respondItemShare
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Recipient accepted or declined item share invitation }
+  /v1/item-shares/{shareId}:
+    delete:
+      operationId: revokeItemShare
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Item share revoked }
+  /v1/item-shares/{shareId}/conversations/{conversationId}:
+    get:
+      operationId: readSharedConversation
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Read-only live shared conversation routed to hosted DB or owner local data connector }
+  /v1/item-shares/memories/recall:
+    get:
+      operationId: recallSharedMemories
+      responses:
+        '200': { description: Attributed shared memories explicitly granted for recall }
+  /v1/connectors/{connectorId}/queue/policy:
+    get:
+      operationId: getConnectorQueuePolicy
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Owner capacity, queue, priority, aging, and keep_alive settings }
+    put:
+      operationId: saveConnectorQueuePolicy
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Queue policy updated }
+  /v1/connectors/{connectorId}/queue:
+    get:
+      operationId: getConnectorQueueStatus
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Sanitized connector queue counts, loaded models, estimated wait, and caller's own queued items }
+  /v1/connectors/{connectorId}/queue/{itemId}:
+    delete:
+      operationId: cancelConnectorQueueItem
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: itemId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Queued item cancelled }
+  /v1/auth/device/authorize:
+    post:
+      operationId: startDeviceEnrollment
+      responses:
+        '200': { description: RFC 8628 device_code, user_code, verification_uri, and polling interval }
+  /v1/auth/device/verify:
+    get:
+      operationId: inspectDeviceCode
+      responses:
+        '200': { description: Requested headless connector name, capabilities, and origin }
+    post:
+      operationId: approveDeviceCode
+      responses:
+        '200': { description: Owner approved or denied headless connector enrollment }
+  /v1/auth/device/token:
+    post:
+      operationId: pollDeviceToken
+      responses:
+        '200': { description: Origin-bound connector credential issued once after owner approval }
 components:
   securitySchemes:
     browserSession:

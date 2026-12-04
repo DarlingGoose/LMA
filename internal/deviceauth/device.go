@@ -65,6 +65,20 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		 expires_at DATETIME(6) NOT NULL, revoked_at DATETIME(6) NULL,
 		 INDEX (user_id, created_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_device_authorizations (
+		 device_code_hash BINARY(32) PRIMARY KEY,
+		 user_code VARCHAR(16) NOT NULL UNIQUE,
+		 device_name VARCHAR(128) NOT NULL DEFAULT '',
+		 capabilities_json TEXT NOT NULL,
+		 status VARCHAR(24) NOT NULL,
+		 approving_user_id VARCHAR(36) NULL,
+		 connector_id CHAR(36) NULL,
+		 interval_seconds INT NOT NULL DEFAULT 2,
+		 last_poll_at DATETIME(6) NULL,
+		 expires_at DATETIME(6) NOT NULL,
+		 created_at DATETIME(6) NOT NULL,
+		 INDEX (user_code, status)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate device auth: %w", err)

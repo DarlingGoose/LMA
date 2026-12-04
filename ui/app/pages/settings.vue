@@ -1,22 +1,29 @@
 <script setup lang="ts">
-import type { MemoryRecord, RetentionPolicy, UserInstructions } from '~/types/api'
+import type { MemoryRecord, RegistrationInvite, RetentionPolicy, UserInstructions } from '~/types/api'
 
 const route = useRoute()
 const api = useApi()
 const toast = useToast()
+const { user } = useAuth()
 const { themes, activeTheme, setTheme, resetToSystemDefault } = useTheme()
 const { storageMode, activeProjectId, refreshStorageMode } = useWorkspaceContext()
 
-type SettingsTab = 'appearance' | 'instructions' | 'memory' | 'storage' | 'sharing'
+type SettingsTab = 'appearance' | 'instructions' | 'memory' | 'storage' | 'sharing' | 'invites'
 const activeTab = ref<SettingsTab>('appearance')
 
-const tabItems: Array<{ id: SettingsTab; label: string; icon: string }> = [
-  { id: 'appearance', label: 'Appearance & Themes', icon: 'i-lucide-palette' },
-  { id: 'instructions', label: 'Custom Instructions', icon: 'i-lucide-sliders-horizontal' },
-  { id: 'memory', label: 'Memory (Opt-in)', icon: 'i-lucide-brain' },
-  { id: 'storage', label: 'Storage & Retention', icon: 'i-lucide-database' },
-  { id: 'sharing', label: 'Sharing & Apps', icon: 'i-lucide-share-2' },
-]
+const tabItems = computed<Array<{ id: SettingsTab; label: string; icon: string }>>(() => {
+  const base: Array<{ id: SettingsTab; label: string; icon: string }> = [
+    { id: 'appearance', label: 'Appearance & Themes', icon: 'i-lucide-palette' },
+    { id: 'instructions', label: 'Custom Instructions', icon: 'i-lucide-sliders-horizontal' },
+    { id: 'memory', label: 'Memory (Opt-in)', icon: 'i-lucide-brain' },
+    { id: 'storage', label: 'Storage & Retention', icon: 'i-lucide-database' },
+    { id: 'sharing', label: 'Sharing & Apps', icon: 'i-lucide-share-2' },
+  ]
+  if (user.value?.is_admin) {
+    base.push({ id: 'invites', label: 'Admin & Invites', icon: 'i-lucide-ticket' })
+  }
+  return base
+})
 
 // Custom instructions state
 const instructions = ref<UserInstructions>({
@@ -184,7 +191,7 @@ async function runBulkPurge() {
 watch(
   () => route.query.tab,
   (tab) => {
-    if (typeof tab === 'string' && tabItems.some(t => t.id === tab)) {
+    if (typeof tab === 'string' && tabItems.value.some(t => t.id === tab)) {
       activeTab.value = tab as SettingsTab
     }
   },
@@ -366,8 +373,171 @@ async function revokeAppGrant(id: string) {
   }
 }
 
+// Item Shares state (Task 22: selected chats & memories)
+interface ItemShareUI {
+  id: string
+  owner_username?: string
+  recipient_username?: string
+  item_kind: string
+  item_ids: string[]
+  share_mode: string
+  can_view_chat: boolean
+  can_view_memory: boolean
+  can_recall_memory: boolean
+  status: string
+  storage_mode?: string
+  storage_online?: boolean
+}
+
+const outgoingItemShares = ref<ItemShareUI[]>([])
+const incomingItemShares = ref<ItemShareUI[]>([])
+const itemShareRecipient = ref('')
+const itemShareKind = ref<'conversation' | 'memory'>('conversation')
+const itemShareIDsText = ref('')
+const itemShareRecall = ref(false)
+
+async function loadItemShares() {
+  try {
+    const res = await api.request<{ outgoing?: ItemShareUI[]; incoming?: ItemShareUI[] }>('/v1/item-shares')
+    outgoingItemShares.value = res.outgoing ?? []
+    incomingItemShares.value = res.incoming ?? []
+  } catch {
+    outgoingItemShares.value = []
+    incomingItemShares.value = []
+  }
+}
+
+async function createItemShare() {
+  const ids = itemShareIDsText.value.split(',').map(s => s.trim()).filter(Boolean)
+  if (!itemShareRecipient.value.trim() || ids.length === 0) return
+  try {
+    await api.request('/v1/item-shares', {
+      method: 'POST',
+      body: {
+        recipient_username: itemShareRecipient.value.trim(),
+        project_id: activeProjectId.value || undefined,
+        item_kind: itemShareKind.value,
+        item_ids: ids,
+        share_mode: 'live',
+        can_view_chat: itemShareKind.value === 'conversation',
+        can_view_memory: itemShareKind.value === 'memory',
+        can_recall_memory: itemShareKind.value === 'memory' && itemShareRecall.value,
+      },
+    })
+    itemShareRecipient.value = ''
+    itemShareIDsText.value = ''
+    toast.add({ title: 'Item share invitation sent', color: 'success' })
+    await loadItemShares()
+  } catch (e) {
+    toast.add({ title: 'Item share failed', description: String(e), color: 'error' })
+  }
+}
+
+async function respondItemShare(id: string, decision: 'accept' | 'decline') {
+  try {
+    await api.request(`/v1/item-shares/${encodeURIComponent(id)}/respond`, {
+      method: 'POST',
+      body: { decision },
+    })
+    toast.add({ title: `Item share ${decision}ed`, color: 'success' })
+    await loadItemShares()
+  } catch (e) {
+    toast.add({ title: 'Action failed', description: String(e), color: 'error' })
+  }
+}
+
+async function revokeItemShare(id: string) {
+  try {
+    await api.request(`/v1/item-shares/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    toast.add({ title: 'Item share revoked', color: 'success' })
+    await loadItemShares()
+  } catch (e) {
+    toast.add({ title: 'Revoke failed', description: String(e), color: 'error' })
+  }
+}
+
+// Admin registration invites state
+const adminInvites = ref<RegistrationInvite[]>([])
+const adminRegMode = ref('invite')
+const loadingInvites = ref(false)
+const creatingInvite = ref(false)
+const inviteAllowedUsername = ref('')
+const inviteNote = ref('')
+const inviteMaxUses = ref(1)
+const inviteExpiresHours = ref(168)
+const latestCreatedInvite = ref<{ code: string; invite_url: string } | null>(null)
+
+async function loadAdminInvites() {
+  if (!user.value?.is_admin) return
+  loadingInvites.value = true
+  try {
+    const res = await api.request<{ registration_mode?: string; invites?: RegistrationInvite[] }>('/v1/admin/invites')
+    adminRegMode.value = res.registration_mode || 'invite'
+    adminInvites.value = res.invites ?? []
+  } catch {
+    adminInvites.value = []
+  } finally {
+    loadingInvites.value = false
+  }
+}
+
+async function createAdminInvite() {
+  creatingInvite.value = true
+  latestCreatedInvite.value = null
+  try {
+    const res = await api.request<{ invite: RegistrationInvite; code: string; invite_url: string }>('/v1/admin/invites', {
+      method: 'POST',
+      body: {
+        allowed_username: inviteAllowedUsername.value.trim(),
+        note: inviteNote.value.trim(),
+        max_uses: inviteMaxUses.value,
+        expires_in_hours: inviteExpiresHours.value,
+      },
+    })
+    latestCreatedInvite.value = { code: res.code, invite_url: res.invite_url }
+    inviteAllowedUsername.value = ''
+    inviteNote.value = ''
+    inviteMaxUses.value = 1
+    toast.add({ title: 'Invite created', description: 'Copy the invite link now — the raw code is shown only once.', color: 'success' })
+    await loadAdminInvites()
+  } catch (e) {
+    toast.add({ title: 'Failed to create invite', description: String(e), color: 'error' })
+  } finally {
+    creatingInvite.value = false
+  }
+}
+
+async function revokeAdminInvite(id: string) {
+  try {
+    await api.request(`/v1/admin/invites/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    toast.add({ title: 'Invite revoked', color: 'success' })
+    await loadAdminInvites()
+  } catch (e) {
+    toast.add({ title: 'Failed to revoke invite', description: String(e), color: 'error' })
+  }
+}
+
+async function copyInviteText(value: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(value)
+    toast.add({ title: `${label} copied`, color: 'success' })
+  } catch {
+    toast.add({ title: 'Copy failed', color: 'error' })
+  }
+}
+
 onMounted(async () => {
-  await Promise.allSettled([loadInstructions(), loadRetention(), loadMemories(), refreshStorageMode(), refreshConnectors(), loadShares(), loadApps()])
+  await Promise.allSettled([
+    loadInstructions(),
+    loadRetention(),
+    loadMemories(),
+    refreshStorageMode(),
+    refreshConnectors(),
+    loadShares(),
+    loadApps(),
+    loadItemShares(),
+    loadAdminInvites(),
+  ])
 })
 </script>
 
@@ -691,7 +861,7 @@ onMounted(async () => {
     </section>
 
     <!-- 5. Sharing & Apps -->
-    <section v-else class="grid gap-6 lg:grid-cols-2">
+    <section v-else-if="activeTab === 'sharing'" class="grid gap-6 lg:grid-cols-2">
       <UCard class="lma-panel">
         <template #header>
           <h2 class="text-base font-semibold text-highlighted">Share a Connector (Owner)</h2>
@@ -808,6 +978,69 @@ onMounted(async () => {
 
         <UCard class="lma-panel">
           <template #header>
+            <h2 class="text-base font-semibold text-highlighted">Share Selected Chats &amp; Memories</h2>
+          </template>
+
+          <form class="space-y-2.5 text-xs mb-4" @submit.prevent="createItemShare">
+            <div class="grid gap-2 sm:grid-cols-2">
+              <UInput v-model="itemShareRecipient" size="xs" placeholder="Recipient username" aria-label="Item share recipient" />
+              <select
+                v-model="itemShareKind"
+                aria-label="Item type to share"
+                class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default"
+              >
+                <option value="conversation">Selected conversation(s)</option>
+                <option value="memory">Selected memory item(s)</option>
+              </select>
+            </div>
+            <UInput v-model="itemShareIDsText" size="xs" placeholder="Exact item IDs (comma-separated)" class="w-full" aria-label="Exact item IDs" />
+            <div class="flex items-center justify-between gap-2">
+              <USwitch v-if="itemShareKind === 'memory'" v-model="itemShareRecall" label="Allow recall in recipient chats" size="xs" />
+              <span v-else class="text-muted">Live read-only view (no reshare, no app access)</span>
+              <UButton type="submit" color="primary" size="xs" label="Send invite" />
+            </div>
+          </form>
+
+          <div class="space-y-2 text-xs border-t border-muted pt-3">
+            <p class="font-semibold text-highlighted">Outgoing ({{ outgoingItemShares.length }}) &amp; Incoming ({{ incomingItemShares.length }})</p>
+            <ul v-if="incomingItemShares.length > 0" class="space-y-1.5">
+              <li
+                v-for="is in incomingItemShares"
+                :key="is.id"
+                class="rounded border border-muted bg-default p-2 flex items-center justify-between gap-2"
+              >
+                <div class="min-w-0">
+                  <p class="font-medium text-highlighted truncate">
+                    {{ is.item_kind }} from {{ is.owner_username || 'owner' }} ({{ is.item_ids.length }} item{{ is.item_ids.length === 1 ? '' : 's' }})
+                  </p>
+                  <p class="text-muted">
+                    {{ is.status }} · {{ is.storage_mode || 'hosted' }} ({{ is.storage_online ? 'online' : 'offline' }})
+                  </p>
+                </div>
+                <div v-if="is.status === 'pending'" class="flex gap-1">
+                  <UButton size="xs" color="primary" label="Accept" @click="respondItemShare(is.id, 'accept')" />
+                  <UButton size="xs" color="neutral" variant="outline" label="Decline" @click="respondItemShare(is.id, 'decline')" />
+                </div>
+                <UButton v-else-if="is.status === 'active'" size="xs" color="error" variant="ghost" label="Leave" @click="revokeItemShare(is.id)" />
+              </li>
+            </ul>
+            <ul v-if="outgoingItemShares.length > 0" class="space-y-1.5">
+              <li
+                v-for="os in outgoingItemShares"
+                :key="os.id"
+                class="rounded border border-muted bg-default p-2 flex items-center justify-between gap-2"
+              >
+                <span class="truncate text-default">
+                  {{ os.item_kind }} → {{ os.recipient_username || 'recipient' }} ({{ os.status }})
+                </span>
+                <UButton v-if="os.status !== 'revoked'" size="xs" color="error" variant="soft" label="Revoke" @click="revokeItemShare(os.id)" />
+              </li>
+            </ul>
+          </div>
+        </UCard>
+
+        <UCard class="lma-panel">
+          <template #header>
             <h2 class="text-base font-semibold text-highlighted">Connected Apps &amp; OAuth Consent</h2>
           </template>
 
@@ -861,6 +1094,118 @@ onMounted(async () => {
           </div>
         </UCard>
       </div>
+    </section>
+
+    <!-- 6. Admin & Registration Invites -->
+    <section v-else-if="activeTab === 'invites' && user?.is_admin" class="grid gap-6 lg:grid-cols-12">
+      <UCard class="lma-panel lg:col-span-5">
+        <template #header>
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold text-highlighted">Create Registration Invite</h2>
+              <p class="text-xs text-muted">
+                Server registration mode: <code class="font-mono text-default">{{ adminRegMode }}</code>
+              </p>
+            </div>
+            <UBadge color="primary" variant="soft" size="xs">Admin</UBadge>
+          </div>
+        </template>
+
+        <form class="space-y-3" @submit.prevent="createAdminInvite">
+          <UFormField label="Restrict to username (optional)" hint="Leave blank so any username can redeem this invite.">
+            <UInput v-model="inviteAllowedUsername" placeholder="e.g. alice" class="w-full" />
+          </UFormField>
+
+          <UFormField label="Note (optional)">
+            <UInput v-model="inviteNote" placeholder="e.g. Home laptop or friend's account" class="w-full" />
+          </UFormField>
+
+          <div class="grid grid-cols-2 gap-3">
+            <UFormField label="Max uses">
+              <UInput v-model.number="inviteMaxUses" type="number" min="1" max="1000" class="w-full" />
+            </UFormField>
+            <UFormField label="Expires in (hours)">
+              <UInput v-model.number="inviteExpiresHours" type="number" min="1" max="8760" class="w-full" />
+            </UFormField>
+          </div>
+
+          <UButton
+            type="submit"
+            color="primary"
+            block
+            icon="i-lucide-ticket-plus"
+            :loading="creatingInvite"
+            label="Generate invite"
+          />
+        </form>
+
+        <div v-if="latestCreatedInvite" class="mt-4 pt-4 border-t border-muted space-y-2 text-xs">
+          <UAlert
+            color="success"
+            variant="soft"
+            icon="i-lucide-check-circle"
+            title="Invite ready (shown once)"
+            description="Share the registration link or raw invite code with the recipient."
+          />
+          <div class="space-y-1.5">
+            <div class="flex items-center gap-1.5">
+              <UInput :model-value="latestCreatedInvite.invite_url" readonly size="xs" class="flex-1 font-mono" />
+              <UButton size="xs" color="primary" variant="soft" label="Copy link" @click="copyInviteText(latestCreatedInvite.invite_url, 'Invite link')" />
+            </div>
+            <div class="flex items-center gap-1.5">
+              <UInput :model-value="latestCreatedInvite.code" readonly size="xs" class="flex-1 font-mono" />
+              <UButton size="xs" color="neutral" variant="outline" label="Copy code" @click="copyInviteText(latestCreatedInvite.code, 'Invite code')" />
+            </div>
+          </div>
+        </div>
+      </UCard>
+
+      <UCard class="lma-panel lg:col-span-7">
+        <template #header>
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-base font-semibold text-highlighted">Issued Invites ({{ adminInvites.length }})</h2>
+            <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-refresh-cw" :loading="loadingInvites" label="Refresh" @click="loadAdminInvites" />
+          </div>
+        </template>
+
+        <p v-if="adminInvites.length === 0" class="text-xs text-muted">
+          No invites issued yet. Create one to invite another user to this server.
+        </p>
+
+        <ul v-else class="space-y-2 text-xs">
+          <li
+            v-for="inv in adminInvites"
+            :key="inv.id"
+            class="rounded-lg border border-muted bg-default p-3 flex flex-wrap items-center justify-between gap-2"
+          >
+            <div class="min-w-0 space-y-0.5">
+              <div class="flex items-center gap-2">
+                <code class="font-mono text-highlighted">{{ inv.code_prefix }}…</code>
+                <UBadge :color="inv.active ? 'success' : 'neutral'" variant="soft" size="xs">
+                  {{ inv.revoked_at ? 'Revoked' : inv.active ? 'Active' : 'Used / Expired' }}
+                </UBadge>
+                <UBadge v-if="inv.allowed_username" color="info" variant="subtle" size="xs">
+                  @{{ inv.allowed_username }}
+                </UBadge>
+              </div>
+              <p class="text-muted">
+                Uses: {{ inv.used_count }} / {{ inv.max_uses }}
+                <span v-if="inv.expires_at"> · Expires {{ new Date(inv.expires_at).toLocaleString() }}</span>
+                <span v-if="inv.note"> · {{ inv.note }}</span>
+              </p>
+            </div>
+
+            <UButton
+              v-if="inv.active"
+              size="xs"
+              color="error"
+              variant="soft"
+              label="Revoke"
+              @click="revokeAdminInvite(inv.id)"
+            />
+          </li>
+        </ul>
+      </UCard>
     </section>
   </div>
 </template>
