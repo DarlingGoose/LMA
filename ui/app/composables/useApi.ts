@@ -1,0 +1,111 @@
+export interface SSEParsedEvent {
+  event: string
+  data: string
+}
+
+export function useApi() {
+  const config = useRuntimeConfig()
+  const apiBase = computed(() => (config.public.apiBase || '').replace(/\/$/, ''))
+
+  function resolveUrl(path: string): string {
+    if (path.startsWith('http://') || path.startsWith('https://')) {
+      return path
+    }
+    const normalized = path.startsWith('/') ? path : `/${path}`
+    return `${apiBase.value}${normalized}`
+  }
+
+  async function request<T>(
+    path: string,
+    options?: {
+      method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+      body?: Record<string, unknown> | unknown[]
+      query?: Record<string, string | number | boolean | undefined>
+      headers?: Record<string, string>
+    },
+  ): Promise<T> {
+    const ssrHeaders = import.meta.server ? useRequestHeaders(['cookie']) : {}
+    return await $fetch<T>(resolveUrl(path), {
+      method: options?.method ?? 'GET',
+      body: options?.body,
+      query: options?.query,
+      credentials: 'include',
+      headers: {
+        ...ssrHeaders,
+        ...(options?.headers ?? {}),
+      },
+    })
+  }
+
+  async function streamSSE(
+    path: string,
+    body: Record<string, unknown>,
+    onEvent: (ev: SSEParsedEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const resp = await fetch(resolveUrl(path), {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify(body),
+      signal,
+    })
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => resp.statusText)
+      throw new Error(errText || `Request failed (${resp.status})`)
+    }
+
+    if (!resp.body) {
+      throw new Error('Response body is empty')
+    }
+
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let currentEvent = 'message'
+    let dataLines: string[] = []
+
+    const flush = () => {
+      if (dataLines.length > 0) {
+        onEvent({
+          event: currentEvent || 'message',
+          data: dataLines.join('\n'),
+        })
+      }
+      currentEvent = 'message'
+      dataLines = []
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) {
+        flush()
+        break
+      }
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+
+      for (const line of lines) {
+        if (line === '') {
+          flush()
+        } else if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim()
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart())
+        }
+      }
+    }
+  }
+
+  return {
+    apiBase,
+    resolveUrl,
+    request,
+    streamSSE,
+  }
+}

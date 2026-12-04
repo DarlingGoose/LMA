@@ -1,0 +1,225 @@
+package datastore
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+const CurrentSchemaVersion = 1
+
+var (
+	ErrNotFound         = errors.New("record not found")
+	ErrForbidden        = errors.New("forbidden")
+	ErrInvalidInput     = errors.New("invalid input")
+	ErrConnectorOffline = errors.New("local data connector is offline")
+	ErrStoreLocked      = errors.New("local data store is locked by another writer")
+	ErrStaleGeneration  = errors.New("stale writer generation")
+	ErrDecryptFailed    = errors.New("failed to decrypt local data store (wrong key or corrupted file)")
+	ErrReviewRequired   = errors.New("storage mode change requires explicit user confirmation")
+)
+
+type AttachmentRef struct {
+	FileID      string `json:"file_id"`
+	ConnectorID string `json:"connector_id"`
+	Name        string `json:"name"`
+	ContentType string `json:"content_type,omitempty"`
+	SizeBytes   int64  `json:"size_bytes,omitempty"`
+}
+
+type ToolCallRecord struct {
+	CallID      string `json:"call_id"`
+	ServerID    string `json:"server_id"`
+	ToolName    string `json:"tool_name"`
+	ConnectorID string `json:"connector_id"`
+	Status      string `json:"status"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+type TurnUsage struct {
+	PromptTokens    int64 `json:"prompt_tokens,omitempty"`
+	EvalCount       int64 `json:"eval_count,omitempty"`
+	EvalDurationNS  int64 `json:"eval_duration_ns,omitempty"`
+	LoadDurationNS  int64 `json:"load_duration_ns,omitempty"`
+	TotalDurationNS int64 `json:"total_duration_ns,omitempty"`
+}
+
+// TokensPerSecond returns the truthful completed-turn generation speed in
+// tokens/sec, or (0, false) when duration/count is missing or non-positive.
+func (u *TurnUsage) TokensPerSecond() (float64, bool) {
+	if u == nil || u.EvalCount <= 0 || u.EvalDurationNS <= 0 {
+		return 0, false
+	}
+	return float64(u.EvalCount) / float64(u.EvalDurationNS) * 1e9, true
+}
+
+type Conversation struct {
+	ID                       string     `json:"id"`
+	ProjectID                string     `json:"project_id"`
+	OwnerUserID              string     `json:"owner_user_id"`
+	Title                    string     `json:"title"`
+	PreferredModel           string     `json:"preferred_model,omitempty"`
+	PreferredConnectorID     string     `json:"preferred_connector_id,omitempty"`
+	AutoCompact              bool       `json:"auto_compact"`
+	InstructionOverride      *string    `json:"instruction_override,omitempty"`
+	InstructionsDisabled     bool       `json:"instructions_disabled,omitempty"`
+	OptInPrivateInstructions bool       `json:"opt_in_private_instructions,omitempty"`
+	ArchivedAt               *time.Time `json:"archived_at,omitempty"`
+	LastActivityAt           time.Time  `json:"last_activity_at"`
+	CreatedAt                time.Time  `json:"created_at"`
+	UpdatedAt                time.Time  `json:"updated_at"`
+}
+
+type Message struct {
+	ID                    string           `json:"id"`
+	ConversationID        string           `json:"conversation_id"`
+	ProjectID             string           `json:"project_id"`
+	TurnID                string           `json:"turn_id"`
+	Role                  string           `json:"role"`
+	Content               string           `json:"content"`
+	Attachments           []AttachmentRef  `json:"attachments,omitempty"`
+	Model                 string           `json:"model,omitempty"`
+	ConnectorID           string           `json:"connector_id,omitempty"`
+	InstructionRevisionID string           `json:"instruction_revision_id,omitempty"`
+	ToolCalls             []ToolCallRecord `json:"tool_calls,omitempty"`
+	Usage                 *TurnUsage       `json:"usage,omitempty"`
+	Interrupted           bool             `json:"interrupted,omitempty"`
+	InterruptReason       string           `json:"interrupt_reason,omitempty"`
+	CreatedAt             time.Time        `json:"created_at"`
+}
+
+type CompactionCheckpoint struct {
+	ID                    string    `json:"id"`
+	ConversationID        string    `json:"conversation_id"`
+	ProjectID             string    `json:"project_id"`
+	Version               int       `json:"version"`
+	Summary               string    `json:"summary"`
+	CoveredUntilMessageID string    `json:"covered_until_message_id"`
+	Reason                string    `json:"reason"`
+	Model                 string    `json:"model,omitempty"`
+	ConnectorID           string    `json:"connector_id,omitempty"`
+	PromptTokens          int64     `json:"prompt_tokens,omitempty"`
+	EvalCount             int64     `json:"eval_count,omitempty"`
+	CreatedAt             time.Time `json:"created_at"`
+}
+
+type InstructionRevision struct {
+	RevisionID string    `json:"revision_id"`
+	Background string    `json:"background,omitempty"`
+	Tone       string    `json:"tone,omitempty"`
+	Additional string    `json:"additional,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type UserInstructions struct {
+	UserID     string                `json:"user_id"`
+	RevisionID string                `json:"revision_id,omitempty"`
+	Background string                `json:"background,omitempty"`
+	Tone       string                `json:"tone,omitempty"`
+	Additional string                `json:"additional,omitempty"`
+	Enabled    bool                  `json:"enabled"`
+	UpdatedAt  time.Time             `json:"updated_at"`
+	History    []InstructionRevision `json:"history,omitempty"`
+}
+
+type MemoryRecord struct {
+	ID                   string     `json:"id"`
+	ProjectID            string     `json:"project_id"`
+	OwnerUserID          string     `json:"owner_user_id"`
+	Status               string     `json:"status"` // candidate | confirmed | forgotten
+	Content              string     `json:"content"`
+	Tags                 []string   `json:"tags,omitempty"`
+	SourceConversationID string     `json:"source_conversation_id,omitempty"`
+	SourceMessageID      string     `json:"source_message_id,omitempty"`
+	RetainOnChatDelete   bool       `json:"retain_on_chat_delete,omitempty"`
+	ConfirmedAt          *time.Time `json:"confirmed_at,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
+}
+
+type RetentionPolicy struct {
+	UserID              string    `json:"user_id"`
+	ChatRetentionDays   *int      `json:"chat_retention_days,omitempty"`
+	MemoryRetentionDays *int      `json:"memory_retention_days,omitempty"`
+	MemoryOptIn         bool      `json:"memory_opt_in"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+type SearchQuery struct {
+	ProjectID   string     `json:"project_id"`
+	Query       string     `json:"query"`
+	Model       string     `json:"model,omitempty"`
+	ConnectorID string     `json:"connector_id,omitempty"`
+	From        *time.Time `json:"from,omitempty"`
+	To          *time.Time `json:"to,omitempty"`
+	Limit       int        `json:"limit,omitempty"`
+	Offset      int        `json:"offset,omitempty"`
+}
+
+type SearchHit struct {
+	ConversationID    string    `json:"conversation_id"`
+	ConversationTitle string    `json:"conversation_title"`
+	MessageID         string    `json:"message_id"`
+	TurnID            string    `json:"turn_id"`
+	ProjectID         string    `json:"project_id"`
+	Snippet           string    `json:"snippet"`
+	Model             string    `json:"model,omitempty"`
+	ConnectorID       string    `json:"connector_id,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+type DeleteReport struct {
+	DeletedConversations int       `json:"deleted_conversations"`
+	DeletedMessages      int       `json:"deleted_messages"`
+	DeletedCheckpoints   int       `json:"deleted_checkpoints"`
+	DeletedMemories      int       `json:"deleted_memories"`
+	CompletedAt          time.Time `json:"completed_at"`
+}
+
+type ExportBundle struct {
+	SchemaVersion int                    `json:"schema_version"`
+	ExportedAt    time.Time              `json:"exported_at"`
+	Conversations []Conversation         `json:"conversations"`
+	Messages      []Message              `json:"messages"`
+	Checkpoints   []CompactionCheckpoint `json:"checkpoints"`
+	Instructions  *UserInstructions      `json:"instructions,omitempty"`
+	Memories      []MemoryRecord         `json:"memories"`
+	Retention     *RetentionPolicy       `json:"retention,omitempty"`
+}
+
+// Backend is the unified private data persistence contract implemented by
+// HostedStore (MySQL), LocalStore (CLI-owned encrypted/plain file DB), and
+// RemoteStore (API-to-connector tunnel client over StreamData).
+type Backend interface {
+	CreateConversation(ctx context.Context, conv Conversation) (Conversation, error)
+	GetConversation(ctx context.Context, projectID, convID string) (Conversation, error)
+	ListConversations(ctx context.Context, projectID string, includeArchived bool, limit, offset int) ([]Conversation, error)
+	UpdateConversation(ctx context.Context, conv Conversation) (Conversation, error)
+	DeleteConversation(ctx context.Context, projectID, convID string) (DeleteReport, error)
+
+	AppendMessage(ctx context.Context, msg Message) (Message, error)
+	ListMessages(ctx context.Context, projectID, convID string) ([]Message, error)
+	SearchMessages(ctx context.Context, q SearchQuery) ([]SearchHit, error)
+	Reindex(ctx context.Context, projectID string) error
+
+	SaveCheckpoint(ctx context.Context, cp CompactionCheckpoint) (CompactionCheckpoint, error)
+	ListCheckpoints(ctx context.Context, projectID, convID string) ([]CompactionCheckpoint, error)
+
+	GetInstructions(ctx context.Context, userID string) (UserInstructions, error)
+	SaveInstructions(ctx context.Context, inst UserInstructions) (UserInstructions, error)
+	ClearInstructionsHistory(ctx context.Context, userID string) error
+
+	UpsertMemory(ctx context.Context, mem MemoryRecord) (MemoryRecord, error)
+	ListMemories(ctx context.Context, projectID string, status string) ([]MemoryRecord, error)
+	SearchMemories(ctx context.Context, projectID, query string, limit int) ([]MemoryRecord, error)
+	ForgetMemory(ctx context.Context, projectID, memoryID string) error
+
+	GetRetentionPolicy(ctx context.Context, userID string) (RetentionPolicy, error)
+	SaveRetentionPolicy(ctx context.Context, pol RetentionPolicy) (RetentionPolicy, error)
+	ApplyRetention(ctx context.Context, userID, projectID string, now time.Time) (DeleteReport, error)
+	BulkDeleteBefore(ctx context.Context, userID, projectID string, chatsBefore, memoriesBefore *time.Time) (DeleteReport, error)
+
+	ExportAll(ctx context.Context, userID, projectID string) (ExportBundle, error)
+	ImportBundle(ctx context.Context, userID string, bundle ExportBundle) error
+}

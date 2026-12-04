@@ -1,0 +1,427 @@
+@import "tailwindcss";
+@import "@nuxt/ui";
+
+/* Bind Tailwind dark: variant strictly to LMA dark themes so OS dark mode
+   cannot invert light themes. */
+@custom-variant dark (&:where(
+  html[data-lma-theme='noir-neon'], html[data-lma-theme='noir-neon'] *,
+  html[data-lma-theme='midnight-violet'], html[data-lma-theme='midnight-violet'] *,
+  html[data-lma-theme='woven-jade'], html[data-lma-theme='woven-jade'] *,
+  html[data-lma-theme='sumi-ink'], html[data-lma-theme='sumi-ink'] *,
+  html[data-lma-theme='midnight-indigo'], html[data-lma-theme='midnight-indigo'] *,
+  html[data-lma-theme='moss-parchment'], html[data-lma-theme='moss-parchment'] *,
+  html[data-lma-theme='plum-dusk'], html[data-lma-theme='plum-dusk'] *,
+  html[data-lma-theme='roasted-hojicha'], html[data-lma-theme='roasted-hojicha'] *
+));
+
+[data-reka-popper-content-wrapper] {
+  z-index: 60 !important;
+}
+
+/* Map LMA palette variables onto Nuxt UI v4 semantic tokens */
+html[data-lma-theme],
+html:not([data-lma-theme]) {
+  color-scheme: light;
+  --ui-bg: var(--lma-canvas);
+  --ui-bg-muted: var(--lma-soft);
+  --ui-bg-elevated: var(--lma-surface);
+  --ui-bg-accented: var(--lma-accented);
+  --ui-bg-inverted: var(--lma-primary);
+
+  --ui-text: var(--lma-text);
+  --ui-text-highlighted: var(--lma-text);
+  --ui-text-toned: var(--lma-text-muted);
+  --ui-text-muted: var(--lma-text-muted);
+  --ui-text-dimmed: color-mix(in srgb, var(--lma-text-muted) 85%, var(--lma-text));
+  --ui-text-inverted: var(--lma-on-primary);
+
+  --ui-border: color-mix(in srgb, var(--lma-text) 20%, var(--lma-surface));
+  --ui-border-muted: color-mix(in srgb, var(--lma-text) 13%, var(--lma-surface));
+  --ui-border-accented: color-mix(in srgb, var(--lma-text) 32%, var(--lma-surface));
+  --ui-border-inverted: var(--lma-primary-hover);
+
+  --ui-primary: var(--lma-primary);
+  --ui-radius: 0.5rem;
+
+  --ui-color-primary-50: color-mix(in srgb, var(--lma-primary) 7%, var(--lma-canvas));
+  --ui-color-primary-100: color-mix(in srgb, var(--lma-primary) 13%, var(--lma-canvas));
+  --ui-color-primary-200: color-mix(in srgb, var(--lma-primary) 25%, var(--lma-canvas));
+  --ui-color-primary-300: color-mix(in srgb, var(--lma-primary) 45%, var(--lma-canvas));
+  --ui-color-primary-400: color-mix(in srgb, var(--lma-primary) 75%, var(--lma-canvas));
+  --ui-color-primary-500: var(--lma-primary);
+  --ui-color-primary-600: color-mix(in srgb, var(--lma-primary) 85%, #000);
+  --ui-color-primary-700: color-mix(in srgb, var(--lma-primary) 68%, #000);
+  --ui-color-primary-800: color-mix(in srgb, var(--lma-primary) 50%, #000);
+  --ui-color-primary-900: color-mix(in srgb, var(--lma-primary) 34%, #000);
+  --ui-color-primary-950: color-mix(in srgb, var(--lma-primary) 20%, #000);
+
+  --ui-success: color-mix(in srgb, var(--lma-primary) 72%, #15803d);
+  --ui-info: color-mix(in srgb, var(--lma-primary) 65%, #2563eb);
+  --ui-warning: color-mix(in srgb, var(--lma-primary) 18%, #b45309);
+  --ui-error: color-mix(in srgb, var(--lma-primary) 14%, #b91c1c);
+  --ui-color-success: var(--ui-success);
+  --ui-color-success-500: var(--ui-success);
+  --ui-color-info: var(--ui-info);
+  --ui-color-info-500: var(--ui-info);
+  --ui-color-warning: var(--ui-warning);
+  --ui-color-warning-500: var(--ui-warning);
+  --ui-color-error: var(--ui-error);
+  --ui-color-error-500: var(--ui-error);
+
+  --lma-shadow: 0 2px 6px color-mix(in srgb, var(--lma-text) 5%, transparent),
+                0 14px 32px color-mix(in srgb, var(--lma-text) 7%, transparent);
+}
+
+html[data-lma-theme='noir-neon'],
+html[data-lma-theme='midnight-violet'],
+html[data-lma-theme='woven-jade'],
+html[data-lma-theme='sumi-ink'],
+html[data-lma-theme='midnight-indigo'],
+html[data-lma-theme='moss-parchment'],
+html[data-lma-theme='plum-dusk'],
+html[data-lma-theme='roasted-hojicha'] {
+  color-scheme: dark;
+  --lma-shadow: 0 4px 12px rgba(0, 0, 0, 0.28), 0 18px 42px rgba(0, 0, 0, 0.34);
+  --ui-color-primary-600: color-mix(in srgb, var(--lma-primary) 88%, #000);
+  --ui-success: color-mix(in srgb, var(--lma-primary) 75%, #4ade80);
+  --ui-info: color-mix(in srgb, var(--lma-primary) 62%, #60a5fa);
+  --ui-warning: color-mix(in srgb, var(--lma-primary) 15%, #fcd34d);
+  --ui-error: color-mix(in srgb, var(--lma-primary) 15%, #f87171);
+  --ui-color-success: var(--ui-success);
+  --ui-color-success-500: var(--ui-success);
+  --ui-color-warning: var(--ui-warning);
+  --ui-color-warning-500: var(--ui-warning);
+  --ui-color-error: var(--ui-error);
+  --ui-color-error-500: var(--ui-error);
+  --ui-color-info: var(--ui-info);
+  --ui-color-info-500: var(--ui-info);
+}
+
+/* Reference default: vintage-paper */
+html[data-lma-theme='vintage-paper'],
+html:not([data-lma-theme]) {
+  --lma-canvas: #f4eeea;
+  --lma-soft: #ede2dd;
+  --lma-surface: #fffaf7;
+  --lma-accented: #e3d1cf;
+  --lma-primary: #56516f;
+  --lma-primary-hover: #403b57;
+  --lma-text: #282539;
+  --lma-text-muted: #5c5668;
+  --lma-on-primary: #ffffff;
+}
+
+html[data-lma-theme='cherry-blossom'] {
+  --lma-canvas: #fff5f7;
+  --lma-soft: #ffe7ee;
+  --lma-surface: #fffafd;
+  --lma-accented: #fbd2df;
+  --lma-primary: #ad315e;
+  --lma-primary-hover: #8e2149;
+  --lma-text: #48263a;
+  --lma-text-muted: #795366;
+  --lma-on-primary: #ffffff;
+}
+
+html[data-lma-theme='noir-neon'] {
+  --lma-canvas: #0c0b19;
+  --lma-soft: #171427;
+  --lma-surface: #211b35;
+  --lma-accented: #322542;
+  --lma-primary: #ef64b2;
+  --lma-primary-hover: #ff85c7;
+  --lma-text: #f8edf7;
+  --lma-text-muted: #c8b1ca;
+  --lma-on-primary: #231029;
+}
+
+html[data-lma-theme='pastel-lavender'] {
+  --lma-canvas: #f5f1fc;
+  --lma-soft: #e9e1f7;
+  --lma-surface: #fffaff;
+  --lma-accented: #d8c8ec;
+  --lma-primary: #66509d;
+  --lma-primary-hover: #4e397e;
+  --lma-text: #302442;
+  --lma-text-muted: #615174;
+  --lma-on-primary: #ffffff;
+}
+
+html[data-lma-theme='moss-and-stone'] {
+  --lma-canvas: #eff1e6;
+  --lma-soft: #e2e7d9;
+  --lma-surface: #fbfcf5;
+  --lma-accented: #cbd5c2;
+  --lma-primary: #405a42;
+  --lma-primary-hover: #304532;
+  --lma-text: #253629;
+  --lma-text-muted: #485c49;
+  --lma-on-primary: #ffffff;
+}
+
+html[data-lma-theme='warm-monochrome'] {
+  --lma-canvas: #faf5e8;
+  --lma-soft: #eee5ce;
+  --lma-surface: #fffcf5;
+  --lma-accented: #dfcfaa;
+  --lma-primary: #795826;
+  --lma-primary-hover: #5d421b;
+  --lma-text: #3c2d19;
+  --lma-text-muted: #65502f;
+  --lma-on-primary: #ffffff;
+}
+
+html[data-lma-theme='forest-walk'] {
+  --lma-canvas: #f9f6e8;
+  --lma-soft: #eae9d5;
+  --lma-surface: #fffdf5;
+  --lma-accented: #d6d9b7;
+  --lma-primary: #50652d;
+  --lma-primary-hover: #384a20;
+  --lma-text: #27331a;
+  --lma-text-muted: #505e3b;
+  --lma-on-primary: #ffffff;
+}
+
+html[data-lma-theme='sunflower-field'] {
+  --lma-canvas: #fffbea;
+  --lma-soft: #fff1be;
+  --lma-surface: #fffdf5;
+  --lma-accented: #f1da82;
+  --lma-primary: #5b6522;
+  --lma-primary-hover: #46501a;
+  --lma-text: #312c17;
+  --lma-text-muted: #635a32;
+  --lma-on-primary: #ffffff;
+}
+
+html[data-lma-theme='midnight-violet'] {
+  --lma-canvas: #0e0b1d;
+  --lma-soft: #17132d;
+  --lma-surface: #241d42;
+  --lma-accented: #352855;
+  --lma-primary: #a78bfa;
+  --lma-primary-hover: #c4b5fd;
+  --lma-text: #f4efff;
+  --lma-text-muted: #bdb0dc;
+  --lma-on-primary: #1b1236;
+}
+
+html[data-lma-theme='bubblegum-pop'] {
+  --lma-canvas: #fff8f1;
+  --lma-soft: #ffece7;
+  --lma-surface: #fffefd;
+  --lma-accented: #ffd7df;
+  --lma-primary: #7c477e;
+  --lma-primary-hover: #603263;
+  --lma-text: #38263e;
+  --lma-text-muted: #715779;
+  --lma-on-primary: #ffffff;
+}
+
+html[data-lma-theme='woven-jade'] {
+  --lma-canvas: #111c18;
+  --lma-soft: #17241f;
+  --lma-surface: #1d2c25;
+  --lma-accented: #273b31;
+  --lma-primary: #83b69d;
+  --lma-primary-hover: #9ac8b1;
+  --lma-text: #e4ece5;
+  --lma-text-muted: #a8b9ae;
+  --lma-on-primary: #111c18;
+}
+
+html[data-lma-theme='sumi-ink'] {
+  --lma-canvas: #151719;
+  --lma-soft: #1a1d20;
+  --lma-surface: #202428;
+  --lma-accented: #2b3036;
+  --lma-primary: #8ac6ac;
+  --lma-primary-hover: #a0d4be;
+  --lma-text: #e7e9e7;
+  --lma-text-muted: #a8b1b0;
+  --lma-on-primary: #151719;
+}
+
+html[data-lma-theme='midnight-indigo'] {
+  --lma-canvas: #111827;
+  --lma-soft: #161f30;
+  --lma-surface: #1c2638;
+  --lma-accented: #27344d;
+  --lma-primary: #91b6e8;
+  --lma-primary-hover: #aac8f0;
+  --lma-text: #e5eaf4;
+  --lma-text-muted: #a7b4ca;
+  --lma-on-primary: #111827;
+}
+
+html[data-lma-theme='moss-parchment'] {
+  --lma-canvas: #191d16;
+  --lma-soft: #1f251b;
+  --lma-surface: #252d21;
+  --lma-accented: #323c2c;
+  --lma-primary: #b2ca91;
+  --lma-primary-hover: #c4d8a8;
+  --lma-text: #e9e9d9;
+  --lma-text-muted: #b1baa4;
+  --lma-on-primary: #191d16;
+}
+
+html[data-lma-theme='plum-dusk'] {
+  --lma-canvas: #211b28;
+  --lma-soft: #282130;
+  --lma-surface: #302738;
+  --lma-accented: #3f334a;
+  --lma-primary: #c7a9df;
+  --lma-primary-hover: #d6bee9;
+  --lma-text: #ede5f0;
+  --lma-text-muted: #beb0c7;
+  --lma-on-primary: #211b28;
+}
+
+html[data-lma-theme='roasted-hojicha'] {
+  --lma-canvas: #211b18;
+  --lma-soft: #28211d;
+  --lma-surface: #302722;
+  --lma-accented: #40342d;
+  --lma-primary: #d9b38c;
+  --lma-primary-hover: #e5c6a6;
+  --lma-text: #eee5da;
+  --lma-text-muted: #c4b2a4;
+  --lma-on-primary: #211b18;
+}
+
+body {
+  background-color: var(--ui-bg);
+  color: var(--ui-text);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.lma-panel {
+  background: var(--ui-bg-elevated);
+  border: 1px solid var(--ui-border-muted);
+  border-radius: calc(var(--ui-radius) * 1.5);
+  box-shadow: var(--lma-shadow);
+}
+
+/* Sanitized chat Markdown rendering */
+.lma-markdown {
+  min-width: 0;
+  word-break: normal;
+  overflow-wrap: break-word;
+  font-size: 0.9rem;
+  line-height: 1.65;
+  color: var(--ui-text);
+}
+
+.lma-markdown > :first-child { margin-top: 0; }
+.lma-markdown > :last-child { margin-bottom: 0; }
+.lma-markdown p,
+.lma-markdown ul,
+.lma-markdown ol,
+.lma-markdown blockquote,
+.lma-markdown pre,
+.lma-markdown table {
+  margin-block: 0.7rem;
+}
+.lma-markdown ul { list-style: disc; padding-inline-start: 1.4rem; }
+.lma-markdown ol { list-style: decimal; padding-inline-start: 1.4rem; }
+.lma-markdown li + li { margin-top: 0.25rem; }
+.lma-markdown h1,
+.lma-markdown h2,
+.lma-markdown h3,
+.lma-markdown h4 {
+  margin-block: 1rem 0.45rem;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--ui-text-highlighted);
+}
+.lma-markdown h1 { font-size: 1.25rem; }
+.lma-markdown h2 { font-size: 1.125rem; }
+.lma-markdown h3 { font-size: 1rem; }
+.lma-markdown a {
+  color: var(--ui-primary);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.lma-markdown a:focus-visible {
+  border-radius: 0.2rem;
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+}
+.lma-markdown blockquote {
+  border-inline-start: 3px solid var(--ui-border-accented);
+  padding-inline-start: 0.9rem;
+  color: var(--ui-text-muted);
+}
+.lma-markdown code {
+  border-radius: 0.3rem;
+  background: var(--ui-bg-muted);
+  padding: 0.1rem 0.35rem;
+  font-size: 0.82em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.lma-markdown .lma-code-block {
+  position: relative;
+  margin-block: 0.75rem;
+  border: 1px solid var(--ui-border);
+  border-radius: 0.6rem;
+  background: var(--ui-bg-muted);
+  overflow: hidden;
+}
+.lma-markdown .lma-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.35rem 0.75rem;
+  border-bottom: 1px solid var(--ui-border-muted);
+  font-size: 0.75rem;
+  color: var(--ui-text-muted);
+}
+.lma-markdown .lma-code-copy {
+  cursor: pointer;
+  border-radius: 0.35rem;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.75rem;
+  color: var(--ui-text);
+  background: var(--ui-bg-elevated);
+  border: 1px solid var(--ui-border);
+}
+.lma-markdown .lma-code-copy:hover {
+  background: var(--ui-bg-accented);
+}
+.lma-markdown .lma-code-copy:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+}
+.lma-markdown pre {
+  margin: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 0.85rem;
+}
+.lma-markdown pre code {
+  background: transparent;
+  padding: 0;
+  font-size: 0.8125rem;
+}
+.lma-markdown hr {
+  margin-block: 1rem;
+  border-color: var(--ui-border);
+}
+.lma-markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+.lma-markdown th,
+.lma-markdown td {
+  border: 1px solid var(--ui-border);
+  padding: 0.4rem 0.65rem;
+  text-align: start;
+}
+.lma-markdown th {
+  background: var(--ui-bg-muted);
+  font-weight: 600;
+}

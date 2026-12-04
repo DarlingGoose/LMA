@@ -1,0 +1,29 @@
+# Chat Parity Checklist (`jpn-learning` vs LMA)
+
+This checklist audits reusable chat capabilities from `/home/n9s/go/src/github.com/DarlingGoose/jpn-learning` (`pkg/chat`, `pkg/handlers/chathandler`) against LMA's original Apache-2.0 implementation in `internal/chat/` and `internal/datastore/`.
+
+## Ported / Adapted Capabilities
+
+| Capability | Status in LMA | Notes |
+| --- | --- | --- |
+| Conversations CRUD (create, list, get, rename, archive, delete) | Implemented | Scoped to exact `project_id` (personal Default project by default); routes to hosted MySQL or local data connector (`StreamData`). |
+| Persisted messages + idempotent turn IDs | Implemented | Stored as source Markdown + separate `AttachmentRef` metadata; deduplicated on `(conversation_id, turn_id, role)` across reconnects. |
+| SSE streaming & truthful activity events | Implemented | `connection_selected`, `status` (`waiting_for_model`, `generating`, `calling_tool`, `compacting`, `finalizing`), `text_delta`, `tool_started/finished/failed`, `compaction`, `cancelled`, `final`, `error`. |
+| Stop / cancel active turn | Implemented | `POST /v1/chat/turns/{turnId}/cancel` and client disconnect cancel upstream Ollama inference and MCP tool streams via yamux FIN; persists `interrupted: true` turn. |
+| Completed-turn generation speed & rolling average | Implemented | Exact `eval_count / eval_duration * 1e9` tokens/sec; never fabricated for missing/zero duration or interrupted turns; rolling average includes sample count. |
+| Context compaction (auto + manual "Compact now") | Implemented | Preserves original transcript; `compact/preview` proposes checkpoint without applying; `compact/apply` saves deduplicated versioned checkpoints. |
+| Global custom instructions + per-chat override/disable | Implemented | `GET/PUT /v1/chat/instructions`, `DELETE /v1/chat/instructions/history`, per-chat `instruction_override`/`instructions_disabled`, revision IDs recorded on turns. |
+| Full-text chat search & reindex | Implemented | Project-scoped search with snippets and date/model/connector filters; independent of opt-in memory. |
+| Opt-in long-term memory (`agentmemory`-compatible contract) | Implemented | Original Apache-2.0 adapter over `datastore.Backend` (hosted & local) while `agentmemory` upstream license remains pending in `docs/THIRD_PARTY.md`. Disabled until `memory_opt_in=true`; candidate review, provenance, forget, and retention supported. |
+| Separate chat & memory retention + bulk purge | Implemented | `GET/PUT /v1/chat/retention`, `POST /v1/chat/retention/purge`; cascade-deletes derived memories unless `retain_on_chat_delete=true`. |
+| Local-mode offline unsaved browser session | Implemented | When local data connector is offline, `POST /v1/chat/stream` streams from Ollama with `unsaved: true` and writes zero rows to hosted MySQL. |
+| MCP tool calling | Implemented | Uses LMA's MCP registry (`internal/mcp`) with per-chat tool allowlist, bounded rounds/output, and explicit untrusted-output framing. |
+
+## Explicitly Omitted `jpn-learning`-Only Features
+
+The following domain-specific features from `jpn-learning` have no backing data in LMA and are intentionally omitted:
+
+- **Course & lesson search (`course_search.go`)**: Tied to `jpn-learning` Japanese curriculum tables.
+- **Notes, comments, and study-project sections (`pkg/note`, `pkg/project`)**: Replaced by LMA's general-purpose workspaces/projects (`internal/workspace`) and sandboxed file connector (Task 12).
+- **Japanese dictionary / kanji / SRS flashcard tools**: Learning-app-specific tools; users can connect equivalent MCP servers via `lma mcp connect`.
+- **External webhook message ingestion (`WebhookRequest`)**: Omitted in favor of authenticated browser sessions and delegated external app OAuth (Task 14).

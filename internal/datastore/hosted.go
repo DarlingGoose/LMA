@@ -1,0 +1,931 @@
+package datastore
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type StorageMode string
+
+const (
+	ModeHosted StorageMode = "hosted"
+	ModeLocal  StorageMode = "local"
+)
+
+type UserStoragePreference struct {
+	UserID      string      `json:"user_id"`
+	Mode        StorageMode `json:"mode"`
+	ConnectorID string      `json:"connector_id,omitempty"`
+	UpdatedAt   time.Time   `json:"updated_at"`
+}
+
+// HostedStore implements Backend in shared MySQL/MariaDB for users/projects
+// configured for hosted persistence, and stores only opaque storage-mode
+// routing metadata for local-mode users (never their private content).
+type HostedStore struct {
+	DB *sql.DB
+}
+
+func Migrate(ctx context.Context, db *sql.DB) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS lma_user_storage_modes (
+			user_id VARCHAR(36) PRIMARY KEY,
+			mode VARCHAR(16) NOT NULL DEFAULT 'hosted',
+			connector_id VARCHAR(36) NOT NULL DEFAULT '',
+			updated_at DATETIME(6) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_chat_conversations (
+			id CHAR(36) PRIMARY KEY,
+			project_id CHAR(36) NOT NULL,
+			owner_user_id VARCHAR(36) NOT NULL,
+			title VARCHAR(255) NOT NULL,
+			preferred_model VARCHAR(128) NOT NULL DEFAULT '',
+			preferred_connector_id VARCHAR(36) NOT NULL DEFAULT '',
+			auto_compact TINYINT(1) NOT NULL DEFAULT 1,
+			instruction_override MEDIUMTEXT NULL,
+			instructions_disabled TINYINT(1) NOT NULL DEFAULT 0,
+			opt_in_private_instructions TINYINT(1) NOT NULL DEFAULT 0,
+			archived_at DATETIME(6) NULL,
+			last_activity_at DATETIME(6) NOT NULL,
+			created_at DATETIME(6) NOT NULL,
+			updated_at DATETIME(6) NOT NULL,
+			INDEX (project_id, last_activity_at),
+			INDEX (owner_user_id, last_activity_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_chat_messages (
+			id CHAR(36) PRIMARY KEY,
+			conversation_id CHAR(36) NOT NULL,
+			project_id CHAR(36) NOT NULL,
+			turn_id VARCHAR(64) NOT NULL,
+			role VARCHAR(16) NOT NULL,
+			content MEDIUMTEXT NOT NULL,
+			attachments_json MEDIUMTEXT NULL,
+			model VARCHAR(128) NOT NULL DEFAULT '',
+			connector_id VARCHAR(36) NOT NULL DEFAULT '',
+			instruction_revision_id VARCHAR(64) NOT NULL DEFAULT '',
+			tool_calls_json MEDIUMTEXT NULL,
+			usage_json TEXT NULL,
+			interrupted TINYINT(1) NOT NULL DEFAULT 0,
+			interrupt_reason VARCHAR(255) NOT NULL DEFAULT '',
+			created_at DATETIME(6) NOT NULL,
+			UNIQUE KEY uniq_conv_turn_role (conversation_id, turn_id, role),
+			INDEX (project_id, created_at),
+			INDEX (conversation_id, created_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_chat_checkpoints (
+			id CHAR(36) PRIMARY KEY,
+			conversation_id CHAR(36) NOT NULL,
+			project_id CHAR(36) NOT NULL,
+			version INT NOT NULL,
+			summary MEDIUMTEXT NOT NULL,
+			covered_until_message_id CHAR(36) NOT NULL,
+			reason VARCHAR(128) NOT NULL DEFAULT '',
+			model VARCHAR(128) NOT NULL DEFAULT '',
+			connector_id VARCHAR(36) NOT NULL DEFAULT '',
+			prompt_tokens BIGINT NOT NULL DEFAULT 0,
+			eval_count BIGINT NOT NULL DEFAULT 0,
+			created_at DATETIME(6) NOT NULL,
+			UNIQUE KEY uniq_conv_covered (conversation_id, covered_until_message_id),
+			INDEX (conversation_id, version)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_user_instructions (
+			user_id VARCHAR(36) PRIMARY KEY,
+			revision_id VARCHAR(64) NOT NULL DEFAULT '',
+			background MEDIUMTEXT NOT NULL,
+			tone MEDIUMTEXT NOT NULL,
+			additional MEDIUMTEXT NOT NULL,
+			enabled TINYINT(1) NOT NULL DEFAULT 0,
+			history_json MEDIUMTEXT NULL,
+			updated_at DATETIME(6) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_memories (
+			id CHAR(36) PRIMARY KEY,
+			project_id CHAR(36) NOT NULL,
+			owner_user_id VARCHAR(36) NOT NULL,
+			status VARCHAR(16) NOT NULL DEFAULT 'candidate',
+			content MEDIUMTEXT NOT NULL,
+			tags_json TEXT NULL,
+			source_conversation_id VARCHAR(36) NOT NULL DEFAULT '',
+			source_message_id VARCHAR(36) NOT NULL DEFAULT '',
+			retain_on_chat_delete TINYINT(1) NOT NULL DEFAULT 0,
+			confirmed_at DATETIME(6) NULL,
+			created_at DATETIME(6) NOT NULL,
+			updated_at DATETIME(6) NOT NULL,
+			INDEX (project_id, status, updated_at),
+			INDEX (source_conversation_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_retention_policies (
+			user_id VARCHAR(36) PRIMARY KEY,
+			chat_retention_days INT NULL,
+			memory_retention_days INT NULL,
+			memory_opt_in TINYINT(1) NOT NULL DEFAULT 0,
+			updated_at DATETIME(6) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migrate datastore schema: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s HostedStore) GetStoragePreference(ctx context.Context, userID string) (UserStoragePreference, error) {
+	var p UserStoragePreference
+	var modeStr string
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT user_id, mode, connector_id, updated_at FROM lma_user_storage_modes WHERE user_id=?`,
+		userID,
+	).Scan(&p.UserID, &modeStr, &p.ConnectorID, &p.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserStoragePreference{UserID: userID, Mode: ModeHosted}, nil
+	}
+	if err != nil {
+		return UserStoragePreference{}, err
+	}
+	p.Mode = StorageMode(modeStr)
+	return p, nil
+}
+
+func (s HostedStore) SetStoragePreference(ctx context.Context, userID string, mode StorageMode, connectorID string) (UserStoragePreference, error) {
+	if mode != ModeHosted && mode != ModeLocal {
+		return UserStoragePreference{}, ErrInvalidInput
+	}
+	if mode == ModeLocal && strings.TrimSpace(connectorID) == "" {
+		return UserStoragePreference{}, fmt.Errorf("%w: connector_id is required for local storage mode", ErrInvalidInput)
+	}
+	if mode == ModeHosted {
+		connectorID = ""
+	}
+	now := time.Now().UTC()
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO lma_user_storage_modes (user_id, mode, connector_id, updated_at)
+		 VALUES (?,?,?,?)
+		 ON DUPLICATE KEY UPDATE mode=VALUES(mode), connector_id=VALUES(connector_id), updated_at=VALUES(updated_at)`,
+		userID, string(mode), strings.TrimSpace(connectorID), now,
+	)
+	if err != nil {
+		return UserStoragePreference{}, err
+	}
+	return UserStoragePreference{
+		UserID:      userID,
+		Mode:        mode,
+		ConnectorID: strings.TrimSpace(connectorID),
+		UpdatedAt:   now,
+	}, nil
+}
+
+// --- Backend implementation (Hosted MySQL) ---
+
+func (s HostedStore) CreateConversation(ctx context.Context, conv Conversation) (Conversation, error) {
+	if conv.ProjectID == "" || conv.OwnerUserID == "" {
+		return Conversation{}, ErrInvalidInput
+	}
+	now := time.Now().UTC()
+	if conv.ID == "" {
+		conv.ID = uuid.NewString()
+	}
+	if strings.TrimSpace(conv.Title) == "" {
+		conv.Title = "New chat"
+	}
+	conv.CreatedAt = now
+	conv.UpdatedAt = now
+	conv.LastActivityAt = now
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO lma_chat_conversations (id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		conv.ID, conv.ProjectID, conv.OwnerUserID, conv.Title, conv.PreferredModel, conv.PreferredConnectorID,
+		boolToInt(conv.AutoCompact), conv.InstructionOverride, boolToInt(conv.InstructionsDisabled),
+		boolToInt(conv.OptInPrivateInstructions), conv.ArchivedAt, conv.LastActivityAt, conv.CreatedAt, conv.UpdatedAt,
+	)
+	if err != nil {
+		return Conversation{}, err
+	}
+	return conv, nil
+}
+
+func (s HostedStore) GetConversation(ctx context.Context, projectID, convID string) (Conversation, error) {
+	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
+	      FROM lma_chat_conversations WHERE id=?`
+	args := []any{convID}
+	if projectID != "" {
+		q += ` AND project_id=?`
+		args = append(args, projectID)
+	}
+	row := s.DB.QueryRowContext(ctx, q, args...)
+	return scanHostedConversation(row)
+}
+
+func (s HostedStore) ListConversations(ctx context.Context, projectID string, includeArchived bool, limit, offset int) ([]Conversation, error) {
+	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
+	      FROM lma_chat_conversations WHERE project_id=?`
+	if !includeArchived {
+		q += ` AND archived_at IS NULL`
+	}
+	q += ` ORDER BY last_activity_at DESC`
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	q += fmt.Sprintf(" LIMIT %d OFFSET %d", limit, offset)
+	rows, err := s.DB.QueryContext(ctx, q, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Conversation
+	for rows.Next() {
+		c, err := scanHostedConversation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s HostedStore) UpdateConversation(ctx context.Context, conv Conversation) (Conversation, error) {
+	now := time.Now().UTC()
+	conv.UpdatedAt = now
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE lma_chat_conversations
+		 SET title=?, preferred_model=?, preferred_connector_id=?, auto_compact=?, instruction_override=?, instructions_disabled=?, opt_in_private_instructions=?, archived_at=?, updated_at=?
+		 WHERE id=? AND project_id=?`,
+		conv.Title, conv.PreferredModel, conv.PreferredConnectorID, boolToInt(conv.AutoCompact),
+		conv.InstructionOverride, boolToInt(conv.InstructionsDisabled), boolToInt(conv.OptInPrivateInstructions),
+		conv.ArchivedAt, now, conv.ID, conv.ProjectID,
+	)
+	if err != nil {
+		return Conversation{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Conversation{}, ErrNotFound
+	}
+	return s.GetConversation(ctx, conv.ProjectID, conv.ID)
+}
+
+func (s HostedStore) DeleteConversation(ctx context.Context, projectID, convID string) (DeleteReport, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return DeleteReport{}, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM lma_chat_conversations WHERE id=? AND project_id=?`, convID, projectID)
+	if err != nil {
+		return DeleteReport{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return DeleteReport{}, ErrNotFound
+	}
+	mRes, err := tx.ExecContext(ctx, `DELETE FROM lma_chat_messages WHERE conversation_id=?`, convID)
+	if err != nil {
+		return DeleteReport{}, err
+	}
+	cpRes, err := tx.ExecContext(ctx, `DELETE FROM lma_chat_checkpoints WHERE conversation_id=?`, convID)
+	if err != nil {
+		return DeleteReport{}, err
+	}
+	memRes, err := tx.ExecContext(ctx, `DELETE FROM lma_memories WHERE source_conversation_id=? AND retain_on_chat_delete=0`, convID)
+	if err != nil {
+		return DeleteReport{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return DeleteReport{}, err
+	}
+	mN, _ := mRes.RowsAffected()
+	cpN, _ := cpRes.RowsAffected()
+	memN, _ := memRes.RowsAffected()
+	return DeleteReport{
+		DeletedConversations: 1,
+		DeletedMessages:      int(mN),
+		DeletedCheckpoints:   int(cpN),
+		DeletedMemories:      int(memN),
+		CompletedAt:          time.Now().UTC(),
+	}, nil
+}
+
+func (s HostedStore) AppendMessage(ctx context.Context, msg Message) (Message, error) {
+	if msg.ConversationID == "" || msg.ProjectID == "" || msg.Role == "" {
+		return Message{}, ErrInvalidInput
+	}
+	if msg.ID == "" {
+		msg.ID = uuid.NewString()
+	}
+	if msg.TurnID == "" {
+		msg.TurnID = uuid.NewString()
+	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now().UTC()
+	}
+	attJSON := marshalNullable(msg.Attachments)
+	tcJSON := marshalNullable(msg.ToolCalls)
+	usageJSON := marshalNullable(msg.Usage)
+
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT IGNORE INTO lma_chat_messages (id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, interrupted, interrupt_reason, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		msg.ID, msg.ConversationID, msg.ProjectID, msg.TurnID, msg.Role, msg.Content,
+		attJSON, msg.Model, msg.ConnectorID, msg.InstructionRevisionID, tcJSON, usageJSON,
+		boolToInt(msg.Interrupted), msg.InterruptReason, msg.CreatedAt,
+	)
+	if err != nil {
+		return Message{}, err
+	}
+	_, _ = s.DB.ExecContext(ctx,
+		`UPDATE lma_chat_conversations SET last_activity_at=?, updated_at=? WHERE id=?`,
+		msg.CreatedAt, msg.CreatedAt, msg.ConversationID,
+	)
+	row := s.DB.QueryRowContext(ctx,
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, interrupted, interrupt_reason, created_at
+		 FROM lma_chat_messages WHERE conversation_id=? AND turn_id=? AND role=?`,
+		msg.ConversationID, msg.TurnID, msg.Role,
+	)
+	return scanHostedMessage(row)
+}
+
+func (s HostedStore) ListMessages(ctx context.Context, projectID, convID string) ([]Message, error) {
+	if _, err := s.GetConversation(ctx, projectID, convID); err != nil {
+		return nil, err
+	}
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, interrupted, interrupt_reason, created_at
+		 FROM lma_chat_messages WHERE conversation_id=? ORDER BY created_at ASC`,
+		convID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		m, err := scanHostedMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s HostedStore) SearchMessages(ctx context.Context, q SearchQuery) ([]SearchHit, error) {
+	term := strings.TrimSpace(q.Query)
+	if term == "" {
+		return []SearchHit{}, nil
+	}
+	like := "%" + strings.ReplaceAll(strings.ReplaceAll(term, "%", "\\%"), "_", "\\_") + "%"
+	sqlQ := `SELECT m.conversation_id, c.title, m.id, m.turn_id, m.project_id, m.content, m.model, m.connector_id, m.created_at
+	         FROM lma_chat_messages m
+	         JOIN lma_chat_conversations c ON c.id = m.conversation_id
+	         WHERE m.project_id=? AND (m.content LIKE ? OR c.title LIKE ?)`
+	args := []any{q.ProjectID, like, like}
+	if q.Model != "" {
+		sqlQ += ` AND m.model=?`
+		args = append(args, q.Model)
+	}
+	if q.ConnectorID != "" {
+		sqlQ += ` AND m.connector_id=?`
+		args = append(args, q.ConnectorID)
+	}
+	if q.From != nil {
+		sqlQ += ` AND m.created_at >= ?`
+		args = append(args, *q.From)
+	}
+	if q.To != nil {
+		sqlQ += ` AND m.created_at <= ?`
+		args = append(args, *q.To)
+	}
+	limit := q.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	offset := q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	sqlQ += fmt.Sprintf(" ORDER BY m.created_at DESC LIMIT %d OFFSET %d", limit, offset)
+	rows, err := s.DB.QueryContext(ctx, sqlQ, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hits []SearchHit
+	for rows.Next() {
+		var h SearchHit
+		var content string
+		if err := rows.Scan(&h.ConversationID, &h.ConversationTitle, &h.MessageID, &h.TurnID, &h.ProjectID, &content, &h.Model, &h.ConnectorID, &h.CreatedAt); err != nil {
+			return nil, err
+		}
+		h.Snippet = makeSnippet(content, term)
+		hits = append(hits, h)
+	}
+	return hits, rows.Err()
+}
+
+func (s HostedStore) Reindex(_ context.Context, _ string) error {
+	return nil
+}
+
+func (s HostedStore) SaveCheckpoint(ctx context.Context, cp CompactionCheckpoint) (CompactionCheckpoint, error) {
+	if cp.ConversationID == "" || cp.ProjectID == "" {
+		return CompactionCheckpoint{}, ErrInvalidInput
+	}
+	if cp.ID == "" {
+		cp.ID = uuid.NewString()
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	var nextVer int
+	_ = s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) + 1 FROM lma_chat_checkpoints WHERE conversation_id=?`, cp.ConversationID).Scan(&nextVer)
+	if nextVer <= 0 {
+		nextVer = 1
+	}
+	cp.Version = nextVer
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT IGNORE INTO lma_chat_checkpoints (id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		cp.ID, cp.ConversationID, cp.ProjectID, cp.Version, cp.Summary, cp.CoveredUntilMessageID,
+		cp.Reason, cp.Model, cp.ConnectorID, cp.PromptTokens, cp.EvalCount, cp.CreatedAt,
+	)
+	if err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	row := s.DB.QueryRowContext(ctx,
+		`SELECT id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, created_at
+		 FROM lma_chat_checkpoints WHERE conversation_id=? AND covered_until_message_id=?`,
+		cp.ConversationID, cp.CoveredUntilMessageID,
+	)
+	return scanHostedCheckpoint(row)
+}
+
+func (s HostedStore) ListCheckpoints(ctx context.Context, projectID, convID string) ([]CompactionCheckpoint, error) {
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, created_at
+		 FROM lma_chat_checkpoints WHERE conversation_id=? AND project_id=? ORDER BY version ASC`,
+		convID, projectID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CompactionCheckpoint
+	for rows.Next() {
+		cp, err := scanHostedCheckpoint(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cp)
+	}
+	return out, rows.Err()
+}
+
+func (s HostedStore) GetInstructions(ctx context.Context, userID string) (UserInstructions, error) {
+	var inst UserInstructions
+	var enabled int
+	var histJSON sql.NullString
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT user_id, revision_id, background, tone, additional, enabled, history_json, updated_at
+		 FROM lma_user_instructions WHERE user_id=?`,
+		userID,
+	).Scan(&inst.UserID, &inst.RevisionID, &inst.Background, &inst.Tone, &inst.Additional, &enabled, &histJSON, &inst.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UserInstructions{UserID: userID}, nil
+	}
+	if err != nil {
+		return UserInstructions{}, err
+	}
+	inst.Enabled = enabled != 0
+	if histJSON.Valid && histJSON.String != "" {
+		_ = json.Unmarshal([]byte(histJSON.String), &inst.History)
+	}
+	return inst, nil
+}
+
+func (s HostedStore) SaveInstructions(ctx context.Context, inst UserInstructions) (UserInstructions, error) {
+	existing, err := s.GetInstructions(ctx, inst.UserID)
+	if err != nil {
+		return UserInstructions{}, err
+	}
+	now := time.Now().UTC()
+	inst.RevisionID = uuid.NewString()
+	inst.UpdatedAt = now
+	hist := append([]InstructionRevision(nil), existing.History...)
+	hist = append(hist, InstructionRevision{
+		RevisionID: inst.RevisionID,
+		Background: inst.Background,
+		Tone:       inst.Tone,
+		Additional: inst.Additional,
+		CreatedAt:  now,
+	})
+	if len(hist) > 50 {
+		hist = hist[len(hist)-50:]
+	}
+	inst.History = hist
+	histJSON := marshalNullable(hist)
+	_, err = s.DB.ExecContext(ctx,
+		`INSERT INTO lma_user_instructions (user_id, revision_id, background, tone, additional, enabled, history_json, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?)
+		 ON DUPLICATE KEY UPDATE revision_id=VALUES(revision_id), background=VALUES(background), tone=VALUES(tone), additional=VALUES(additional), enabled=VALUES(enabled), history_json=VALUES(history_json), updated_at=VALUES(updated_at)`,
+		inst.UserID, inst.RevisionID, inst.Background, inst.Tone, inst.Additional, boolToInt(inst.Enabled), histJSON, now,
+	)
+	if err != nil {
+		return UserInstructions{}, err
+	}
+	return inst, nil
+}
+
+func (s HostedStore) ClearInstructionsHistory(ctx context.Context, userID string) error {
+	now := time.Now().UTC()
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO lma_user_instructions (user_id, revision_id, background, tone, additional, enabled, history_json, updated_at)
+		 VALUES (?,'','','','',0,NULL,?)
+		 ON DUPLICATE KEY UPDATE background='', tone='', additional='', enabled=0, history_json=NULL, updated_at=VALUES(updated_at)`,
+		userID, now,
+	)
+	return err
+}
+
+func (s HostedStore) UpsertMemory(ctx context.Context, mem MemoryRecord) (MemoryRecord, error) {
+	if mem.ProjectID == "" || mem.OwnerUserID == "" || strings.TrimSpace(mem.Content) == "" {
+		return MemoryRecord{}, ErrInvalidInput
+	}
+	now := time.Now().UTC()
+	if mem.ID == "" {
+		mem.ID = uuid.NewString()
+	}
+	if mem.Status == "" {
+		mem.Status = "candidate"
+	}
+	if mem.Status == "confirmed" && mem.ConfirmedAt == nil {
+		mem.ConfirmedAt = &now
+	}
+	if mem.CreatedAt.IsZero() {
+		mem.CreatedAt = now
+	}
+	mem.UpdatedAt = now
+	tagsJSON := marshalNullable(mem.Tags)
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO lma_memories (id, project_id, owner_user_id, status, content, tags_json, source_conversation_id, source_message_id, retain_on_chat_delete, confirmed_at, created_at, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		 ON DUPLICATE KEY UPDATE status=VALUES(status), content=VALUES(content), tags_json=VALUES(tags_json), retain_on_chat_delete=VALUES(retain_on_chat_delete), confirmed_at=VALUES(confirmed_at), updated_at=VALUES(updated_at)`,
+		mem.ID, mem.ProjectID, mem.OwnerUserID, mem.Status, mem.Content, tagsJSON,
+		mem.SourceConversationID, mem.SourceMessageID, boolToInt(mem.RetainOnChatDelete),
+		mem.ConfirmedAt, mem.CreatedAt, mem.UpdatedAt,
+	)
+	if err != nil {
+		return MemoryRecord{}, err
+	}
+	return mem, nil
+}
+
+func (s HostedStore) ListMemories(ctx context.Context, projectID string, status string) ([]MemoryRecord, error) {
+	q := `SELECT id, project_id, owner_user_id, status, content, tags_json, source_conversation_id, source_message_id, retain_on_chat_delete, confirmed_at, created_at, updated_at
+	      FROM lma_memories WHERE project_id=? AND status <> 'forgotten'`
+	args := []any{projectID}
+	if status != "" {
+		q += ` AND status=?`
+		args = append(args, status)
+	}
+	q += ` ORDER BY updated_at DESC`
+	rows, err := s.DB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MemoryRecord
+	for rows.Next() {
+		m, err := scanHostedMemory(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s HostedStore) SearchMemories(ctx context.Context, projectID, query string, limit int) ([]MemoryRecord, error) {
+	mems, err := s.ListMemories(ctx, projectID, "confirmed")
+	if err != nil {
+		return nil, err
+	}
+	toks := tokenize(query)
+	var out []MemoryRecord
+	for _, m := range mems {
+		if len(toks) > 0 {
+			low := strings.ToLower(m.Content + " " + strings.Join(m.Tags, " "))
+			matched := false
+			for _, t := range toks {
+				if strings.Contains(low, t) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, m)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (s HostedStore) ForgetMemory(ctx context.Context, projectID, memoryID string) error {
+	res, err := s.DB.ExecContext(ctx, `DELETE FROM lma_memories WHERE id=? AND project_id=?`, memoryID, projectID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s HostedStore) GetRetentionPolicy(ctx context.Context, userID string) (RetentionPolicy, error) {
+	var pol RetentionPolicy
+	var chatDays, memDays sql.NullInt64
+	var optIn int
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT user_id, chat_retention_days, memory_retention_days, memory_opt_in, updated_at
+		 FROM lma_retention_policies WHERE user_id=?`,
+		userID,
+	).Scan(&pol.UserID, &chatDays, &memDays, &optIn, &pol.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RetentionPolicy{UserID: userID}, nil
+	}
+	if err != nil {
+		return RetentionPolicy{}, err
+	}
+	if chatDays.Valid {
+		v := int(chatDays.Int64)
+		pol.ChatRetentionDays = &v
+	}
+	if memDays.Valid {
+		v := int(memDays.Int64)
+		pol.MemoryRetentionDays = &v
+	}
+	pol.MemoryOptIn = optIn != 0
+	return pol, nil
+}
+
+func (s HostedStore) SaveRetentionPolicy(ctx context.Context, pol RetentionPolicy) (RetentionPolicy, error) {
+	pol.UpdatedAt = time.Now().UTC()
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO lma_retention_policies (user_id, chat_retention_days, memory_retention_days, memory_opt_in, updated_at)
+		 VALUES (?,?,?,?,?)
+		 ON DUPLICATE KEY UPDATE chat_retention_days=VALUES(chat_retention_days), memory_retention_days=VALUES(memory_retention_days), memory_opt_in=VALUES(memory_opt_in), updated_at=VALUES(updated_at)`,
+		pol.UserID, pol.ChatRetentionDays, pol.MemoryRetentionDays, boolToInt(pol.MemoryOptIn), pol.UpdatedAt,
+	)
+	if err != nil {
+		return RetentionPolicy{}, err
+	}
+	return pol, nil
+}
+
+func (s HostedStore) ApplyRetention(ctx context.Context, userID, projectID string, now time.Time) (DeleteReport, error) {
+	pol, err := s.GetRetentionPolicy(ctx, userID)
+	if err != nil {
+		return DeleteReport{}, err
+	}
+	var chatsBefore, memsBefore *time.Time
+	if pol.ChatRetentionDays != nil && *pol.ChatRetentionDays > 0 {
+		t := now.Add(-time.Duration(*pol.ChatRetentionDays) * 24 * time.Hour)
+		chatsBefore = &t
+	}
+	if pol.MemoryRetentionDays != nil && *pol.MemoryRetentionDays > 0 {
+		t := now.Add(-time.Duration(*pol.MemoryRetentionDays) * 24 * time.Hour)
+		memsBefore = &t
+	}
+	return s.BulkDeleteBefore(ctx, userID, projectID, chatsBefore, memsBefore)
+}
+
+func (s HostedStore) BulkDeleteBefore(ctx context.Context, _, projectID string, chatsBefore, memoriesBefore *time.Time) (DeleteReport, error) {
+	rep := DeleteReport{CompletedAt: time.Now().UTC()}
+	if chatsBefore != nil {
+		rows, err := s.DB.QueryContext(ctx, `SELECT id FROM lma_chat_conversations WHERE project_id=? AND last_activity_at < ?`, projectID, *chatsBefore)
+		if err != nil {
+			return DeleteReport{}, err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+		for _, id := range ids {
+			sub, err := s.DeleteConversation(ctx, projectID, id)
+			if err == nil {
+				rep.DeletedConversations += sub.DeletedConversations
+				rep.DeletedMessages += sub.DeletedMessages
+				rep.DeletedCheckpoints += sub.DeletedCheckpoints
+				rep.DeletedMemories += sub.DeletedMemories
+			}
+		}
+	}
+	if memoriesBefore != nil {
+		res, err := s.DB.ExecContext(ctx,
+			`DELETE FROM lma_memories WHERE project_id=? AND COALESCE(confirmed_at, updated_at) < ?`,
+			projectID, *memoriesBefore,
+		)
+		if err != nil {
+			return DeleteReport{}, err
+		}
+		n, _ := res.RowsAffected()
+		rep.DeletedMemories += int(n)
+	}
+	return rep, nil
+}
+
+func (s HostedStore) ExportAll(ctx context.Context, userID, projectID string) (ExportBundle, error) {
+	convs, err := s.ListConversations(ctx, projectID, true, 500, 0)
+	if err != nil {
+		return ExportBundle{}, err
+	}
+	bundle := ExportBundle{
+		SchemaVersion: CurrentSchemaVersion,
+		ExportedAt:    time.Now().UTC(),
+		Conversations: convs,
+	}
+	for _, c := range convs {
+		msgs, _ := s.ListMessages(ctx, projectID, c.ID)
+		bundle.Messages = append(bundle.Messages, msgs...)
+		cps, _ := s.ListCheckpoints(ctx, projectID, c.ID)
+		bundle.Checkpoints = append(bundle.Checkpoints, cps...)
+	}
+	mems, err := s.ListMemories(ctx, projectID, "")
+	if err != nil {
+		return ExportBundle{}, err
+	}
+	bundle.Memories = mems
+	if inst, err := s.GetInstructions(ctx, userID); err == nil && inst.RevisionID != "" {
+		bundle.Instructions = &inst
+	}
+	if pol, err := s.GetRetentionPolicy(ctx, userID); err == nil {
+		bundle.Retention = &pol
+	}
+	return bundle, nil
+}
+
+func (s HostedStore) ImportBundle(ctx context.Context, userID string, bundle ExportBundle) error {
+	for _, c := range bundle.Conversations {
+		_, _ = s.CreateConversation(ctx, c)
+	}
+	for _, m := range bundle.Messages {
+		_, _ = s.AppendMessage(ctx, m)
+	}
+	for _, cp := range bundle.Checkpoints {
+		_, _ = s.SaveCheckpoint(ctx, cp)
+	}
+	for _, mem := range bundle.Memories {
+		_, _ = s.UpsertMemory(ctx, mem)
+	}
+	if bundle.Instructions != nil {
+		inst := *bundle.Instructions
+		if inst.UserID == "" {
+			inst.UserID = userID
+		}
+		_, _ = s.SaveInstructions(ctx, inst)
+	}
+	if bundle.Retention != nil {
+		pol := *bundle.Retention
+		if pol.UserID == "" {
+			pol.UserID = userID
+		}
+		_, _ = s.SaveRetentionPolicy(ctx, pol)
+	}
+	return nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func marshalNullable(v any) sql.NullString {
+	if v == nil {
+		return sql.NullString{}
+	}
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" || string(b) == "[]" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: string(b), Valid: true}
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanHostedConversation(r scanner) (Conversation, error) {
+	var c Conversation
+	var autoComp, instDis, optIn int
+	var instOver sql.NullString
+	var archived sql.NullTime
+	err := r.Scan(
+		&c.ID, &c.ProjectID, &c.OwnerUserID, &c.Title, &c.PreferredModel, &c.PreferredConnectorID,
+		&autoComp, &instOver, &instDis, &optIn, &archived, &c.LastActivityAt, &c.CreatedAt, &c.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Conversation{}, ErrNotFound
+	}
+	if err != nil {
+		return Conversation{}, err
+	}
+	c.AutoCompact = autoComp != 0
+	c.InstructionsDisabled = instDis != 0
+	c.OptInPrivateInstructions = optIn != 0
+	if instOver.Valid {
+		v := instOver.String
+		c.InstructionOverride = &v
+	}
+	if archived.Valid {
+		t := archived.Time
+		c.ArchivedAt = &t
+	}
+	return c, nil
+}
+
+func scanHostedMessage(r scanner) (Message, error) {
+	var m Message
+	var attJSON, tcJSON, usageJSON sql.NullString
+	var interrupted int
+	err := r.Scan(
+		&m.ID, &m.ConversationID, &m.ProjectID, &m.TurnID, &m.Role, &m.Content,
+		&attJSON, &m.Model, &m.ConnectorID, &m.InstructionRevisionID, &tcJSON, &usageJSON,
+		&interrupted, &m.InterruptReason, &m.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Message{}, ErrNotFound
+	}
+	if err != nil {
+		return Message{}, err
+	}
+	m.Interrupted = interrupted != 0
+	if attJSON.Valid && attJSON.String != "" {
+		_ = json.Unmarshal([]byte(attJSON.String), &m.Attachments)
+	}
+	if tcJSON.Valid && tcJSON.String != "" {
+		_ = json.Unmarshal([]byte(tcJSON.String), &m.ToolCalls)
+	}
+	if usageJSON.Valid && usageJSON.String != "" {
+		var u TurnUsage
+		if err := json.Unmarshal([]byte(usageJSON.String), &u); err == nil {
+			m.Usage = &u
+		}
+	}
+	return m, nil
+}
+
+func scanHostedCheckpoint(r scanner) (CompactionCheckpoint, error) {
+	var cp CompactionCheckpoint
+	err := r.Scan(
+		&cp.ID, &cp.ConversationID, &cp.ProjectID, &cp.Version, &cp.Summary, &cp.CoveredUntilMessageID,
+		&cp.Reason, &cp.Model, &cp.ConnectorID, &cp.PromptTokens, &cp.EvalCount, &cp.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CompactionCheckpoint{}, ErrNotFound
+	}
+	return cp, err
+}
+
+func scanHostedMemory(r scanner) (MemoryRecord, error) {
+	var m MemoryRecord
+	var tagsJSON sql.NullString
+	var retain int
+	var confirmed sql.NullTime
+	err := r.Scan(
+		&m.ID, &m.ProjectID, &m.OwnerUserID, &m.Status, &m.Content, &tagsJSON,
+		&m.SourceConversationID, &m.SourceMessageID, &retain, &confirmed, &m.CreatedAt, &m.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MemoryRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return MemoryRecord{}, err
+	}
+	m.RetainOnChatDelete = retain != 0
+	if tagsJSON.Valid && tagsJSON.String != "" {
+		_ = json.Unmarshal([]byte(tagsJSON.String), &m.Tags)
+	}
+	if confirmed.Valid {
+		t := confirmed.Time
+		m.ConfirmedAt = &t
+	}
+	return m, nil
+}

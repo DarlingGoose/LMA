@@ -1,0 +1,967 @@
+<script setup lang="ts">
+import type {
+  ActivityEventItem,
+  AttachmentRef,
+  ChatMessage,
+  ChatSearchHit,
+  CompactionCheckpoint,
+  ConnectorFileEntry,
+  ConversationDetail,
+  ConversationSummary,
+  MCPServerRecord,
+  OllamaModelInfo,
+  PendingFollowUp,
+  UserInstructions,
+} from '~/types/api'
+
+const api = useApi()
+const toast = useToast()
+const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
+const { activeProjectId, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
+
+// Sidebar & mobile drawer
+const mobileHistoryOpen = ref(false)
+const conversations = ref<ConversationSummary[]>([])
+const activeConversationId = ref<string>('')
+const messages = ref<ChatMessage[]>([])
+const checkpoints = ref<CompactionCheckpoint[]>([])
+const loadingConversations = ref(false)
+
+// Search with highlighted snippets
+const searchQuery = ref('')
+const searchHits = ref<ChatSearchHit[]>([])
+const searching = ref(false)
+
+// Connector, model & MCP tool selection
+const selectedConnectorId = ref('')
+const availableModels = ref<OllamaModelInfo[]>([])
+const selectedModel = ref('')
+const mcpServers = ref<MCPServerRecord[]>([])
+const selectedToolKeys = ref<string[]>([])
+
+// Global & per-chat custom instructions
+const globalInstructions = ref<UserInstructions | null>(null)
+const chatInstructionOverride = ref('')
+const chatInstructionsDisabled = ref(false)
+
+// Streaming & activity state
+const streaming = ref(false)
+const activeTurnId = ref('')
+const abortController = ref<AbortController | null>(null)
+const activityEvents = ref<ActivityEventItem[]>([])
+const unsavedSession = ref(false)
+const savingUnsaved = ref(false)
+
+// Pending follow-ups & draft attachments
+const pendingFollowUps = ref<PendingFollowUp[]>([])
+const draftAttachments = ref<AttachmentRef[]>([])
+
+// Manual compaction preview modal
+const compactModalOpen = ref(false)
+const compactLoading = ref(false)
+const compactApplying = ref(false)
+const compactPreview = ref<{
+  covered_until_message_id: string
+  proposed_summary: string
+  retained_turns?: number
+  tokens_before?: number
+  tokens_after?: number
+} | null>(null)
+
+const onlineConnectors = computed(() => connectors.value.filter(c => c.connected && c.healthy))
+
+const allAvailableTools = computed(() => {
+  const list: Array<{ key: string; serverId: string; toolName: string; connectorId: string; label: string }> = []
+  for (const srv of mcpServers.value) {
+    for (const t of srv.tools ?? []) {
+      list.push({
+        key: `${srv.connector_id}::${srv.server_id}::${t.name}`,
+        serverId: srv.server_id,
+        toolName: t.name,
+        connectorId: srv.connector_id,
+        label: `${srv.name || srv.server_id} / ${t.name}`,
+      })
+    }
+  }
+  return list
+})
+
+const effectiveInstructionsPreview = computed(() => {
+  if (chatInstructionsDisabled.value) return 'Disabled for this chat'
+  const parts: string[] = []
+  if (globalInstructions.value?.enabled) {
+    if (globalInstructions.value.background) parts.push(globalInstructions.value.background)
+    if (globalInstructions.value.tone) parts.push(globalInstructions.value.tone)
+    if (globalInstructions.value.guidance) parts.push(globalInstructions.value.guidance)
+  }
+  if (chatInstructionOverride.value.trim()) {
+    parts.push(`Chat override: ${chatInstructionOverride.value.trim()}`)
+  }
+  const combined = parts.join(' · ')
+  return combined.length > 140 ? `${combined.slice(0, 140)}…` : combined
+})
+
+function highlightSnippetParts(snippet: string, query: string): Array<{ text: string; match: boolean }> {
+  const q = query.trim()
+  if (!q) return [{ text: snippet, match: false }]
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const regex = new RegExp(`(${escaped})`, 'gi')
+  return snippet.split(regex).filter(Boolean).map(part => ({
+    text: part,
+    match: part.toLowerCase() === q.toLowerCase(),
+  }))
+}
+
+async function loadConversations() {
+  loadingConversations.value = true
+  try {
+    const res = await api.request<{ conversations?: ConversationSummary[] } | ConversationSummary[]>(
+      '/v1/chat/conversations',
+      { query: activeProjectId.value ? { project_id: activeProjectId.value } : undefined },
+    )
+    conversations.value = Array.isArray(res) ? res : (res.conversations ?? [])
+  } catch {
+    conversations.value = []
+  } finally {
+    loadingConversations.value = false
+  }
+}
+
+async function openConversation(conversationId: string) {
+  activeConversationId.value = conversationId
+  mobileHistoryOpen.value = false
+  unsavedSession.value = false
+  activityEvents.value = []
+  try {
+    const detail = await api.request<ConversationDetail>(
+      `/v1/chat/conversations/${encodeURIComponent(conversationId)}`,
+      { query: activeProjectId.value ? { project_id: activeProjectId.value } : undefined },
+    )
+    messages.value = detail.messages ?? []
+    checkpoints.value = detail.checkpoints ?? []
+    chatInstructionOverride.value = detail.conversation?.instruction_override ?? ''
+    chatInstructionsDisabled.value = Boolean(detail.conversation?.instructions_disabled)
+    if (detail.conversation?.connector_id) {
+      selectedConnectorId.value = detail.conversation.connector_id
+    }
+    if (detail.conversation?.model) {
+      selectedModel.value = detail.conversation.model
+    }
+  } catch (e) {
+    toast.add({
+      title: 'Could not open conversation',
+      description: e instanceof Error ? e.message : 'Storage may be offline.',
+      color: 'warning',
+    })
+  }
+}
+
+function startNewChat() {
+  activeConversationId.value = ''
+  messages.value = []
+  checkpoints.value = []
+  activityEvents.value = []
+  chatInstructionOverride.value = ''
+  chatInstructionsDisabled.value = false
+  unsavedSession.value = isLocalOffline.value
+  mobileHistoryOpen.value = false
+}
+
+async function deleteConversation(conversationId: string) {
+  try {
+    await api.request(`/v1/chat/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'DELETE',
+      query: activeProjectId.value ? { project_id: activeProjectId.value } : undefined,
+    })
+    if (activeConversationId.value === conversationId) {
+      startNewChat()
+    }
+    await loadConversations()
+    toast.add({ title: 'Conversation deleted', color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Delete failed', description: String(e), color: 'error' })
+  }
+}
+
+async function runSearch() {
+  const q = searchQuery.value.trim()
+  if (!q) {
+    searchHits.value = []
+    return
+  }
+  searching.value = true
+  try {
+    const res = await api.request<{ hits?: ChatSearchHit[] }>('/v1/chat/search', {
+      query: { q, project_id: activeProjectId.value || undefined },
+    })
+    searchHits.value = res.hits ?? []
+  } catch {
+    searchHits.value = []
+  } finally {
+    searching.value = false
+  }
+}
+
+async function loadModelsForConnector(connectorId: string) {
+  if (!connectorId) {
+    availableModels.value = []
+    return
+  }
+  try {
+    const res = await api.request<{ models?: OllamaModelInfo[] } | OllamaModelInfo[]>(
+      `/v1/connectors/${encodeURIComponent(connectorId)}/models`,
+    )
+    availableModels.value = Array.isArray(res) ? res : (res.models ?? [])
+    if (!selectedModel.value && availableModels.value.length > 0) {
+      selectedModel.value = availableModels.value[0]?.name ?? ''
+    }
+  } catch {
+    availableModels.value = []
+  }
+}
+
+async function loadMetadata() {
+  const [mcpRes, instRes] = await Promise.allSettled([
+    api.request<{ servers?: MCPServerRecord[] } | MCPServerRecord[]>('/v1/mcp/servers'),
+    api.request<UserInstructions>('/v1/chat/instructions'),
+  ])
+  if (mcpRes.status === 'fulfilled') {
+    mcpServers.value = Array.isArray(mcpRes.value) ? mcpRes.value : (mcpRes.value.servers ?? [])
+  }
+  if (instRes.status === 'fulfilled') {
+    globalInstructions.value = instRes.value
+  }
+}
+
+function pushActivity(kind: ActivityEventItem['kind'], label: string, detail?: string, status?: ActivityEventItem['status']) {
+  activityEvents.value.push({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    kind,
+    label,
+    detail,
+    status,
+    timestamp: new Date().toISOString(),
+  })
+}
+
+async function sendMessage(content: string) {
+  if (!selectedConnectorId.value || !selectedModel.value) {
+    toast.add({
+      title: 'Select a connector and model first',
+      description: 'Connect an online Ollama machine on the Devices page or pick one in the header.',
+      color: 'warning',
+    })
+    return
+  }
+
+  const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  activeTurnId.value = turnId
+  streaming.value = true
+  activityEvents.value = []
+
+  const attachmentsToSend = [...draftAttachments.value]
+  draftAttachments.value = []
+
+  const userMsg: ChatMessage = {
+    id: `local-u-${turnId}`,
+    turn_id: turnId,
+    role: 'user',
+    content,
+    attachments: attachmentsToSend,
+    created_at: new Date().toISOString(),
+  }
+  const assistantMsg: ChatMessage = {
+    id: `local-a-${turnId}`,
+    turn_id: turnId,
+    role: 'assistant',
+    content: '',
+    tool_calls: [],
+    created_at: new Date().toISOString(),
+  }
+  messages.value.push(userMsg, assistantMsg)
+
+  const allowedTools = selectedToolKeys.value
+    .map(k => allAvailableTools.value.find(t => t.key === k))
+    .filter((t): t is NonNullable<typeof t> => Boolean(t))
+    .map(t => ({
+      server_id: t.serverId,
+      tool_name: t.toolName,
+      connector_id: t.connectorId,
+    }))
+
+  const ctrl = new AbortController()
+  abortController.value = ctrl
+
+  const endpoint = activeConversationId.value && !unsavedSession.value
+    ? `/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/messages`
+    : '/v1/chat/stream'
+
+  const body: Record<string, unknown> = {
+    project_id: activeProjectId.value || undefined,
+    conversation_id: activeConversationId.value || undefined,
+    turn_id: turnId,
+    connector_id: selectedConnectorId.value,
+    model: selectedModel.value,
+    content,
+    attachments: attachmentsToSend,
+    allowed_tools: allowedTools,
+    instruction_override: chatInstructionOverride.value.trim() || undefined,
+    instructions_disabled: chatInstructionsDisabled.value,
+  }
+
+  if (isLocalOffline.value || unsavedSession.value) {
+    body.ephemeral_messages = messages.value
+      .slice(0, -2)
+      .map(m => ({ role: m.role, content: m.content }))
+  }
+
+  try {
+    await api.streamSSE(
+      endpoint,
+      body,
+      (ev) => {
+        let payload: Record<string, any> = {}
+        try {
+          payload = JSON.parse(ev.data)
+        } catch {
+          payload = { text: ev.data }
+        }
+
+        if (ev.event === 'connection_selected') {
+          const conn = connectors.value.find(c => c.id === payload.connector_id)
+          activeRoute.value = {
+            connectorId: payload.connector_id || selectedConnectorId.value,
+            connectorName: conn?.device_name || payload.connector_id || selectedConnectorId.value,
+            model: payload.model || selectedModel.value,
+          }
+          if (payload.unsaved) {
+            unsavedSession.value = true
+          }
+          pushActivity('connection', 'Connected to model', `${activeRoute.value.connectorName} · ${activeRoute.value.model}`, 'completed')
+        } else if (ev.event === 'status') {
+          pushActivity('status', String(payload.state || 'working').replace(/_/g, ' '), payload.detail, 'running')
+        } else if (ev.event === 'text_delta') {
+          assistantMsg.content += String(payload.delta ?? payload.content ?? '')
+        } else if (ev.event === 'tool_started') {
+          assistantMsg.tool_calls?.push({
+            server_id: payload.server_id || '',
+            tool_name: payload.tool_name || '',
+            connector_id: payload.connector_id,
+            status: 'started',
+          })
+          pushActivity('tool', `Calling tool ${payload.server_id}/${payload.tool_name}`, undefined, 'running')
+        } else if (ev.event === 'tool_finished' || ev.event === 'tool_failed') {
+          const failed = ev.event === 'tool_failed'
+          const existing = assistantMsg.tool_calls?.find(
+            tc => tc.server_id === payload.server_id && tc.tool_name === payload.tool_name && tc.status === 'started',
+          )
+          if (existing) {
+            existing.status = failed ? 'failed' : 'finished'
+            existing.summary = payload.error || payload.summary
+          }
+          pushActivity(
+            'tool',
+            failed ? `Tool failed: ${payload.tool_name}` : `Tool finished: ${payload.tool_name}`,
+            payload.error,
+            failed ? 'failed' : 'completed',
+          )
+        } else if (ev.event === 'compaction') {
+          const cpStatus = payload.status === 'failed'
+            ? 'failed'
+            : payload.status === 'running'
+              ? 'running'
+              : 'completed'
+          pushActivity('compaction', `Context compaction ${cpStatus}`, payload.error, cpStatus)
+          if (payload.checkpoint) {
+            checkpoints.value.push(payload.checkpoint)
+          } else if (cpStatus === 'failed') {
+            checkpoints.value.push({
+              id: `cp-err-${Date.now()}`,
+              conversation_id: activeConversationId.value,
+              revision: checkpoints.value.length + 1,
+              trigger: 'auto',
+              status: 'failed',
+              covered_until_message_id: '',
+              summary: '',
+              error: payload.error || 'Automatic compaction failed',
+              created_at: new Date().toISOString(),
+            })
+          }
+        } else if (ev.event === 'cancelled') {
+          assistantMsg.interrupted = true
+          pushActivity('cancelled', 'Generation stopped by user', undefined, 'completed')
+        } else if (ev.event === 'error') {
+          pushActivity('error', 'Error', payload.error || payload.message || 'Streaming error', 'failed')
+        } else if (ev.event === 'final') {
+          if (payload.conversation_id && !payload.unsaved) {
+            activeConversationId.value = payload.conversation_id
+          }
+          if (payload.unsaved) {
+            unsavedSession.value = true
+          }
+          if (payload.metrics || payload.tokens_per_second !== undefined) {
+            assistantMsg.metrics = payload.metrics ?? {
+              tokens_per_second: payload.tokens_per_second,
+              eval_count: payload.eval_count,
+              prompt_eval_count: payload.prompt_eval_count,
+              rolling_avg_tps: payload.rolling_avg_tps,
+              rolling_sample_count: payload.rolling_sample_count,
+            }
+          }
+          pushActivity('status', 'Completed', undefined, 'completed')
+        }
+      },
+      ctrl.signal,
+    )
+
+    if (!unsavedSession.value) {
+      await loadConversations()
+    }
+  } catch (e) {
+    if ((e as Error)?.name !== 'AbortError') {
+      pushActivity('error', 'Stream failed', e instanceof Error ? e.message : String(e), 'failed')
+      toast.add({
+        title: 'Chat stream error',
+        description: e instanceof Error ? e.message : String(e),
+        color: 'error',
+      })
+    }
+  } finally {
+    streaming.value = false
+    abortController.value = null
+    activeTurnId.value = ''
+  }
+}
+
+async function stopGeneration() {
+  const turn = activeTurnId.value
+  abortController.value?.abort()
+  if (turn) {
+    try {
+      await api.request(`/v1/chat/turns/${encodeURIComponent(turn)}/cancel`, { method: 'POST' })
+    } catch {
+      // Upstream already aborted.
+    }
+  }
+}
+
+// Pending follow-up queue handlers (editable while streaming; Task 24 wires auto-dispatch)
+function queueFollowUp(content: string) {
+  pendingFollowUps.value.push({
+    id: `fu-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    content,
+    attachments: [...draftAttachments.value],
+    createdAt: new Date().toISOString(),
+  })
+  draftAttachments.value = []
+}
+
+function updateFollowUp(id: string, content: string) {
+  const item = pendingFollowUps.value.find(i => i.id === id)
+  if (item) item.content = content
+}
+
+function removeFollowUp(id: string) {
+  pendingFollowUps.value = pendingFollowUps.value.filter(i => i.id !== id)
+}
+
+function moveFollowUp(index: number, direction: -1 | 1) {
+  const target = index + direction
+  if (target < 0 || target >= pendingFollowUps.value.length) return
+  const copy = [...pendingFollowUps.value]
+  const [moved] = copy.splice(index, 1)
+  if (moved) {
+    copy.splice(target, 0, moved)
+    pendingFollowUps.value = copy
+  }
+}
+
+// Manual compaction preview & apply
+async function openCompactPreview() {
+  if (!activeConversationId.value) {
+    toast.add({ title: 'Save or start a persisted conversation before compacting', color: 'warning' })
+    return
+  }
+  compactModalOpen.value = true
+  compactLoading.value = true
+  compactPreview.value = null
+  try {
+    compactPreview.value = await api.request(
+      `/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/compact/preview`,
+      {
+        method: 'POST',
+        body: { project_id: activeProjectId.value || undefined, keep_recent: 4 },
+      },
+    )
+  } catch (e) {
+    toast.add({ title: 'Compaction preview failed', description: String(e), color: 'error' })
+    compactModalOpen.value = false
+  } finally {
+    compactLoading.value = false
+  }
+}
+
+async function applyCompact() {
+  if (!activeConversationId.value || !compactPreview.value) return
+  compactApplying.value = true
+  try {
+    const res = await api.request<{ checkpoint?: CompactionCheckpoint }>(
+      `/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/compact/apply`,
+      {
+        method: 'POST',
+        body: {
+          project_id: activeProjectId.value || undefined,
+          covered_until_message_id: compactPreview.value.covered_until_message_id,
+          summary: compactPreview.value.proposed_summary,
+          model: selectedModel.value,
+          connector_id: selectedConnectorId.value,
+        },
+      },
+    )
+    if (res.checkpoint) {
+      checkpoints.value.push(res.checkpoint)
+    } else {
+      await openConversation(activeConversationId.value)
+    }
+    compactModalOpen.value = false
+    toast.add({ title: 'Compaction checkpoint saved', color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Compaction apply failed', description: String(e), color: 'error' })
+  } finally {
+    compactApplying.value = false
+  }
+}
+
+// Save recovered unsaved browser session after local data store reconnects
+async function saveRecoveredUnsavedSession() {
+  savingUnsaved.value = true
+  try {
+    const created = await api.request<ConversationSummary>('/v1/chat/conversations', {
+      method: 'POST',
+      body: {
+        project_id: activeProjectId.value || undefined,
+        title: messages.value[0]?.content.slice(0, 48) || 'Recovered session',
+        model: selectedModel.value,
+        connector_id: selectedConnectorId.value,
+      },
+    })
+    activeConversationId.value = created.id
+    unsavedSession.value = false
+    await loadConversations()
+    toast.add({ title: 'Session saved to local data store', color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Could not save session', description: String(e), color: 'error' })
+  } finally {
+    savingUnsaved.value = false
+  }
+}
+
+watch(selectedConnectorId, (id) => {
+  if (id) loadModelsForConnector(id)
+})
+
+watch(activeProjectId, () => {
+  startNewChat()
+  loadConversations()
+})
+
+onMounted(async () => {
+  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata()])
+  await loadConversations()
+
+  if (!selectedConnectorId.value && onlineConnectors.value.length > 0) {
+    selectedConnectorId.value = onlineConnectors.value[0]?.id ?? ''
+  }
+
+  // Pick up file attached from /files browser if present.
+  const pendingAttach = useState<ConnectorFileEntry | null>('lma-pending-file-attach', () => null)
+  if (pendingAttach.value) {
+    draftAttachments.value.push({
+      file_id: pendingAttach.value.id,
+      connector_id: pendingAttach.value.connector_id,
+      name: pendingAttach.value.name,
+      content_type: pendingAttach.value.content_type || 'application/octet-stream',
+      size_bytes: pendingAttach.value.size_bytes,
+      path: pendingAttach.value.path,
+      auth_state: 'permitted',
+    })
+    pendingAttach.value = null
+  }
+})
+</script>
+
+<template>
+  <div class="flex-1 flex min-h-0 max-w-[1600px] w-full mx-auto">
+    <!-- Left Sidebar (Desktop) -->
+    <aside class="hidden lg:flex w-72 shrink-0 flex-col border-r border-muted bg-elevated/60 p-3 gap-3">
+      <WorkspaceProjectSwitcher />
+
+      <UButton
+        color="primary"
+        block
+        icon="i-lucide-plus"
+        label="New chat"
+        @click="startNewChat"
+      />
+
+      <!-- Chat search -->
+      <form class="flex gap-1.5" @submit.prevent="runSearch">
+        <UInput
+          v-model="searchQuery"
+          size="xs"
+          icon="i-lucide-search"
+          placeholder="Search chats…"
+          class="flex-1"
+          aria-label="Search chat messages"
+        />
+        <UButton
+          v-if="searchQuery"
+          type="button"
+          size="xs"
+          color="neutral"
+          variant="ghost"
+          icon="i-lucide-x"
+          aria-label="Clear search"
+          @click="searchQuery = ''; searchHits = []"
+        />
+      </form>
+
+      <!-- Search results with highlighted snippets -->
+      <div v-if="searchHits.length > 0" class="space-y-1.5 overflow-y-auto max-h-56 border-b border-muted pb-2">
+        <p class="text-[11px] font-semibold uppercase tracking-wide text-muted px-1">
+          Search hits ({{ searchHits.length }})
+        </p>
+        <button
+          v-for="hit in searchHits"
+          :key="`${hit.conversation_id}-${hit.message_id}`"
+          type="button"
+          class="w-full text-left rounded-md p-2 text-xs hover:bg-muted transition-colors"
+          @click="openConversation(hit.conversation_id)"
+        >
+          <p class="font-medium text-highlighted truncate">{{ hit.conversation_title || 'Conversation' }}</p>
+          <p class="text-muted line-clamp-2 mt-0.5">
+            <template v-for="(seg, idx) in highlightSnippetParts(hit.snippet, searchQuery)" :key="idx">
+              <mark v-if="seg.match" class="rounded bg-primary/20 text-highlighted px-0.5">{{ seg.text }}</mark>
+              <span v-else>{{ seg.text }}</span>
+            </template>
+          </p>
+        </button>
+      </div>
+
+      <!-- Conversation list -->
+      <div class="flex-1 overflow-y-auto space-y-1" aria-label="Chat history">
+        <p v-if="loadingConversations" class="text-xs text-muted px-2 py-3">Loading conversations…</p>
+        <p v-else-if="conversations.length === 0" class="text-xs text-muted px-2 py-3">
+          No saved chats in this project yet.
+        </p>
+        <div
+          v-for="conv in conversations"
+          :key="conv.id"
+          class="group flex items-center justify-between gap-1 rounded-md px-2 py-1.5 text-xs transition-colors"
+          :class="activeConversationId === conv.id ? 'bg-accented font-medium text-highlighted' : 'hover:bg-muted text-default'"
+        >
+          <button
+            type="button"
+            class="flex-1 text-left truncate focus-visible:outline-2 focus-visible:outline-primary rounded"
+            @click="openConversation(conv.id)"
+          >
+            {{ conv.title || 'Untitled chat' }}
+          </button>
+          <UButton
+            size="xs"
+            color="error"
+            variant="ghost"
+            icon="i-lucide-trash-2"
+            class="opacity-0 group-hover:opacity-100 focus:opacity-100"
+            aria-label="Delete conversation"
+            @click="deleteConversation(conv.id)"
+          />
+        </div>
+      </div>
+    </aside>
+
+    <!-- Mobile Chat History Slideover -->
+    <USlideover v-model:open="mobileHistoryOpen" side="left" title="Project & Chat History">
+      <template #body>
+        <div class="space-y-3">
+          <WorkspaceProjectSwitcher />
+          <UButton color="primary" block icon="i-lucide-plus" label="New chat" @click="startNewChat" />
+          <div class="space-y-1">
+            <button
+              v-for="conv in conversations"
+              :key="conv.id"
+              type="button"
+              class="w-full text-left rounded-md px-2.5 py-2 text-xs hover:bg-muted"
+              :class="{ 'bg-accented font-medium': activeConversationId === conv.id }"
+              @click="openConversation(conv.id)"
+            >
+              {{ conv.title || 'Untitled chat' }}
+            </button>
+          </div>
+        </div>
+      </template>
+    </USlideover>
+
+    <!-- Main Chat Area -->
+    <section class="flex-1 flex flex-col min-w-0 min-h-0">
+      <!-- Chat Toolbar: connector/model picker, MCP tools, instructions override, Compact now -->
+      <div class="border-b border-muted bg-elevated/40 px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <UButton
+            class="lg:hidden"
+            icon="i-lucide-panel-left"
+            color="neutral"
+            variant="outline"
+            size="xs"
+            aria-label="Open chat history"
+            @click="mobileHistoryOpen = true"
+          />
+
+          <select
+            v-model="selectedConnectorId"
+            aria-label="Select Ollama connector"
+            class="rounded-md border border-default bg-elevated px-2.5 py-1 text-xs text-default max-w-44"
+          >
+            <option value="" disabled>Select connector…</option>
+            <option v-for="c in connectors" :key="c.id" :value="c.id">
+              {{ c.device_name || c.id }} {{ c.connected ? '' : '(Offline)' }}
+            </option>
+          </select>
+
+          <select
+            v-model="selectedModel"
+            aria-label="Select model"
+            class="rounded-md border border-default bg-elevated px-2.5 py-1 text-xs font-mono text-default max-w-48"
+          >
+            <option value="" disabled>Select model…</option>
+            <option v-for="m in availableModels" :key="m.name" :value="m.name">
+              {{ m.name }}
+            </option>
+          </select>
+
+          <!-- MCP tool allowlist -->
+          <UPopover :content="{ align: 'start', sideOffset: 6 }">
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-wrench"
+              :label="`Tools (${selectedToolKeys.length})`"
+            />
+            <template #content>
+              <div class="w-72 p-3 space-y-2">
+                <p class="text-xs font-semibold text-highlighted">Allowed MCP tools for this chat</p>
+                <p v-if="allAvailableTools.length === 0" class="text-xs text-muted">
+                  No MCP tools available. Configure servers in <NuxtLink to="/mcp" class="text-primary underline">MCP</NuxtLink>.
+                </p>
+                <div v-else class="space-y-1.5 max-h-56 overflow-y-auto">
+                  <label
+                    v-for="tool in allAvailableTools"
+                    :key="tool.key"
+                    class="flex items-center gap-2 text-xs text-default cursor-pointer"
+                  >
+                    <input
+                      v-model="selectedToolKeys"
+                      type="checkbox"
+                      :value="tool.key"
+                      class="rounded border-default"
+                    >
+                    <span class="truncate">{{ tool.label }}</span>
+                  </label>
+                </div>
+              </div>
+            </template>
+          </UPopover>
+
+          <!-- Per-chat Custom Instructions override/disable -->
+          <UPopover :content="{ align: 'start', sideOffset: 6 }">
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-sliders-horizontal"
+              label="Instructions"
+            />
+            <template #content>
+              <div class="w-80 p-3.5 space-y-3">
+                <div class="flex items-center justify-between">
+                  <p class="text-xs font-semibold text-highlighted">Per-chat instructions</p>
+                  <USwitch v-model="chatInstructionsDisabled" label="Disable" size="xs" />
+                </div>
+                <UTextarea
+                  v-model="chatInstructionOverride"
+                  :disabled="chatInstructionsDisabled"
+                  :rows="3"
+                  size="xs"
+                  placeholder="Optional instruction override for this conversation…"
+                  class="w-full"
+                />
+                <NuxtLink to="/settings?tab=instructions" class="block text-xs text-primary hover:underline">
+                  Edit global custom instructions →
+                </NuxtLink>
+              </div>
+            </template>
+          </UPopover>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <UBadge v-if="unsavedSession || isLocalOffline" color="warning" variant="soft" size="xs">
+            Unsaved session
+          </UBadge>
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="outline"
+            icon="i-lucide-layers"
+            label="Compact now"
+            :disabled="!activeConversationId || unsavedSession"
+            @click="openCompactPreview"
+          />
+        </div>
+      </div>
+
+      <!-- Storage / offline / shared contributor notices -->
+      <div class="px-3 sm:px-5 pt-3">
+        <StorageModeBanner
+          :has-unsaved-session="unsavedSession && messages.length > 0"
+          :saving-unsaved="savingUnsaved"
+          @save-unsaved="saveRecoveredUnsavedSession"
+          @discard-unsaved="unsavedSession = false"
+        />
+      </div>
+
+      <!-- Messages & Compaction timeline -->
+      <div class="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-4">
+        <div
+          v-if="messages.length === 0"
+          class="max-w-xl mx-auto my-10 text-center space-y-3 lma-panel p-6"
+        >
+          <div class="flex justify-center">
+            <BrandMark size="lg" />
+          </div>
+          <h1 class="text-lg font-semibold text-highlighted">Start a local model chat</h1>
+          <p class="text-xs text-muted">
+            Select an online Ollama connector and model above. Messages stream directly from your local machine, with optional MCP tools and private local storage.
+          </p>
+          <div v-if="onlineConnectors.length === 0" class="pt-2">
+            <UButton to="/devices" color="primary" size="sm" label="Connect a machine" />
+          </div>
+        </div>
+
+        <!-- Render messages -->
+        <article
+          v-for="msg in messages"
+          :key="msg.id"
+          class="max-w-3xl mx-auto rounded-xl border p-4 space-y-2.5"
+          :class="msg.role === 'user'
+            ? 'border-primary/30 bg-accented/25'
+            : 'border-muted bg-elevated'"
+        >
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="font-semibold text-highlighted capitalize flex items-center gap-1.5">
+              <UIcon
+                :name="msg.role === 'user' ? 'i-lucide-user' : 'i-lucide-bot'"
+                class="size-3.5 text-primary"
+              />
+              {{ msg.role }}
+            </span>
+
+            <div class="flex items-center gap-2 text-muted">
+              <UBadge v-if="msg.interrupted" color="warning" variant="soft" size="xs">
+                Stopped
+              </UBadge>
+              <span v-if="msg.metrics?.tokens_per_second" title="Completed-turn generation speed">
+                {{ msg.metrics.tokens_per_second.toFixed(1) }} tok/s
+              </span>
+              <span v-if="msg.metrics?.eval_count">
+                · {{ msg.metrics.eval_count }} tokens
+              </span>
+            </div>
+          </div>
+
+          <MarkdownRenderer
+            :content="msg.content || (streaming && msg.role === 'assistant' ? '…' : '')"
+            :streaming="streaming && msg.id === messages[messages.length - 1]?.id"
+          />
+
+          <!-- Attached file cards -->
+          <div v-if="msg.attachments && msg.attachments.length > 0" class="space-y-2 pt-1">
+            <AttachmentCard
+              v-for="att in msg.attachments"
+              :key="att.file_id"
+              :attachment="att"
+            />
+          </div>
+
+          <!-- Tool calls summary -->
+          <div v-if="msg.tool_calls && msg.tool_calls.length > 0" class="flex flex-wrap gap-1.5 pt-1">
+            <UBadge
+              v-for="(tc, idx) in msg.tool_calls"
+              :key="idx"
+              :color="tc.status === 'failed' ? 'error' : tc.status === 'finished' ? 'success' : 'primary'"
+              variant="soft"
+              size="xs"
+            >
+              {{ tc.server_id }}/{{ tc.tool_name }} ({{ tc.status }})
+            </UBadge>
+          </div>
+        </article>
+
+        <!-- Compaction checkpoints visible in timeline -->
+        <div v-if="checkpoints.length > 0" class="max-w-3xl mx-auto space-y-2">
+          <CompactionEventCard
+            v-for="cp in checkpoints"
+            :key="cp.id"
+            :checkpoint="cp"
+          />
+        </div>
+
+        <!-- Live activity timeline -->
+        <div class="max-w-3xl mx-auto">
+          <ActivityTimeline :events="activityEvents" :streaming="streaming" />
+        </div>
+      </div>
+
+      <!-- Composer -->
+      <div class="border-t border-muted bg-default px-3 sm:px-5 py-3">
+        <div class="max-w-3xl mx-auto">
+          <ChatComposer
+            :streaming="streaming"
+            :pending-follow-ups="pendingFollowUps"
+            :draft-attachments="draftAttachments"
+            :effective-instructions-preview="effectiveInstructionsPreview"
+            @send="sendMessage"
+            @queue-follow-up="queueFollowUp"
+            @update-follow-up="updateFollowUp"
+            @remove-follow-up="removeFollowUp"
+            @move-follow-up="moveFollowUp"
+            @stop="stopGeneration"
+            @remove-attachment="(fid) => draftAttachments = draftAttachments.filter(a => a.file_id !== fid)"
+            @open-attach="navigateTo('/files')"
+          />
+        </div>
+      </div>
+    </section>
+
+    <!-- Manual Compaction Preview Modal -->
+    <UModal v-model:open="compactModalOpen" title="Compact Conversation Context">
+      <template #body>
+        <div v-if="compactLoading" class="py-6 text-center text-xs text-muted">
+          Generating checkpoint preview…
+        </div>
+        <div v-else-if="compactPreview" class="space-y-3 text-xs">
+          <p class="text-muted">
+            Review the proposed summary checkpoint below. Applying it reduces prompt tokens for future turns while keeping your full original transcript intact.
+          </p>
+          <div class="rounded-lg border border-muted bg-muted/40 p-3 max-h-64 overflow-y-auto">
+            <MarkdownRenderer :content="compactPreview.proposed_summary" />
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <UButton color="neutral" variant="ghost" label="Cancel" @click="compactModalOpen = false" />
+            <UButton color="primary" :loading="compactApplying" label="Apply checkpoint" @click="applyCompact" />
+          </div>
+        </div>
+      </template>
+    </UModal>
+  </div>
+</template>

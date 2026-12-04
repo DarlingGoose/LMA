@@ -1,0 +1,697 @@
+package mcp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/DarlingGoose/lma/internal/tunnel"
+)
+
+// Pinned MCP protocol version negotiated at initialize.
+const (
+	PinnedProtocolVersion = "2025-03-26"
+)
+
+var compatibleProtocolVersions = map[string]bool{
+	"2025-03-26": true,
+	"2024-11-05": true,
+}
+
+type jsonRPCRequest struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      *int64 `json:"id,omitempty"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
+type jsonRPCError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+type jsonRPCMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *jsonRPCError   `json:"error,omitempty"`
+}
+
+type initializeResult struct {
+	ProtocolVersion string `json:"protocolVersion"`
+	ServerInfo      struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	} `json:"serverInfo"`
+}
+
+type rawMCPTool struct {
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"inputSchema,omitempty"`
+	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
+	Annotations  *struct {
+		ReadOnlyHint    bool `json:"readOnlyHint,omitempty"`
+		DestructiveHint bool `json:"destructiveHint,omitempty"`
+	} `json:"annotations,omitempty"`
+}
+
+type listToolsResult struct {
+	Tools      []rawMCPTool `json:"tools"`
+	NextCursor string       `json:"nextCursor,omitempty"`
+}
+
+// CallToolResult is the structured result returned by an MCP tool invocation.
+type CallToolResult struct {
+	Content           []map[string]any `json:"content,omitempty"`
+	StructuredContent map[string]any   `json:"structuredContent,omitempty"`
+	IsError           bool             `json:"isError,omitempty"`
+}
+
+// Client manages one local MCP server connection (stdio or streamable_http).
+type Client struct {
+	cfg           ServerConfig
+	clientVersion string
+	log           *slog.Logger
+	secrets       []string
+	onToolsChange func(serverID string)
+
+	nextID atomic.Int64
+
+	mu              sync.RWMutex
+	protocolVersion string
+	healthy         bool
+	closed          bool
+
+	// stdio transport state
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	writeMu   sync.Mutex
+	pendingMu sync.Mutex
+	pending   map[int64]chan jsonRPCMessage
+	doneCh    chan struct{}
+
+	// streamable_http transport state
+	httpClient *http.Client
+	sessionID  string
+}
+
+// NewClient constructs a Client for a validated ServerConfig.
+func NewClient(cfg ServerConfig, clientVersion string, logger *slog.Logger, onToolsChange func(serverID string)) *Client {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if clientVersion == "" {
+		clientVersion = "dev"
+	}
+	return &Client{
+		cfg:           cfg,
+		clientVersion: clientVersion,
+		log:           logger,
+		secrets:       cfg.SecretValues(),
+		onToolsChange: onToolsChange,
+		pending:       map[int64]chan jsonRPCMessage{},
+		httpClient:    &http.Client{},
+	}
+}
+
+// Start launches the local stdio process (if stdio) and runs MCP initialize +
+// notifications/initialized handshake.
+func (c *Client) Start(ctx context.Context) error {
+	switch c.cfg.Transport {
+	case TransportStdio:
+		if err := c.startStdio(); err != nil {
+			return err
+		}
+	case TransportStreamableHTTP:
+		// HTTP transport is stateless until initialize sets an optional Mcp-Session-Id.
+	default:
+		return fmt.Errorf("unsupported transport %q", c.cfg.Transport)
+	}
+
+	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	var res initializeResult
+	err := c.call(initCtx, "initialize", map[string]any{
+		"protocolVersion": PinnedProtocolVersion,
+		"capabilities":    map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "lma",
+			"version": c.clientVersion,
+		},
+	}, &res)
+	if err != nil {
+		_ = c.Close()
+		return fmt.Errorf("mcp initialize %q: %w", c.cfg.ID, err)
+	}
+	if !compatibleProtocolVersions[res.ProtocolVersion] {
+		_ = c.Close()
+		return &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeProtocolUnsupported,
+			Message: fmt.Sprintf("mcp server %q returned unsupported protocol version %q", c.cfg.ID, SanitizeText(res.ProtocolVersion, 64)),
+		}
+	}
+
+	// Send notifications/initialized (best-effort notification; no response expected).
+	_ = c.notify(initCtx, "notifications/initialized", map[string]any{})
+
+	c.mu.Lock()
+	c.protocolVersion = res.ProtocolVersion
+	c.healthy = true
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Client) startStdio() error {
+	// Execute command directly without a shell wrapper so arguments cannot be shell-interpreted.
+	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
+	// Controlled environment: start with minimal safe base env, then apply explicit config env.
+	env := minimalBaseEnv()
+	for k, v := range c.cfg.Env {
+		env = append(env, k+"="+v)
+	}
+	cmd.Env = env
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("stdio stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return fmt.Errorf("stdio stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return fmt.Errorf("stdio stderr pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start stdio mcp server %q: %w", c.cfg.ID, err)
+	}
+
+	c.mu.Lock()
+	c.cmd = cmd
+	c.stdin = stdin
+	c.doneCh = make(chan struct{})
+	c.mu.Unlock()
+
+	go c.drainStderr(stderr)
+	go c.readStdioLoop(stdout, cmd)
+	return nil
+}
+
+func minimalBaseEnv() []string {
+	allow := []string{"PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR"}
+	out := make([]string, 0, len(allow))
+	for _, k := range allow {
+		if v, ok := os.LookupEnv(k); ok {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
+}
+
+func (c *Client) drainStderr(r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 4096), 64*1024)
+	for sc.Scan() {
+		line := SanitizeText(RedactSecrets(sc.Text(), c.secrets), 512)
+		if line != "" {
+			c.log.Debug("mcp server stderr", "server_id", c.cfg.ID, "line", line)
+		}
+	}
+}
+
+func (c *Client) readStdioLoop(stdout io.Reader, cmd *exec.Cmd) {
+	defer func() {
+		_ = cmd.Wait()
+		c.mu.Lock()
+		c.healthy = false
+		doneCh := c.doneCh
+		c.mu.Unlock()
+
+		// Fail all in-flight RPC calls cleanly on process exit/crash.
+		c.pendingMu.Lock()
+		for id, ch := range c.pending {
+			close(ch)
+			delete(c.pending, id)
+		}
+		c.pendingMu.Unlock()
+
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			default:
+				close(doneCh)
+			}
+		}
+	}()
+
+	maxLine := c.cfg.EffectiveMaxOutputBytes() + 64*1024
+	if maxLine < 512*1024 {
+		maxLine = 512 * 1024
+	}
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 16*1024), maxLine)
+
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var msg jsonRPCMessage
+		if err := json.Unmarshal(line, &msg); err != nil {
+			c.log.Warn("ignoring malformed JSON-RPC frame from MCP server", "server_id", c.cfg.ID)
+			continue
+		}
+		// Server-initiated notification (no ID).
+		if len(msg.ID) == 0 || string(msg.ID) == "null" {
+			if msg.Method == "notifications/tools/list_changed" && c.onToolsChange != nil {
+				go c.onToolsChange(c.cfg.ID)
+			}
+			continue
+		}
+		var id int64
+		if err := json.Unmarshal(msg.ID, &id); err != nil {
+			continue
+		}
+		c.pendingMu.Lock()
+		ch := c.pending[id]
+		if ch != nil {
+			delete(c.pending, id)
+		}
+		c.pendingMu.Unlock()
+		if ch != nil {
+			ch <- msg
+			close(ch)
+		}
+	}
+}
+
+// Close shuts down the stdio child process cleanly (closing stdin, then killing
+// after a brief grace period) and marks the client closed.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	c.healthy = false
+	stdin := c.stdin
+	cmd := c.cmd
+	doneCh := c.doneCh
+	c.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cmd != nil && cmd.Process != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(500 * time.Millisecond):
+			_ = cmd.Process.Kill()
+			if doneCh != nil {
+				<-doneCh
+			}
+		}
+	}
+	return nil
+}
+
+// Healthy reports whether the MCP server connection is currently alive and initialized.
+func (c *Client) Healthy() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.healthy && !c.closed
+}
+
+// ProtocolVersion returns the negotiated MCP protocol version.
+func (c *Client) ProtocolVersion() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.protocolVersion
+}
+
+// ListTools queries tools/list (following pagination cursors), filters against
+// local allowlist/denylist, sanitizes metadata, and computes schema hashes.
+func (c *Client) ListTools(ctx context.Context) ([]tunnel.MCPToolSummary, error) {
+	if !c.Healthy() {
+		return nil, &tunnel.TunnelError{Code: tunnel.ErrCodeConnectionLost, Message: "mcp server is not running"}
+	}
+	var tools []tunnel.MCPToolSummary
+	cursor := ""
+	for page := 0; page < 20; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		var res listToolsResult
+		if err := c.call(ctx, "tools/list", params, &res); err != nil {
+			return nil, err
+		}
+		for _, t := range res.Tools {
+			name := SanitizeText(t.Name, MaxToolNameBytes)
+			if name == "" || !c.cfg.ToolAllowed(name) {
+				continue
+			}
+			inSchema := t.InputSchema
+			if len(bytes.TrimSpace(inSchema)) == 0 {
+				inSchema = json.RawMessage(`{"type":"object"}`)
+			}
+			desc := SanitizeText(RedactSecrets(t.Description, c.secrets), MaxToolDescBytes)
+			readOnly := false
+			destructive := false
+			if t.Annotations != nil {
+				readOnly = t.Annotations.ReadOnlyHint
+				destructive = t.Annotations.DestructiveHint
+			}
+			reqConfirm := c.cfg.ToolRequiresConfirmation(name) || destructive
+			tools = append(tools, tunnel.MCPToolSummary{
+				Name:                name,
+				Description:         desc,
+				InputSchema:         inSchema,
+				OutputSchema:        t.OutputSchema,
+				SchemaHash:          ComputeSchemaHash(inSchema, t.OutputSchema),
+				RequireConfirmation: reqConfirm,
+				ReadOnlyHint:        readOnly,
+				DestructiveHint:     destructive,
+			})
+		}
+		if res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	return tools, nil
+}
+
+// CallTool invokes a specific tool with bounded timeout, bounded output,
+// cancellation propagation, and secret redaction.
+func (c *Client) CallTool(ctx context.Context, toolName string, args map[string]any) (CallToolResult, error) {
+	if !c.Healthy() {
+		return CallToolResult{}, &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeConnectionLost,
+			Message: fmt.Sprintf("mcp server %q is unavailable", c.cfg.ID),
+		}
+	}
+	if !c.cfg.ToolAllowed(toolName) {
+		return CallToolResult{}, &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeForbidden,
+			Message: fmt.Sprintf("tool %q is not permitted by local connector policy", toolName),
+		}
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+
+	timeout := c.cfg.EffectiveTimeout()
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var rawResult json.RawMessage
+	if err := c.call(callCtx, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": args,
+	}, &rawResult); err != nil {
+		return CallToolResult{}, err
+	}
+
+	maxOut := c.cfg.EffectiveMaxOutputBytes()
+	if len(rawResult) > maxOut {
+		return CallToolResult{}, &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeUpstreamError,
+			Message: fmt.Sprintf("tool %q output exceeded %d byte limit", toolName, maxOut),
+		}
+	}
+
+	var decoded any
+	if err := json.Unmarshal(rawResult, &decoded); err != nil {
+		return CallToolResult{}, &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeUpstreamError,
+			Message: "mcp server returned invalid tool result JSON",
+		}
+	}
+	redacted := RedactValue(decoded, c.secrets)
+	redactedBytes, err := json.Marshal(redacted)
+	if err != nil {
+		return CallToolResult{}, &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "failed to encode tool result"}
+	}
+	var out CallToolResult
+	if err := json.Unmarshal(redactedBytes, &out); err != nil {
+		return CallToolResult{}, &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "invalid tool result structure"}
+	}
+	return out, nil
+}
+
+func (c *Client) call(ctx context.Context, method string, params any, out any) error {
+	id := c.nextID.Add(1)
+	req := jsonRPCRequest{
+		JSONRPC: "2.0",
+		ID:      &id,
+		Method:  method,
+		Params:  params,
+	}
+	switch c.cfg.Transport {
+	case TransportStdio:
+		return c.callStdio(ctx, id, req, out)
+	case TransportStreamableHTTP:
+		return c.callHTTP(ctx, req, out)
+	default:
+		return fmt.Errorf("unsupported transport %q", c.cfg.Transport)
+	}
+}
+
+func (c *Client) notify(ctx context.Context, method string, params any) error {
+	req := jsonRPCRequest{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  params,
+	}
+	switch c.cfg.Transport {
+	case TransportStdio:
+		return c.writeStdio(req)
+	case TransportStreamableHTTP:
+		return c.notifyHTTP(ctx, req)
+	default:
+		return nil
+	}
+}
+
+func (c *Client) writeStdio(req jsonRPCRequest) error {
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.mu.RLock()
+	stdin := c.stdin
+	c.mu.RUnlock()
+	if stdin == nil {
+		return &tunnel.TunnelError{Code: tunnel.ErrCodeConnectionLost, Message: "mcp server stdio closed"}
+	}
+	if _, err := stdin.Write(payload); err != nil {
+		return &tunnel.TunnelError{Code: tunnel.ErrCodeConnectionLost, Message: "mcp server stdio write failed"}
+	}
+	return nil
+}
+
+func (c *Client) callStdio(ctx context.Context, id int64, req jsonRPCRequest, out any) error {
+	ch := make(chan jsonRPCMessage, 1)
+	c.pendingMu.Lock()
+	c.pending[id] = ch
+	c.pendingMu.Unlock()
+
+	if err := c.writeStdio(req); err != nil {
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+		return err
+	}
+
+	select {
+	case msg, ok := <-ch:
+		if !ok {
+			return &tunnel.TunnelError{
+				Code:    tunnel.ErrCodeConnectionLost,
+				Message: fmt.Sprintf("mcp server %q exited while handling %s", c.cfg.ID, req.Method),
+			}
+		}
+		return decodeRPCResult(msg, out, c.secrets)
+	case <-ctx.Done():
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+		// Best-effort MCP cancellation notification.
+		_ = c.writeStdio(jsonRPCRequest{
+			JSONRPC: "2.0",
+			Method:  "notifications/cancelled",
+			Params: map[string]any{
+				"requestId": id,
+				"reason":    ctx.Err().Error(),
+			},
+		})
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return &tunnel.TunnelError{
+				Code:    tunnel.ErrCodeDeadlineExceeded,
+				Message: fmt.Sprintf("mcp call timed out on server %q", c.cfg.ID),
+			}
+		}
+		return &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeCancelled,
+			Message: "mcp call was cancelled",
+		}
+	}
+}
+
+func (c *Client) callHTTP(ctx context.Context, req jsonRPCRequest, out any) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json, text/event-stream")
+	c.mu.RLock()
+	sid := c.sessionID
+	c.mu.RUnlock()
+	if sid != "" {
+		httpReq.Header.Set("Mcp-Session-Id", sid)
+	}
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return &tunnel.TunnelError{Code: tunnel.ErrCodeDeadlineExceeded, Message: "mcp http call timed out"}
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return &tunnel.TunnelError{Code: tunnel.ErrCodeCancelled, Message: "mcp http call cancelled"}
+		}
+		return &tunnel.TunnelError{Code: tunnel.ErrCodeConnectionLost, Message: "local mcp http server unreachable"}
+	}
+	defer resp.Body.Close()
+
+	if newSID := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); newSID != "" {
+		c.mu.Lock()
+		c.sessionID = newSID
+		c.mu.Unlock()
+	}
+
+	maxBytes := int64(c.cfg.EffectiveMaxOutputBytes()) + 64*1024
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return &tunnel.TunnelError{Code: tunnel.ErrCodeConnectionLost, Message: "failed reading mcp http response"}
+	}
+	if int64(len(raw)) > maxBytes {
+		return &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "mcp http response exceeded output limit"}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeUpstreamError,
+			Message: fmt.Sprintf("local mcp http server returned HTTP %d", resp.StatusCode),
+		}
+	}
+
+	var msg jsonRPCMessage
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		var found bool
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" {
+				continue
+			}
+			var candidate jsonRPCMessage
+			if json.Unmarshal([]byte(data), &candidate) == nil && (len(candidate.Result) > 0 || candidate.Error != nil) {
+				msg = candidate
+				found = true
+				break
+			}
+		}
+		if !found {
+			return &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "no JSON-RPC result in SSE response"}
+		}
+	} else {
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			return &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "invalid JSON-RPC response from local mcp server"}
+		}
+	}
+	return decodeRPCResult(msg, out, c.secrets)
+}
+
+func (c *Client) notifyHTTP(ctx context.Context, req jsonRPCRequest) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	c.mu.RLock()
+	sid := c.sessionID
+	c.mu.RUnlock()
+	if sid != "" {
+		httpReq.Header.Set("Mcp-Session-Id", sid)
+	}
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+func decodeRPCResult(msg jsonRPCMessage, out any, secrets []string) error {
+	if msg.Error != nil {
+		safeMsg := SanitizeText(RedactSecrets(msg.Error.Message, secrets), MaxErrorBytes)
+		if safeMsg == "" {
+			safeMsg = "mcp tool error"
+		}
+		code := tunnel.ErrCodeUpstreamError
+		if msg.Error.Code == -32601 {
+			code = tunnel.ErrCodeToolUnavailable
+		}
+		return &tunnel.TunnelError{Code: code, Message: safeMsg}
+	}
+	if out == nil {
+		return nil
+	}
+	if rawPtr, ok := out.(*json.RawMessage); ok {
+		*rawPtr = append((*rawPtr)[:0], msg.Result...)
+		return nil
+	}
+	if err := json.Unmarshal(msg.Result, out); err != nil {
+		return &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "invalid JSON-RPC result payload"}
+	}
+	return nil
+}

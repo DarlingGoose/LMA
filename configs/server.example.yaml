@@ -1,0 +1,9 @@
+# Copy to ~/.config/lma/server.yaml or pass --config.
+# Keep database credentials and the signing secret in environment variables.
+listen: 0.0.0.0:8079
+public-url: https://lma.darlinggoose.com
+rbac-database: lma_rbac
+oauth-database: lma_oauth
+# LMA_DB_DSN='lma_user:...@tcp(db:3306)/lma'
+# LMA_SESSION_SECRET='<at least 32 random bytes, identical on every API pod>'
+# LMA_PEER_SECRET='<at least 32 random bytes, identical on every API pod>'

@@ -1,0 +1,1722 @@
+package chat
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/DarlingGoose/credentials/session"
+	"github.com/DarlingGoose/lma/internal/authz"
+	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/tunnel"
+	"github.com/DarlingGoose/lma/internal/workspace"
+	"github.com/google/uuid"
+	"github.com/gorilla/mux"
+)
+
+const (
+	MaxToolRounds      = 4
+	MaxToolOutputBytes = 32 << 10
+)
+
+type AuditCallback func(ctx context.Context, actorUserID, operation, scopeKind, scopeID, targetID, decision string, statusCode int)
+
+type Service struct {
+	DataStore          datastore.Service
+	Workspaces         workspace.Store
+	Connectors         tunnel.Store
+	MCPStore           mcp.Store
+	Hub                *tunnel.Hub
+	Policy             authz.Policy
+	SessionUser        func(*http.Request) (*session.UserSessionData, error)
+	Speed              *SpeedTracker
+	ContextBudgetChars int
+	KeepRecentMessages int
+	OnAudit            AuditCallback
+
+	mu          sync.Mutex
+	activeTurns map[string]activeTurnEntry
+}
+
+type activeTurnEntry struct {
+	userID string
+	cancel context.CancelFunc
+}
+
+func (s *Service) initMaps() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeTurns == nil {
+		s.activeTurns = make(map[string]activeTurnEntry)
+	}
+}
+
+func (s *Service) registerTurn(turnID, userID string, cancel context.CancelFunc) {
+	s.mu.Lock()
+	if s.activeTurns == nil {
+		s.activeTurns = make(map[string]activeTurnEntry)
+	}
+	s.activeTurns[turnID] = activeTurnEntry{userID: userID, cancel: cancel}
+	s.mu.Unlock()
+}
+
+func (s *Service) unregisterTurn(turnID string) {
+	s.mu.Lock()
+	delete(s.activeTurns, turnID)
+	s.mu.Unlock()
+}
+
+func (s *Service) cancelTurn(turnID, userID string) bool {
+	s.mu.Lock()
+	entry, ok := s.activeTurns[turnID]
+	s.mu.Unlock()
+	if !ok || entry.userID != userID {
+		return false
+	}
+	entry.cancel()
+	return true
+}
+
+func (s *Service) requireBrowserUser(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "browser session required")
+		return "", false
+	}
+	if s.SessionUser == nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return "", false
+	}
+	ses, err := s.SessionUser(r)
+	if err != nil || ses == nil || ses.UserID == "" {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return "", false
+	}
+	return ses.UserID, true
+}
+
+func pathVar(r *http.Request, name string) string {
+	if v := strings.TrimSpace(mux.Vars(r)[name]); v != "" {
+		return v
+	}
+	return strings.TrimSpace(r.PathValue(name))
+}
+
+func (s *Service) resolveProjectID(ctx context.Context, userID, requested string) (string, workspace.Project, error) {
+	if strings.TrimSpace(requested) == "" {
+		_, defProj, err := s.Workspaces.EnsurePersonalWorkspace(ctx, userID)
+		if err != nil {
+			return "", workspace.Project{}, err
+		}
+		return defProj.ID, defProj, nil
+	}
+	acc, err := s.Workspaces.CheckProjectAccess(ctx, userID, strings.TrimSpace(requested))
+	if err != nil {
+		return "", workspace.Project{}, err
+	}
+	return acc.Project.ID, acc.Project, nil
+}
+
+// --- Conversations ---
+
+// HandleListConversations handles GET /v1/chat/conversations.
+func (s *Service) HandleListConversations(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, r.URL.Query().Get("project_id"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, mode, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	includeArchived := r.URL.Query().Get("include_archived") == "true"
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	convs, err := backend.ListConversations(r.Context(), projID, includeArchived, limit, offset)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if convs == nil {
+		convs = []datastore.Conversation{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project_id":    projID,
+		"storage_mode":  mode,
+		"conversations": convs,
+	})
+}
+
+// HandleCreateConversation handles POST /v1/chat/conversations.
+func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		ProjectID                string  `json:"project_id"`
+		Title                    string  `json:"title"`
+		PreferredModel           string  `json:"preferred_model"`
+		PreferredConnectorID     string  `json:"preferred_connector_id"`
+		AutoCompact              *bool   `json:"auto_compact"`
+		InstructionOverride      *string `json:"instruction_override"`
+		InstructionsDisabled     bool    `json:"instructions_disabled"`
+		OptInPrivateInstructions bool    `json:"opt_in_private_instructions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	acc, err := s.Workspaces.CheckProjectAccess(r.Context(), userID, projID)
+	if err != nil || !acc.CanWrite {
+		writeErr(w, http.StatusForbidden, "forbidden", "write access required for this project")
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	autoCompact := true
+	if req.AutoCompact != nil {
+		autoCompact = *req.AutoCompact
+	}
+	if req.InstructionOverride != nil && len(*req.InstructionOverride) > MaxInstructionFieldBytes {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "instruction_override exceeds maximum length")
+		return
+	}
+	conv, err := backend.CreateConversation(r.Context(), datastore.Conversation{
+		ProjectID:                projID,
+		OwnerUserID:              userID,
+		Title:                    strings.TrimSpace(req.Title),
+		PreferredModel:           strings.TrimSpace(req.PreferredModel),
+		PreferredConnectorID:     strings.TrimSpace(req.PreferredConnectorID),
+		AutoCompact:              autoCompact,
+		InstructionOverride:      req.InstructionOverride,
+		InstructionsDisabled:     req.InstructionsDisabled,
+		OptInPrivateInstructions: req.OptInPrivateInstructions,
+	})
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, conv)
+}
+
+// HandleGetConversation handles GET /v1/chat/conversations/{conversationId}.
+func (s *Service) HandleGetConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	projID, _, err := s.resolveProjectID(r.Context(), userID, r.URL.Query().Get("project_id"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, mode, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	conv, err := backend.GetConversation(r.Context(), projID, convID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	msgs, err := backend.ListMessages(r.Context(), projID, convID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	cps, err := backend.ListCheckpoints(r.Context(), projID, convID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if msgs == nil {
+		msgs = []datastore.Message{}
+	}
+	if cps == nil {
+		cps = []datastore.CompactionCheckpoint{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"storage_mode": mode,
+		"conversation": conv,
+		"messages":     msgs,
+		"checkpoints":  cps,
+	})
+}
+
+// HandleUpdateConversation handles PATCH /v1/chat/conversations/{conversationId}.
+func (s *Service) HandleUpdateConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	var req struct {
+		ProjectID                string  `json:"project_id"`
+		Title                    *string `json:"title"`
+		PreferredModel           *string `json:"preferred_model"`
+		PreferredConnectorID     *string `json:"preferred_connector_id"`
+		AutoCompact              *bool   `json:"auto_compact"`
+		InstructionOverride      *string `json:"instruction_override"`
+		ClearInstructionOverride bool    `json:"clear_instruction_override"`
+		InstructionsDisabled     *bool   `json:"instructions_disabled"`
+		OptInPrivateInstructions *bool   `json:"opt_in_private_instructions"`
+		Archived                 *bool   `json:"archived"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	acc, err := s.Workspaces.CheckProjectAccess(r.Context(), userID, projID)
+	if err != nil || !acc.CanWrite {
+		writeErr(w, http.StatusForbidden, "forbidden", "write access required")
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	conv, err := backend.GetConversation(r.Context(), projID, convID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if req.Title != nil {
+		conv.Title = strings.TrimSpace(*req.Title)
+	}
+	if req.PreferredModel != nil {
+		conv.PreferredModel = strings.TrimSpace(*req.PreferredModel)
+	}
+	if req.PreferredConnectorID != nil {
+		conv.PreferredConnectorID = strings.TrimSpace(*req.PreferredConnectorID)
+	}
+	if req.AutoCompact != nil {
+		conv.AutoCompact = *req.AutoCompact
+	}
+	if req.ClearInstructionOverride {
+		conv.InstructionOverride = nil
+	} else if req.InstructionOverride != nil {
+		if len(*req.InstructionOverride) > MaxInstructionFieldBytes {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "instruction_override exceeds maximum length")
+			return
+		}
+		conv.InstructionOverride = req.InstructionOverride
+	}
+	if req.InstructionsDisabled != nil {
+		conv.InstructionsDisabled = *req.InstructionsDisabled
+	}
+	if req.OptInPrivateInstructions != nil {
+		conv.OptInPrivateInstructions = *req.OptInPrivateInstructions
+	}
+	if req.Archived != nil {
+		if *req.Archived {
+			now := time.Now().UTC()
+			conv.ArchivedAt = &now
+		} else {
+			conv.ArchivedAt = nil
+		}
+	}
+	updated, err := backend.UpdateConversation(r.Context(), conv)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// HandleDeleteConversation handles DELETE /v1/chat/conversations/{conversationId}.
+func (s *Service) HandleDeleteConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	projID, _, err := s.resolveProjectID(r.Context(), userID, r.URL.Query().Get("project_id"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	acc, err := s.Workspaces.CheckProjectAccess(r.Context(), userID, projID)
+	if err != nil || !acc.CanWrite {
+		writeErr(w, http.StatusForbidden, "forbidden", "write access required")
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	rep, err := backend.DeleteConversation(r.Context(), projID, convID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+// --- Chat Streaming Turn & Activity ---
+
+type allowedToolSpec struct {
+	ServerID    string `json:"server_id"`
+	ToolName    string `json:"tool_name"`
+	ConnectorID string `json:"connector_id,omitempty"`
+}
+
+type ephemeralMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// HandleStreamTurn handles POST /v1/chat/stream (and POST /v1/chat/conversations/{conversationId}/messages).
+// Streams SSE events for connection selection, truthful operational status,
+// text deltas, tool calls, auto compaction, cancellation, and completed-turn
+// usage/speed. When local storage is selected and offline, streams in explicit
+// unsaved browser-session-only mode without persisting anything server-side.
+func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		ProjectID          string                    `json:"project_id"`
+		ConversationID     string                    `json:"conversation_id"`
+		TurnID             string                    `json:"turn_id"`
+		Content            string                    `json:"content"`
+		Attachments        []datastore.AttachmentRef `json:"attachments"`
+		ConnectorID        string                    `json:"connector_id"`
+		Model              string                    `json:"model"`
+		AllowedTools       []allowedToolSpec         `json:"allowed_tools"`
+		EphemeralMessages  []ephemeralMsg            `json:"ephemeral_messages"`
+		AllowUnsaved       bool                      `json:"allow_unsaved"`
+		AutoCompact        *bool                     `json:"auto_compact"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	if convPathID := pathVar(r, "conversationId"); convPathID != "" && req.ConversationID == "" {
+		req.ConversationID = convPathID
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "content is required")
+		return
+	}
+	if strings.TrimSpace(req.ConnectorID) == "" || strings.TrimSpace(req.Model) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "connector_id and model are required")
+		return
+	}
+
+	projID, proj, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+
+	// Verify connector authorization up front.
+	connRec, err := s.Connectors.GetConnector(r.Context(), req.ConnectorID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", "connector not found")
+		return
+	}
+	actor := authz.Principal{Kind: authz.BrowserPrincipal, UserID: userID}
+	if err := s.Policy.Check(r.Context(), actor, authz.Resource{
+		ScopeKind:   authz.UserScope,
+		ScopeID:     connRec.OwnerUserID,
+		ConnectorID: connRec.ID,
+	}, authz.ModelUse); err != nil {
+		writeErr(w, http.StatusForbidden, "forbidden", "not authorized to use this connector")
+		return
+	}
+
+	// Resolve storage backend; if local data connector is offline, run in explicit unsaved browser-session-only mode!
+	backend, storageMode, _, resolveErr := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	unsaved := false
+	storageLabel := string(storageMode)
+	if errors.Is(resolveErr, datastore.ErrConnectorOffline) {
+		unsaved = true
+		storageLabel = "local_offline"
+		backend = nil
+	} else if resolveErr != nil {
+		writeErrForStore(w, resolveErr)
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming_unsupported", "streaming not supported")
+		return
+	}
+
+	turnID := strings.TrimSpace(req.TurnID)
+	if turnID == "" {
+		turnID = uuid.NewString()
+	}
+
+	// Prepare persisted conversation & history if online.
+	var (
+		conv             datastore.Conversation
+		history          []datastore.Message
+		latestCP         *datastore.CompactionCheckpoint
+		userInst         datastore.UserInstructions
+		recalledMemories []datastore.MemoryRecord
+		instRevID        string
+	)
+
+	if !unsaved && backend != nil {
+		if req.ConversationID == "" {
+			title := strings.TrimSpace(req.Content)
+			if len(title) > 60 {
+				title = title[:60] + "..."
+			}
+			autoComp := true
+			if req.AutoCompact != nil {
+				autoComp = *req.AutoCompact
+			}
+			conv, err = backend.CreateConversation(r.Context(), datastore.Conversation{
+				ProjectID:            projID,
+				OwnerUserID:          userID,
+				Title:                title,
+				PreferredModel:       req.Model,
+				PreferredConnectorID: req.ConnectorID,
+				AutoCompact:          autoComp,
+			})
+			if err != nil {
+				writeErrForStore(w, err)
+				return
+			}
+		} else {
+			conv, err = backend.GetConversation(r.Context(), projID, req.ConversationID)
+			if err != nil {
+				writeErrForStore(w, err)
+				return
+			}
+		}
+
+		// Persist user message (idempotent on turn_id + role).
+		_, err = backend.AppendMessage(r.Context(), datastore.Message{
+			ConversationID: conv.ID,
+			ProjectID:      projID,
+			TurnID:         turnID,
+			Role:           "user",
+			Content:        req.Content,
+			Attachments:    req.Attachments,
+		})
+		if err != nil {
+			writeErrForStore(w, err)
+			return
+		}
+		history, _ = backend.ListMessages(r.Context(), projID, conv.ID)
+		cps, _ := backend.ListCheckpoints(r.Context(), projID, conv.ID)
+		if len(cps) > 0 {
+			cp := cps[len(cps)-1]
+			latestCP = &cp
+		}
+		userInst, _ = backend.GetInstructions(r.Context(), userID)
+		if retPol, err := backend.GetRetentionPolicy(r.Context(), userID); err == nil && retPol.MemoryOptIn {
+			recalledMemories, _ = backend.SearchMemories(r.Context(), projID, req.Content, 5)
+		}
+	}
+
+	// Start SSE response.
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	seq := 0
+	sendEvent := func(eventName string, payload map[string]any) {
+		seq++
+		payload["seq"] = seq
+		payload["turn_id"] = turnID
+		b, _ := json.Marshal(payload)
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b)
+		flusher.Flush()
+	}
+
+	sendEvent("connection_selected", map[string]any{
+		"connector_id":    req.ConnectorID,
+		"model":           req.Model,
+		"project_id":      projID,
+		"conversation_id": conv.ID,
+		"storage_mode":    storageLabel,
+		"unsaved":         unsaved,
+	})
+
+	// Auto-compaction check (persisted mode only; never deletes original messages).
+	if !unsaved && backend != nil && conv.AutoCompact {
+		budget := s.ContextBudgetChars
+		if budget <= 0 {
+			budget = DefaultContextBudgetChars
+		}
+		keepRecent := s.KeepRecentMessages
+		if keepRecent <= 0 {
+			keepRecent = DefaultKeepRecentMessages
+		}
+		if ShouldAutoCompact(history, latestCP, budget, keepRecent) {
+			sendEvent("status", map[string]any{"state": "compacting", "message": "Compacting older turns to fit context budget"})
+			older, coveredID := SelectMessagesForCompaction(history, latestCP, keepRecent)
+			if len(older) > 0 && coveredID != "" {
+				prevSummary := ""
+				if latestCP != nil {
+					prevSummary = latestCP.Summary
+				}
+				summary := BuildDeterministicSummary(prevSummary, older)
+				savedCP, cpErr := backend.SaveCheckpoint(r.Context(), datastore.CompactionCheckpoint{
+					ConversationID:        conv.ID,
+					ProjectID:             projID,
+					Summary:               summary,
+					CoveredUntilMessageID: coveredID,
+					Reason:                "auto_context_budget",
+					Model:                 req.Model,
+					ConnectorID:           req.ConnectorID,
+				})
+				if cpErr == nil {
+					latestCP = &savedCP
+					sendEvent("compaction", map[string]any{
+						"status":        "applied",
+						"checkpoint_id": savedCP.ID,
+						"version":       savedCP.Version,
+						"reason":        savedCP.Reason,
+						"model":         savedCP.Model,
+						"connector_id":  savedCP.ConnectorID,
+					})
+				} else {
+					sendEvent("compaction", map[string]any{
+						"status": "failed",
+						"error":  cpErr.Error(),
+					})
+				}
+			}
+		}
+	}
+
+	// Build prompt messages with caller's instructions (never connector owner's!), project instructions, memories, and checkpoint.
+	ollamaMessages, usedRevID := buildPromptMessages(proj, conv, userInst, recalledMemories, latestCP, history, req.EphemeralMessages, req.Content, unsaved)
+	instRevID = usedRevID
+
+	// Build Ollama tool definitions for explicitly allowed MCP tools.
+	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, req.AllowedTools)
+
+	turnCtx, cancelTurn := context.WithCancel(r.Context())
+	defer cancelTurn()
+	s.registerTurn(turnID, userID, cancelTurn)
+	defer s.unregisterTurn(turnID)
+
+	var (
+		assistantText strings.Builder
+		toolRecords   []datastore.ToolCallRecord
+		finalUsage    *datastore.TurnUsage
+		interrupted   bool
+		interruptWhy  string
+	)
+
+	for round := 0; round <= MaxToolRounds; round++ {
+		sendEvent("status", map[string]any{"state": "waiting_for_model"})
+
+		roundText, roundToolCalls, roundUsage, streamErr := s.streamOllamaRound(
+			turnCtx, actor, req.ConnectorID, req.Model, ollamaMessages, ollamaTools,
+			func(delta string) {
+				if assistantText.Len() == 0 {
+					sendEvent("status", map[string]any{"state": "generating"})
+				}
+				assistantText.WriteString(delta)
+				sendEvent("text_delta", map[string]any{"delta": delta})
+			},
+		)
+		if roundUsage != nil {
+			finalUsage = roundUsage
+		}
+		if streamErr != nil {
+			interrupted = true
+			if errors.Is(turnCtx.Err(), context.Canceled) || tunnel.IsCode(streamErr, tunnel.ErrCodeCancelled) {
+				interruptWhy = "cancelled"
+				sendEvent("cancelled", map[string]any{"reason": "cancelled by user or client disconnect"})
+			} else if tunnel.IsCode(streamErr, tunnel.ErrCodeDeadlineExceeded) {
+				interruptWhy = "timeout"
+				sendEvent("error", map[string]any{"code": "deadline_exceeded", "message": streamErr.Error(), "interrupted": true})
+			} else {
+				interruptWhy = "upstream_error"
+				sendEvent("error", map[string]any{"code": "upstream_error", "message": streamErr.Error(), "interrupted": true})
+			}
+			break
+		}
+
+		if len(roundToolCalls) == 0 || round == MaxToolRounds {
+			break
+		}
+
+		// Execute requested MCP tool calls with strict server-side authorization and untrusted framing.
+		ollamaMessages = append(ollamaMessages, map[string]any{
+			"role":       "assistant",
+			"content":    roundText,
+			"tool_calls": roundToolCalls,
+		})
+
+		for _, tc := range roundToolCalls {
+			callID := uuid.NewString()
+			fnName := tc.Function.Name
+			spec, ok := toolMap[fnName]
+			if !ok {
+				rec := datastore.ToolCallRecord{
+					CallID:   callID,
+					ToolName: fnName,
+					Status:   "failed",
+					Error:    "tool not granted to this chat",
+				}
+				toolRecords = append(toolRecords, rec)
+				sendEvent("tool_failed", map[string]any{"call_id": callID, "tool_name": fnName, "error": rec.Error})
+				ollamaMessages = append(ollamaMessages, map[string]any{
+					"role":    "tool",
+					"content": FormatUntrustedToolResult("unknown", fnName, "error: tool not permitted"),
+				})
+				continue
+			}
+
+			sendEvent("status", map[string]any{"state": "calling_tool", "tool_name": spec.ToolName, "server_id": spec.ServerID})
+			sendEvent("tool_started", map[string]any{
+				"call_id":      callID,
+				"server_id":    spec.ServerID,
+				"tool_name":    spec.ToolName,
+				"connector_id": spec.ConnectorID,
+			})
+			start := time.Now()
+			toolOut, toolErr := s.invokeMCPTool(turnCtx, actor, spec, tc.Function.Arguments)
+			durMS := time.Since(start).Milliseconds()
+			if toolErr != nil {
+				rec := datastore.ToolCallRecord{
+					CallID:      callID,
+					ServerID:    spec.ServerID,
+					ToolName:    spec.ToolName,
+					ConnectorID: spec.ConnectorID,
+					Status:      "failed",
+					DurationMS:  durMS,
+					Error:       toolErr.Error(),
+				}
+				toolRecords = append(toolRecords, rec)
+				sendEvent("tool_failed", map[string]any{
+					"call_id":      callID,
+					"server_id":    spec.ServerID,
+					"tool_name":    spec.ToolName,
+					"connector_id": spec.ConnectorID,
+					"duration_ms":  durMS,
+					"error":        toolErr.Error(),
+				})
+				ollamaMessages = append(ollamaMessages, map[string]any{
+					"role":    "tool",
+					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, "error: "+toolErr.Error()),
+				})
+			} else {
+				rec := datastore.ToolCallRecord{
+					CallID:      callID,
+					ServerID:    spec.ServerID,
+					ToolName:    spec.ToolName,
+					ConnectorID: spec.ConnectorID,
+					Status:      "finished",
+					DurationMS:  durMS,
+				}
+				toolRecords = append(toolRecords, rec)
+				sendEvent("tool_finished", map[string]any{
+					"call_id":      callID,
+					"server_id":    spec.ServerID,
+					"tool_name":    spec.ToolName,
+					"connector_id": spec.ConnectorID,
+					"duration_ms":  durMS,
+				})
+				ollamaMessages = append(ollamaMessages, map[string]any{
+					"role":    "tool",
+					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, toolOut),
+				})
+			}
+		}
+	}
+
+	sendEvent("status", map[string]any{"state": "finalizing"})
+
+	assistantMsg := datastore.Message{
+		ID:                    uuid.NewString(),
+		ConversationID:        conv.ID,
+		ProjectID:             projID,
+		TurnID:                turnID,
+		Role:                  "assistant",
+		Content:               assistantText.String(),
+		Model:                 req.Model,
+		ConnectorID:           req.ConnectorID,
+		InstructionRevisionID: instRevID,
+		ToolCalls:             toolRecords,
+		Usage:                 finalUsage,
+		Interrupted:           interrupted,
+		InterruptReason:       interruptWhy,
+		CreatedAt:             time.Now().UTC(),
+	}
+
+	if !unsaved && backend != nil {
+		// Use a short detached context for final persistence if the stream was cancelled.
+		saveCtx, cancelSave := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelSave()
+		if saved, err := backend.AppendMessage(saveCtx, assistantMsg); err == nil {
+			assistantMsg = saved
+		}
+	}
+
+	var speedStats SpeedStats
+	if s.Speed != nil {
+		speedStats = s.Speed.Record(req.ConnectorID, req.Model, finalUsage, interrupted)
+	}
+
+	finalPayload := map[string]any{
+		"conversation_id":      conv.ID,
+		"project_id":           projID,
+		"storage_mode":         storageLabel,
+		"unsaved":              unsaved,
+		"message":              assistantMsg,
+		"interrupted":          interrupted,
+		"rolling_sample_count": speedStats.RollingSampleCount,
+	}
+	if speedStats.TurnTokensPerSecond != nil {
+		finalPayload["tokens_per_second"] = *speedStats.TurnTokensPerSecond
+	}
+	if speedStats.RollingAvgTPS != nil {
+		finalPayload["rolling_avg_tps"] = *speedStats.RollingAvgTPS
+	}
+	sendEvent("final", finalPayload)
+}
+
+// HandleCancelTurn handles POST /v1/chat/turns/{turnId}/cancel.
+func (s *Service) HandleCancelTurn(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	turnID := pathVar(r, "turnId")
+	cancelled := s.cancelTurn(turnID, userID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"turn_id":   turnID,
+		"cancelled": cancelled,
+	})
+}
+
+type ollamaToolCall struct {
+	Function struct {
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
+	} `json:"function"`
+}
+
+func (s *Service) streamOllamaRound(
+	ctx context.Context,
+	actor authz.Principal,
+	connectorID, model string,
+	messages []map[string]any,
+	tools []map[string]any,
+	onDelta func(string),
+) (string, []ollamaToolCall, *datastore.TurnUsage, error) {
+	reqBody := map[string]any{
+		"model":    model,
+		"messages": messages,
+		"stream":   true,
+	}
+	if len(tools) > 0 {
+		reqBody["tools"] = tools
+	}
+	wireBody, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	var (
+		fullText  strings.Builder
+		toolCalls []ollamaToolCall
+		usage     *datastore.TurnUsage
+		partial   bytes.Buffer
+	)
+
+	processLine := func(line []byte) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			return
+		}
+		var chunk struct {
+			Message struct {
+				Content   string           `json:"content"`
+				ToolCalls []ollamaToolCall `json:"tool_calls"`
+			} `json:"message"`
+			Done            bool  `json:"done"`
+			PromptEvalCount int64 `json:"prompt_eval_count"`
+			EvalCount       int64 `json:"eval_count"`
+			EvalDuration    int64 `json:"eval_duration"`
+			LoadDuration    int64 `json:"load_duration"`
+			TotalDuration   int64 `json:"total_duration"`
+		}
+		if err := json.Unmarshal(line, &chunk); err != nil {
+			return
+		}
+		if chunk.Message.Content != "" {
+			fullText.WriteString(chunk.Message.Content)
+			if onDelta != nil {
+				onDelta(chunk.Message.Content)
+			}
+		}
+		if len(chunk.Message.ToolCalls) > 0 {
+			toolCalls = append(toolCalls, chunk.Message.ToolCalls...)
+		}
+		if chunk.Done {
+			usage = &datastore.TurnUsage{
+				PromptTokens:    chunk.PromptEvalCount,
+				EvalCount:       chunk.EvalCount,
+				EvalDurationNS:  chunk.EvalDuration,
+				LoadDurationNS:  chunk.LoadDuration,
+				TotalDurationNS: chunk.TotalDuration,
+			}
+		}
+	}
+
+	err = s.Hub.RouteStream(ctx, tunnel.RouteRequest{
+		ConnectorID: connectorID,
+		Actor:       actor,
+		Action:      authz.ModelUse,
+		StreamType:  tunnel.StreamModel,
+		Envelope: tunnel.StreamEnvelope{
+			RequestID:   uuid.NewString(),
+			Service:     "ollama",
+			TargetID:    "/api/chat",
+			Method:      http.MethodPost,
+			ContentType: "application/json",
+		},
+		Body: wireBody,
+	}, nil, func(chunk []byte) error {
+		partial.Write(chunk)
+		sc := bufio.NewScanner(&partial)
+		// Parse complete lines, keep trailing incomplete line in partial.
+		data := partial.Bytes()
+		for {
+			idx := bytes.IndexByte(data, '\n')
+			if idx < 0 {
+				break
+			}
+			line := append([]byte(nil), data[:idx]...)
+			data = data[idx+1:]
+			processLine(line)
+		}
+		rem := append([]byte(nil), data...)
+		partial.Reset()
+		partial.Write(rem)
+		_ = sc
+		return nil
+	})
+	if partial.Len() > 0 {
+		processLine(partial.Bytes())
+	}
+	return fullText.String(), toolCalls, usage, err
+}
+
+func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID string, requested []allowedToolSpec) ([]map[string]any, map[string]allowedToolSpec) {
+	if len(requested) == 0 || s.MCPStore.DB == nil {
+		return nil, nil
+	}
+	var servers []mcp.RegisteredServer
+	if owned, err := s.MCPStore.ListOwnerServers(ctx, userID); err == nil {
+		servers = append(servers, owned...)
+	}
+	if granted, err := s.MCPStore.ListGrantedServers(ctx, userID, []string{"user:" + userID}); err == nil {
+		servers = append(servers, granted...)
+	}
+
+	var defs []map[string]any
+	byName := make(map[string]allowedToolSpec)
+	for _, spec := range requested {
+		for _, srv := range servers {
+			if srv.ServerID != spec.ServerID {
+				continue
+			}
+			if spec.ConnectorID != "" && srv.ConnectorID != spec.ConnectorID {
+				continue
+			}
+			tools := srv.Tools
+			if len(tools) == 0 {
+				tools, _ = s.MCPStore.ListServerTools(ctx, srv.ConnectorID, srv.ServerID)
+			}
+			for _, t := range tools {
+				if t.Name != spec.ToolName {
+					continue
+				}
+				alias := srv.ServerID + "__" + t.Name
+				resolved := allowedToolSpec{
+					ServerID:    srv.ServerID,
+					ToolName:    t.Name,
+					ConnectorID: srv.ConnectorID,
+				}
+				byName[alias] = resolved
+				var params any = map[string]any{"type": "object"}
+				if len(t.InputSchema) > 0 {
+					var parsed any
+					if err := json.Unmarshal(t.InputSchema, &parsed); err == nil {
+						params = parsed
+					}
+				}
+				defs = append(defs, map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":        alias,
+						"description": "[Untrusted MCP tool description] " + t.Description,
+						"parameters":  params,
+					},
+				})
+			}
+		}
+	}
+	return defs, byName
+}
+
+func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec allowedToolSpec, args map[string]any) (string, error) {
+	wireBody, err := json.Marshal(mcp.CallRequest{
+		ServerID:  spec.ServerID,
+		ToolName:  spec.ToolName,
+		Arguments: args,
+	})
+	if err != nil {
+		return "", err
+	}
+	var out bytes.Buffer
+	err = s.Hub.RouteStream(ctx, tunnel.RouteRequest{
+		ConnectorID: spec.ConnectorID,
+		Actor:       actor,
+		Action:      authz.MCPCall,
+		StreamType:  tunnel.StreamMCPCall,
+		Envelope: tunnel.StreamEnvelope{
+			RequestID:       uuid.NewString(),
+			Service:         "mcp",
+			TargetID:        spec.ServerID + "/" + spec.ToolName,
+			Method:          "tools/call",
+			ContentType:     "application/json",
+			MaxPayloadBytes: MaxToolOutputBytes,
+		},
+		Body: wireBody,
+	}, nil, func(chunk []byte) error {
+		if out.Len()+len(chunk) > MaxToolOutputBytes {
+			return errors.New("tool output exceeded budget")
+		}
+		out.Write(chunk)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+func buildPromptMessages(
+	proj workspace.Project,
+	conv datastore.Conversation,
+	userInst datastore.UserInstructions,
+	recalledMemories []datastore.MemoryRecord,
+	latestCP *datastore.CompactionCheckpoint,
+	history []datastore.Message,
+	ephemeral []ephemeralMsg,
+	currentContent string,
+	unsaved bool,
+) ([]map[string]any, string) {
+	var msgs []map[string]any
+	usedRevID := ""
+
+	// Compose caller's effective instructions (never connector owner's!).
+	var userGlobalText string
+	if !conv.InstructionsDisabled {
+		if conv.InstructionOverride != nil && strings.TrimSpace(*conv.InstructionOverride) != "" {
+			userGlobalText = strings.TrimSpace(*conv.InstructionOverride)
+		} else if userInst.Enabled {
+			var parts []string
+			if strings.TrimSpace(userInst.Background) != "" {
+				parts = append(parts, "Background: "+strings.TrimSpace(userInst.Background))
+			}
+			if strings.TrimSpace(userInst.Tone) != "" {
+				parts = append(parts, "Tone: "+strings.TrimSpace(userInst.Tone))
+			}
+			if strings.TrimSpace(userInst.Additional) != "" {
+				parts = append(parts, "Additional: "+strings.TrimSpace(userInst.Additional))
+			}
+			if len(parts) > 0 {
+				userGlobalText = strings.Join(parts, "\n")
+				usedRevID = userInst.RevisionID
+			}
+		}
+	}
+
+	eff := workspace.ResolveEffectiveInstructions(proj, userGlobalText, conv.OptInPrivateInstructions)
+	var sysParts []string
+	for _, layer := range eff.Layers {
+		if layer.Applied && strings.TrimSpace(layer.Content) != "" {
+			sysParts = append(sysParts, layer.Content)
+		}
+	}
+	if memBlock := FormatUntrustedMemories(recalledMemories); memBlock != "" {
+		sysParts = append(sysParts, memBlock)
+	}
+	if latestCP != nil && strings.TrimSpace(latestCP.Summary) != "" {
+		sysParts = append(sysParts, "Conversation summary up to previous checkpoint:\n"+latestCP.Summary)
+	}
+	if len(sysParts) > 0 {
+		msgs = append(msgs, map[string]any{
+			"role":    "system",
+			"content": strings.Join(sysParts, "\n\n"),
+		})
+	}
+
+	if unsaved {
+		for _, em := range ephemeral {
+			msgs = append(msgs, map[string]any{"role": em.Role, "content": em.Content})
+		}
+		msgs = append(msgs, map[string]any{"role": "user", "content": currentContent})
+		return msgs, ""
+	}
+
+	uncovered := messagesAfterCheckpoint(history, latestCP)
+	for _, m := range uncovered {
+		msgs = append(msgs, map[string]any{"role": m.Role, "content": m.Content})
+	}
+	return msgs, usedRevID
+}
+
+// --- Compaction (Manual "Compact now" Preview & Apply) ---
+
+// HandleCompactPreview handles POST /v1/chat/conversations/{conversationId}/compact/preview.
+func (s *Service) HandleCompactPreview(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	var req struct {
+		ProjectID  string `json:"project_id"`
+		KeepRecent *int   `json:"keep_recent"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	msgs, err := backend.ListMessages(r.Context(), projID, convID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	cps, _ := backend.ListCheckpoints(r.Context(), projID, convID)
+	var latest *datastore.CompactionCheckpoint
+	prevSummary := ""
+	if len(cps) > 0 {
+		cp := cps[len(cps)-1]
+		latest = &cp
+		prevSummary = cp.Summary
+	}
+	keep := DefaultKeepRecentMessages
+	if req.KeepRecent != nil && *req.KeepRecent >= 0 {
+		keep = *req.KeepRecent
+	}
+	older, coveredID := SelectMessagesForCompaction(msgs, latest, keep)
+	if len(older) == 0 {
+		writeErr(w, http.StatusBadRequest, "nothing_to_compact", "not enough uncovered messages to compact")
+		return
+	}
+	summary := BuildDeterministicSummary(prevSummary, older)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conversation_id":          convID,
+		"project_id":               projID,
+		"covered_until_message_id": coveredID,
+		"covered_message_count":    len(older),
+		"proposed_summary":         summary,
+		"applied":                  false,
+	})
+}
+
+// HandleCompactApply handles POST /v1/chat/conversations/{conversationId}/compact/apply.
+func (s *Service) HandleCompactApply(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	var req struct {
+		ProjectID             string `json:"project_id"`
+		CoveredUntilMessageID string `json:"covered_until_message_id"`
+		Summary               string `json:"summary"`
+		Reason                string `json:"reason"`
+		Model                 string `json:"model"`
+		ConnectorID           string `json:"connector_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.CoveredUntilMessageID) == "" || strings.TrimSpace(req.Summary) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "covered_until_message_id and summary are required")
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "manual_compact_now"
+	}
+	cp, err := backend.SaveCheckpoint(r.Context(), datastore.CompactionCheckpoint{
+		ConversationID:        convID,
+		ProjectID:             projID,
+		Summary:               req.Summary,
+		CoveredUntilMessageID: req.CoveredUntilMessageID,
+		Reason:                reason,
+		Model:                 req.Model,
+		ConnectorID:           req.ConnectorID,
+	})
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cp)
+}
+
+// --- Search & Reindex ---
+
+// HandleSearch handles GET /v1/chat/search.
+func (s *Service) HandleSearch(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, r.URL.Query().Get("project_id"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	q := datastore.SearchQuery{
+		ProjectID:   projID,
+		Query:       r.URL.Query().Get("q"),
+		Model:       r.URL.Query().Get("model"),
+		ConnectorID: r.URL.Query().Get("connector_id"),
+		Limit:       limit,
+		Offset:      offset,
+	}
+	if fromStr := r.URL.Query().Get("from"); fromStr != "" {
+		if t, err := time.Parse(time.RFC3339, fromStr); err == nil {
+			q.From = &t
+		}
+	}
+	if toStr := r.URL.Query().Get("to"); toStr != "" {
+		if t, err := time.Parse(time.RFC3339, toStr); err == nil {
+			q.To = &t
+		}
+	}
+	hits, err := backend.SearchMessages(r.Context(), q)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if hits == nil {
+		hits = []datastore.SearchHit{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project_id": projID,
+		"query":      q.Query,
+		"hits":       hits,
+	})
+}
+
+// HandleReindex handles POST /v1/chat/search/reindex.
+func (s *Service) HandleReindex(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, r.URL.Query().Get("project_id"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if err := backend.Reindex(r.Context(), projID); err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reindexed": true, "project_id": projID})
+}
+
+// --- Global Chat Instructions ---
+
+// HandleGetInstructions handles GET /v1/chat/instructions.
+func (s *Service) HandleGetInstructions(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, "")
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	inst, err := backend.GetInstructions(r.Context(), userID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, inst)
+}
+
+// HandleSaveInstructions handles PUT /v1/chat/instructions.
+func (s *Service) HandleSaveInstructions(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Background string `json:"background"`
+		Tone       string `json:"tone"`
+		Additional string `json:"additional"`
+		Enabled    bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	for _, field := range []string{req.Background, req.Tone, req.Additional} {
+		if len(field) > MaxInstructionFieldBytes || strings.ContainsRune(field, 0) {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "instruction field exceeds limit or contains invalid characters")
+			return
+		}
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, "")
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	saved, err := backend.SaveInstructions(r.Context(), datastore.UserInstructions{
+		UserID:     userID,
+		Background: req.Background,
+		Tone:       req.Tone,
+		Additional: req.Additional,
+		Enabled:    req.Enabled,
+	})
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+// HandleClearInstructionsHistory handles DELETE /v1/chat/instructions/history.
+func (s *Service) HandleClearInstructionsHistory(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, "")
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if err := backend.ClearInstructionsHistory(r.Context(), userID); err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- Opt-in Memories (agentmemory-compatible adapter) ---
+
+// HandleListMemories handles GET /v1/chat/memories.
+func (s *Service) HandleListMemories(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, r.URL.Query().Get("project_id"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	mems, err := backend.ListMemories(r.Context(), projID, r.URL.Query().Get("status"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if mems == nil {
+		mems = []datastore.MemoryRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"project_id": projID, "memories": mems})
+}
+
+// HandleCreateMemory handles POST /v1/chat/memories.
+func (s *Service) HandleCreateMemory(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		ProjectID            string   `json:"project_id"`
+		Status               string   `json:"status"`
+		Content              string   `json:"content"`
+		Tags                 []string `json:"tags"`
+		SourceConversationID string   `json:"source_conversation_id"`
+		SourceMessageID      string   `json:"source_message_id"`
+		RetainOnChatDelete   bool     `json:"retain_on_chat_delete"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	pol, err := backend.GetRetentionPolicy(r.Context(), userID)
+	if err == nil && !pol.MemoryOptIn {
+		writeErr(w, http.StatusForbidden, "memory_disabled", "opt-in memory capture is disabled; enable memory_opt_in in retention settings first")
+		return
+	}
+	mem, err := backend.UpsertMemory(r.Context(), datastore.MemoryRecord{
+		ProjectID:            projID,
+		OwnerUserID:          userID,
+		Status:               req.Status,
+		Content:              req.Content,
+		Tags:                 req.Tags,
+		SourceConversationID: req.SourceConversationID,
+		SourceMessageID:      req.SourceMessageID,
+		RetainOnChatDelete:   req.RetainOnChatDelete,
+	})
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, mem)
+}
+
+// HandleUpdateMemory handles PATCH /v1/chat/memories/{memoryId}.
+func (s *Service) HandleUpdateMemory(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	memID := pathVar(r, "memoryId")
+	var req struct {
+		ProjectID          string   `json:"project_id"`
+		Status             string   `json:"status"`
+		Content            string   `json:"content"`
+		Tags               []string `json:"tags"`
+		RetainOnChatDelete *bool    `json:"retain_on_chat_delete"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	existingList, err := backend.ListMemories(r.Context(), projID, "")
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	var target *datastore.MemoryRecord
+	for _, m := range existingList {
+		if m.ID == memID {
+			cp := m
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		writeErr(w, http.StatusNotFound, "not_found", "memory not found")
+		return
+	}
+	if req.Status != "" {
+		target.Status = req.Status
+	}
+	if strings.TrimSpace(req.Content) != "" {
+		target.Content = req.Content
+	}
+	if req.Tags != nil {
+		target.Tags = req.Tags
+	}
+	if req.RetainOnChatDelete != nil {
+		target.RetainOnChatDelete = *req.RetainOnChatDelete
+	}
+	updated, err := backend.UpsertMemory(r.Context(), *target)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// HandleForgetMemory handles DELETE /v1/chat/memories/{memoryId}.
+func (s *Service) HandleForgetMemory(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	memID := pathVar(r, "memoryId")
+	projID, _, err := s.resolveProjectID(r.Context(), userID, r.URL.Query().Get("project_id"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if err := backend.ForgetMemory(r.Context(), projID, memID); err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleSearchMemories handles GET /v1/chat/memories/search.
+func (s *Service) HandleSearchMemories(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, r.URL.Query().Get("project_id"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 10
+	}
+	mems, err := backend.SearchMemories(r.Context(), projID, r.URL.Query().Get("q"), limit)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if mems == nil {
+		mems = []datastore.MemoryRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"project_id": projID, "memories": mems})
+}
+
+// --- Retention & Bulk Purge ---
+
+// HandleGetRetention handles GET /v1/chat/retention.
+func (s *Service) HandleGetRetention(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, "")
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	pol, err := backend.GetRetentionPolicy(r.Context(), userID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, pol)
+}
+
+// HandleSaveRetention handles PUT /v1/chat/retention.
+// Shortening a retention period immediately runs idempotent expiry cleanup.
+func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		ProjectID           string `json:"project_id"`
+		ChatRetentionDays   *int   `json:"chat_retention_days"`
+		MemoryRetentionDays *int   `json:"memory_retention_days"`
+		MemoryOptIn         bool   `json:"memory_opt_in"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	if req.ChatRetentionDays != nil && (*req.ChatRetentionDays < 1 || *req.ChatRetentionDays > 3650) {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "chat_retention_days must be 1..3650 or null")
+		return
+	}
+	if req.MemoryRetentionDays != nil && (*req.MemoryRetentionDays < 1 || *req.MemoryRetentionDays > 3650) {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "memory_retention_days must be 1..3650 or null")
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	saved, err := backend.SaveRetentionPolicy(r.Context(), datastore.RetentionPolicy{
+		UserID:              userID,
+		ChatRetentionDays:   req.ChatRetentionDays,
+		MemoryRetentionDays: req.MemoryRetentionDays,
+		MemoryOptIn:         req.MemoryOptIn,
+	})
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	rep, _ := backend.ApplyRetention(r.Context(), userID, projID, time.Now().UTC())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"policy":        saved,
+		"purge_report":  rep,
+	})
+}
+
+// HandleBulkPurge handles POST /v1/chat/retention/purge.
+func (s *Service) HandleBulkPurge(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		ProjectID      string     `json:"project_id"`
+		ChatsBefore    *time.Time `json:"chats_before"`
+		MemoriesBefore *time.Time `json:"memories_before"`
+		ApplyPolicy    bool       `json:"apply_policy"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	acc, err := s.Workspaces.CheckProjectAccess(r.Context(), userID, projID)
+	if err != nil || !acc.CanWrite {
+		writeErr(w, http.StatusForbidden, "forbidden", "write access required")
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	var rep datastore.DeleteReport
+	if req.ApplyPolicy {
+		rep, err = backend.ApplyRetention(r.Context(), userID, projID, time.Now().UTC())
+	} else {
+		rep, err = backend.BulkDeleteBefore(r.Context(), userID, projID, req.ChatsBefore, req.MemoriesBefore)
+	}
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func writeErrForStore(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, datastore.ErrConnectorOffline):
+		writeErr(w, http.StatusServiceUnavailable, "connector_offline", err.Error())
+	case errors.Is(err, datastore.ErrForbidden), errors.Is(err, workspace.ErrForbidden):
+		writeErr(w, http.StatusForbidden, "forbidden", "forbidden")
+	case errors.Is(err, datastore.ErrNotFound), errors.Is(err, workspace.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", "not found")
+	case errors.Is(err, datastore.ErrInvalidInput), errors.Is(err, workspace.ErrInvalidInput):
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
+	}
+}
+
+func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{
+			"code":    code,
+			"message": msg,
+		},
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

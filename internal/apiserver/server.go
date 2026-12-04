@@ -1,0 +1,594 @@
+package apiserver
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/DarlingGoose/credentials/oauth/oserver"
+	"github.com/DarlingGoose/credentials/session"
+	"github.com/DarlingGoose/credentials/user"
+	"github.com/DarlingGoose/lma/internal/authz"
+	"github.com/DarlingGoose/lma/internal/chat"
+	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/deviceauth"
+	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/models"
+	"github.com/DarlingGoose/lma/internal/peerauth"
+	"github.com/DarlingGoose/lma/internal/tunnel"
+	"github.com/DarlingGoose/lma/internal/workspace"
+	"github.com/DarlingGoose/mserve"
+	"github.com/DarlingGoose/rbac"
+	"github.com/go-sql-driver/mysql"
+)
+
+type Config struct {
+	Listen, DSN, RBACDatabase, OAuthDatabase, SessionSecret string
+	PeerSecret, PodID, PeerURL                              string
+	Port                                                    int
+	PublicURL                                               *url.URL
+	SessionRotationInterval                                 time.Duration
+	HeartbeatInterval                                       time.Duration
+	LeaseTTL                                                time.Duration
+	ModelEstimator                                          models.Estimator
+	MCPRateLimitPerMin                                      int
+	Logger                                                  *slog.Logger
+}
+
+var databaseName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// Validate requires an explicit shared signing key and one canonical browser origin.
+func (c Config) Validate() error {
+	if c.PublicURL == nil || c.PublicURL.Host == "" || c.PublicURL.User != nil || c.PublicURL.RawQuery != "" || c.PublicURL.Fragment != "" || c.PublicURL.Path != "" {
+		return errors.New("public-url must be an origin without path, query, fragment, or credentials")
+	}
+	if c.PublicURL.Scheme != "https" {
+		host := c.PublicURL.Hostname()
+		if c.PublicURL.Scheme != "http" || (host != "localhost" && host != "127.0.0.1" && host != "::1") {
+			return errors.New("public-url requires HTTPS except for loopback development")
+		}
+	}
+	if c.DSN == "" {
+		return errors.New("db-dsn is required")
+	}
+	if len(c.SessionSecret) < 32 {
+		return errors.New("session-secret must contain at least 32 bytes")
+	}
+	if c.PeerSecret != "" && len(c.PeerSecret) < peerauth.MinSecretBytes {
+		return errors.New("peer-secret must contain at least 32 bytes when configured")
+	}
+	if !databaseName.MatchString(c.RBACDatabase) || !databaseName.MatchString(c.OAuthDatabase) {
+		return errors.New("database names must contain only letters, numbers, and underscores")
+	}
+	if c.Port < 1 || c.Port > 65535 {
+		return errors.New("invalid listen port")
+	}
+	if host, _, err := net.SplitHostPort(c.Listen); err != nil || (host != "" && host != "0.0.0.0" && host != "::") {
+		return errors.New("mserve requires listen address 0.0.0.0:port or :port")
+	}
+	return nil
+}
+
+// Runtime holds the initialized LMA API server and its backing services.
+type Runtime struct {
+	DB          *sql.DB
+	RBAC        *rbac.Manager
+	Users       user.Store
+	SessionKeys *session.RotatingKeyRing
+	Policy      authz.Policy
+	Devices     deviceauth.Service
+	Hub         *tunnel.Hub
+	Models      models.Service
+	MCP         mcp.Service
+	Workspaces  workspace.Service
+	DataStore   datastore.Service
+	Chat        *chat.Service
+	Audit       *AuditStore
+	Metrics     *Metrics
+	Server      *mserve.Server
+	Config      Config
+}
+
+func (r *Runtime) Close() error {
+	if r == nil {
+		return nil
+	}
+	if r.Hub != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		r.Hub.Shutdown(ctx)
+		cancel()
+	}
+	if r.DB != nil {
+		return r.DB.Close()
+	}
+	return nil
+}
+
+// Build validates configuration, connects to MySQL/MariaDB, runs migrations,
+// seeds LMA RBAC roles, and registers all HTTP endpoints on mserve.
+func Build(ctx context.Context, cfg Config) (*Runtime, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	dsn, err := mysql.ParseDSN(cfg.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("parse db-dsn: %w", err)
+	}
+	dsn.ParseTime = true
+	db, err := sql.Open("mysql", dsn.FormatDSN())
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	db.SetMaxOpenConns(20)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("connect database: %w", err)
+	}
+	for _, name := range []string{cfg.RBACDatabase, cfg.OAuthDatabase} {
+		if _, err := db.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS `"+name+"`"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("create database %s: %w", name, err)
+		}
+	}
+	manager, err := rbac.NewMySQLStoreManagerWithDatabase(ctx, db, cfg.RBACDatabase)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize RBAC: %w", err)
+	}
+	if err := authz.SeedRBAC(ctx, manager); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("seed RBAC: %w", err)
+	}
+	oauth, err := oserver.NewMySQLServerWithDatabase(ctx, db, cfg.OAuthDatabase)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize OAuth: %w", err)
+	}
+	store, err := user.NewMySQLStore(ctx, db)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize user store: %w", err)
+	}
+	rotation := cfg.SessionRotationInterval
+	if rotation <= 0 {
+		rotation = 6 * time.Hour
+	}
+	keys, err := session.NewRotatingKeyRing([]byte(cfg.SessionSecret), rotation, 7*24*time.Hour)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize session keyring: %w", err)
+	}
+	identity, err := user.NewServerWithKeyRing(store, manager, keys, cfg.PublicURL.Hostname(), "LMA", cfg.PublicURL.String())
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize browser login: %w", err)
+	}
+	sessions, err := session.NewClientWithKeyRing(oauth, manager, keys, browserSessionTTL)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("initialize session client: %w", err)
+	}
+	if err := deviceauth.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := MigrateTOTP(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := MigrateAudit(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := peerauth.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := tunnel.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := models.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := mcp.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := workspace.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := datastore.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	metrics := NewMetrics()
+	auditStore := &AuditStore{DB: db, Metrics: metrics}
+	mcpStore := mcp.Store{DB: db}
+	policy := authz.Policy{
+		Grants: authz.RBACGrantChecker{Manager: manager},
+		Shares: mcp.GrantShareChecker{Store: mcpStore},
+	}
+	secureCookie := cfg.PublicURL.Scheme == "https"
+	durableLogin := DurableLoginService{
+		DB:          db,
+		Users:       store,
+		SessionKeys: keys,
+		PublicHost:  cfg.PublicURL.Hostname(),
+		Secure:      secureCookie,
+		Audit:       auditStore,
+		Metrics:     metrics,
+	}
+	devices := deviceauth.Service{
+		DB:            db,
+		Users:         store,
+		SessionSecret: []byte(cfg.SessionSecret),
+		SessionKeys:   keys,
+		Origin:        cfg.PublicURL.String(),
+		Policy:        policy,
+		OnAudit:       auditStore.Record,
+	}
+
+	peerURL := cfg.PeerURL
+	if peerURL == "" {
+		peerURL = fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
+	}
+	hub := tunnel.NewHub(
+		tunnel.HubConfig{
+			PodID:              cfg.PodID,
+			PeerURL:            peerURL,
+			PeerSecret:         cfg.PeerSecret,
+			HeartbeatInterval:  cfg.HeartbeatInterval,
+			LeaseTTL:           cfg.LeaseTTL,
+			RequirePrivatePeer: true,
+			Logger:             cfg.Logger,
+		},
+		tunnel.Store{DB: db},
+		devices.AuthenticateToken,
+		func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		policy,
+		peerauth.MySQLNonceStore{DB: db},
+	)
+	devices.OnRevoke = func(ctx context.Context, connectorID string) {
+		_ = hub.RevokeConnector(ctx, connectorID)
+	}
+	hub.OnCapabilitiesSync = func(ctx context.Context, connectorID, ownerUserID string, caps tunnel.Capabilities, leaseExpiresAt time.Time) {
+		_ = mcpStore.SyncConnectorCatalog(ctx, connectorID, ownerUserID, caps, leaseExpiresAt)
+	}
+	hub.OnConnectorOffline = func(ctx context.Context, connectorID string) {
+		_ = mcpStore.MarkConnectorOffline(ctx, connectorID)
+	}
+	hub.OnSweepStale = func(ctx context.Context) {
+		_ = mcpStore.ExpireStaleServers(ctx)
+	}
+	hub.StartSweeper(ctx, cfg.HeartbeatInterval)
+
+	modelSvc := models.Service{
+		Store:      models.Store{DB: db},
+		Connectors: tunnel.Store{DB: db},
+		Hub:        hub,
+		Policy:     policy,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		Estimator: cfg.ModelEstimator,
+	}
+	mcpSvc := mcp.Service{
+		Store:      mcpStore,
+		Connectors: tunnel.Store{DB: db},
+		Hub:        hub,
+		Policy:     policy,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		TokenAuth:   devices.AuthenticateToken,
+		RateLimiter: mcp.NewRateLimiter(cfg.MCPRateLimitPerMin, time.Minute),
+		OnAudit: func(ctx context.Context, actorUserID, action, scopeKind, scopeID, outcome string, detail map[string]any) {
+			target, _ := detail["server_id"].(string)
+			if tn, _ := detail["tool_name"].(string); tn != "" {
+				target = target + "/" + tn
+			}
+			auditStore.Record(ctx, deviceauth.AuditEvent{
+				ActorKind: string(authz.BrowserPrincipal),
+				ActorID:   actorUserID,
+				ScopeKind: scopeKind,
+				ScopeID:   scopeID,
+				Operation: action,
+				TargetID:  target,
+				Decision:  outcome,
+			})
+		},
+	}
+	workspaceSvc := workspace.Service{
+		Store:      workspace.Store{DB: db},
+		Connectors: tunnel.Store{DB: db},
+		Users:      store,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		OnAudit: func(ctx context.Context, actorUserID, operation, scopeKind, scopeID, targetID, decision string, statusCode int) {
+			auditStore.Record(ctx, deviceauth.AuditEvent{
+				ActorKind:  string(authz.BrowserPrincipal),
+				ActorID:    actorUserID,
+				ScopeKind:  scopeKind,
+				ScopeID:    scopeID,
+				Operation:  operation,
+				TargetID:   targetID,
+				Decision:   decision,
+				StatusCode: statusCode,
+			})
+		},
+	}
+	dataSvc := datastore.Service{
+		Hosted:     datastore.HostedStore{DB: db},
+		Workspaces: workspaceSvc.Store,
+		Connectors: tunnel.Store{DB: db},
+		Hub:        hub,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		OnAudit: func(ctx context.Context, actorUserID, operation, scopeKind, scopeID, targetID, decision string, statusCode int) {
+			auditStore.Record(ctx, deviceauth.AuditEvent{
+				ActorKind:  string(authz.BrowserPrincipal),
+				ActorID:    actorUserID,
+				ScopeKind:  scopeKind,
+				ScopeID:    scopeID,
+				Operation:  operation,
+				TargetID:   targetID,
+				Decision:   decision,
+				StatusCode: statusCode,
+			})
+		},
+	}
+	chatSvc := &chat.Service{
+		DataStore:  dataSvc,
+		Workspaces: workspaceSvc.Store,
+		Connectors: tunnel.Store{DB: db},
+		MCPStore:   mcpStore,
+		Hub:        hub,
+		Policy:     policy,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		Speed: chat.NewSpeedTracker(),
+	}
+
+	s := mserve.NewServer("lma", manager, nil, sessions, mserve.SSLConfig{Port: cfg.Port, DefaultHostName: cfg.PublicURL.Hostname()})
+	s.AddOrigin(cfg.PublicURL.String())
+	s.AddMiddleware(requestLogMiddleware(cfg.Logger, metrics))
+	s.AddMiddleware(originGuard(cfg.PublicURL.String()))
+	s.AddMiddleware(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+
+	if err := s.AddEndpoints(ctx,
+		&mserve.Endpoint{Path: "/user/register", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: identity.RegisterHandler},
+		&mserve.Endpoint{Path: "/user/login", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: durableLogin.LoginPasswordHandler},
+		&mserve.Endpoint{Path: "/user/login/totp", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: durableLogin.LoginTOTPHandler},
+		&mserve.Endpoint{Path: "/user/logout", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: func(w http.ResponseWriter, _ *http.Request) {
+			cookie := &http.Cookie{Name: "session", Path: "/", MaxAge: -1, HttpOnly: true, Secure: secureCookie, SameSite: http.SameSiteLaxMode}
+			if secureCookie {
+				cookie.SameSite = http.SameSiteNoneMode
+				cookie.Partitioned = true
+			}
+			http.SetCookie(w, cookie)
+			w.WriteHeader(http.StatusNoContent)
+		}},
+		&mserve.Endpoint{Path: "/user", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+				http.Error(w, "browser session required", http.StatusUnauthorized)
+				return
+			}
+			ses, err := session.GetSession(r.Context())
+			if err != nil || ses.UserID == "" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			u, err := store.GetUserByID(r.Context(), ses.UserID)
+			if err != nil {
+				http.Error(w, "user unavailable", http.StatusUnauthorized)
+				return
+			}
+			resp := map[string]string{"id": u.ID, "username": u.Username}
+			if ws, defProj, err := workspaceSvc.Store.EnsurePersonalWorkspace(r.Context(), u.ID); err == nil {
+				resp["personal_workspace_id"] = ws.ID
+				resp["default_project_id"] = defProj.ID
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		}},
+		&mserve.Endpoint{Path: "/v1/auth/cli/authorize", Methods: []string{http.MethodGet, http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.Authorize},
+		&mserve.Endpoint{Path: "/v1/auth/cli/sign-in", Methods: []string{http.MethodGet, http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: browserLogin(durableLogin)},
+		&mserve.Endpoint{Path: "/v1/auth/cli/token", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.Token},
+		&mserve.Endpoint{Path: "/v1/auth/cli/token", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.RevokeSelf},
+		&mserve.Endpoint{Path: "/v1/auth/cli/token/rotate", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.RotateToken},
+		&mserve.Endpoint{Path: "/v1/devices", Methods: []string{http.MethodGet, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: devices.Devices},
+		&mserve.Endpoint{Path: "/v1/connectors/tunnel", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: hub.HandleTunnelWS},
+		&mserve.Endpoint{Path: "/v1/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleListConnectors},
+		&mserve.Endpoint{Path: "/v1/connectors/events", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleConnectorEvents},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleGetConnector},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/prefer", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetPreferred},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleListModels},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull/preflight", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePreflight},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePullModel},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/{modelName}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleDeleteModel},
+		&mserve.Endpoint{Path: "/v1/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleInferenceStream},
+		&mserve.Endpoint{Path: "/v1/mcp/servers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServers},
+		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleUpdateServer},
+		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleDeleteServer},
+		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServerTools},
+		&mserve.Endpoint{Path: "/v1/mcp/grants", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleListGrants},
+		&mserve.Endpoint{Path: "/v1/mcp/grants", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleGrantTool},
+		&mserve.Endpoint{Path: "/v1/mcp/grants/{grantId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleRevokeGrant},
+		&mserve.Endpoint{Path: "/v1/mcp/approvals", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleCreateApproval},
+		&mserve.Endpoint{Path: "/v1/mcp/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleListAudit},
+		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/policy", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleSetToolPolicy},
+		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/call", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleCallTool},
+		&mserve.Endpoint{Path: "/v1/workspaces", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListWorkspaces},
+		&mserve.Endpoint{Path: "/v1/workspaces", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateWorkspace},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateWorkspace},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/invitations", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateInvitation},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/invitations/{invitationId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleRespondInvitation},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/members", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListWorkspaceMembers},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/members/{memberUserId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateWorkspaceMember},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/members/{memberUserId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleRemoveWorkspaceMember},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/projects", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListWorkspaceProjects},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/projects", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateProject},
+		&mserve.Endpoint{Path: "/v1/projects", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListAllProjects},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleGetProject},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateProject},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}/move", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleMoveProject},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}/storage/migrate", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleMigrateProjectStorage},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}/instructions/effective", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleEffectiveInstructions},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}/members", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListProjectMembers},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}/members/{memberUserId}", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleSetProjectMember},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}/members/{memberUserId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleRemoveProjectMember},
+		&mserve.Endpoint{Path: "/v1/storage/mode", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: dataSvc.HandleGetStorageMode},
+		&mserve.Endpoint{Path: "/v1/storage/mode", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: dataSvc.HandleSetStorageMode},
+		&mserve.Endpoint{Path: "/v1/storage/export", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: dataSvc.HandleExportStorage},
+		&mserve.Endpoint{Path: "/v1/chat/conversations", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleListConversations},
+		&mserve.Endpoint{Path: "/v1/chat/conversations", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCreateConversation},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetConversation},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUpdateConversation},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDeleteConversation},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/messages", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleStreamTurn},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/compact/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCompactPreview},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/compact/apply", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCompactApply},
+		&mserve.Endpoint{Path: "/v1/chat/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleStreamTurn},
+		&mserve.Endpoint{Path: "/v1/chat/turns/{turnId}/cancel", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCancelTurn},
+		&mserve.Endpoint{Path: "/v1/chat/search", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSearch},
+		&mserve.Endpoint{Path: "/v1/chat/search/reindex", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleReindex},
+		&mserve.Endpoint{Path: "/v1/chat/instructions", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetInstructions},
+		&mserve.Endpoint{Path: "/v1/chat/instructions", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveInstructions},
+		&mserve.Endpoint{Path: "/v1/chat/instructions/history", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleClearInstructionsHistory},
+		&mserve.Endpoint{Path: "/v1/chat/memories", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleListMemories},
+		&mserve.Endpoint{Path: "/v1/chat/memories", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCreateMemory},
+		&mserve.Endpoint{Path: "/v1/chat/memories/search", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSearchMemories},
+		&mserve.Endpoint{Path: "/v1/chat/memories/{memoryId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUpdateMemory},
+		&mserve.Endpoint{Path: "/v1/chat/memories/{memoryId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleForgetMemory},
+		&mserve.Endpoint{Path: "/v1/chat/retention", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetRetention},
+		&mserve.Endpoint{Path: "/v1/chat/retention", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveRetention},
+		&mserve.Endpoint{Path: "/v1/chat/retention/purge", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleBulkPurge},
+		&mserve.Endpoint{Path: tunnel.PeerForwardPath, Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Internal: true, Handler: hub.HandlePeerForward},
+		&mserve.Endpoint{Path: "/v1/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: auditStore.ListHandler(policy, keys)},
+		&mserve.Endpoint{Path: "/metrics", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: metrics.Handler},
+	); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("register identity endpoints: %w", err)
+	}
+	s.HealthCheck("/healthz", nil).HealthCheck("/readyz", func(ctx context.Context) error {
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return db.PingContext(checkCtx)
+	}).GenerateOpenAPIDocs()
+
+	return &Runtime{
+		DB:          db,
+		RBAC:        manager,
+		Users:       store,
+		SessionKeys: keys,
+		Policy:      policy,
+		Devices:     devices,
+		Hub:         hub,
+		Models:      modelSvc,
+		MCP:         mcpSvc,
+		Workspaces:  workspaceSvc,
+		DataStore:   dataSvc,
+		Chat:        chatSvc,
+		Audit:       auditStore,
+		Metrics:     metrics,
+		Server:      s,
+		Config:      cfg,
+	}, nil
+}
+
+func Run(ctx context.Context, cfg Config) error {
+	rt, err := Build(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer rt.Close()
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Info("starting LMA API", "listen", cfg.Listen, "public_url", cfg.PublicURL.String())
+	return rt.Server.Run(ctx)
+}
+
+func isNativeBearerPath(r *http.Request) bool {
+	path := r.URL.Path
+	if path == "/v1/auth/cli/token" || path == "/v1/auth/cli/token/rotate" || path == tunnel.PeerForwardPath {
+		return true
+	}
+	// Local MCP gateway (lma mcp serve) invokes remote tools using a Bearer
+	// token without a browser Origin header. Browser mutations still require Origin.
+	if r.Method == http.MethodPost &&
+		strings.HasPrefix(path, "/v1/mcp/servers/") &&
+		strings.HasSuffix(path, "/call") &&
+		strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") &&
+		r.Header.Get("Origin") == "" {
+		return true
+	}
+	return false
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") ||
+		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
+// originGuard rejects cross-site browser mutations and cross-site WebSocket
+// upgrades even when no Origin header is sent. Native clients must use bearer
+// authentication on their separate API routes.
+func originGuard(allowed string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isWebSocketUpgrade(r) {
+				// Connector WebSocket upgrades authenticate with a bearer device token;
+				// browser WebSocket upgrades must present the exact allowed Origin.
+				if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
+					origin := r.Header.Get("Origin")
+					if !strings.EqualFold(origin, allowed) {
+						http.Error(w, "forbidden websocket origin", http.StatusForbidden)
+						return
+					}
+				}
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && !isNativeBearerPath(r) {
+				origin := r.Header.Get("Origin")
+				if !strings.EqualFold(origin, allowed) {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+			}
+			if origin := r.Header.Get("Origin"); origin != "" && !strings.EqualFold(origin, allowed) {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}

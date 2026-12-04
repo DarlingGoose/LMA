@@ -1,0 +1,35 @@
+# Copy with `lma files setup`; this example is not loaded automatically.
+# Linux default: ${XDG_CONFIG_HOME:-~/.config}/lma/files.yaml
+version: 1
+# Selects a server profile from config.yaml; no credentials live in this file.
+profile: default
+directory: /absolute/path/to/lma-files
+
+permissions:
+  read: true
+  write: true
+  rename: false
+  delete: false
+
+limits:
+  total_bytes: 1073741824    # 1 GiB across the selected directory
+  per_file_bytes: 52428800   # 50 MiB per file
+  max_files: 1000
+
+allowed_extensions:
+  - .txt
+  - .md
+  - .pdf
+allowed_mime_types:
+  - text/plain
+  - text/markdown
+  - application/pdf
+
+execution:
+  mode: none                 # none, docker, or kubernetes
+  require_approval: true    # cannot be disabled for remote requests
+  network: none
+
+audit:
+  # Must be outside `directory`; actual OS state path is resolved by setup.
+  path: /absolute/path/outside/lma-files/files-audit.jsonl

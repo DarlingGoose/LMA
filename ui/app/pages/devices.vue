@@ -1,0 +1,334 @@
+<script setup lang="ts">
+import { classifyConnectorState, connectorStateLabel } from '~/composables/useConnectors'
+import type { DeviceRecord, ModelPullPreflight, OllamaModelInfo } from '~/types/api'
+
+const api = useApi()
+const toast = useToast()
+const { connectors, refresh: refreshConnectors, loading } = useConnectors()
+
+const devices = ref<DeviceRecord[]>([])
+const selectedConnectorId = ref('')
+const models = ref<OllamaModelInfo[]>([])
+const modelsLoading = ref(false)
+const pullModelName = ref('')
+const preflight = ref<ModelPullPreflight | null>(null)
+const pulling = ref(false)
+
+async function loadDevices() {
+  try {
+    const res = await api.request<{ devices?: DeviceRecord[] } | DeviceRecord[]>('/v1/devices')
+    devices.value = Array.isArray(res) ? res : (res.devices ?? [])
+  } catch {
+    devices.value = []
+  }
+}
+
+async function loadModels(connectorId: string) {
+  selectedConnectorId.value = connectorId
+  modelsLoading.value = true
+  preflight.value = null
+  try {
+    const res = await api.request<{ models?: OllamaModelInfo[] } | OllamaModelInfo[]>(
+      `/v1/connectors/${encodeURIComponent(connectorId)}/models`,
+    )
+    models.value = Array.isArray(res) ? res : (res.models ?? [])
+  } catch (e) {
+    models.value = []
+    toast.add({
+      title: 'Could not load models',
+      description: e instanceof Error ? e.message : 'Connector may be offline.',
+      color: 'warning',
+    })
+  } finally {
+    modelsLoading.value = false
+  }
+}
+
+async function setPreferred(connectorId: string) {
+  try {
+    await api.request(`/v1/connectors/${encodeURIComponent(connectorId)}/prefer`, { method: 'PUT' })
+    toast.add({ title: 'Preferred connector updated', color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Failed to set preferred connector', description: String(e), color: 'error' })
+  }
+}
+
+async function runPreflight() {
+  if (!selectedConnectorId.value || !pullModelName.value.trim()) return
+  try {
+    preflight.value = await api.request<ModelPullPreflight>(
+      `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/models/pull/preflight`,
+      {
+        method: 'POST',
+        body: { model: pullModelName.value.trim() },
+      },
+    )
+  } catch (e) {
+    toast.add({ title: 'Preflight failed', description: String(e), color: 'error' })
+  }
+}
+
+async function confirmPull() {
+  if (!selectedConnectorId.value || !pullModelName.value.trim()) return
+  pulling.value = true
+  try {
+    await api.request(`/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/models/pull`, {
+      method: 'POST',
+      body: { model: pullModelName.value.trim() },
+    })
+    toast.add({ title: `Pulled ${pullModelName.value.trim()}`, color: 'success' })
+    pullModelName.value = ''
+    preflight.value = null
+    await loadModels(selectedConnectorId.value)
+  } catch (e) {
+    toast.add({ title: 'Model pull failed', description: String(e), color: 'error' })
+  } finally {
+    pulling.value = false
+  }
+}
+
+async function deleteModel(modelName: string) {
+  if (!selectedConnectorId.value) return
+  try {
+    await api.request(
+      `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/models/${encodeURIComponent(modelName)}`,
+      { method: 'DELETE' },
+    )
+    toast.add({ title: `Removed ${modelName}`, color: 'success' })
+    await loadModels(selectedConnectorId.value)
+  } catch (e) {
+    toast.add({ title: 'Delete failed', description: String(e), color: 'error' })
+  }
+}
+
+async function revokeDevice(id: string) {
+  try {
+    await api.request('/v1/devices', { method: 'DELETE', query: { id } })
+    toast.add({ title: 'Device revoked', color: 'success' })
+    await Promise.all([loadDevices(), refreshConnectors()])
+  } catch (e) {
+    toast.add({ title: 'Revoke failed', description: String(e), color: 'error' })
+  }
+}
+
+onMounted(async () => {
+  await Promise.allSettled([refreshConnectors(), loadDevices()])
+  const firstOnline = connectors.value.find(c => c.connected && c.healthy)
+  if (firstOnline) {
+    await loadModels(firstOnline.id)
+  }
+})
+</script>
+
+<template>
+  <div class="max-w-6xl w-full mx-auto p-4 sm:p-6 space-y-6">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h1 class="text-xl font-semibold text-highlighted">Devices &amp; Models</h1>
+        <p class="text-sm text-muted">
+          Connect local Ollama machines, inspect live capacity, and manage pulled models.
+        </p>
+      </div>
+      <UButton
+        icon="i-lucide-refresh-cw"
+        color="neutral"
+        variant="outline"
+        label="Refresh"
+        :loading="loading"
+        @click="refreshConnectors(); loadDevices()"
+      />
+    </div>
+
+    <!-- Onboarding / Connect instructions -->
+    <UCard class="lma-panel">
+      <template #header>
+        <div class="flex items-center gap-2">
+          <UIcon name="i-lucide-terminal" class="size-4 text-primary" />
+          <h2 class="text-sm font-semibold text-highlighted">Connect a local machine</h2>
+        </div>
+      </template>
+
+      <div class="grid gap-3 md:grid-cols-3 text-xs">
+        <div class="rounded-lg border border-muted bg-muted/40 p-3 space-y-1.5">
+          <p class="font-semibold text-highlighted">1. Authenticate CLI</p>
+          <pre class="font-mono text-[11px] overflow-x-auto text-default">lma auth login</pre>
+          <p class="text-muted">Approves this machine in your browser with a device-scoped token.</p>
+        </div>
+        <div class="rounded-lg border border-muted bg-muted/40 p-3 space-y-1.5">
+          <p class="font-semibold text-highlighted">2. Connect Ollama &amp; MCP</p>
+          <pre class="font-mono text-[11px] overflow-x-auto text-default">lma connect --ollama</pre>
+          <p class="text-muted">Opens a single outbound TLS tunnel — no inbound firewall ports required.</p>
+        </div>
+        <div class="rounded-lg border border-muted bg-muted/40 p-3 space-y-1.5">
+          <p class="font-semibold text-highlighted">3. Optional local data store</p>
+          <pre class="font-mono text-[11px] overflow-x-auto text-default">lma data setup &amp;&amp; lma connect --data</pre>
+          <p class="text-muted">Keep chats and memories encrypted on your own machine.</p>
+        </div>
+      </div>
+    </UCard>
+
+    <div class="grid gap-6 lg:grid-cols-2">
+      <!-- Active connectors -->
+      <UCard class="lma-panel">
+        <template #header>
+          <h2 class="text-sm font-semibold text-highlighted">Authorized Connectors</h2>
+        </template>
+
+        <div v-if="connectors.length === 0" class="py-8 text-center text-sm text-muted">
+          No connectors registered yet. Run <code class="font-mono">lma connect</code> on your machine.
+        </div>
+
+        <ul v-else class="space-y-3">
+          <li
+            v-for="c in connectors"
+            :key="c.id"
+            class="rounded-lg border p-3 text-sm space-y-2 transition-colors"
+            :class="selectedConnectorId === c.id ? 'border-primary bg-accented/30' : 'border-muted bg-default'"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <p class="font-medium text-highlighted truncate">
+                  {{ c.device_name || c.id }}
+                </p>
+                <p class="text-xs text-muted">
+                  Active {{ c.active_count }}/{{ c.capacity || 1 }}
+                  <span v-if="c.capabilities?.data?.enabled"> · Local data</span>
+                  <span v-if="c.capabilities?.mcp?.servers?.length"> · {{ c.capabilities.mcp.servers.length }} MCP</span>
+                </p>
+              </div>
+              <UBadge
+                :color="c.connected && c.healthy ? 'success' : 'neutral'"
+                variant="soft"
+                size="xs"
+              >
+                {{ connectorStateLabel(classifyConnectorState(c)) }}
+              </UBadge>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <UButton
+                size="xs"
+                color="primary"
+                variant="soft"
+                label="Inspect models"
+                :disabled="!c.connected"
+                @click="loadModels(c.id)"
+              />
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="outline"
+                label="Set preferred"
+                @click="setPreferred(c.id)"
+              />
+            </div>
+          </li>
+        </ul>
+      </UCard>
+
+      <!-- Models on selected connector -->
+      <UCard class="lma-panel">
+        <template #header>
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold text-highlighted">Models on Connector</h2>
+            <span v-if="selectedConnectorId" class="text-xs font-mono text-muted">
+              {{ selectedConnectorId.slice(0, 8) }}
+            </span>
+          </div>
+        </template>
+
+        <div v-if="!selectedConnectorId" class="py-8 text-center text-sm text-muted">
+          Select an online connector to inspect or pull Ollama models.
+        </div>
+
+        <div v-else class="space-y-4">
+          <form class="flex gap-2" @submit.prevent="runPreflight">
+            <UInput
+              v-model="pullModelName"
+              placeholder="Pull model (e.g. llama3.2:latest)"
+              class="flex-1"
+              aria-label="Model name to pull"
+            />
+            <UButton type="submit" color="neutral" variant="outline" label="Preflight" />
+          </form>
+
+          <UAlert
+            v-if="preflight"
+            :color="preflight.allowed ? 'info' : 'error'"
+            variant="soft"
+            :title="preflight.allowed ? `Ready to pull ${preflight.model}` : `Cannot pull ${preflight.model}`"
+            :description="preflight.reason || (preflight.already_present ? 'Model is already installed.' : 'Disk and policy checks passed.')"
+          >
+            <template v-if="preflight.allowed" #actions>
+              <UButton
+                size="xs"
+                color="primary"
+                :loading="pulling"
+                label="Confirm pull"
+                @click="confirmPull"
+              />
+            </template>
+          </UAlert>
+
+          <div v-if="modelsLoading" class="text-xs text-muted py-4">Loading models…</div>
+          <div v-else-if="models.length === 0" class="text-xs text-muted py-4">
+            No models reported on this connector.
+          </div>
+          <ul v-else class="space-y-2">
+            <li
+              v-for="m in models"
+              :key="m.name"
+              class="flex items-center justify-between gap-2 rounded-lg border border-muted bg-default px-3 py-2 text-xs"
+            >
+              <div class="min-w-0">
+                <p class="font-mono font-medium text-highlighted truncate">{{ m.name }}</p>
+                <p class="text-muted">
+                  {{ m.size ? `${(m.size / (1024 ** 3)).toFixed(2)} GB` : 'Size unknown' }}
+                  <span v-if="m.running" class="text-success ml-1">· Loaded</span>
+                </p>
+              </div>
+              <UButton
+                size="xs"
+                color="error"
+                variant="ghost"
+                icon="i-lucide-trash-2"
+                aria-label="Delete model"
+                @click="deleteModel(m.name)"
+              />
+            </li>
+          </ul>
+        </div>
+      </UCard>
+    </div>
+
+    <!-- Registered CLI Devices -->
+    <UCard class="lma-panel">
+      <template #header>
+        <h2 class="text-sm font-semibold text-highlighted">Authenticated CLI Devices</h2>
+      </template>
+
+      <div v-if="devices.length === 0" class="text-xs text-muted py-4">
+        No CLI devices authorized yet.
+      </div>
+      <div v-else class="divide-y divide-muted">
+        <div
+          v-for="d in devices"
+          :key="d.id"
+          class="py-2.5 flex items-center justify-between gap-3 text-xs"
+        >
+          <div>
+            <p class="font-medium text-highlighted">{{ d.device_name || d.id }}</p>
+            <p class="text-muted">Authorized {{ d.created_at }}</p>
+          </div>
+          <UButton
+            size="xs"
+            color="error"
+            variant="soft"
+            label="Revoke"
+            @click="revokeDevice(d.id)"
+          />
+        </div>
+      </div>
+    </UCard>
+  </div>
+</template>

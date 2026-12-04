@@ -1,0 +1,306 @@
+export interface AuthUser {
+  id: string
+  username: string
+  personal_workspace_id?: string
+  default_project_id?: string
+}
+
+export interface ConnectorCapabilities {
+  ollama?: {
+    models?: string[]
+    gpu_info?: string
+  }
+  mcp?: {
+    servers?: Array<{
+      id: string
+      name: string
+      tools_count?: number
+    }>
+  }
+  data?: {
+    enabled: boolean
+    encrypted?: boolean
+    store_version?: string
+  }
+  files?: {
+    enabled: boolean
+    roots?: Array<{
+      id: string
+      label: string
+      read_only?: boolean
+    }>
+  }
+}
+
+export type ConnectorStatusState = 'available' | 'working' | 'at_capacity' | 'queued' | 'offline'
+
+export interface ConnectorSummary {
+  id: string
+  owner_user_id?: string
+  device_name: string
+  connected: boolean
+  draining?: boolean
+  healthy: boolean
+  capacity: number
+  active_count: number
+  queued_count?: number
+  active_model?: string
+  shared?: boolean
+  capabilities?: ConnectorCapabilities
+  updated_at?: string
+}
+
+export interface ConnectorEvent {
+  type: 'snapshot' | 'updated' | 'disconnected' | 'heartbeat'
+  connectors?: ConnectorSummary[]
+  connector?: ConnectorSummary
+  timestamp?: string
+}
+
+export interface DeviceRecord {
+  id: string
+  device_name: string
+  created_at: string
+  last_used_at?: string
+  revoked_at?: string
+}
+
+export interface OllamaModelInfo {
+  name: string
+  size?: number
+  digest?: string
+  modified_at?: string
+  running?: boolean
+}
+
+export interface ModelPullPreflight {
+  model: string
+  estimated_bytes?: number
+  available_bytes?: number
+  already_present?: boolean
+  allowed: boolean
+  reason?: string
+}
+
+export interface MCPToolRecord {
+  name: string
+  description: string
+  input_schema?: Record<string, unknown>
+  policy?: {
+    mode: 'allow' | 'ask' | 'deny'
+  }
+}
+
+export interface MCPServerRecord {
+  connector_id: string
+  server_id: string
+  name: string
+  transport: string
+  status: string
+  shared?: boolean
+  tools?: MCPToolRecord[]
+}
+
+export interface MCPGrantRecord {
+  id: string
+  connector_id: string
+  server_id: string
+  tool_name: string
+  grantee_scope: string
+  created_at: string
+}
+
+export interface MCPAuditRecord {
+  id: string
+  actor_id: string
+  operation: string
+  target_id: string
+  decision: string
+  created_at: string
+}
+
+export interface WorkspaceRecord {
+  id: string
+  name: string
+  kind: 'personal' | 'shared'
+  owner_user_id: string
+  role?: 'owner' | 'admin' | 'member'
+  storage_mode?: 'hosted' | 'local'
+  storage_connector_id?: string
+  storage_policy?: string
+  created_at?: string
+}
+
+export interface ProjectMember {
+  user_id: string
+  username?: string
+  role: 'owner' | 'editor' | 'viewer'
+}
+
+export interface ProjectRecord {
+  id: string
+  workspace_id: string
+  name: string
+  description?: string
+  is_default?: boolean
+  storage_mode: 'hosted' | 'local'
+  storage_connector_id?: string
+  storage_connector_name?: string
+  storage_online?: boolean
+  my_role?: 'owner' | 'editor' | 'viewer'
+  contributor_storage_notice?: string
+  instructions?: string
+  members?: ProjectMember[]
+}
+
+export interface StorageModeResponse {
+  mode: 'hosted' | 'local'
+  connector_id?: string
+  connector_name?: string
+  online: boolean
+  encrypted?: boolean
+  project_id?: string
+  storage_notice?: string
+}
+
+export interface AttachmentRef {
+  file_id: string
+  connector_id: string
+  name: string
+  content_type: string
+  size_bytes: number
+  path?: string
+  auth_state?: 'permitted' | 'revoked' | 'offline'
+}
+
+export interface ToolCallRecord {
+  id?: string
+  server_id: string
+  tool_name: string
+  connector_id?: string
+  status: 'started' | 'finished' | 'failed'
+  summary?: string
+  duration_ms?: number
+}
+
+export interface CompactionCheckpoint {
+  id: string
+  conversation_id: string
+  revision: number
+  trigger: 'auto' | 'manual'
+  status?: 'running' | 'completed' | 'failed'
+  covered_until_message_id: string
+  retained_turns?: number
+  summary: string
+  tokens_before?: number
+  tokens_after?: number
+  error?: string
+  created_at: string
+}
+
+export interface TurnSpeedMetrics {
+  tokens_per_second?: number
+  eval_count?: number
+  prompt_eval_count?: number
+  eval_duration_ns?: number
+  rolling_avg_tps?: number
+  rolling_sample_count?: number
+}
+
+export interface ChatMessage {
+  id: string
+  conversation_id?: string
+  turn_id?: string
+  role: 'user' | 'assistant' | 'system' | 'tool'
+  content: string
+  attachments?: AttachmentRef[]
+  tool_calls?: ToolCallRecord[]
+  instruction_revision_id?: string
+  interrupted?: boolean
+  metrics?: TurnSpeedMetrics
+  created_at?: string
+}
+
+export interface ConversationSummary {
+  id: string
+  project_id: string
+  title: string
+  model?: string
+  connector_id?: string
+  archived?: boolean
+  instruction_override?: string
+  instructions_disabled?: boolean
+  updated_at: string
+  created_at?: string
+}
+
+export interface ConversationDetail {
+  conversation: ConversationSummary
+  messages: ChatMessage[]
+  checkpoints: CompactionCheckpoint[]
+}
+
+export interface ChatSearchHit {
+  conversation_id: string
+  conversation_title: string
+  message_id: string
+  role: string
+  snippet: string
+  created_at: string
+}
+
+export interface UserInstructions {
+  background: string
+  tone: string
+  guidance: string
+  enabled: boolean
+  revision_id?: string
+  updated_at?: string
+}
+
+export interface MemoryRecord {
+  id: string
+  project_id: string
+  status: 'candidate' | 'confirmed' | 'rejected'
+  content: string
+  source_conversation_id?: string
+  source_message_id?: string
+  retain_on_chat_delete?: boolean
+  expires_at?: string
+  created_at: string
+}
+
+export interface RetentionPolicy {
+  chat_retention_days: number
+  memory_retention_days: number
+  memory_opt_in: boolean
+  next_chat_expiry?: string
+  next_memory_expiry?: string
+}
+
+export interface PendingFollowUp {
+  id: string
+  content: string
+  attachments: AttachmentRef[]
+  createdAt: string
+}
+
+export interface ActivityEventItem {
+  id: string
+  kind: 'connection' | 'status' | 'tool' | 'compaction' | 'error' | 'cancelled'
+  label: string
+  detail?: string
+  status?: 'running' | 'completed' | 'failed'
+  timestamp: string
+}
+
+export interface ConnectorFileEntry {
+  id: string
+  name: string
+  path: string
+  is_dir: boolean
+  size_bytes: number
+  content_type?: string
+  modified_at?: string
+  connector_id: string
+}

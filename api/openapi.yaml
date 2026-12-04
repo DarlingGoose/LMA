@@ -1,0 +1,1604 @@
+openapi: 3.1.0
+info:
+  title: LMA API
+  version: 0.1.0-design
+  description: Browser and local gateway contract. Connector tunnel framing is defined in docs/CONNECTOR_PROTOCOL.md.
+servers:
+  - url: /api
+security:
+  - browserSession: []
+paths:
+  /healthz:
+    get:
+      operationId: health
+      security: []
+      responses:
+        '200': { description: Process is alive }
+  /readyz:
+    get:
+      operationId: readiness
+      security: []
+      responses:
+        '200': { description: Database and migrations are ready }
+        '503': { description: Not ready }
+  /v1/auth/cli/authorize:
+    get:
+      operationId: cliAuthorize
+      description: Browser consent for a connector or local MCP gateway using PKCE and state.
+      parameters:
+        - { name: client_id, in: query, required: true, schema: { type: string } }
+        - { name: code_challenge, in: query, required: true, schema: { type: string } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: redirect_uri, in: query, required: true, schema: { type: string, format: uri } }
+      responses:
+        '200': { description: Consent page }
+        '302': { description: Redirect with single-use code or error }
+    post:
+      operationId: cliAuthorizeDecision
+      description: Same-origin browser form submission with a session and per-request consent token.
+      responses:
+        '303': { description: Redirect to the validated loopback callback }
+  /v1/auth/cli/sign-in:
+    get:
+      operationId: cliBrowserSignInPage
+      security: []
+      responses:
+        '200': { description: Temporary browser sign-in form }
+    post:
+      operationId: cliBrowserSignIn
+      security: []
+      responses:
+        '303': { description: Session cookie set and browser returned to consent }
+  /v1/auth/cli/token:
+    post:
+      operationId: cliToken
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, code_verifier, redirect_uri]
+              properties:
+                code: { type: string }
+                code_verifier: { type: string }
+                redirect_uri: { type: string, format: uri }
+      responses:
+        '200':
+          description: Token shown only to the local CLI
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, connector_id]
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string, const: Bearer }
+                  connector_id: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: revokeOwnCliToken
+      security: [{ connectorToken: [] }]
+      responses:
+        '204': { description: Device token revoked }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/devices:
+    get:
+      operationId: listOwnDevices
+      responses:
+        '200': { description: Own devices without token values }
+    delete:
+      operationId: revokeOwnDevice
+      parameters:
+        - { name: id, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Device revoked }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/connectors/tunnel:
+    get:
+      operationId: connectorTunnel
+      description: Bearer-authenticated WebSocket upgrade; see connector protocol document.
+      security: [{ connectorToken: [] }]
+      responses:
+        '101': { description: WebSocket upgrade accepted }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/connectors:
+    get:
+      operationId: listConnectors
+      parameters:
+        - { $ref: '#/components/parameters/Scope' }
+      responses:
+        '200':
+          description: Sanitized connector presence and inventories
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Connector' } }
+  /v1/connectors/events:
+    get:
+      operationId: subscribeConnectors
+      description: SSE snapshot and changes for authorized connector presence and active task summaries.
+      responses:
+        '200':
+          description: Ordered sanitized connector status events
+          content:
+            text/event-stream:
+              schema: { type: string }
+  /v1/connectors/{connectorId}:
+    delete:
+      operationId: revokeConnector
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      responses:
+        '204': { description: Connector revoked }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/connectors/{connectorId}/models:
+    get:
+      operationId: listModels
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      responses:
+        '200':
+          description: Model inventory for this connector
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Model' } }
+  /v1/connectors/{connectorId}/scheduling:
+    get:
+      operationId: getConnectorScheduling
+      description: Owner settings and sanitized aggregate queue status.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      responses:
+        '200':
+          description: Scheduling policy and aggregate load
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConnectorScheduling' }
+    put:
+      operationId: setConnectorScheduling
+      description: Owner-only capacity, reservation, priority, and model residency settings.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConnectorScheduling' }
+      responses:
+        '200': { description: Updated owner policy }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/connectors/{connectorId}/queue:
+    get:
+      operationId: getOwnConnectorQueue
+      description: Caller-visible queued/running requests only; owner may also see aggregates.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      responses:
+        '200':
+          description: Own queue items, remaining runtime, and aggregate load
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/QueueItem' } }
+                  active_count: { type: integer, minimum: 0 }
+                  queued_count: { type: integer, minimum: 0 }
+                  recommended_model_name: { type: string }
+  /v1/connectors/{connectorId}/app-policies/{appId}:
+    put:
+      operationId: setConnectorAppPolicy
+      description: Connector owner sets a priority and optional stricter limits for one external app.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: appId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConnectorAppPolicy' }
+      responses:
+        '200': { description: App policy updated }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/queue/{requestId}:
+    delete:
+      operationId: cancelOwnQueuedRequest
+      description: Caller cancels own queued work; connector owner may cancel work on that connector.
+      parameters:
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '202': { description: Cancellation requested }
+  /v1/connectors/{connectorId}/models/pull/preflight:
+    post:
+      operationId: preflightModelPull
+      description: Estimate on the selected connector before any model download starts; requires model.manage. Exact free-disk bytes are owner-visible only.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+      responses:
+        '200':
+          description: Disk and advisory memory assessment, with unknown values when measurement is unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelPullPreflight' }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/connectors/{connectorId}/models/pull:
+    post:
+      operationId: pullModel
+      description: Starts a confirmed download on the selected connector's Ollama host and streams NDJSON progress; requires model.manage and a fresh preflight token.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, preflight_token]
+              properties:
+                name: { type: string }
+                preflight_token: { type: string, description: Short-lived token bound to connector, model, principal, and estimate }
+      responses:
+        '200':
+          description: Pull progress stream
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/connectors/{connectorId}/models/{modelName}:
+    delete:
+      operationId: deleteModel
+      description: Requires model.manage and explicit user confirmation at the caller.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: modelName, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Model deleted }
+  /v1/mcp/servers:
+    get:
+      operationId: listMcpServers
+      parameters:
+        - { $ref: '#/components/parameters/Scope' }
+      responses:
+        '200':
+          description: Authorized local MCP server catalogs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/McpServer' } }
+  /v1/mcp/grants:
+    post:
+      operationId: grantMcpTool
+      description: Grant an exact MCP tool to a user, workspace, or chat; requires mcp.grant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [server_id, tool_name, scope]
+              properties:
+                server_id: { type: string }
+                tool_name: { type: string }
+                scope: { type: string }
+                expires_at: { type: string, format: date-time }
+      responses:
+        '201':
+          description: Grant created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: { type: string }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/mcp/grants/{grantId}:
+    delete:
+      operationId: revokeMcpGrant
+      parameters:
+        - { name: grantId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Grant revoked }
+  /v1/mcp/servers/{serverId}/tools/{toolName}/call:
+    post:
+      operationId: callTool
+      description: Requires mcp.call, a tool grant, and any required approval.
+      parameters:
+        - { name: serverId, in: path, required: true, schema: { type: string } }
+        - { name: toolName, in: path, required: true, schema: { type: string } }
+        - { name: Idempotency-Key, in: header, required: false, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [arguments]
+              properties:
+                arguments: { type: object, additionalProperties: true }
+                approval_id: { type: string }
+      responses:
+        '200':
+          description: MCP structured result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ToolResult' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/files/connectors/{connectorId}/files:
+    get:
+      operationId: listLocalFiles
+      description: Browse or search entries inside this connector's approved root; never return an absolute path.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: directory_id, in: query, schema: { type: string }, description: Omit for the approved root }
+        - { name: q, in: query, schema: { type: string }, description: Optional filename search within the approved root }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: sort, in: query, schema: { type: string, enum: [name, modified_at, size] } }
+      responses:
+        '200':
+          description: Authorized folder listing or search results and policy summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FileEntry' } }
+                  policy: { $ref: '#/components/schemas/FilePolicy' }
+                  next_cursor: { type: string }
+    post:
+      operationId: uploadLocalFile
+      description: Stream upload to connector; enforce API and CLI policy, including quota and type.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                relative_path: { type: string }
+      responses:
+        '201':
+          description: Added local file
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LocalFile' }
+        '403': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+  /v1/files/connectors/{connectorId}/files/{fileId}:
+    get:
+      operationId: downloadLocalFile
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: fileId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Bounded authorized file stream
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+    patch:
+      operationId: renameLocalFile
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: fileId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [relative_path]
+              properties:
+                relative_path: { type: string }
+      responses:
+        '200':
+          description: Renamed file
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LocalFile' }
+    delete:
+      operationId: deleteLocalFile
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: fileId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: File removed }
+  /v1/files/connectors/{connectorId}/files/{fileId}/preview:
+    get:
+      operationId: previewLocalFile
+      description: Bounded, authorized text or image preview from the CLI-approved root.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: fileId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Sanitized preview with type, size, and truncation status }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/files/connectors/{connectorId}/files/{fileId}/execute:
+    post:
+      operationId: executeLocalFile
+      description: Requires files.execute and one-run approval; execution remains inside the CLI-selected sandbox.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: fileId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approval_id]
+              properties:
+                approval_id: { type: string }
+      responses:
+        '202':
+          description: Sandbox job accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job_id]
+                properties:
+                  job_id: { type: string }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/files/connectors/{connectorId}/audit:
+    get:
+      operationId: listLocalFileAudit
+      description: Paginated sanitized view of the connector's protected local audit log.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      responses:
+        '200':
+          description: File access and execution audit events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FileAuditEvent' } }
+  /v1/chats/{chatId}/attachments:
+    get:
+      operationId: listChatAttachments
+      description: List attachment cards and current preview authorization without returning file contents.
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      responses:
+        '200':
+          description: Chat attachment metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/ChatAttachment' } }
+    post:
+      operationId: attachLocalFileToChat
+      description: Grant a bounded chat read of a specific local file ID.
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [connector_id, file_id]
+              properties:
+                connector_id: { type: string }
+                file_id: { type: string }
+      responses:
+        '201': { description: File attached to chat }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/chats:
+    get:
+      operationId: listChats
+      responses:
+        '200':
+          description: Current user's chats
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Chat' } }
+    post:
+      operationId: createChat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                scope: { type: string, description: 'user:<id> or workspace:<id>' }
+      responses:
+        '201':
+          description: Created chat
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Chat' }
+  /v1/chats/purge:
+    post:
+      operationId: purgeOwnOldChats
+      description: Start confirmed deletion of the caller's own chats older than a chosen date; archived_only is optional.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [before]
+              properties:
+                before: { type: string, format: date-time }
+                archived_only: { type: boolean, default: false }
+      responses:
+        '202': { description: Deletion job accepted; affected chats immediately become inaccessible }
+  /v1/me/chat-instructions:
+    get:
+      operationId: getOwnChatInstructions
+      responses:
+        '200':
+          description: Current global instructions and user-visible revision
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GlobalChatInstructions' }
+    put:
+      operationId: setOwnChatInstructions
+      description: Set or clear the caller's global background, tone, and additional guidance.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GlobalChatInstructions' }
+      responses:
+        '200': { description: Global instructions updated }
+  /v1/me/chat-instructions/revisions:
+    get:
+      operationId: listOwnInstructionRevisions
+      responses:
+        '200': { description: User-visible instruction revision history }
+  /v1/me/chat-instructions/revisions/{revision}:
+    delete:
+      operationId: deleteOwnInstructionRevision
+      parameters:
+        - { name: revision, in: path, required: true, schema: { type: integer, minimum: 0 } }
+      responses:
+        '204': { description: Historical instruction text removed; prior turns retain only revision ID }
+  /v1/me/data-retention:
+    get:
+      operationId: getOwnDataRetention
+      responses:
+        '200':
+          description: Chat and memory retention settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DataRetentionPolicy' }
+    put:
+      operationId: setOwnDataRetention
+      description: Set separate durations for personal chat and memory data; null means keep until deleted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DataRetentionPolicy' }
+      responses:
+        '200': { description: Retention policy updated; newly expired records queued for deletion }
+  /v1/me/deletion-jobs/{jobId}:
+    get:
+      operationId: getOwnDeletionJob
+      parameters:
+        - { name: jobId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Scoped deletion progress and completion state }
+  /v1/chats/search:
+    get:
+      operationId: searchChats
+      description: Search authorized conversation titles and message bodies; independent of optional agentmemory.
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 1 } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: connector_id, in: query, schema: { type: string } }
+        - { name: model_name, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        '200':
+          description: Scoped snippets and links to matching turns
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/ChatSearchHit' } }
+                  next_cursor: { type: string }
+  /v1/chats/{chatId}:
+    patch:
+      operationId: updateChat
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                archived: { type: boolean }
+                connector_id: { type: string }
+                model_name: { type: string }
+      responses:
+        '200':
+          description: Updated chat
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Chat' }
+    delete:
+      operationId: deleteChat
+      description: Immediately hide one own chat and start durable purge of transcript, indexes, checkpoints, and linked data.
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      responses:
+        '202': { description: Deletion job accepted }
+  /v1/chats/{chatId}/messages:
+    get:
+      operationId: listMessages
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      responses:
+        '200':
+          description: Persisted chat messages
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Message' } }
+  /v1/chats/{chatId}/instructions:
+    get:
+      operationId: getEffectiveChatInstructions
+      description: Show the user's effective global/chat instruction settings without internal system prompts.
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      responses:
+        '200':
+          description: Effective user instructions and override mode
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatInstructionSettings' }
+    put:
+      operationId: setChatInstructionOverride
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatInstructionSettings' }
+      responses:
+        '200': { description: Chat instruction override updated }
+  /v1/chats/{chatId}/compaction:
+    get:
+      operationId: getChatCompaction
+      description: Current per-chat settings and last versioned checkpoint.
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      responses:
+        '200': { description: Settings and checkpoint metadata }
+    put:
+      operationId: setChatCompaction
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [auto_enabled]
+              properties:
+                auto_enabled: { type: boolean }
+                trigger_ratio: { type: number, minimum: 0.5, maximum: 0.9 }
+                keep_recent_messages: { type: integer, minimum: 2 }
+      responses:
+        '200': { description: Updated compaction settings }
+  /v1/chats/{chatId}/compaction/preview:
+    post:
+      operationId: previewChatCompaction
+      description: Produce a manual checkpoint preview without changing the active chat context or original transcript.
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      responses:
+        '200':
+          description: Proposed summary, covered turn IDs, model and usage
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CompactionPreview' }
+  /v1/chats/{chatId}/compaction/apply:
+    post:
+      operationId: applyChatCompaction
+      description: Confirm a fresh preview and atomically replace the active checkpoint; original messages remain.
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [preview_id]
+              properties:
+                preview_id: { type: string, format: uuid }
+      responses:
+        '200': { description: Versioned checkpoint applied }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/me/memory:
+    get:
+      operationId: getOwnMemorySettings
+      responses:
+        '200': { description: User-scoped memory availability and opt-in status }
+    put:
+      operationId: setOwnMemorySettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [capture_enabled]
+              properties:
+                capture_enabled: { type: boolean }
+      responses:
+        '200': { description: Updated memory setting }
+  /v1/me/memory/search:
+    get:
+      operationId: searchOwnMemory
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 1 } }
+        - { name: project, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Scoped memories with source conversation and message references }
+  /v1/me/memory/export:
+    get:
+      operationId: exportOwnMemory
+      responses:
+        '200': { description: User-scoped memory export with provenance, excluding other users and private service credentials }
+  /v1/me/memory/purge:
+    post:
+      operationId: purgeOwnOldMemories
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [before]
+              properties:
+                before: { type: string, format: date-time }
+      responses:
+        '202': { description: Memory deletion job accepted; affected records immediately become inaccessible }
+  /v1/me/memory/candidates:
+    get:
+      operationId: listOwnMemoryCandidates
+      responses:
+        '200': { description: User-scoped candidate memories pending review }
+  /v1/me/memory/candidates/{candidateId}/review:
+    post:
+      operationId: reviewOwnMemoryCandidate
+      parameters:
+        - { name: candidateId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [approve, reject] }
+      responses:
+        '200': { description: Candidate reviewed }
+  /v1/me/memory/{memoryId}:
+    delete:
+      operationId: forgetOwnMemory
+      parameters:
+        - { name: memoryId, in: path, required: true, schema: { type: string } }
+      responses:
+        '202': { description: Memory deletion job accepted }
+  /v1/chats/{chatId}/turns:
+    post:
+      operationId: createTurn
+      description: Streams ordered activity events and text over SSE; stop via DELETE.
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message: { type: string }
+                connector_id: { type: string }
+                model_name: { type: string }
+                tool_ids: { type: array, items: { type: string } }
+      responses:
+        '200':
+          description: SSE events with turn_id and sequence
+          content:
+            text/event-stream:
+              schema: { $ref: '#/components/schemas/ChatEvent' }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/chats/{chatId}/turns/{turnId}:
+    delete:
+      operationId: cancelTurn
+      parameters:
+        - { $ref: '#/components/parameters/ChatId' }
+        - { name: turnId, in: path, required: true, schema: { type: string } }
+      responses:
+        '202': { description: Cancellation requested }
+  /v1/connectors/{connectorId}/shares:
+    get:
+      operationId: listConnectorShares
+      description: Owner-only list of outgoing invitations and grants.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      responses:
+        '200': { description: Shares without connector credentials }
+    post:
+      operationId: inviteConnectorRecipient
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConnectorShareRequest' }
+      responses:
+        '201': { description: Invitation created; access begins only after acceptance }
+  /v1/connectors/{connectorId}/shares/{shareId}:
+    put:
+      operationId: updateConnectorShare
+      description: Owner-only full grant replacement; expansion requires recipient notification or renewed acceptance.
+      parameters:
+        - { $ref: '#/components/parameters/ConnectorId' }
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConnectorShareRequest' }
+      responses:
+        '200': { description: Share policy updated }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/shares/invitations:
+    get:
+      operationId: listIncomingShares
+      responses:
+        '200': { description: Invitations and accepted shares for the signed-in recipient }
+  /v1/shares/{shareId}/accept:
+    post:
+      operationId: acceptConnectorShare
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Recipient accepted the owner's current grant }
+  /v1/shares/{shareId}:
+    delete:
+      operationId: revokeOrDeclineConnectorShare
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Owner revoked or recipient declined the share }
+  /v1/apps:
+    get:
+      operationId: listRegisteredApps
+      responses:
+        '200': { description: Apps available under this deployment's registration policy }
+    post:
+      operationId: registerApp
+      description: Developer registration; operator policy decides who may create apps.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AppRegistration' }
+      responses:
+        '201': { description: App registered with exact redirect URIs }
+  /v1/oauth/authorize:
+    get:
+      operationId: authorizeApp
+      description: Browser consent for a registered app, selected capabilities, and selected connectors.
+      responses:
+        '200': { description: Consent page }
+    post:
+      operationId: decideAppConsent
+      responses:
+        '303': { description: Redirect to the app's registered redirect URI with code or denial }
+  /v1/oauth/token:
+    post:
+      operationId: exchangeAppCodeOrRefresh
+      security: []
+      responses:
+        '200': { description: App-specific scoped token; refresh token rotated when used }
+        '400': { $ref: '#/components/responses/Error' }
+  /v1/me/apps:
+    get:
+      operationId: listAuthorizedApps
+      responses:
+        '200': { description: Apps authorized by the signed-in user, without tokens }
+  /v1/me/apps/{grantId}:
+    patch:
+      operationId: narrowAppGrant
+      description: User narrows their app's models, schedule, daily runtime, or expiry; expansion needs renewed consent.
+      parameters:
+        - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccessLimits' }
+      responses:
+        '200': { description: Grant narrowed }
+    delete:
+      operationId: revokeAppGrant
+      parameters:
+        - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: App grant and its tokens revoked }
+  /v1/inference/stream:
+    post:
+      operationId: streamExternalInference
+      description: Public app API. Every call intersects the app grant, user or share grant, and live connector policy, including model, schedule, runtime, and priority limits.
+      security: [{ appToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [connector_id, model_name, messages]
+              properties:
+                connector_id: { type: string }
+                model_name: { type: string }
+                messages: { type: array, items: { type: object, additionalProperties: true } }
+      responses:
+        '200': { description: Bounded inference event stream with actual connector/model provenance }
+        '403': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /v1/workspaces:
+    get:
+      operationId: listWorkspaces
+      description: List personal and shared workspaces plus pending invitations (safe metadata only). Idempotently ensures the personal workspace and Default project exist.
+      responses:
+        '200': { description: User workspaces and pending invitations }
+    post:
+      operationId: createWorkspace
+      description: Create a shared workspace owned by the signed-in user.
+      responses:
+        '201': { description: Shared workspace created }
+  /v1/workspaces/{workspaceId}:
+    patch:
+      operationId: updateWorkspace
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Workspace updated }
+  /v1/workspaces/{workspaceId}/invitations:
+    post:
+      operationId: inviteWorkspaceMember
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Invitation created }
+  /v1/workspaces/{workspaceId}/invitations/{invitationId}/respond:
+    post:
+      operationId: respondWorkspaceInvitation
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: invitationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Invitation accepted or declined }
+  /v1/workspaces/{workspaceId}/members:
+    get:
+      operationId: listWorkspaceMembers
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Active workspace members }
+  /v1/workspaces/{workspaceId}/members/{memberUserId}:
+    patch:
+      operationId: updateWorkspaceMember
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: memberUserId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Member role updated }
+    delete:
+      operationId: removeWorkspaceMember
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: memberUserId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Member removed and project memberships revoked }
+  /v1/workspaces/{workspaceId}/projects:
+    get:
+      operationId: listWorkspaceProjects
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Projects visible to the caller in this workspace }
+    post:
+      operationId: createProject
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: Project created with explicit hosted or local storage binding }
+  /v1/projects:
+    get:
+      operationId: listAllProjects
+      description: List all personal and explicitly accessible shared projects for the signed-in user.
+      responses:
+        '200': { description: Accessible projects with live storage status }
+  /v1/projects/{projectId}:
+    get:
+      operationId: getProject
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Project metadata, effective role, and storage contribution notice }
+    patch:
+      operationId: updateProject
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Project updated }
+  /v1/projects/{projectId}/move:
+    post:
+      operationId: moveProject
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Project moved to another owned workspace }
+  /v1/projects/{projectId}/storage/migrate:
+    post:
+      operationId: migrateProjectStorage
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Project storage migrated after explicit confirmation }
+  /v1/projects/{projectId}/instructions/effective:
+    get:
+      operationId: getEffectiveProjectInstructions
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Ordered preview of system policy, project instructions, and optional user global instructions }
+  /v1/projects/{projectId}/members:
+    get:
+      operationId: listProjectMembers
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Explicit project members }
+  /v1/projects/{projectId}/members/{memberUserId}:
+    put:
+      operationId: setProjectMember
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: memberUserId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Project member role granted or updated }
+    delete:
+      operationId: removeProjectMember
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: memberUserId, in: path, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Project access revoked }
+  /v1/storage/mode:
+    get:
+      operationId: getStorageMode
+      description: Returns the user's selected hosted or local storage mode, live data connector status, offline unsaved-session notice, and live-relay disclosure.
+      responses:
+        '200': { description: Current storage mode and connector status }
+    put:
+      operationId: setStorageMode
+      description: Changes storage mode between hosted and local only after explicit user confirmation (confirm_migration=true). Optional migrate_data copies an export bundle explicitly.
+      responses:
+        '200': { description: Updated storage mode }
+        '400': { $ref: '#/components/responses/Error' }
+  /v1/storage/export:
+    get:
+      operationId: exportStorage
+      description: Exports conversations, messages, checkpoints, instructions, memories, and retention policy from the active hosted or local data store.
+      responses:
+        '200': { description: Export bundle }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/chat/conversations:
+    get:
+      operationId: listChatConversations
+      responses:
+        '200': { description: Project-scoped conversations }
+    post:
+      operationId: createChatConversation
+      responses:
+        '201': { description: Conversation created }
+  /v1/chat/conversations/{conversationId}:
+    get:
+      operationId: getChatConversation
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Conversation, Markdown messages, attachments, and compaction checkpoints }
+    patch:
+      operationId: updateChatConversation
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Conversation updated }
+    delete:
+      operationId: deleteChatConversation
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Conversation and derived non-retained memories purged }
+  /v1/chat/conversations/{conversationId}/messages:
+    post:
+      operationId: streamConversationMessage
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: SSE stream of text deltas, MCP tool activity, compaction, and final usage/speed }
+  /v1/chat/conversations/{conversationId}/compact/preview:
+    post:
+      operationId: previewCompaction
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Proposed compaction checkpoint without applying }
+  /v1/chat/conversations/{conversationId}/compact/apply:
+    post:
+      operationId: applyCompaction
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Versioned compaction checkpoint saved }
+  /v1/chat/stream:
+    post:
+      operationId: streamChatTurn
+      description: Streams a chat turn; automatically enters unsaved browser-session-only mode when local storage is selected and offline.
+      responses:
+        '200': { description: SSE chat activity stream }
+  /v1/chat/turns/{turnId}/cancel:
+    post:
+      operationId: cancelChatTurn
+      parameters:
+        - { name: turnId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Active turn cancellation result }
+  /v1/chat/search:
+    get:
+      operationId: searchChatMessages
+      responses:
+        '200': { description: Project-scoped full-text search hits with snippets }
+  /v1/chat/search/reindex:
+    post:
+      operationId: reindexChatSearch
+      responses:
+        '200': { description: Search index rebuilt }
+  /v1/chat/instructions:
+    get:
+      operationId: getUserInstructions
+      responses:
+        '200': { description: User global chat instructions and revision history }
+    put:
+      operationId: saveUserInstructions
+      responses:
+        '200': { description: User global instructions saved with new revision ID }
+  /v1/chat/instructions/history:
+    delete:
+      operationId: clearUserInstructionsHistory
+      responses:
+        '204': { description: Instruction text and history cleared }
+  /v1/chat/memories:
+    get:
+      operationId: listMemories
+      responses:
+        '200': { description: Project-scoped memories }
+    post:
+      operationId: createMemory
+      responses:
+        '201': { description: Memory candidate or confirmed record created (requires memory_opt_in) }
+  /v1/chat/memories/search:
+    get:
+      operationId: searchMemories
+      responses:
+        '200': { description: Project-scoped confirmed memory recall hits }
+  /v1/chat/memories/{memoryId}:
+    patch:
+      operationId: updateMemory
+      parameters:
+        - { name: memoryId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Memory updated or confirmed }
+    delete:
+      operationId: forgetMemory
+      parameters:
+        - { name: memoryId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Memory forgotten }
+  /v1/chat/retention:
+    get:
+      operationId: getRetentionPolicy
+      responses:
+        '200': { description: Separate chat and memory retention settings }
+    put:
+      operationId: saveRetentionPolicy
+      responses:
+        '200': { description: Retention policy updated and immediate purge report returned }
+  /v1/chat/retention/purge:
+    post:
+      operationId: bulkPurgeChatData
+      responses:
+        '200': { description: Bulk deletion report }
+components:
+  securitySchemes:
+    browserSession:
+      type: apiKey
+      in: cookie
+      name: session
+    connectorToken:
+      type: http
+      scheme: bearer
+    appToken:
+      type: http
+      scheme: bearer
+  parameters:
+    Scope:
+      name: scope
+      in: query
+      required: false
+      schema: { type: string }
+    ConnectorId:
+      name: connectorId
+      in: path
+      required: true
+      schema: { type: string }
+    ChatId:
+      name: chatId
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    Error:
+      description: Structured API error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        request_id: { type: string }
+    ConnectorShareRequest:
+      type: object
+      required: [recipient_user_id, capabilities]
+      properties:
+        recipient_user_id: { type: string }
+        capabilities:
+          type: array
+          items: { type: string, enum: [model.use, model.manage, mcp.call, files.read, files.write, files.execute] }
+        tool_ids: { type: array, items: { type: string } }
+        allow_app_use: { type: array, items: { type: string } }
+        access_limits: { $ref: '#/components/schemas/AccessLimits' }
+        priority: { type: integer, minimum: 0, maximum: 100, description: Owner-assigned dispatch priority }
+        grant_lifetime_days: { type: integer, minimum: 1, description: Maximum lifespan from recipient acceptance }
+    AccessLimits:
+      type: object
+      description: Optional restrictions intersect with the connector owner's policy. Initial model.use grants require named models or explicit allow_all_models; an empty model_names denies all. Omitted fields in a later restriction update retain their existing values.
+      properties:
+        model_names: { type: array, items: { type: string } }
+        allow_all_models: { type: boolean, default: false, description: Explicitly include current and future permitted models }
+        starts_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        timezone: { type: string, description: IANA timezone for daily windows and budget reset }
+        access_windows:
+          type: array
+          description: Allowed local-time windows; each window stays within one day.
+          items:
+            type: object
+            required: [day_of_week, start_local, end_local]
+            properties:
+              day_of_week: { type: integer, minimum: 1, maximum: 7, description: ISO weekday, Monday is 1 }
+              start_local: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' }
+              end_local: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' }
+        daily_runtime_seconds: { type: integer, minimum: 1, description: Sum of active inference seconds; queue wait is free }
+        max_concurrent: { type: integer, minimum: 1 }
+    ConnectorScheduling:
+      type: object
+      required: [max_active, max_queued, owner_priority, friend_priority, app_priority]
+      properties:
+        max_active: { type: integer, minimum: 1 }
+        max_queued: { type: integer, minimum: 0 }
+        reserved_owner_slots: { type: integer, minimum: 0 }
+        owner_priority: { type: integer, minimum: 0, maximum: 100 }
+        friend_priority: { type: integer, minimum: 0, maximum: 100 }
+        app_priority: { type: integer, minimum: 0, maximum: 100 }
+        keep_alive_seconds: { type: integer, minimum: 0 }
+    ConnectorAppPolicy:
+      type: object
+      required: [priority]
+      properties:
+        priority: { type: integer, minimum: 0, maximum: 100, description: Owner-set priority for this app }
+        access_limits: { $ref: '#/components/schemas/AccessLimits' }
+    QueueItem:
+      type: object
+      required: [request_id, state, connector_id, priority]
+      properties:
+        request_id: { type: string, format: uuid }
+        state: { type: string, enum: [queued, running, cancelling] }
+        connector_id: { type: string }
+        model_name: { type: string }
+        priority: { type: integer, minimum: 0, maximum: 100 }
+        position: { type: integer, minimum: 1 }
+        estimated_wait_seconds: { type: integer, minimum: 0 }
+        remaining_daily_runtime_seconds: { type: integer, minimum: 0 }
+    AppRegistration:
+      type: object
+      required: [name, redirect_uris, client_type]
+      properties:
+        name: { type: string }
+        publisher: { type: string }
+        redirect_uris: { type: array, minItems: 1, items: { type: string, format: uri } }
+        client_type: { type: string, enum: [public, confidential] }
+    Connector:
+      type: object
+      required: [id, name, connected, healthy, active_requests, capacity]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        connected: { type: boolean }
+        healthy: { type: boolean }
+        active_requests: { type: integer, minimum: 0 }
+        capacity: { type: integer, minimum: 1 }
+        last_heartbeat: { type: string, format: date-time }
+        capabilities: { type: array, items: { type: string, enum: [ollama, mcp] } }
+    Model:
+      type: object
+      required: [name, connector_id]
+      properties:
+        name: { type: string }
+        connector_id: { type: string }
+        digest: { type: string }
+        size: { type: integer, minimum: 0 }
+        loaded: { type: boolean }
+        capabilities: { type: array, items: { type: string }, description: Capabilities reported for this exact installed tag by Ollama /api/show; empty may mean unknown }
+        capability_source: { type: string, enum: [local_show, unknown] }
+        capabilities_verified_at: { type: string, format: date-time }
+    ModelPullPreflight:
+      type: object
+      required: [name, connector_id, disk_fit, memory_fit, preflight_token]
+      properties:
+        name: { type: string }
+        connector_id: { type: string }
+        estimated_total_bytes: { type: integer, minimum: 0 }
+        estimated_download_bytes: { type: integer, minimum: 0 }
+        free_disk_bytes: { type: integer, minimum: 0 }
+        disk_headroom_bytes: { type: integer, minimum: 0 }
+        disk_fit: { type: string, enum: [fits, too_large, unknown] }
+        memory_fit: { type: string, enum: [likely_fits, may_offload_or_slow, likely_too_large, unknown] }
+        assessment_reason: { type: string }
+        estimate_source: { type: string, enum: [registry_manifest, catalog, unknown] }
+        catalog_capabilities: { type: array, items: { type: string }, description: Provisional catalog labels for the selected model/tag before installation }
+        capability_source: { type: string, enum: [catalog, unknown] }
+        preflight_token: { type: string, description: Short-lived, single-use pull authorization bound to this assessment }
+        expires_at: { type: string, format: date-time }
+    McpServer:
+      type: object
+      required: [id, connector_id, name, healthy, tools]
+      properties:
+        id: { type: string }
+        connector_id: { type: string }
+        name: { type: string }
+        healthy: { type: boolean }
+        revision: { type: string }
+        tools:
+          type: array
+          items:
+            type: object
+            required: [name, input_schema]
+            properties:
+              name: { type: string }
+              description: { type: string }
+              input_schema: { type: object, additionalProperties: true }
+    ToolResult:
+      type: object
+      required: [server_id, tool_name, result]
+      properties:
+        server_id: { type: string }
+        tool_name: { type: string }
+        connector_id: { type: string }
+        result: { type: object, additionalProperties: true }
+    Chat:
+      type: object
+      required: [id, title, archived]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        archived: { type: boolean }
+        connector_id: { type: string }
+        model_name: { type: string }
+        created_at: { type: string, format: date-time }
+    GlobalChatInstructions:
+      type: object
+      required: [enabled, background, tone, additional_instructions]
+      properties:
+        enabled: { type: boolean }
+        background: { type: string, maxLength: 4000 }
+        tone: { type: string, maxLength: 2000 }
+        additional_instructions: { type: string, maxLength: 4000 }
+        revision: { type: integer, minimum: 0, readOnly: true }
+    ChatInstructionSettings:
+      type: object
+      required: [mode]
+      properties:
+        mode: { type: string, enum: [inherit, override, disabled] }
+        override: { $ref: '#/components/schemas/GlobalChatInstructions' }
+        effective: { $ref: '#/components/schemas/GlobalChatInstructions', readOnly: true }
+    ChatAttachment:
+      type: object
+      required: [message_id, connector_id, file_id, name, preview_available]
+      properties:
+        message_id: { type: string }
+        connector_id: { type: string }
+        file_id: { type: string }
+        name: { type: string }
+        content_type: { type: string }
+        size: { type: integer, minimum: 0 }
+        preview_available: { type: boolean }
+        unavailable_reason: { type: string, enum: [offline, revoked, unsupported_type, too_large] }
+    ChatSearchHit:
+      type: object
+      required: [chat_id, title, snippet]
+      properties:
+        chat_id: { type: string }
+        message_id: { type: string }
+        title: { type: string }
+        snippet: { type: string }
+        matched_at: { type: string, format: date-time }
+        connector_id: { type: string }
+        model_name: { type: string }
+    DataRetentionPolicy:
+      type: object
+      required: [chat_days, memory_days]
+      properties:
+        chat_days: { type: [integer, 'null'], minimum: 1, description: Null keeps personal chats until the user deletes them }
+        memory_days: { type: [integer, 'null'], minimum: 1, description: Null keeps personal memories until the user forgets them }
+    CompactionPreview:
+      type: object
+      required: [preview_id, summary, covered_through_message_id, model_name, connector_id]
+      properties:
+        preview_id: { type: string, format: uuid }
+        summary: { type: string }
+        covered_through_message_id: { type: string }
+        model_name: { type: string }
+        connector_id: { type: string }
+        input_tokens: { type: integer, minimum: 0 }
+        output_tokens: { type: integer, minimum: 0 }
+        expires_at: { type: string, format: date-time }
+    Message:
+      type: object
+      required: [id, role, content]
+      properties:
+        id: { type: string }
+        role: { type: string, enum: [user, assistant, tool, system] }
+        content: { type: string }
+        model_name: { type: string }
+        connector_id: { type: string }
+        interrupted: { type: boolean }
+        prompt_tokens: { type: integer, minimum: 0 }
+        output_tokens: { type: integer, minimum: 0 }
+        generation_duration_ns: { type: integer, minimum: 0 }
+        load_duration_ns: { type: integer, minimum: 0 }
+        average_output_tokens_per_second: { type: number, minimum: 0, description: Present only for completed turns with valid Ollama usage }
+        instruction_revision: { type: integer, minimum: 0, description: User-visible instruction revision applied to this turn }
+    ChatEvent:
+      type: object
+      required: [turn_id, sequence, type]
+      properties:
+        turn_id: { type: string }
+        sequence: { type: integer, minimum: 0 }
+        type:
+          type: string
+          enum: [turn.started, route.selected, queue.queued, queue.started, activity.status, text.delta, tool.started, tool.finished, tool.failed, compaction.started, compaction.completed, compaction.failed, turn.interrupted, turn.completed, turn.error]
+        connector_id: { type: string }
+        model_name: { type: string }
+        tool_call_id: { type: string }
+        status: { type: string }
+        delta: { type: string }
+        message_id: { type: string }
+        error: { $ref: '#/components/schemas/Error' }
+    FilePolicy:
+      type: object
+      required: [max_bytes, used_bytes, allowed_types, execute_enabled]
+      properties:
+        max_bytes: { type: integer, minimum: 0 }
+        used_bytes: { type: integer, minimum: 0 }
+        max_file_bytes: { type: integer, minimum: 0 }
+        allowed_types: { type: array, items: { type: string } }
+        execute_enabled: { type: boolean }
+    LocalFile:
+      type: object
+      required: [id, connector_id, relative_path, size, content_type]
+      properties:
+        id: { type: string }
+        connector_id: { type: string }
+        relative_path: { type: string }
+        size: { type: integer, minimum: 0 }
+        content_type: { type: string }
+        created_at: { type: string, format: date-time }
+        modified_at: { type: string, format: date-time }
+    FileEntry:
+      type: object
+      required: [id, connector_id, name, kind, relative_path]
+      properties:
+        id: { type: string, description: Opaque file or directory ID scoped to this connector }
+        connector_id: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [file, directory] }
+        relative_path: { type: string, description: Relative to the approved root; never a host absolute path }
+        size: { type: integer, minimum: 0 }
+        content_type: { type: string }
+        modified_at: { type: string, format: date-time }
+    FileAuditEvent:
+      type: object
+      required: [sequence, timestamp, actor_id, operation, outcome]
+      properties:
+        sequence: { type: integer, minimum: 0 }
+        timestamp: { type: string, format: date-time }
+        actor_id: { type: string }
+        chat_id: { type: string }
+        file_id: { type: string }
+        operation: { type: string, enum: [read, add, rename, delete, execute, policy_change] }
+        outcome: { type: string, enum: [allowed, denied, failed] }
+        bytes: { type: integer, minimum: 0 }
+        sandbox_job_id: { type: string }

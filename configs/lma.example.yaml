@@ -1,0 +1,10 @@
+# Example global CLI settings. Copy or create through `lma auth login`.
+# Linux default: ${XDG_CONFIG_HOME:-~/.config}/lma/config.yaml
+# Tokens are stored separately in a user-only credentials store.
+version: 1
+active_profile: default
+profiles:
+  default:
+    server_url: https://lma.darlinggoose.com/api
+  # A self-hosted profile can be created with:
+  # lma auth login --server https://my-lma.example/api --profile home

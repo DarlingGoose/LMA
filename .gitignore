@@ -1,0 +1,6 @@
+.env.compose
+.env
+bin/
+ui/node_modules/
+ui/.nuxt/
+ui/.output/

@@ -1,0 +1,670 @@
+package connector
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/tunnel"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/hashicorp/yamux"
+)
+
+// AgentConfig configures a multi-service connector agent that can advertise
+// Ollama, local MCP servers, or both over one outbound WebSocket+yamux tunnel.
+type AgentConfig struct {
+	ServerURL         string
+	ConnectorID       string
+	Token             string
+	DeviceName        string
+	ClientVersion     string
+	Capacity          int
+	HeartbeatInterval time.Duration
+	ReconnectMin      time.Duration
+	ReconnectMax      time.Duration
+	Logger            *slog.Logger
+	HardwareProbe     func(context.Context) *tunnel.HardwareSummary
+	OnConnected       func(generation int64)
+
+	// Optional Ollama service.
+	EnableOllama      bool
+	OllamaURL         string
+	AllowRemoteOllama bool
+
+	// Optional MCP service.
+	MCPManager *mcp.Manager
+
+	// Optional personal private data store service.
+	DataStore *datastore.LocalStore
+}
+
+// Agent maintains one outbound tunnel to LMA and multiplexes configured local
+// services (Ollama and/or MCP) over yamux streams.
+type Agent struct {
+	cfg       AgentConfig
+	ollamaURL *url.URL
+	wsURL     string
+	log       *slog.Logger
+	client    *http.Client
+	probeHTTP *http.Client
+
+	active atomic.Int64
+	seq    atomic.Uint64
+
+	mu         sync.RWMutex
+	tasks      map[string]tunnel.TaskSummary
+	activeSess *yamux.Session
+	activeGen  int64
+}
+
+func NewAgent(cfg AgentConfig) (*Agent, error) {
+	if strings.TrimSpace(cfg.ServerURL) == "" {
+		return nil, errors.New("server URL is required")
+	}
+	if strings.TrimSpace(cfg.Token) == "" {
+		return nil, errors.New("device token is required; run 'lma auth login' first")
+	}
+	if !cfg.EnableOllama && cfg.MCPManager == nil && cfg.DataStore == nil {
+		return nil, errors.New("at least one local service (Ollama, MCP, or Data) must be enabled")
+	}
+	var ollamaURL *url.URL
+	if cfg.EnableOllama {
+		var err error
+		ollamaURL, err = ValidateOllamaURL(cfg.OllamaURL, cfg.AllowRemoteOllama)
+		if err != nil {
+			return nil, err
+		}
+	}
+	srvURL, err := url.Parse(strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/"))
+	if err != nil || srvURL == nil || srvURL.Host == "" {
+		return nil, errors.New("invalid server URL")
+	}
+	wsScheme := "wss"
+	if srvURL.Scheme == "http" {
+		wsScheme = "ws"
+	} else if srvURL.Scheme != "https" {
+		return nil, errors.New("server URL must use https (or http for loopback)")
+	}
+	wsURL := wsScheme + "://" + srvURL.Host + srvURL.Path + "/v1/connectors/tunnel"
+
+	if strings.TrimSpace(cfg.DeviceName) == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "lma-device"
+		}
+		cfg.DeviceName = host
+	}
+	if cfg.Capacity <= 0 {
+		cfg.Capacity = tunnel.DefaultMaxConcurrent
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = tunnel.DefaultHeartbeatInterval
+	}
+	if cfg.ReconnectMin <= 0 {
+		cfg.ReconnectMin = 1 * time.Second
+	}
+	if cfg.ReconnectMax <= 0 {
+		cfg.ReconnectMax = 30 * time.Second
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.HardwareProbe == nil {
+		cfg.HardwareProbe = ProbeHardware
+	}
+	a := &Agent{
+		cfg:       cfg,
+		ollamaURL: ollamaURL,
+		wsURL:     wsURL,
+		log:       cfg.Logger,
+		client:    &http.Client{},
+		probeHTTP: &http.Client{Timeout: 5 * time.Second},
+		tasks:     map[string]tunnel.TaskSummary{},
+	}
+	if cfg.MCPManager != nil {
+		cfg.MCPManager.SetOnCatalogUpdated(func(_ *tunnel.MCPCapability) {
+			a.pushCatalogUpdate()
+		})
+	}
+	return a, nil
+}
+
+// Run maintains the outbound tunnel with exponential backoff and jitter until ctx
+// is canceled or the server permanently rejects authentication/protocol.
+func (a *Agent) Run(ctx context.Context) error {
+	backoff := a.cfg.ReconnectMin
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		connected, err := a.connectOnce(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if errors.Is(err, ErrAuthRejected) || errors.Is(err, ErrUnsupported) {
+			return err
+		}
+		if connected {
+			backoff = a.cfg.ReconnectMin
+		}
+		jitter := time.Duration(rand.Int64N(int64(backoff/4) + 1))
+		wait := backoff + jitter
+		a.log.Warn("connector disconnected; scheduling reconnect", "retry_in", wait.String(), "reason", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(wait):
+		}
+		backoff *= 2
+		if backoff > a.cfg.ReconnectMax {
+			backoff = a.cfg.ReconnectMax
+		}
+	}
+}
+
+func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, bool) {
+	var services []string
+	var ollamaCap *tunnel.OllamaCapability
+	var mcpCap *tunnel.MCPCapability
+	var dataCap *tunnel.DataCapability
+	healthy := true
+
+	if a.cfg.EnableOllama {
+		services = append(services, "ollama")
+		oc, err := DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity)
+		if oc == nil {
+			oc = &tunnel.OllamaCapability{Healthy: false, Capacity: a.cfg.Capacity}
+		}
+		ollamaCap = oc
+		if err != nil || !oc.Healthy {
+			healthy = false
+		}
+	}
+	if a.cfg.MCPManager != nil {
+		services = append(services, "mcp")
+		mc, mcpHealthy := a.cfg.MCPManager.Snapshot()
+		mcpCap = mc
+		if !mcpHealthy && !a.cfg.EnableOllama && a.cfg.DataStore == nil {
+			healthy = false
+		}
+	}
+	if a.cfg.DataStore != nil {
+		services = append(services, "data")
+		dataCap = &tunnel.DataCapability{
+			Healthy:          true,
+			SchemaVersion:    a.cfg.DataStore.SchemaVersion(),
+			EncryptedAtRest:  a.cfg.DataStore.Encrypted(),
+			WriterGeneration: a.cfg.DataStore.WriterGeneration(),
+		}
+	}
+
+	var hw *tunnel.HardwareSummary
+	if a.cfg.EnableOllama {
+		hw = a.cfg.HardwareProbe(ctx)
+	}
+	return tunnel.Capabilities{
+		Services: services,
+		Ollama:   ollamaCap,
+		MCP:      mcpCap,
+		Data:     dataCap,
+		Hardware: hw,
+	}, healthy
+}
+
+func (a *Agent) pushCatalogUpdate() {
+	a.mu.RLock()
+	ysess := a.activeSess
+	gen := a.activeGen
+	a.mu.RUnlock()
+	if ysess == nil || gen == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	caps, healthy := a.snapshotCapabilities(ctx)
+	payload := tunnel.HeartbeatPayload{
+		ConnectorGeneration: gen,
+		Sequence:            a.seq.Add(1),
+		Timestamp:           time.Now().UTC(),
+		Healthy:             healthy,
+		ActiveCount:         int(a.active.Load()),
+		Tasks:               a.snapshotTasks(),
+		Capabilities:        &caps,
+	}
+	_ = sendControlStream(ysess, tunnel.StreamMCPCatalog, gen, payload)
+}
+
+func (a *Agent) connectOnce(ctx context.Context) (bool, error) {
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer "+a.cfg.Token)
+
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	ws, resp, err := dialer.DialContext(ctx, a.wsURL, hdr)
+	if err != nil {
+		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			return false, ErrAuthRejected
+		}
+		return false, err
+	}
+	defer ws.Close()
+
+	caps, _ := a.snapshotCapabilities(ctx)
+	reg := tunnel.RegisterRequest{
+		Type:              "register",
+		ProtocolVersion:   tunnel.ProtocolVersion,
+		SupportedVersions: []int{tunnel.ProtocolVersion},
+		ConnectorID:       a.cfg.ConnectorID,
+		InstanceNonce:     uuid.NewString(),
+		ClientVersion:     a.cfg.ClientVersion,
+		DeviceName:        a.cfg.DeviceName,
+		Capacity:          a.cfg.Capacity,
+		Capabilities:      caps,
+	}
+	_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := ws.WriteJSON(reg); err != nil {
+		return false, err
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var ack tunnel.RegisterResponse
+	if err := ws.ReadJSON(&ack); err != nil {
+		return false, err
+	}
+	if ack.Type != "registered" {
+		switch ack.ErrorCode {
+		case tunnel.ErrCodeUnauthenticated, tunnel.ErrCodeForbidden:
+			return false, fmt.Errorf("%w: %s", ErrAuthRejected, ack.ErrorMessage)
+		case tunnel.ErrCodeProtocolUnsupported:
+			return false, fmt.Errorf("%w: %s", ErrUnsupported, ack.ErrorMessage)
+		default:
+			return false, fmt.Errorf("registration failed (%s): %s", ack.ErrorCode, ack.ErrorMessage)
+		}
+	}
+	_ = ws.SetReadDeadline(time.Time{})
+	_ = ws.SetWriteDeadline(time.Time{})
+
+	ycfg := yamux.DefaultConfig()
+	ycfg.EnableKeepAlive = true
+	ycfg.KeepAliveInterval = 15 * time.Second
+	ycfg.LogOutput = io.Discard
+	ysess, err := yamux.Client(tunnel.NewWSConn(ws), ycfg)
+	if err != nil {
+		return false, err
+	}
+	defer ysess.Close()
+
+	a.seq.Store(0)
+	a.mu.Lock()
+	a.activeSess = ysess
+	a.activeGen = ack.ConnectorGeneration
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		if a.activeSess == ysess {
+			a.activeSess = nil
+			a.activeGen = 0
+		}
+		a.mu.Unlock()
+	}()
+
+	a.log.Info("connector connected",
+		"connector_id", a.cfg.ConnectorID,
+		"device_name", a.cfg.DeviceName,
+		"generation", ack.ConnectorGeneration,
+		"services", caps.Services,
+	)
+	if a.cfg.OnConnected != nil {
+		a.cfg.OnConnected(ack.ConnectorGeneration)
+	}
+
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
+
+	go func() {
+		<-sessCtx.Done()
+		_ = ysess.Close()
+		_ = ws.Close()
+	}()
+
+	hbInterval := a.cfg.HeartbeatInterval
+	if ack.HeartbeatIntervalMS > 0 {
+		serverInterval := time.Duration(ack.HeartbeatIntervalMS) * time.Millisecond
+		if serverInterval < hbInterval {
+			hbInterval = serverInterval
+		}
+	}
+	go a.heartbeatLoop(sessCtx, ysess, ack.ConnectorGeneration, hbInterval)
+
+	for {
+		stream, err := ysess.AcceptStream()
+		if err != nil {
+			return true, err
+		}
+		go a.handleStream(sessCtx, stream, ack.ConnectorGeneration)
+	}
+}
+
+func (a *Agent) heartbeatLoop(ctx context.Context, ysess *yamux.Session, gen int64, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			caps, healthy := a.snapshotCapabilities(ctx)
+			payload := tunnel.HeartbeatPayload{
+				ConnectorGeneration: gen,
+				Sequence:            a.seq.Add(1),
+				Timestamp:           time.Now().UTC(),
+				Healthy:             healthy,
+				ActiveCount:         int(a.active.Load()),
+				Tasks:               a.snapshotTasks(),
+				Capabilities:        &caps,
+			}
+			if err := sendControlStream(ysess, tunnel.StreamHeartbeat, gen, payload); err != nil {
+				_ = ysess.Close()
+				return
+			}
+		}
+	}
+}
+
+func sendControlStream(ysess *yamux.Session, streamType byte, gen int64, hb tunnel.HeartbeatPayload) error {
+	stream, err := ysess.OpenStream()
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := tunnel.WriteStreamHeader(stream, streamType, tunnel.StreamEnvelope{
+		RequestID:           uuid.NewString(),
+		ConnectorGeneration: gen,
+	}); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(hb)
+	if err != nil {
+		return err
+	}
+	if err := tunnel.WriteChunk(stream, raw); err != nil {
+		return err
+	}
+	if err := tunnel.WriteEOF(stream); err != nil {
+		return err
+	}
+	_, respEnv, err := tunnel.ReadStreamHeader(stream)
+	if err != nil {
+		return err
+	}
+	if respEnv.ErrorCode != "" {
+		return fmt.Errorf("control stream rejected: %s", respEnv.ErrorCode)
+	}
+	return nil
+}
+
+func (a *Agent) tryAcquire() bool {
+	capVal := int64(a.cfg.Capacity)
+	for {
+		cur := a.active.Load()
+		if cur >= capVal {
+			return false
+		}
+		if a.active.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (a *Agent) addTask(t tunnel.TaskSummary) {
+	a.mu.Lock()
+	a.tasks[t.ID] = t
+	a.mu.Unlock()
+}
+
+func (a *Agent) removeTask(id string) {
+	a.mu.Lock()
+	delete(a.tasks, id)
+	a.mu.Unlock()
+}
+
+func (a *Agent) snapshotTasks() []tunnel.TaskSummary {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := make([]tunnel.TaskSummary, 0, len(a.tasks))
+	for _, t := range a.tasks {
+		out = append(out, t)
+	}
+	return out
+}
+
+func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, gen int64) {
+	defer stream.Close()
+	streamType, env, err := tunnel.ReadStreamHeader(stream)
+	if err != nil {
+		return
+	}
+
+	// Read bounded request payload.
+	var bodyBuf bytes.Buffer
+	maxReq := int64(4 << 20)
+	if env.MaxPayloadBytes > 0 && env.MaxPayloadBytes < maxReq {
+		maxReq = env.MaxPayloadBytes
+	}
+	for {
+		chunk, err := tunnel.ReadChunk(stream, tunnel.MaxChunkBytes)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return
+		}
+		if int64(bodyBuf.Len()+len(chunk)) > maxReq {
+			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeForbidden, "request payload exceeds limit")
+			return
+		}
+		bodyBuf.Write(chunk)
+	}
+
+	switch streamType {
+	case tunnel.StreamModel:
+		if !a.cfg.EnableOllama {
+			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "ollama service is not enabled on this connector")
+			return
+		}
+		a.handleOllamaStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+	case tunnel.StreamMCPCall:
+		if a.cfg.MCPManager == nil {
+			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "mcp service is not enabled on this connector")
+			return
+		}
+		a.handleMCPCallStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+	case tunnel.StreamData:
+		if a.cfg.DataStore == nil {
+			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "data store service is not enabled on this connector")
+			return
+		}
+		a.handleDataStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+	default:
+		writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, fmt.Sprintf("unsupported stream type 0x%02x", streamType))
+	}
+}
+
+func (a *Agent) handleDataStream(parentCtx context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
+	reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+	defer stop()
+	if !env.Deadline.IsZero() {
+		var cancelDeadline context.CancelFunc
+		reqCtx, cancelDeadline = context.WithDeadline(reqCtx, env.Deadline)
+		defer cancelDeadline()
+	}
+	respBytes := datastore.HandleLocalRPC(reqCtx, a.cfg.DataStore, body)
+	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamData, tunnel.StreamEnvelope{
+		RequestID:           env.RequestID,
+		ConnectorGeneration: gen,
+		Service:             "data",
+		ContentType:         "application/json",
+		StatusCode:          http.StatusOK,
+	}); err != nil {
+		return
+	}
+	_ = tunnel.WriteChunk(stream, respBytes)
+	_ = tunnel.WriteEOF(stream)
+}
+
+func writeStreamErr(stream *yamux.Stream, streamType byte, reqID string, gen int64, code, msg string) {
+	_ = tunnel.WriteStreamHeader(stream, streamType, tunnel.StreamEnvelope{
+		RequestID:           reqID,
+		ConnectorGeneration: gen,
+		ErrorCode:           code,
+		ErrorMessage:        mcp.SanitizeText(msg, mcp.MaxErrorBytes),
+	})
+	_ = tunnel.WriteEOF(stream)
+}
+
+func (a *Agent) handleOllamaStream(parentCtx context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
+	if err := ValidateOllamaEndpoint(env.Method, env.TargetID); err != nil {
+		writeStreamErr(stream, tunnel.StreamModel, env.RequestID, gen, tunnel.ErrCodeForbidden, err.Error())
+		return
+	}
+	if !a.tryAcquire() {
+		writeStreamErr(stream, tunnel.StreamModel, env.RequestID, gen, tunnel.ErrCodeConnectorBusy, "connector is at local concurrency limit")
+		return
+	}
+	reqID := env.RequestID
+	if reqID == "" {
+		reqID = uuid.NewString()
+	}
+	a.addTask(tunnel.TaskSummary{
+		ID:        reqID,
+		Service:   "ollama",
+		Kind:      env.Method + " " + env.TargetID,
+		TargetID:  env.TargetID,
+		StartedAt: time.Now().UTC(),
+	})
+	defer func() {
+		a.active.Add(-1)
+		a.removeTask(reqID)
+	}()
+
+	reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+	defer stop()
+	if !env.Deadline.IsZero() {
+		var cancelDeadline context.CancelFunc
+		reqCtx, cancelDeadline = context.WithDeadline(reqCtx, env.Deadline)
+		defer cancelDeadline()
+	}
+
+	targetURL := a.ollamaURL.String() + env.TargetID
+	httpReq, err := http.NewRequestWithContext(reqCtx, strings.ToUpper(env.Method), targetURL, bytes.NewReader(body))
+	if err != nil {
+		writeStreamErr(stream, tunnel.StreamModel, reqID, gen, tunnel.ErrCodeUpstreamError, "failed to build local Ollama request")
+		return
+	}
+	if env.ContentType != "" {
+		httpReq.Header.Set("Content-Type", env.ContentType)
+	} else if len(body) > 0 {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := a.client.Do(httpReq)
+	if err != nil {
+		code := tunnel.ErrCodeUpstreamError
+		if errors.Is(reqCtx.Err(), context.Canceled) {
+			code = tunnel.ErrCodeCancelled
+		} else if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			code = tunnel.ErrCodeDeadlineExceeded
+		}
+		writeStreamErr(stream, tunnel.StreamModel, reqID, gen, code, "local Ollama request failed")
+		return
+	}
+	defer resp.Body.Close()
+
+	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamModel, tunnel.StreamEnvelope{
+		RequestID:           reqID,
+		ConnectorGeneration: gen,
+		StatusCode:          resp.StatusCode,
+		ContentType:         resp.Header.Get("Content-Type"),
+	}); err != nil {
+		return
+	}
+	_ = tunnel.StreamBodyToChunks(stream, resp.Body, 16*1024)
+}
+
+func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
+	var callReq mcp.CallRequest
+	if err := json.Unmarshal(body, &callReq); err != nil || callReq.ServerID == "" || callReq.ToolName == "" {
+		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeForbidden, "invalid MCP call request")
+		return
+	}
+	if !a.tryAcquire() {
+		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeConnectorBusy, "connector is at local concurrency limit")
+		return
+	}
+	reqID := env.RequestID
+	if reqID == "" {
+		reqID = uuid.NewString()
+	}
+	// Task summary contains only safe IDs, never tool arguments.
+	a.addTask(tunnel.TaskSummary{
+		ID:        reqID,
+		Service:   "mcp",
+		Kind:      "tools/call",
+		TargetID:  callReq.ServerID + "/" + callReq.ToolName,
+		StartedAt: time.Now().UTC(),
+	})
+	defer func() {
+		a.active.Add(-1)
+		a.removeTask(reqID)
+	}()
+
+	reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+	defer stop()
+	if !env.Deadline.IsZero() {
+		var cancelDeadline context.CancelFunc
+		reqCtx, cancelDeadline = context.WithDeadline(reqCtx, env.Deadline)
+		defer cancelDeadline()
+	}
+
+	callResp, err := a.cfg.MCPManager.Call(reqCtx, callReq)
+	if err != nil {
+		code := tunnel.ErrCodeUpstreamError
+		msg := err.Error()
+		var te *tunnel.TunnelError
+		if errors.As(err, &te) {
+			code = te.Code
+			msg = te.Message
+		}
+		writeStreamErr(stream, tunnel.StreamMCPCall, reqID, gen, code, msg)
+		return
+	}
+
+	raw, err := json.Marshal(callResp)
+	if err != nil {
+		writeStreamErr(stream, tunnel.StreamMCPCall, reqID, gen, tunnel.ErrCodeUpstreamError, "failed to encode MCP tool result")
+		return
+	}
+	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamMCPCall, tunnel.StreamEnvelope{
+		RequestID:           reqID,
+		ConnectorGeneration: gen,
+		StatusCode:          http.StatusOK,
+		ContentType:         "application/json",
+	}); err != nil {
+		return
+	}
+	_ = tunnel.StreamBodyToChunks(stream, bytes.NewReader(raw), 16*1024)
+}

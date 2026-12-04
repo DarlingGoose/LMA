@@ -1,0 +1,49 @@
+name: lma-dev
+
+services:
+  db:
+    image: mariadb:11.8
+    environment:
+      MARIADB_ROOT_PASSWORD: ${LMA_DB_ROOT_PASSWORD:?Run sh scripts/init-compose-env.sh first}
+      MARIADB_DATABASE: lma
+      MARIADB_USER: lma
+      MARIADB_PASSWORD: ${LMA_DB_PASSWORD:?Run sh scripts/init-compose-env.sh first}
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./configs/compose-db-init.sql:/docker-entrypoint-initdb.d/01-lma.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: lma-api:local
+    environment:
+      LMA_DB_DSN: lma:${LMA_DB_PASSWORD:?Run sh scripts/init-compose-env.sh first}@tcp(db:3306)/lma
+      LMA_SESSION_SECRET: ${LMA_SESSION_SECRET:?Run sh scripts/init-compose-env.sh first}
+      LMA_PEER_SECRET: ${LMA_PEER_SECRET:?Run sh scripts/init-compose-env.sh first}
+      LMA_PUBLIC_URL: http://localhost:8079
+    ports:
+      - "127.0.0.1:8079:8079"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ollama:
+    profiles: [ollama]
+    image: ollama/ollama:latest
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  ollama-data:

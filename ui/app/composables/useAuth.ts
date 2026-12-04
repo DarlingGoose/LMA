@@ -1,0 +1,76 @@
+import type { AuthUser } from '~/types/api'
+
+export function useAuth() {
+  const api = useApi()
+  const user = useState<AuthUser | null>('lma-auth-user', () => null)
+  const authLoaded = useState<boolean>('lma-auth-loaded', () => false)
+  const loading = useState<boolean>('lma-auth-loading', () => false)
+
+  async function fetchUser(force = false): Promise<AuthUser | null> {
+    if (authLoaded.value && !force) {
+      return user.value
+    }
+    loading.value = true
+    try {
+      const me = await api.request<AuthUser>('/user')
+      user.value = me
+      return me
+    } catch {
+      user.value = null
+      return null
+    } finally {
+      authLoaded.value = true
+      loading.value = false
+    }
+  }
+
+  async function login(username: string, password: string): Promise<{ totpRequired?: boolean; challengeToken?: string }> {
+    const res = await api.request<{ totp_required?: boolean; challenge_token?: string } | null>('/user/login', {
+      method: 'POST',
+      body: { username, password },
+    })
+    if (res && res.totp_required) {
+      return { totpRequired: true, challengeToken: res.challenge_token }
+    }
+    await fetchUser(true)
+    return { totpRequired: false }
+  }
+
+  async function verifyTotp(code: string, challengeToken?: string): Promise<void> {
+    await api.request('/user/login/totp', {
+      method: 'POST',
+      body: { code, challenge_token: challengeToken },
+    })
+    await fetchUser(true)
+  }
+
+  async function register(username: string, password: string): Promise<void> {
+    await api.request('/user/register', {
+      method: 'POST',
+      body: { username, password },
+    })
+    await login(username, password)
+  }
+
+  async function logout(): Promise<void> {
+    try {
+      await api.request('/user/logout', { method: 'POST' })
+    } catch {
+      // Clear local session state even if server logout fails.
+    }
+    user.value = null
+    authLoaded.value = true
+    await navigateTo('/login')
+  }
+
+  return {
+    user,
+    authLoaded,
+    loading,
+    fetchUser,
+    login,
+    verifyTotp,
+    register,
+    logout,
+  }
+}
