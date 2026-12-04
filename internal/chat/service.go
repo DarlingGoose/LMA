@@ -16,7 +16,10 @@ import (
 	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/routing"
+	"github.com/DarlingGoose/lma/internal/shares"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/DarlingGoose/lma/internal/workspace"
 	"github.com/google/uuid"
@@ -35,6 +38,8 @@ type Service struct {
 	Workspaces         workspace.Store
 	Connectors         tunnel.Store
 	MCPStore           mcp.Store
+	Files              *files.Service
+	Shares             *shares.Service
 	Hub                *tunnel.Hub
 	Policy             authz.Policy
 	SessionUser        func(*http.Request) (*session.UserSessionData, error)
@@ -431,8 +436,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "content is required")
 		return
 	}
-	if strings.TrimSpace(req.ConnectorID) == "" || strings.TrimSpace(req.Model) == "" {
-		writeErr(w, http.StatusBadRequest, "invalid_request", "connector_id and model are required")
+	if strings.TrimSpace(req.Model) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "model is required")
 		return
 	}
 
@@ -442,21 +447,42 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify connector authorization up front.
-	connRec, err := s.Connectors.GetConnector(r.Context(), req.ConnectorID)
-	if err != nil {
+	// Resolve explicit pin or Auto connector selection with digest/capability & authorization checks.
+	actor := authz.Principal{Kind: authz.BrowserPrincipal, UserID: userID}
+	routeDec, connRec, routeErr := s.resolveChatRoute(r.Context(), actor, req.ConnectorID, req.Model, "", nil, nil)
+	if routeErr != nil || connRec == nil {
+		if errors.Is(routeErr, authz.ErrForbidden) {
+			writeErr(w, http.StatusForbidden, "forbidden", "not authorized to use this connector")
+			return
+		}
+		if errors.Is(routeErr, routing.ErrNoEligibleConnector) || errors.Is(routeErr, routing.ErrPinnedUnavailable) {
+			writeErr(w, http.StatusServiceUnavailable, "no_eligible_connector", routeErr.Error())
+			return
+		}
 		writeErr(w, http.StatusNotFound, "not_found", "connector not found")
 		return
 	}
-	actor := authz.Principal{Kind: authz.BrowserPrincipal, UserID: userID}
-	if err := s.Policy.Check(r.Context(), actor, authz.Resource{
-		ScopeKind:   authz.UserScope,
-		ScopeID:     connRec.OwnerUserID,
-		ConnectorID: connRec.ID,
-	}, authz.ModelUse); err != nil {
-		writeErr(w, http.StatusForbidden, "forbidden", "not authorized to use this connector")
-		return
+	activeConnectorID := connRec.ID
+	activeDeviceName := connRec.DeviceName
+	req.ConnectorID = activeConnectorID
+
+	// Enforce owner-granted share limits (model allowlist, schedule window, daily runtime, concurrency) for non-owners.
+	baseExecCtx := r.Context()
+	finishShare := func() {}
+	if connRec.OwnerUserID != userID {
+		if s.Shares == nil {
+			writeErr(w, http.StatusForbidden, "forbidden", "connector sharing not enabled")
+			return
+		}
+		sCtx, sFinish, sDec, sErr := s.Shares.EnforceAndTrack(baseExecCtx, userID, connRec.OwnerUserID, connRec.ID, authz.ModelUse, req.Model, "", false)
+		if sErr != nil {
+			writeErr(w, http.StatusForbidden, "share_denied", sDec.Reason)
+			return
+		}
+		baseExecCtx = sCtx
+		finishShare = sFinish
 	}
+	defer finishShare()
 
 	// Resolve storage backend; if local data connector is offline, run in explicit unsaved browser-session-only mode!
 	backend, storageMode, _, resolveErr := s.DataStore.ResolveBackend(r.Context(), userID, projID)
@@ -628,33 +654,96 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 
 	// Build Ollama tool definitions for explicitly allowed MCP tools.
 	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, req.AllowedTools)
+	attachedByID := make(map[string]datastore.AttachmentRef, len(req.Attachments))
+	if s.Files != nil && len(req.Attachments) > 0 {
+		for _, att := range req.Attachments {
+			attachedByID[att.FileID] = att
+			attachedByID[att.Name] = att
+		}
+		if toolMap == nil {
+			toolMap = make(map[string]allowedToolSpec)
+		}
+		toolMap["lma_files__read"] = allowedToolSpec{
+			ServerID:    "lma_files",
+			ToolName:    "read",
+			ConnectorID: req.Attachments[0].ConnectorID,
+		}
+		ollamaTools = append(ollamaTools, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "lma_files__read",
+				"description": "Read bounded content of a file explicitly attached to this chat turn by file_id or name.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"file": map[string]any{"type": "string", "description": "Attached file_id or relative name"},
+					},
+					"required": []string{"file"},
+				},
+			},
+		})
+	}
 
-	turnCtx, cancelTurn := context.WithCancel(r.Context())
+	turnCtx, cancelTurn := context.WithCancel(baseExecCtx)
 	defer cancelTurn()
 	s.registerTurn(turnID, userID, cancelTurn)
 	defer s.unregisterTurn(turnID)
 
 	var (
-		assistantText strings.Builder
-		toolRecords   []datastore.ToolCallRecord
-		finalUsage    *datastore.TurnUsage
-		interrupted   bool
-		interruptWhy  string
+		assistantText   strings.Builder
+		toolRecords     []datastore.ToolCallRecord
+		finalUsage      *datastore.TurnUsage
+		interrupted     bool
+		interruptWhy    string
+		emittedOutput   bool
+		sideEffectGuard = routing.NewSideEffectGuard()
+		triedConnectors = []string{activeConnectorID}
 	)
 
 	for round := 0; round <= MaxToolRounds; round++ {
 		sendEvent("status", map[string]any{"state": "waiting_for_model"})
 
 		roundText, roundToolCalls, roundUsage, streamErr := s.streamOllamaRound(
-			turnCtx, actor, req.ConnectorID, req.Model, ollamaMessages, ollamaTools,
+			turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, ollamaTools,
 			func(delta string) {
-				if assistantText.Len() == 0 {
+				if !emittedOutput {
+					emittedOutput = true
 					sendEvent("status", map[string]any{"state": "generating"})
 				}
 				assistantText.WriteString(delta)
 				sendEvent("text_delta", map[string]any{"delta": delta})
 			},
 		)
+		// Recoverable pre-output fallback only when connector is Auto AND no output or tool side effect occurred.
+		if streamErr != nil && !routeDec.Pinned && !errors.Is(turnCtx.Err(), context.Canceled) && routing.CanFallback(emittedOutput, sideEffectGuard.HasAny()) {
+			fbDec, fbConn, fbErr := s.resolveChatRoute(turnCtx, actor, "auto", req.Model, routeDec.Digest, nil, triedConnectors)
+			if fbErr == nil && fbConn != nil {
+				activeConnectorID = fbConn.ID
+				activeDeviceName = fbConn.DeviceName
+				req.ConnectorID = activeConnectorID
+				routeDec = fbDec
+				triedConnectors = append(triedConnectors, activeConnectorID)
+				sendEvent("connection_selected", map[string]any{
+					"connector_id": activeConnectorID,
+					"device_name":  activeDeviceName,
+					"model":        req.Model,
+					"route_mode":   "fallback",
+					"reason":       fbDec.Reason,
+					"unsaved":      unsaved,
+				})
+				roundText, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
+					turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, ollamaTools,
+					func(delta string) {
+						if !emittedOutput {
+							emittedOutput = true
+							sendEvent("status", map[string]any{"state": "generating"})
+						}
+						assistantText.WriteString(delta)
+						sendEvent("text_delta", map[string]any{"delta": delta})
+					},
+				)
+			}
+		}
 		if roundUsage != nil {
 			finalUsage = roundUsage
 		}
@@ -684,7 +773,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			"tool_calls": roundToolCalls,
 		})
 
-		for _, tc := range roundToolCalls {
+		for tcIdx, tc := range roundToolCalls {
 			callID := uuid.NewString()
 			fnName := tc.Function.Name
 			spec, ok := toolMap[fnName]
@@ -704,6 +793,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
+			// Prevent duplicate side-effectful tool calls during retries.
+			effectKey := fmt.Sprintf("%s:%d:%d:%s:%s", turnID, round, tcIdx, spec.ServerID, spec.ToolName)
+			if !sideEffectGuard.Record(effectKey) {
+				continue
+			}
+
 			sendEvent("status", map[string]any{"state": "calling_tool", "tool_name": spec.ToolName, "server_id": spec.ServerID})
 			sendEvent("tool_started", map[string]any{
 				"call_id":      callID,
@@ -712,7 +807,29 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				"connector_id": spec.ConnectorID,
 			})
 			start := time.Now()
-			toolOut, toolErr := s.invokeMCPTool(turnCtx, actor, spec, tc.Function.Arguments)
+			var (
+				toolOut string
+				toolErr error
+			)
+			if spec.ServerID == "lma_files" && spec.ToolName == "read" && s.Files != nil {
+				fileKey, _ := tc.Function.Arguments["file"].(string)
+				att, okAtt := attachedByID[strings.TrimSpace(fileKey)]
+				if !okAtt {
+					toolErr = errors.New("file is not attached or granted to this chat turn")
+				} else {
+					data, _, truncated, ferr := s.Files.ReadFileForTool(turnCtx, actor, att.ConnectorID, att.Name, conv.ID, files.DefaultMaxPreview)
+					if ferr != nil {
+						toolErr = ferr
+					} else {
+						toolOut = string(data)
+						if truncated {
+							toolOut += "\n...(truncated)"
+						}
+					}
+				}
+			} else {
+				toolOut, toolErr = s.invokeMCPTool(turnCtx, actor, spec, tc.Function.Arguments)
+			}
 			durMS := time.Since(start).Milliseconds()
 			if toolErr != nil {
 				rec := datastore.ToolCallRecord{
@@ -803,6 +920,13 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		"message":              assistantMsg,
 		"interrupted":          interrupted,
 		"rolling_sample_count": speedStats.RollingSampleCount,
+		"actual_route": map[string]any{
+			"connector_id": activeConnectorID,
+			"device_name":  activeDeviceName,
+			"model":        req.Model,
+			"mode":         routeDec.Mode,
+			"digest":       routeDec.Digest,
+		},
 	}
 	if speedStats.TurnTokensPerSecond != nil {
 		finalPayload["tokens_per_second"] = *speedStats.TurnTokensPerSecond

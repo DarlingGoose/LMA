@@ -31,3 +31,22 @@ Let a user run `lma files connect` from the **same** Cobra/Viper binary to expos
 
 - Docker [rootless mode](https://docs.docker.com/engine/security/rootless/) and [resource constraints](https://docs.docker.com/engine/containers/resource_constraints/).
 - Kubernetes [application security checklist](https://kubernetes.io/docs/concepts/security/application-security-checklist/) and [Restricted Pod Security Standard](https://kubernetes.io/docs/concepts/security/pod-security-standards/).
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/files/config.go`: Versioned `files.yaml` schema (`version: 1`) with strict `KnownFields(true)` decoding (rejecting unknown keys and tokens), default path `${XDG_CONFIG_HOME:-~/.config}/lma/files.yaml`, fixed precedence (`flags > LMA_FILES_* env > selected config file > built-in defaults`), validation preventing `audit_log_path` inside `root_dir` or implicit CWD exposure, and atomic `0600` config persistence.
+- `internal/files/audit.go`: Tamper-evident SHA-256 hash-chained local JSONL audit log strictly outside `root_dir`, rotation, `VerifyIntegrity()`, secret redaction, search/export, and fail-closed write semantics aborting side-effectful operations on audit write failure.
+- `internal/files/sandbox.go`: Race-resistant `os.OpenRoot` sandbox engine enforcing canonical root, relative-only sanitized paths, symlink/hard-link/device rejection, extension + detected MIME validation (defeating MIME spoofing), atomic uploads with concurrent quota reservations, bounded reads/previews, list/search/sort/paginate, rename, and delete.
+- `internal/files/exec.go`: Disabled-by-default isolated execution (`none | docker | kubernetes`) requiring enablement and explicit per-run approval token, staging read-only copies of approved inputs only, hardened Docker args (`--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user=65534:65534`, `--pids-limit`, `--memory`, `--cpus`), and Restricted Pod Security Standard Kubernetes Job spec.
+- `internal/files/tunnel_handler.go`, `internal/files/service.go`, `internal/connector/agent.go`, `internal/chat/service.go`, `internal/apiserver/server.go`, `api/openapi.yaml`: Multiplexed `StreamFile` (`0x05`) and `StreamExecute` (`0x06`) over the outbound yamux tunnel, wired cross-pod `/v1/connectors/{connectorId}/files*` API endpoints with `authz.Policy` checks, and added the authorized `lma_files__read` chat tool bound strictly to files attached to the current turn.
+- `cmd/files.go`, `cmd/root.go`: Added `lma files setup` (guided/noninteractive/`--tui`), `lma files connect`, `lma files status`, `lma files audit` (`--search`, `--export`, `--verify`), `lma files config validate`, and `lma files config show --effective` reusing the profile-bound credentials store.
+- `ui/app/pages/files.vue`: Upgraded browser file explorer with friendly connector name (never host absolute path), nested folder breadcrumbs, filename search, sort, quota bar, streaming upload, bounded text/image preview modal, download, delete, attach-to-chat, and local CLI audit log viewer.
+- `docs/FILES_THREAT_MODEL.md`, `internal/files/sandbox_test.go`, `internal/apiserver/files_integration_test.go`: Threat model, unit security tests, and live two-pod MariaDB integration test.
+
+### Verification
+- `go test -count=1 ./...` — passed across all 14 Go packages (`cmd`, `internal/apiserver`, `internal/authz`, `internal/chat`, `internal/connector`, `internal/datastore`, `internal/deviceauth`, `internal/files`, `internal/mcp`, `internal/models`, `internal/peerauth`, `internal/routing`, `internal/tunnel`, `internal/workspace`).
+- `go vet ./...` & `sh scripts/check-license.sh` — passed.
+- `cd ui && npm run typecheck && npm run build` — passed; live Nitro SSR smoke test verified `GET / -> 302 /login`, `GET /login -> 200`, `GET /favicon.png -> 200 image/png` with zero router warnings.

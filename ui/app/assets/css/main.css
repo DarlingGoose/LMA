@@ -97,9 +97,36 @@ html[data-lma-theme='roasted-hojicha'] {
   --ui-color-info-500: var(--ui-info);
 }
 
-/* Reference default: vintage-paper */
-html[data-lma-theme='vintage-paper'],
+/* Pre-hydration fallback: follow system color scheme using Sumi Ink Light / Dark */
+html[data-lma-theme='sumi-ink-light'],
 html:not([data-lma-theme]) {
+  --lma-canvas: #f3f5f4;
+  --lma-soft: #e8ecea;
+  --lma-surface: #fbfcfb;
+  --lma-accented: #d5dfdb;
+  --lma-primary: #2d6a57;
+  --lma-primary-hover: #225243;
+  --lma-text: #1b2022;
+  --lma-text-muted: #515d5a;
+  --lma-on-primary: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-lma-theme]) {
+    color-scheme: dark;
+    --lma-canvas: #151719;
+    --lma-soft: #1a1d20;
+    --lma-surface: #202428;
+    --lma-accented: #2b3036;
+    --lma-primary: #8ac6ac;
+    --lma-primary-hover: #a0d4be;
+    --lma-text: #e7e9e7;
+    --lma-text-muted: #a8b1b0;
+    --lma-on-primary: #151719;
+  }
+}
+
+html[data-lma-theme='vintage-paper'] {
   --lma-canvas: #f4eeea;
   --lma-soft: #ede2dd;
   --lma-surface: #fffaf7;

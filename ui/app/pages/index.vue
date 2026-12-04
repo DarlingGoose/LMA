@@ -8,9 +8,12 @@ import type {
   ConnectorFileEntry,
   ConversationDetail,
   ConversationSummary,
+  DividedRoleSpec,
+  DividedSubtaskResult,
   MCPServerRecord,
   OllamaModelInfo,
   PendingFollowUp,
+  RoutePreviewResponse,
   UserInstructions,
 } from '~/types/api'
 
@@ -33,11 +36,23 @@ const searchHits = ref<ChatSearchHit[]>([])
 const searching = ref(false)
 
 // Connector, model & MCP tool selection
-const selectedConnectorId = ref('')
+const selectedConnectorId = ref('auto')
 const availableModels = ref<OllamaModelInfo[]>([])
 const selectedModel = ref('')
 const mcpServers = ref<MCPServerRecord[]>([])
 const selectedToolKeys = ref<string[]>([])
+const routePreview = ref<RoutePreviewResponse | null>(null)
+
+// Optional Divided Work mode state
+const dividedModalOpen = ref(false)
+const dividedMode = ref<'sequential' | 'parallel'>('sequential')
+const dividedPrompt = ref('')
+const dividedRoles = ref<DividedRoleSpec[]>([
+  { name: 'Planner', prompt: 'Outline a clear step-by-step plan.', connector_id: 'auto', model: '' },
+  { name: 'Reviewer', prompt: 'Critique the plan and improve edge cases.', connector_id: 'auto', model: '' },
+])
+const dividedSubtasks = ref<DividedSubtaskResult[]>([])
+const dividedRunning = ref(false)
 
 // Global & per-chat custom instructions
 const globalInstructions = ref<UserInstructions | null>(null)
@@ -202,9 +217,138 @@ async function runSearch() {
   }
 }
 
+async function refreshRoutePreview() {
+  if (!selectedModel.value) {
+    routePreview.value = null
+    return
+  }
+  try {
+    routePreview.value = await api.request<RoutePreviewResponse>('/v1/routing/preview', {
+      method: 'POST',
+      body: {
+        connector_id: selectedConnectorId.value || 'auto',
+        model: selectedModel.value,
+      },
+    })
+  } catch {
+    routePreview.value = null
+  }
+}
+
+function applyLoadedSuggestion() {
+  const sug = routePreview.value?.decision?.loaded_suggestion
+  if (!sug) return
+  selectedConnectorId.value = sug.connector_id
+  selectedModel.value = sug.model
+}
+
+async function runDividedWork() {
+  if (!dividedPrompt.value.trim()) return
+  const roles = dividedRoles.value
+    .filter(r => r.name.trim() && (r.model.trim() || selectedModel.value))
+    .map(r => ({
+      ...r,
+      model: r.model.trim() || selectedModel.value,
+      connector_id: r.connector_id || 'auto',
+    }))
+  if (roles.length === 0) {
+    toast.add({ title: 'Assign at least one model to a role', color: 'warning' })
+    return
+  }
+
+  const turnId = `div-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+  activeTurnId.value = turnId
+  dividedRunning.value = true
+  dividedSubtasks.value = roles.map(r => ({
+    role: r.name,
+    connector_id: r.connector_id,
+    model: r.model,
+    status: 'running',
+  }))
+
+  const ctrl = new AbortController()
+  abortController.value = ctrl
+
+  try {
+    await api.streamSSE(
+      '/v1/chat/divided',
+      {
+        turn_id: turnId,
+        mode: dividedMode.value,
+        prompt: dividedPrompt.value.trim(),
+        roles,
+      },
+      (ev) => {
+        let payload: Record<string, any> = {}
+        try {
+          payload = JSON.parse(ev.data)
+        } catch {
+          return
+        }
+        if (ev.event === 'subtask_finished' || ev.event === 'subtask_failed' || ev.event === 'subtask_cancelled') {
+          const idx = Number(payload.index ?? -1)
+          const sub = dividedSubtasks.value[idx]
+          if (sub) {
+            sub.status = ev.event === 'subtask_finished' ? 'completed' : ev.event === 'subtask_cancelled' ? 'cancelled' : 'failed'
+            sub.connector_id = payload.connector_id || sub.connector_id
+            sub.device_name = payload.device_name
+            sub.output = payload.output
+            sub.error = payload.error
+            sub.duration_ms = payload.duration_ms
+          }
+        } else if (ev.event === 'final') {
+          if (Array.isArray(payload.subtasks)) {
+            dividedSubtasks.value = payload.subtasks
+          }
+          messages.value.push(
+            {
+              id: `div-u-${turnId}`,
+              role: 'user',
+              content: `[Divided ${dividedMode.value}] ${dividedPrompt.value.trim()}`,
+              created_at: new Date().toISOString(),
+            },
+            {
+              id: `div-a-${turnId}`,
+              role: 'assistant',
+              content: String(payload.final_answer || ''),
+              actual_route: {
+                connector_id: String(payload.final_connector_id || ''),
+                model: String(payload.final_model || ''),
+                mode: `divided:${dividedMode.value}`,
+              },
+              created_at: new Date().toISOString(),
+            },
+          )
+        }
+      },
+      ctrl.signal,
+    )
+  } catch (e) {
+    if ((e as Error)?.name !== 'AbortError') {
+      toast.add({ title: 'Divided task failed', description: String(e), color: 'error' })
+    }
+  } finally {
+    dividedRunning.value = false
+    abortController.value = null
+    activeTurnId.value = ''
+  }
+}
+
 async function loadModelsForConnector(connectorId: string) {
-  if (!connectorId) {
-    availableModels.value = []
+  if (!connectorId || connectorId === 'auto') {
+    const seen = new Map<string, OllamaModelInfo>()
+    for (const c of onlineConnectors.value) {
+      for (const m of c.capabilities?.ollama?.models ?? []) {
+        if (!seen.has(m)) {
+          seen.set(m, { name: m })
+        }
+      }
+    }
+    availableModels.value = Array.from(seen.values())
+    if (!selectedModel.value && availableModels.value.length > 0) {
+      selectedModel.value = availableModels.value[0]?.name ?? ''
+    }
+    await refreshRoutePreview()
     return
   }
   try {
@@ -218,6 +362,7 @@ async function loadModelsForConnector(connectorId: string) {
   } catch {
     availableModels.value = []
   }
+  await refreshRoutePreview()
 }
 
 async function loadMetadata() {
@@ -408,6 +553,9 @@ async function sendMessage(content: string) {
               rolling_sample_count: payload.rolling_sample_count,
             }
           }
+          if (payload.actual_route) {
+            assistantMsg.actual_route = payload.actual_route
+          }
           pushActivity('status', 'Completed', undefined, 'completed')
         }
       },
@@ -557,7 +705,11 @@ async function saveRecoveredUnsavedSession() {
 }
 
 watch(selectedConnectorId, (id) => {
-  if (id) loadModelsForConnector(id)
+  loadModelsForConnector(id)
+})
+
+watch(selectedModel, () => {
+  refreshRoutePreview()
 })
 
 watch(activeProjectId, () => {
@@ -720,9 +872,9 @@ onMounted(async () => {
           <select
             v-model="selectedConnectorId"
             aria-label="Select Ollama connector"
-            class="rounded-md border border-default bg-elevated px-2.5 py-1 text-xs text-default max-w-44"
+            class="rounded-md border border-default bg-elevated px-2.5 py-1 text-xs text-default max-w-48"
           >
-            <option value="" disabled>Select connector…</option>
+            <option value="auto">Auto (best permitted)</option>
             <option v-for="c in connectors" :key="c.id" :value="c.id">
               {{ c.device_name || c.id }} {{ c.connected ? '' : '(Offline)' }}
             </option>
@@ -812,12 +964,40 @@ onMounted(async () => {
             size="xs"
             color="neutral"
             variant="outline"
+            icon="i-lucide-git-branch"
+            label="Divided work"
+            @click="dividedModalOpen = true"
+          />
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="outline"
             icon="i-lucide-layers"
             label="Compact now"
             :disabled="!activeConversationId || unsavedSession"
             @click="openCompactPreview"
           />
         </div>
+      </div>
+
+      <!-- Effective route preview & optional faster loaded-model suggestion -->
+      <div
+        v-if="routePreview"
+        class="border-b border-muted bg-muted/25 px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+      >
+        <span class="text-muted">
+          <span class="font-medium text-default">Effective route:</span>
+          {{ routePreview.decision.reason }}
+        </span>
+        <UButton
+          v-if="routePreview.decision.loaded_suggestion"
+          size="xs"
+          color="primary"
+          variant="soft"
+          icon="i-lucide-zap"
+          :label="`Switch to loaded ${routePreview.decision.loaded_suggestion.model} (${routePreview.decision.loaded_suggestion.device_name})`"
+          @click="applyLoadedSuggestion"
+        />
       </div>
 
       <!-- Storage / offline / shared contributor notices -->
@@ -867,6 +1047,9 @@ onMounted(async () => {
             </span>
 
             <div class="flex items-center gap-2 text-muted">
+              <UBadge v-if="msg.actual_route?.model" color="neutral" variant="subtle" size="xs">
+                {{ msg.actual_route.model }}{{ msg.actual_route.device_name ? ` · ${msg.actual_route.device_name}` : '' }}
+              </UBadge>
               <UBadge v-if="msg.interrupted" color="warning" variant="soft" size="xs">
                 Stopped
               </UBadge>
@@ -942,6 +1125,112 @@ onMounted(async () => {
         </div>
       </div>
     </section>
+
+    <!-- Optional Divided Work Mode Modal -->
+    <UModal v-model:open="dividedModalOpen" title="Divided Work Mode (Multi-Model)">
+      <template #body>
+        <div class="space-y-4 text-xs">
+          <p class="text-muted">
+            Split a task across explicit roles (e.g. Planner &amp; Reviewer) with per-role model/connector assignment, provenance tracking, and unified cancellation.
+          </p>
+
+          <div class="flex items-center gap-2">
+            <span class="font-medium text-default">Execution mode:</span>
+            <UButton
+              size="xs"
+              :color="dividedMode === 'sequential' ? 'primary' : 'neutral'"
+              :variant="dividedMode === 'sequential' ? 'soft' : 'outline'"
+              label="Sequential"
+              @click="dividedMode = 'sequential'"
+            />
+            <UButton
+              size="xs"
+              :color="dividedMode === 'parallel' ? 'primary' : 'neutral'"
+              :variant="dividedMode === 'parallel' ? 'soft' : 'outline'"
+              label="Parallel"
+              @click="dividedMode = 'parallel'"
+            />
+          </div>
+
+          <UFormField label="Task prompt">
+            <UTextarea
+              v-model="dividedPrompt"
+              :rows="2"
+              placeholder="Describe the task to divide across models…"
+              class="w-full"
+            />
+          </UFormField>
+
+          <div class="space-y-2">
+            <div
+              v-for="(role, idx) in dividedRoles"
+              :key="idx"
+              class="rounded-lg border border-muted bg-muted/30 p-2.5 grid gap-2 sm:grid-cols-3"
+            >
+              <UInput v-model="role.name" size="xs" placeholder="Role name" aria-label="Role name" />
+              <UInput v-model="role.model" size="xs" placeholder="Model (or current)" aria-label="Role model" />
+              <select
+                v-model="role.connector_id"
+                aria-label="Role connector"
+                class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default"
+              >
+                <option value="auto">Auto connector</option>
+                <option v-for="c in connectors" :key="c.id" :value="c.id">
+                  {{ c.device_name || c.id }}
+                </option>
+              </select>
+              <UInput
+                v-model="role.prompt"
+                size="xs"
+                placeholder="Role instructions"
+                class="sm:col-span-3"
+                aria-label="Role instructions"
+              />
+            </div>
+          </div>
+
+          <!-- Subtask provenance trail -->
+          <div v-if="dividedSubtasks.length > 0" class="space-y-1.5 border-t border-muted pt-3">
+            <p class="font-semibold text-highlighted">Subtask provenance</p>
+            <div
+              v-for="(sub, idx) in dividedSubtasks"
+              :key="idx"
+              class="rounded border border-muted bg-default p-2 flex items-center justify-between gap-2"
+            >
+              <div>
+                <p class="font-medium text-highlighted">{{ sub.role }} · <span class="font-mono">{{ sub.model }}</span></p>
+                <p class="text-muted">{{ sub.device_name || sub.connector_id || 'auto' }}</p>
+              </div>
+              <UBadge
+                :color="sub.status === 'completed' ? 'success' : sub.status === 'failed' ? 'error' : sub.status === 'cancelled' ? 'warning' : 'primary'"
+                variant="soft"
+                size="xs"
+              >
+                {{ sub.status }}
+              </UBadge>
+            </div>
+          </div>
+
+          <div class="flex justify-end gap-2 pt-2">
+            <UButton
+              v-if="dividedRunning"
+              color="error"
+              variant="soft"
+              size="sm"
+              label="Cancel all subtasks"
+              @click="stopGeneration"
+            />
+            <UButton
+              color="primary"
+              size="sm"
+              :loading="dividedRunning"
+              label="Run divided task"
+              @click="runDividedWork"
+            />
+          </div>
+        </div>
+      </template>
+    </UModal>
 
     <!-- Manual Compaction Preview Modal -->
     <UModal v-model:open="compactModalOpen" title="Compact Conversation Context">

@@ -17,13 +17,16 @@ import (
 	"github.com/DarlingGoose/credentials/oauth/oserver"
 	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/credentials/user"
+	"github.com/DarlingGoose/lma/internal/apps"
 	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/chat"
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/deviceauth"
+	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/models"
 	"github.com/DarlingGoose/lma/internal/peerauth"
+	"github.com/DarlingGoose/lma/internal/shares"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/DarlingGoose/lma/internal/workspace"
 	"github.com/DarlingGoose/mserve"
@@ -91,6 +94,9 @@ type Runtime struct {
 	MCP         mcp.Service
 	Workspaces  workspace.Service
 	DataStore   datastore.Service
+	Files       files.Service
+	Shares      shares.Service
+	Apps        apps.Service
 	Chat        *chat.Service
 	Audit       *AuditStore
 	Metrics     *Metrics
@@ -115,6 +121,26 @@ func (r *Runtime) Close() error {
 
 // Build validates configuration, connects to MySQL/MariaDB, runs migrations,
 // seeds LMA RBAC roles, and registers all HTTP endpoints on mserve.
+type compositeShareChecker struct {
+	checkers []authz.ShareChecker
+}
+
+func (c compositeShareChecker) AllowedShare(ctx context.Context, recipientUserID, ownerUserID, connectorID string, action authz.Action, viaApp bool) (bool, error) {
+	for _, ch := range c.checkers {
+		if ch == nil {
+			continue
+		}
+		ok, err := ch.AllowedShare(ctx, recipientUserID, ownerUserID, connectorID, action, viaApp)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -216,13 +242,29 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	shareStore := shares.Store{DB: db}
+	if err := shareStore.EnsureSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	appStore := apps.Store{DB: db}
+	if err := appStore.EnsureSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	metrics := NewMetrics()
 	auditStore := &AuditStore{DB: db, Metrics: metrics}
 	mcpStore := mcp.Store{DB: db}
 	policy := authz.Policy{
 		Grants: authz.RBACGrantChecker{Manager: manager},
-		Shares: mcp.GrantShareChecker{Store: mcpStore},
+		Shares: compositeShareChecker{
+			checkers: []authz.ShareChecker{
+				shareStore,
+				mcp.GrantShareChecker{Store: mcpStore},
+			},
+		},
+		AppGrants: appStore,
 	}
 	secureCookie := cfg.PublicURL.Scheme == "https"
 	durableLogin := DurableLoginService{
@@ -280,11 +322,56 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 	hub.StartSweeper(ctx, cfg.HeartbeatInterval)
 
-	modelSvc := models.Service{
-		Store:      models.Store{DB: db},
+	shareSvc := shares.Service{
+		Store:      shareStore,
 		Connectors: tunnel.Store{DB: db},
+		Users:      store,
+		Tracker:    shares.NewActiveTracker(),
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		OnAudit: func(ctx context.Context, actorUserID, operation, scopeKind, scopeID, targetID, decision string, statusCode int) {
+			auditStore.Record(ctx, deviceauth.AuditEvent{
+				ActorKind:  string(authz.BrowserPrincipal),
+				ActorID:    actorUserID,
+				ScopeKind:  scopeKind,
+				ScopeID:    scopeID,
+				Operation:  operation,
+				TargetID:   targetID,
+				Decision:   decision,
+				StatusCode: statusCode,
+			})
+		},
+	}
+	appSvc := apps.Service{
+		Store:      appStore,
+		Connectors: tunnel.Store{DB: db},
+		Shares:     &shareSvc,
 		Hub:        hub,
 		Policy:     policy,
+		Tracker:    apps.NewActiveTracker(),
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		OnAudit: func(ctx context.Context, actorKind, actorID, operation, targetID, decision string, statusCode int) {
+			auditStore.Record(ctx, deviceauth.AuditEvent{
+				ActorKind:  actorKind,
+				ActorID:    actorID,
+				ScopeKind:  string(authz.UserScope),
+				ScopeID:    actorID,
+				Operation:  operation,
+				TargetID:   targetID,
+				Decision:   decision,
+				StatusCode: statusCode,
+			})
+		},
+	}
+	modelSvc := models.Service{
+		Store:       models.Store{DB: db},
+		Connectors:  tunnel.Store{DB: db},
+		Hub:         hub,
+		Policy:      policy,
+		ShareFilter: shareSvc,
 		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
 		},
@@ -357,11 +444,21 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			})
 		},
 	}
+	filesSvc := files.Service{
+		Connectors: tunnel.Store{DB: db},
+		Hub:        hub,
+		Policy:     policy,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+	}
 	chatSvc := &chat.Service{
 		DataStore:  dataSvc,
 		Workspaces: workspaceSvc.Store,
 		Connectors: tunnel.Store{DB: db},
 		MCPStore:   mcpStore,
+		Files:      &filesSvc,
+		Shares:     &shareSvc,
 		Hub:        hub,
 		Policy:     policy,
 		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
@@ -434,6 +531,28 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull/preflight", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePreflight},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePullModel},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/{modelName}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleDeleteModel},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleList},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleDelete},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/quota", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleQuota},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleAudit},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/download", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleDownload},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/upload", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleUpload},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/rename", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleRename},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/execute", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleExecute},
+		&mserve.Endpoint{Path: "/v1/shares", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleListShares},
+		&mserve.Endpoint{Path: "/v1/shares", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleCreateShare},
+		&mserve.Endpoint{Path: "/v1/shares/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleListSharedConnectors},
+		&mserve.Endpoint{Path: "/v1/shares/{shareId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleUpdateShare},
+		&mserve.Endpoint{Path: "/v1/shares/{shareId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleRevokeShare},
+		&mserve.Endpoint{Path: "/v1/shares/{shareId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleRespondShare},
+		&mserve.Endpoint{Path: "/v1/apps", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: appSvc.HandleListAppsAndGrants},
+		&mserve.Endpoint{Path: "/v1/apps", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: appSvc.HandleRegisterApp},
+		&mserve.Endpoint{Path: "/v1/apps/grants/{grantId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: appSvc.HandleUpdateGrant},
+		&mserve.Endpoint{Path: "/v1/apps/grants/{grantId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: appSvc.HandleRevokeGrant},
+		&mserve.Endpoint{Path: "/v1/oauth/authorize", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: appSvc.HandleAuthorize},
+		&mserve.Endpoint{Path: "/v1/oauth/token", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleToken},
+		&mserve.Endpoint{Path: "/v1/ext/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleExternalConnectors},
+		&mserve.Endpoint{Path: "/v1/ext/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleExternalInferenceStream},
 		&mserve.Endpoint{Path: "/v1/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleInferenceStream},
 		&mserve.Endpoint{Path: "/v1/mcp/servers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServers},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleUpdateServer},
@@ -477,6 +596,8 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/compact/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCompactPreview},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/compact/apply", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCompactApply},
 		&mserve.Endpoint{Path: "/v1/chat/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleStreamTurn},
+		&mserve.Endpoint{Path: "/v1/chat/divided", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDividedTask},
+		&mserve.Endpoint{Path: "/v1/routing/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleRoutePreview},
 		&mserve.Endpoint{Path: "/v1/chat/turns/{turnId}/cancel", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCancelTurn},
 		&mserve.Endpoint{Path: "/v1/chat/search", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSearch},
 		&mserve.Endpoint{Path: "/v1/chat/search/reindex", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleReindex},
@@ -516,6 +637,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		MCP:         mcpSvc,
 		Workspaces:  workspaceSvc,
 		DataStore:   dataSvc,
+		Files:       filesSvc,
+		Shares:      shareSvc,
+		Apps:        appSvc,
 		Chat:        chatSvc,
 		Audit:       auditStore,
 		Metrics:     metrics,

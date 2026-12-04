@@ -22,3 +22,19 @@ Let a connector owner invite another signed-in LMA user to use selected capabili
 - Revocation or expiry blocks new requests across pods and cancels active work using that grant. Owner disconnect, device revocation, or exhausted limits make the shared capability unavailable with a clear reason.
 - B cannot re-share X or authorize an external app to use X unless A enabled `allow_app_use` for the exact capability.
 - An expired grant, closed access window, disallowed model, exhausted daily runtime, or grant lifetime limit rejects a new call on either API pod; a running call stops when its effective time allowance ends. Queue wait does not reduce the daily runtime allowance.
+
+## Completion
+
+Completed 2026-12-04.
+
+### Implementation references
+- `internal/shares/store.go`: Added shared MySQL tables (`lma_connector_shares`, `lma_share_daily_usage`) storing owner-controlled invitations and active grants bound to owner ID, connector ID, recipient user ID, optional project intersection, per-capability `enabled` + `allow_app_use` flags (defaulting to `model.use` only with `allow_app_use=false`), model/tool allowlists (empty grants no models; `allow_all_models` requires explicit `allow_all_models_confirmed=true`), IANA timezone, start/end timestamps, `max_lifespan_days`, daily time windows, daily active-runtime minutes, concurrency limits, and bounded owner/recipient priorities.
+- `internal/shares/policy.go`, `internal/shares/policy_test.go`: Implemented `EvaluateAccess`, `AllowedShare` (`authz.ShareChecker`), and `ActiveTracker` enforcing status, capability + `allow_app_use`, model/tool allowlists, expiry/lifespan, IANA daily windows (with `NextAvailableWindow`), active-runtime-only daily allowance (excluding queue wait) with `EffectiveDeadline`, concurrency limits, and immediate cancellation on revocation.
+- `internal/shares/service.go`, `internal/apiserver/server.go`, `internal/models/service.go`, `internal/chat/service.go`, `api/openapi.yaml`: Wired composite `ShareChecker` into `authz.Policy`, registered `/v1/shares`, `/v1/shares/connectors`, `/v1/shares/{shareId}`, and `/v1/shares/{shareId}/respond`, filtered non-owner `GET /v1/connectors/{connectorId}/models` strictly to permitted models, and enforced `EnforceAndTrack` (model allowlist, schedule, runtime budget, active deadline, revocation cancellation) in chat streaming.
+- `internal/apiserver/shares_integration_test.go`: Live two-pod MariaDB integration test verifying pending-vs-accepted invitation behavior, filtered model discovery across pods, permitted vs unlisted model chat enforcement, file isolation without file grant, prevention of recipient re-sharing, third-user isolation, `allow_app_use=false` enforcement, and instant cross-pod revocation.
+- `ui/app/pages/settings.vue`: Implemented the interactive **Sharing & Apps** tab for creating outgoing share invitations, accepting/declining incoming shares, viewing remaining allowance/limits, and revoking shares.
+
+### Verification
+- `go test -count=1 ./...` — passed across all 15 Go packages (`cmd`, `internal/apiserver`, `internal/authz`, `internal/chat`, `internal/connector`, `internal/datastore`, `internal/deviceauth`, `internal/files`, `internal/mcp`, `internal/models`, `internal/peerauth`, `internal/routing`, `internal/shares`, `internal/tunnel`, `internal/workspace`).
+- `go vet ./...` & `sh scripts/check-license.sh` — passed.
+- `cd ui && npm run typecheck && npm run build` — passed.

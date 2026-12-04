@@ -10,6 +10,16 @@ export function useAuth() {
     if (authLoaded.value && !force) {
       return user.value
     }
+    if (import.meta.server) {
+      const cookieHeader = useRequestHeaders(['cookie']).cookie || ''
+      // Without a session cookie or an explicit external apiBase, never loopback-fetch
+      // `/user` into Nitro's own SSR router (prevents infinite SSR recursion).
+      if (!cookieHeader.includes('session=') || !api.apiBase.value) {
+        user.value = null
+        authLoaded.value = Boolean(!cookieHeader.includes('session='))
+        return null
+      }
+    }
     loading.value = true
     try {
       const me = await api.request<AuthUser>('/user')

@@ -207,6 +207,57 @@ export interface TurnSpeedMetrics {
   rolling_sample_count?: number
 }
 
+export interface ActualRouteInfo {
+  connector_id: string
+  device_name?: string
+  model: string
+  mode?: string
+  digest?: string
+}
+
+export interface LoadedModelSuggestion {
+  model: string
+  connector_id: string
+  device_name: string
+  estimated_wait_ms: number
+  reason: string
+}
+
+export interface RoutePreviewResponse {
+  eligible: boolean
+  error?: string
+  decision: {
+    mode: string
+    model: string
+    pinned: boolean
+    queued: boolean
+    reason: string
+    selected?: {
+      connector_id: string
+      device_name: string
+    }
+    loaded_suggestion?: LoadedModelSuggestion
+  }
+}
+
+export interface DividedRoleSpec {
+  name: string
+  prompt: string
+  connector_id: string
+  model: string
+}
+
+export interface DividedSubtaskResult {
+  role: string
+  connector_id: string
+  device_name?: string
+  model: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  output?: string
+  error?: string
+  duration_ms?: number
+}
+
 export interface ChatMessage {
   id: string
   conversation_id?: string
@@ -218,6 +269,7 @@ export interface ChatMessage {
   instruction_revision_id?: string
   interrupted?: boolean
   metrics?: TurnSpeedMetrics
+  actual_route?: ActualRouteInfo
   created_at?: string
 }
 

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { GITHUB_REPO_URL } from '~/data/docs'
+
 const route = useRoute()
 const { user, logout } = useAuth()
 const { refresh: refreshConnectors, connectEvents, disconnectEvents } = useConnectors()
@@ -23,6 +25,8 @@ const accountMenuItems = computed(() => [
     { label: 'Custom instructions', icon: 'i-lucide-sliders-horizontal', to: '/settings?tab=instructions' },
     { label: 'Sharing & Apps', icon: 'i-lucide-share-2', to: '/settings?tab=sharing' },
     { label: 'Theme & Appearance', icon: 'i-lucide-palette', to: '/settings?tab=appearance' },
+    { label: 'About & Guides', icon: 'i-lucide-book-open', to: '/doc' },
+    { label: 'GitHub', icon: 'i-lucide-github', to: GITHUB_REPO_URL, target: '_blank' },
   ],
   [
     { label: 'Sign out', icon: 'i-lucide-log-out', color: 'error' as const, onSelect: () => logout() },
@@ -148,7 +152,21 @@ watch(() => route.path, () => {
         </nav>
 
         <div class="mt-6 pt-4 border-t border-muted space-y-2 text-xs text-muted">
-          <p class="font-semibold text-highlighted">Account &amp; Future Flows</p>
+          <p class="font-semibold text-highlighted">Resources &amp; Account</p>
+          <NuxtLink to="/doc" class="block py-1 hover:text-primary">
+            About LMA &amp; Documentation
+          </NuxtLink>
+          <NuxtLink to="/doc/getting-started" class="block py-1 hover:text-primary">
+            Quickstart &amp; CLI Guides
+          </NuxtLink>
+          <a
+            :href="GITHUB_REPO_URL"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="block py-1 hover:text-primary"
+          >
+            GitHub Repository
+          </a>
           <NuxtLink to="/settings?tab=sharing" class="block py-1 hover:text-primary">
             Owner shares &amp; incoming shared connectors
           </NuxtLink>

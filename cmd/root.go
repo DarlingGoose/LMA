@@ -20,6 +20,7 @@ func NewRootCommand() *cobra.Command {
 	root.AddCommand(newOllamaCommand())
 	root.AddCommand(newMCPCommand())
 	root.AddCommand(newDataCommand())
+	root.AddCommand(newFilesCommand())
 	root.AddCommand(newConnectCommand())
 	root.AddCommand(newVersionCommand())
 	return root

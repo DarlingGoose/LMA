@@ -1202,9 +1202,21 @@ paths:
   /v1/chat/stream:
     post:
       operationId: streamChatTurn
-      description: Streams a chat turn; automatically enters unsaved browser-session-only mode when local storage is selected and offline.
+      description: Streams a chat turn; supports explicit connector pin or Auto connector selection with pre-output fallback and unsaved browser-session-only mode when local storage is offline.
       responses:
         '200': { description: SSE chat activity stream }
+  /v1/chat/divided:
+    post:
+      operationId: runDividedTask
+      description: Executes a multi-role divided work task (sequential or parallel) across explicit model/connector assignments with provenance and unified turn cancellation.
+      responses:
+        '200': { description: SSE divided task progress and provenance stream }
+  /v1/routing/preview:
+    post:
+      operationId: previewRoute
+      description: Previews the effective connector/model route before sending, including already-loaded faster model suggestions and candidate rejection reasons.
+      responses:
+        '200': { description: Effective route decision and suggestions }
   /v1/chat/turns/{turnId}/cancel:
     post:
       operationId: cancelChatTurn
@@ -1277,6 +1289,137 @@ paths:
       operationId: bulkPurgeChatData
       responses:
         '200': { description: Bulk deletion report }
+  /v1/connectors/{connectorId}/files:
+    get:
+      operationId: listConnectorFiles
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Paginated, sortable listing of permitted files within the CLI-approved root }
+    delete:
+      operationId: deleteConnectorFile
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: File deleted inside sandbox }
+  /v1/connectors/{connectorId}/files/quota:
+    get:
+      operationId: getConnectorFileQuota
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Friendly root name and remaining byte/count quota }
+  /v1/connectors/{connectorId}/files/audit:
+    get:
+      operationId: listConnectorFileAudit
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Local CLI file audit entries }
+  /v1/connectors/{connectorId}/files/download:
+    get:
+      operationId: downloadConnectorFile
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Bounded preview or full file stream }
+  /v1/connectors/{connectorId}/files/upload:
+    post:
+      operationId: uploadConnectorFile
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '201': { description: File atomically uploaded to sandbox }
+  /v1/connectors/{connectorId}/files/rename:
+    patch:
+      operationId: renameConnectorFile
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: File renamed inside sandbox }
+  /v1/connectors/{connectorId}/files/execute:
+    post:
+      operationId: executeInFileSandbox
+      parameters:
+        - { name: connectorId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Isolated Docker/Kubernetes execution result (requires enablement and per-run approval) }
+  /v1/shares:
+    get:
+      operationId: listConnectorShares
+      responses:
+        '200': { description: Outgoing and incoming connector share invitations and active grants }
+    post:
+      operationId: createConnectorShare
+      responses:
+        '201': { description: Pending connector share invitation created for an existing user }
+  /v1/shares/connectors:
+    get:
+      operationId: listSharedConnectors
+      responses:
+        '200': { description: Sanitized incoming shared connectors, permitted models, remaining allowance, and next window }
+  /v1/shares/{shareId}:
+    patch:
+      operationId: updateConnectorShare
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Share capabilities, schedule, allowance, concurrency, or priority updated }
+    delete:
+      operationId: revokeConnectorShare
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Share revoked and active work cancelled }
+  /v1/shares/{shareId}/respond:
+    post:
+      operationId: respondConnectorShare
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Recipient accepted or declined share invitation }
+  /v1/apps:
+    get:
+      operationId: listAppsAndGrants
+      responses:
+        '200': { description: Registered external apps and user's active app grants }
+    post:
+      operationId: registerExternalApp
+      responses:
+        '201': { description: External app registered (confidential client_secret returned once) }
+  /v1/apps/grants/{grantId}:
+    patch:
+      operationId: updateAppGrant
+      parameters:
+        - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: App grant narrowed or allow_instructions toggled }
+    delete:
+      operationId: revokeAppGrant
+      parameters:
+        - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: App grant and tokens revoked; active streams cancelled }
+  /v1/oauth/authorize:
+    post:
+      operationId: authorizeExternalApp
+      responses:
+        '200': { description: Single-use PKCE authorization code issued after explicit user consent }
+  /v1/oauth/token:
+    post:
+      operationId: exchangeOAuthToken
+      responses:
+        '200': { description: Scoped lma_app_ access token and rotated lma_rfr_ refresh token }
+  /v1/ext/connectors:
+    get:
+      operationId: listExternalAppConnectors
+      responses:
+        '200': { description: Permitted connectors and intersected model allowlist for the app bearer token }
+  /v1/ext/inference/stream:
+    post:
+      operationId: streamExternalAppInference
+      responses:
+        '200': { description: Streamed NDJSON inference through LMA for an authorized external app }
 components:
   securitySchemes:
     browserSession:

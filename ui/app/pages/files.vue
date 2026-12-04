@@ -1,15 +1,48 @@
 <script setup lang="ts">
 import type { ConnectorFileEntry } from '~/types/api'
 
+interface QuotaInfo {
+  friendly_root_name: string
+  used_bytes: number
+  max_total_bytes: number
+  remaining_bytes: number
+  file_count: number
+  max_file_count: number
+  max_file_bytes: number
+}
+
+interface FileAuditEntry {
+  timestamp: string
+  actor_user_id: string
+  operation: string
+  relative_path?: string
+  bytes?: number
+  outcome: string
+  error?: string
+}
+
 const api = useApi()
 const toast = useToast()
 const { connectors, refresh: refreshConnectors } = useConnectors()
 
 const selectedConnectorId = ref('')
-const currentPath = ref('/')
+const currentPath = ref('')
+const searchQuery = ref('')
+const sortBy = ref<'name' | 'size' | 'modified'>('name')
 const entries = ref<ConnectorFileEntry[]>([])
+const quota = ref<QuotaInfo | null>(null)
+const auditEntries = ref<FileAuditEntry[]>([])
 const loading = ref(false)
+const uploading = ref(false)
 const errorNotice = ref('')
+const showAudit = ref(false)
+
+// Preview modal
+const previewOpen = ref(false)
+const previewTitle = ref('')
+const previewText = ref('')
+const previewImageUrl = ref('')
+const previewTruncated = ref(false)
 
 const fileConnectors = computed(() =>
   connectors.value.filter(c => c.capabilities?.files?.enabled || c.connected),
@@ -17,14 +50,45 @@ const fileConnectors = computed(() =>
 
 const breadcrumbs = computed(() => {
   const parts = currentPath.value.split('/').filter(Boolean)
-  const items = [{ label: 'Root', path: '/' }]
+  const items = [{ label: quota.value?.friendly_root_name || 'Root', path: '' }]
   let acc = ''
   for (const part of parts) {
-    acc += `/${part}`
+    acc = acc ? `${acc}/${part}` : part
     items.push({ label: part, path: acc })
   }
   return items
 })
+
+function formatBytes(n: number): string {
+  if (!n || n < 0) return '0 B'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+async function loadQuota() {
+  if (!selectedConnectorId.value) return
+  try {
+    quota.value = await api.request<QuotaInfo>(
+      `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files/quota`,
+    )
+  } catch {
+    quota.value = null
+  }
+}
+
+async function loadAudit() {
+  if (!selectedConnectorId.value) return
+  try {
+    const res = await api.request<{ entries?: FileAuditEntry[] }>(
+      `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files/audit`,
+      { query: { limit: 50 } },
+    )
+    auditEntries.value = res.entries ?? []
+  } catch {
+    auditEntries.value = []
+  }
+}
 
 async function browse(path = currentPath.value) {
   if (!selectedConnectorId.value) return
@@ -32,24 +96,113 @@ async function browse(path = currentPath.value) {
   errorNotice.value = ''
   currentPath.value = path
   try {
-    const res = await api.request<{ entries?: ConnectorFileEntry[] } | ConnectorFileEntry[]>(
+    const res = await api.request<{ entries?: ConnectorFileEntry[] }>(
       `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files`,
-      { query: { path } },
+      {
+        query: {
+          path: path || undefined,
+          search: searchQuery.value.trim() || undefined,
+          sort: sortBy.value,
+        },
+      },
     )
-    entries.value = Array.isArray(res) ? res : (res.entries ?? [])
+    entries.value = (res.entries ?? []).map(e => ({
+      ...e,
+      connector_id: selectedConnectorId.value,
+    }))
+    await loadQuota()
   } catch (e) {
     entries.value = []
     errorNotice.value = e instanceof Error
       ? e.message
-      : 'File browsing is unavailable on this connector. Ensure the CLI file connector is enabled and online.'
+      : 'File connector is offline or unavailable. Run `lma files connect` on your machine.'
   } finally {
     loading.value = false
   }
 }
 
+async function handleFileUpload(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file || !selectedConnectorId.value) return
+  uploading.value = true
+  const targetPath = currentPath.value ? `${currentPath.value}/${file.name}` : file.name
+  try {
+    const url = api.resolveUrl(
+      `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files/upload?path=${encodeURIComponent(targetPath)}`,
+    )
+    const resp = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    })
+    if (!resp.ok) {
+      const msg = await resp.text()
+      throw new Error(msg || `Upload failed (${resp.status})`)
+    }
+    toast.add({ title: `Uploaded ${file.name}`, color: 'success' })
+    await browse(currentPath.value)
+  } catch (e) {
+    toast.add({
+      title: 'Upload failed',
+      description: e instanceof Error ? e.message : String(e),
+      color: 'error',
+    })
+  } finally {
+    uploading.value = false
+    input.value = ''
+  }
+}
+
+async function openPreview(entry: ConnectorFileEntry) {
+  previewTitle.value = entry.name
+  previewText.value = ''
+  previewImageUrl.value = ''
+  previewTruncated.value = false
+  previewOpen.value = true
+
+  const url = api.resolveUrl(
+    `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files/download?path=${encodeURIComponent(entry.path)}&preview=1`,
+  )
+  if ((entry.content_type || '').startsWith('image/')) {
+    previewImageUrl.value = url
+    return
+  }
+  try {
+    const resp = await fetch(url, { credentials: 'include' })
+    if (!resp.ok) {
+      throw new Error(await resp.text())
+    }
+    previewTruncated.value = resp.headers.get('X-LMA-Preview-Truncated') === 'true'
+    previewText.value = await resp.text()
+  } catch (e) {
+    previewText.value = `Preview unavailable: ${e instanceof Error ? e.message : String(e)}`
+  }
+}
+
+async function deleteFile(entry: ConnectorFileEntry) {
+  try {
+    await api.request(`/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files`, {
+      method: 'DELETE',
+      query: { path: entry.path },
+    })
+    toast.add({ title: `Deleted ${entry.name}`, color: 'success' })
+    await browse(currentPath.value)
+  } catch (e) {
+    toast.add({ title: 'Delete failed', description: String(e), color: 'error' })
+  }
+}
+
+function downloadUrl(entry: ConnectorFileEntry): string {
+  return api.resolveUrl(
+    `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files/download?path=${encodeURIComponent(entry.path)}`,
+  )
+}
+
 function attachToChat(entry: ConnectorFileEntry) {
-  const pendingAttach = useState('lma-pending-file-attach', () => null as ConnectorFileEntry | null)
-  pendingAttach.value = entry
+  const pendingAttach = useState<ConnectorFileEntry | null>('lma-pending-file-attach', () => null)
+  pendingAttach.value = { ...entry, connector_id: selectedConnectorId.value }
   toast.add({
     title: `Prepared ${entry.name} for chat`,
     description: 'Opening chat with this file ready to attach.',
@@ -63,59 +216,111 @@ onMounted(async () => {
   const first = fileConnectors.value[0]
   if (first) {
     selectedConnectorId.value = first.id
-    await browse('/')
+    await browse('')
   }
 })
 </script>
 
 <template>
-  <div class="max-w-5xl w-full mx-auto p-4 sm:p-6 space-y-5">
+  <div class="max-w-6xl w-full mx-auto p-4 sm:p-6 space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h1 class="text-xl font-semibold text-highlighted">Connected Files</h1>
+        <h1 class="text-xl font-semibold text-highlighted">Sandboxed Files</h1>
         <p class="text-sm text-muted">
-          Browse folders explicitly shared by your CLI connector and attach permitted files to chat.
+          Browse, upload, preview, and attach files from your CLI-approved local directory. Host absolute paths are never exposed.
         </p>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <select
           v-model="selectedConnectorId"
           aria-label="Select file connector"
           class="rounded-md border border-default bg-elevated px-2.5 py-1.5 text-xs text-default"
-          @change="browse('/')"
+          @change="browse('')"
         >
           <option value="" disabled>Select connector…</option>
           <option v-for="c in fileConnectors" :key="c.id" :value="c.id">
             {{ c.device_name || c.id }} ({{ c.connected ? 'Online' : 'Offline' }})
           </option>
         </select>
+
+        <label class="inline-flex">
+          <input
+            type="file"
+            class="sr-only"
+            :disabled="!selectedConnectorId || uploading"
+            @change="handleFileUpload"
+          >
+          <UButton
+            as="span"
+            color="primary"
+            size="sm"
+            icon="i-lucide-upload"
+            :loading="uploading"
+            label="Upload file"
+            class="cursor-pointer"
+          />
+        </label>
+
         <UButton
-          icon="i-lucide-refresh-cw"
           color="neutral"
           variant="outline"
           size="sm"
-          label="Refresh"
-          :loading="loading"
-          @click="browse(currentPath)"
+          icon="i-lucide-scroll-text"
+          label="Audit log"
+          @click="showAudit = !showAudit; if (showAudit) loadAudit()"
         />
       </div>
     </div>
 
+    <!-- Quota summary -->
+    <div v-if="quota" class="rounded-lg border border-muted bg-elevated px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+      <span class="font-medium text-highlighted">
+        Root: {{ quota.friendly_root_name }}
+      </span>
+      <span class="text-muted">
+        Used {{ formatBytes(quota.used_bytes) }} / {{ formatBytes(quota.max_total_bytes) }}
+        ({{ formatBytes(quota.remaining_bytes) }} remaining · {{ quota.file_count }}/{{ quota.max_file_count }} files)
+      </span>
+    </div>
+
     <UCard class="lma-panel">
       <template #header>
-        <nav class="flex flex-wrap items-center gap-1 text-xs" aria-label="Folder breadcrumb">
-          <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
-            <span v-if="idx > 0" class="text-muted">/</span>
-            <button
-              type="button"
-              class="rounded px-1.5 py-0.5 hover:bg-muted text-default font-medium focus-visible:outline-2 focus-visible:outline-primary"
-              @click="browse(crumb.path)"
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <nav class="flex flex-wrap items-center gap-1 text-xs" aria-label="Folder breadcrumb">
+            <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
+              <span v-if="idx > 0" class="text-muted">/</span>
+              <button
+                type="button"
+                class="rounded px-1.5 py-0.5 hover:bg-muted text-default font-medium focus-visible:outline-2 focus-visible:outline-primary"
+                @click="browse(crumb.path)"
+              >
+                {{ crumb.label }}
+              </button>
+            </template>
+          </nav>
+
+          <form class="flex items-center gap-1.5" @submit.prevent="browse(currentPath)">
+            <UInput
+              v-model="searchQuery"
+              size="xs"
+              icon="i-lucide-search"
+              placeholder="Search filename…"
+              aria-label="Search files by name"
+            />
+            <select
+              v-model="sortBy"
+              aria-label="Sort files"
+              class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default"
+              @change="browse(currentPath)"
             >
-              {{ crumb.label }}
-            </button>
-          </template>
-        </nav>
+              <option value="name">Name</option>
+              <option value="size">Size</option>
+              <option value="modified">Modified</option>
+            </select>
+            <UButton type="submit" size="xs" color="neutral" variant="outline" label="Go" />
+          </form>
+        </div>
       </template>
 
       <UAlert
@@ -123,23 +328,23 @@ onMounted(async () => {
         color="warning"
         variant="soft"
         icon="i-lucide-folder-lock"
-        title="Connector folder unavailable"
+        title="File connector unavailable"
         :description="errorNotice"
       />
 
       <div v-else-if="loading" class="py-8 text-center text-xs text-muted">
-        Loading folder contents…
+        Loading sandboxed directory…
       </div>
 
       <div v-else-if="entries.length === 0" class="py-8 text-center text-sm text-muted">
-        No exposed files in this folder. Expose a sandboxed directory via your CLI connector to browse and attach files.
+        No permitted files in this folder. Upload a file or run <code class="font-mono">lma files connect</code>.
       </div>
 
       <ul v-else class="divide-y divide-muted">
         <li
           v-for="entry in entries"
           :key="entry.path"
-          class="py-2.5 flex items-center justify-between gap-3 text-xs"
+          class="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
         >
           <button
             v-if="entry.is_dir"
@@ -155,21 +360,99 @@ onMounted(async () => {
             <UIcon name="i-lucide-file" class="size-4 text-muted shrink-0" />
             <div class="min-w-0">
               <p class="font-medium text-highlighted truncate">{{ entry.name }}</p>
-              <p class="text-muted">{{ entry.content_type || 'file' }} · {{ entry.size_bytes }} B</p>
+              <p class="text-muted">
+                {{ entry.content_type || 'file' }} · {{ formatBytes(entry.size_bytes) }}
+              </p>
             </div>
           </div>
 
-          <UButton
-            v-if="!entry.is_dir"
-            size="xs"
-            color="primary"
-            variant="soft"
-            icon="i-lucide-paperclip"
-            label="Attach to chat"
-            @click="attachToChat(entry)"
-          />
+          <div v-if="!entry.is_dir" class="flex items-center gap-1.5">
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              label="Preview"
+              @click="openPreview(entry)"
+            />
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              icon="i-lucide-download"
+              :to="downloadUrl(entry)"
+              target="_blank"
+              external
+              aria-label="Download file"
+            />
+            <UButton
+              size="xs"
+              color="primary"
+              variant="soft"
+              icon="i-lucide-paperclip"
+              label="Attach"
+              @click="attachToChat(entry)"
+            />
+            <UButton
+              size="xs"
+              color="error"
+              variant="ghost"
+              icon="i-lucide-trash-2"
+              aria-label="Delete file"
+              @click="deleteFile(entry)"
+            />
+          </div>
         </li>
       </ul>
     </UCard>
+
+    <!-- Local CLI Audit Log Panel -->
+    <UCard v-if="showAudit" class="lma-panel">
+      <template #header>
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold text-highlighted">Local CLI File Audit Log</h2>
+          <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-refresh-cw" @click="loadAudit" />
+        </div>
+      </template>
+
+      <div v-if="auditEntries.length === 0" class="text-xs text-muted py-3">
+        No audit entries recorded yet.
+      </div>
+      <ul v-else class="space-y-1.5 max-h-64 overflow-y-auto text-xs">
+        <li
+          v-for="(ev, idx) in auditEntries"
+          :key="idx"
+          class="flex items-center justify-between gap-2 border-b border-muted pb-1.5 last:border-b-0"
+        >
+          <span class="truncate text-default">
+            <strong>{{ ev.operation }}</strong> {{ ev.relative_path || '' }}
+            <span class="text-muted ml-1">({{ ev.timestamp }})</span>
+          </span>
+          <UBadge :color="ev.outcome === 'allow' ? 'success' : 'error'" variant="soft" size="xs">
+            {{ ev.outcome }}
+          </UBadge>
+        </li>
+      </ul>
+    </UCard>
+
+    <!-- Bounded Preview Modal -->
+    <UModal v-model:open="previewOpen" :title="previewTitle || 'File Preview'">
+      <template #body>
+        <div class="space-y-2 text-xs">
+          <img
+            v-if="previewImageUrl"
+            :src="previewImageUrl"
+            :alt="previewTitle"
+            class="max-h-96 mx-auto rounded border border-muted object-contain"
+          >
+          <pre
+            v-else
+            class="max-h-96 overflow-auto rounded bg-muted p-3 font-mono text-xs text-default"
+          >{{ previewText }}</pre>
+          <p v-if="previewTruncated" class="text-muted">
+            Preview truncated to bounded limit. Use Download for the full file.
+          </p>
+        </div>
+      </template>
+    </UModal>
   </div>
 </template>

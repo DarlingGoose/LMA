@@ -4,7 +4,7 @@ import type { MemoryRecord, RetentionPolicy, UserInstructions } from '~/types/ap
 const route = useRoute()
 const api = useApi()
 const toast = useToast()
-const { themes, activeTheme, setTheme } = useTheme()
+const { themes, activeTheme, setTheme, resetToSystemDefault } = useTheme()
 const { storageMode, activeProjectId, refreshStorageMode } = useWorkspaceContext()
 
 type SettingsTab = 'appearance' | 'instructions' | 'memory' | 'storage' | 'sharing'
@@ -191,8 +191,183 @@ watch(
   { immediate: true },
 )
 
+// Sharing state (Task 13)
+interface ShareRecordUI {
+  id: string
+  owner_username?: string
+  recipient_username?: string
+  connector_id: string
+  connector_name?: string
+  status: string
+  model_allowlist: string[]
+  timezone: string
+  daily_window_start?: string
+  daily_window_end?: string
+  daily_runtime_minutes?: number
+  max_concurrency: number
+  recipient_priority: number
+}
+
+const { connectors, refresh: refreshConnectors } = useConnectors()
+const outgoingShares = ref<ShareRecordUI[]>([])
+const incomingShares = ref<ShareRecordUI[]>([])
+const shareConnectorId = ref('')
+const shareRecipient = ref('')
+const shareModelsText = ref('')
+const shareTimezone = ref('UTC')
+const shareDailyMinutes = ref(60)
+const shareMaxConcurrency = ref(1)
+const sharePriority = ref(50)
+const shareAllowAppUse = ref(false)
+const creatingShare = ref(false)
+
+async function loadShares() {
+  try {
+    const res = await api.request<{ outgoing?: ShareRecordUI[]; incoming?: ShareRecordUI[] }>('/v1/shares')
+    outgoingShares.value = res.outgoing ?? []
+    incomingShares.value = res.incoming ?? []
+  } catch {
+    outgoingShares.value = []
+    incomingShares.value = []
+  }
+}
+
+async function createShare() {
+  if (!shareConnectorId.value || !shareRecipient.value.trim()) return
+  creatingShare.value = true
+  try {
+    const models = shareModelsText.value
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean)
+    await api.request('/v1/shares', {
+      method: 'POST',
+      body: {
+        connector_id: shareConnectorId.value,
+        recipient_username: shareRecipient.value.trim(),
+        model_allowlist: models,
+        capabilities: {
+          'model.use': { enabled: true, allow_app_use: shareAllowAppUse.value },
+        },
+        timezone: shareTimezone.value.trim() || 'UTC',
+        daily_runtime_minutes: Number(shareDailyMinutes.value) || 0,
+        max_concurrency: Number(shareMaxConcurrency.value) || 1,
+        recipient_priority: Number(sharePriority.value) || 50,
+      },
+    })
+    shareRecipient.value = ''
+    shareModelsText.value = ''
+    toast.add({ title: 'Share invitation sent', color: 'success' })
+    await loadShares()
+  } catch (e) {
+    toast.add({ title: 'Share failed', description: String(e), color: 'error' })
+  } finally {
+    creatingShare.value = false
+  }
+}
+
+async function respondShare(id: string, decision: 'accept' | 'decline') {
+  try {
+    await api.request(`/v1/shares/${encodeURIComponent(id)}/respond`, {
+      method: 'POST',
+      body: { decision },
+    })
+    toast.add({ title: `Invitation ${decision}ed`, color: 'success' })
+    await loadShares()
+  } catch (e) {
+    toast.add({ title: 'Action failed', description: String(e), color: 'error' })
+  }
+}
+
+async function revokeShare(id: string) {
+  try {
+    await api.request(`/v1/shares/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    toast.add({ title: 'Share revoked', color: 'success' })
+    await loadShares()
+  } catch (e) {
+    toast.add({ title: 'Revoke failed', description: String(e), color: 'error' })
+  }
+}
+
+// External Apps state (Task 14)
+interface ExternalAppGrantUI {
+  id: string
+  app_id: string
+  app_name?: string
+  app_publisher?: string
+  connector_id: string
+  scopes: string[]
+  model_allowlist: string[]
+  allow_instructions: boolean
+  daily_runtime_minutes?: number
+  status: string
+  last_used_at?: string
+}
+
+const appGrants = ref<ExternalAppGrantUI[]>([])
+const newAppName = ref('')
+const newAppPublisher = ref('')
+const newAppRedirect = ref('https://')
+const registeringApp = ref(false)
+
+async function loadApps() {
+  try {
+    const res = await api.request<{ grants?: ExternalAppGrantUI[] }>('/v1/apps')
+    appGrants.value = res.grants ?? []
+  } catch {
+    appGrants.value = []
+  }
+}
+
+async function registerApp() {
+  if (!newAppName.value.trim() || !newAppPublisher.value.trim() || !newAppRedirect.value.trim()) return
+  registeringApp.value = true
+  try {
+    await api.request('/v1/apps', {
+      method: 'POST',
+      body: {
+        name: newAppName.value.trim(),
+        publisher: newAppPublisher.value.trim(),
+        client_type: 'public',
+        redirect_uris: [newAppRedirect.value.trim()],
+      },
+    })
+    newAppName.value = ''
+    newAppPublisher.value = ''
+    newAppRedirect.value = 'https://'
+    toast.add({ title: 'External app registered', color: 'success' })
+    await loadApps()
+  } catch (e) {
+    toast.add({ title: 'App registration failed', description: String(e), color: 'error' })
+  } finally {
+    registeringApp.value = false
+  }
+}
+
+async function toggleAppInstructions(grant: ExternalAppGrantUI) {
+  try {
+    await api.request(`/v1/apps/grants/${encodeURIComponent(grant.id)}`, {
+      method: 'PATCH',
+      body: { allow_instructions: !grant.allow_instructions },
+    })
+    await loadApps()
+  } catch (e) {
+    toast.add({ title: 'Update failed', description: String(e), color: 'error' })
+  }
+}
+
+async function revokeAppGrant(id: string) {
+  try {
+    await api.request(`/v1/apps/grants/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    toast.add({ title: 'App access revoked', color: 'success' })
+    await loadApps()
+  } catch (e) {
+    toast.add({ title: 'Revoke failed', description: String(e), color: 'error' })
+  }
+}
+
 onMounted(async () => {
-  await Promise.allSettled([loadInstructions(), loadRetention(), loadMemories(), refreshStorageMode()])
+  await Promise.allSettled([loadInstructions(), loadRetention(), loadMemories(), refreshStorageMode(), refreshConnectors(), loadShares(), loadApps()])
 })
 </script>
 
@@ -221,18 +396,28 @@ onMounted(async () => {
       />
     </div>
 
-    <!-- 1. Appearance & 16 Themes -->
+    <!-- 1. Appearance & Themes -->
     <section v-if="activeTab === 'appearance'" class="space-y-4">
-      <div class="flex items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 class="text-base font-semibold text-highlighted">Color Themes</h2>
           <p class="text-xs text-muted">
-            All 16 semantic themes persist locally without hydration flash. Default: Vintage Paper.
+            All {{ themes.length }} semantic themes persist locally without hydration flash. Default: Sumi Ink (Light or Dark based on system preference).
           </p>
         </div>
-        <UBadge color="primary" variant="soft" size="sm">
-          Active: {{ themes.find(t => t.id === activeTheme)?.name }}
-        </UBadge>
+        <div class="flex items-center gap-2">
+          <UButton
+            color="neutral"
+            variant="outline"
+            size="xs"
+            icon="i-lucide-monitor"
+            label="Use system default"
+            @click="resetToSystemDefault()"
+          />
+          <UBadge color="primary" variant="soft" size="sm">
+            Active: {{ themes.find(t => t.id === activeTheme)?.name }}
+          </UBadge>
+        </div>
       </div>
 
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -505,25 +690,177 @@ onMounted(async () => {
       </UCard>
     </section>
 
-    <!-- 5. Sharing & Apps (Context prepared for Tasks 13 & 14) -->
+    <!-- 5. Sharing & Apps -->
     <section v-else class="grid gap-6 lg:grid-cols-2">
       <UCard class="lma-panel">
         <template #header>
-          <h2 class="text-base font-semibold text-highlighted">Owner Shares &amp; Incoming Shared Connectors</h2>
+          <h2 class="text-base font-semibold text-highlighted">Share a Connector (Owner)</h2>
         </template>
-        <p class="text-xs text-muted">
-          Manage connectors you share with teammates and view incoming shared connections assigned to your account. Full sharing grant workflows arrive in Task 13.
-        </p>
+
+        <form class="space-y-3 text-xs" @submit.prevent="createShare">
+          <UFormField label="Connector">
+            <select
+              v-model="shareConnectorId"
+              aria-label="Connector to share"
+              class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+            >
+              <option value="" disabled>Select your connector…</option>
+              <option v-for="c in connectors.filter(x => !x.shared)" :key="c.id" :value="c.id">
+                {{ c.device_name || c.id }}
+              </option>
+            </select>
+          </UFormField>
+
+          <UFormField label="Recipient username">
+            <UInput v-model="shareRecipient" placeholder="Existing LMA username" size="sm" class="w-full" />
+          </UFormField>
+
+          <UFormField label="Allowed models (comma-separated)" hint="Empty list grants no models.">
+            <UInput v-model="shareModelsText" placeholder="e.g. llama3:latest" size="sm" class="w-full" />
+          </UFormField>
+
+          <div class="grid gap-2 sm:grid-cols-3">
+            <UFormField label="Timezone (IANA)">
+              <UInput v-model="shareTimezone" size="xs" placeholder="UTC" />
+            </UFormField>
+            <UFormField label="Daily min">
+              <UInput v-model.number="shareDailyMinutes" type="number" min="0" size="xs" />
+            </UFormField>
+            <UFormField label="Concurrency">
+              <UInput v-model.number="shareMaxConcurrency" type="number" min="1" size="xs" />
+            </UFormField>
+          </div>
+
+          <div class="flex items-center justify-between gap-2">
+            <USwitch v-model="shareAllowAppUse" label="Allow external app delegation" size="xs" />
+            <UButton type="submit" color="primary" size="sm" :loading="creatingShare" label="Send invite" />
+          </div>
+        </form>
+
+        <div class="mt-5 pt-4 border-t border-muted space-y-2 text-xs">
+          <p class="font-semibold text-highlighted">Outgoing Shares ({{ outgoingShares.length }})</p>
+          <p v-if="outgoingShares.length === 0" class="text-muted">No outgoing shares yet.</p>
+          <ul v-else class="space-y-2">
+            <li
+              v-for="s in outgoingShares"
+              :key="s.id"
+              class="rounded border border-muted bg-default p-2.5 flex items-center justify-between gap-2"
+            >
+              <div class="min-w-0">
+                <p class="font-medium text-highlighted truncate">
+                  {{ s.connector_name || s.connector_id }} → {{ s.recipient_username || 'recipient' }}
+                </p>
+                <p class="text-muted">
+                  {{ s.status }} · models: {{ s.model_allowlist.join(', ') || 'none' }} · {{ s.daily_runtime_minutes || '∞' }} min/day ({{ s.timezone }})
+                </p>
+              </div>
+              <UButton
+                v-if="s.status !== 'revoked'"
+                size="xs"
+                color="error"
+                variant="soft"
+                label="Revoke"
+                @click="revokeShare(s.id)"
+              />
+            </li>
+          </ul>
+        </div>
       </UCard>
 
-      <UCard class="lma-panel">
-        <template #header>
-          <h2 class="text-base font-semibold text-highlighted">Connected Apps &amp; OAuth Consent</h2>
-        </template>
-        <p class="text-xs text-muted">
-          Review external applications authorized to call your models or MCP tools with scoped tokens. Delegated app consent flows arrive in Task 14.
-        </p>
-      </UCard>
+      <div class="space-y-6">
+        <UCard class="lma-panel">
+          <template #header>
+            <h2 class="text-base font-semibold text-highlighted">Incoming Shared Connectors</h2>
+          </template>
+
+          <p v-if="incomingShares.length === 0" class="text-xs text-muted">
+            No incoming connector shares yet.
+          </p>
+          <ul v-else class="space-y-2 text-xs">
+            <li
+              v-for="s in incomingShares"
+              :key="s.id"
+              class="rounded border border-muted bg-default p-3 space-y-2"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <p class="font-medium text-highlighted">
+                    {{ s.connector_name || s.connector_id }} (from {{ s.owner_username || 'owner' }})
+                  </p>
+                  <p class="text-muted">
+                    Models: {{ s.model_allowlist.join(', ') || 'none' }} · Budget: {{ s.daily_runtime_minutes || 'Unlimited' }} min/day ({{ s.timezone }})
+                  </p>
+                </div>
+                <UBadge :color="s.status === 'active' ? 'success' : s.status === 'pending' ? 'warning' : 'neutral'" variant="soft" size="xs">
+                  {{ s.status }}
+                </UBadge>
+              </div>
+              <div v-if="s.status === 'pending'" class="flex items-center gap-2">
+                <UButton size="xs" color="primary" label="Accept" @click="respondShare(s.id, 'accept')" />
+                <UButton size="xs" color="neutral" variant="outline" label="Decline" @click="respondShare(s.id, 'decline')" />
+              </div>
+              <div v-else-if="s.status === 'active'" class="flex justify-end">
+                <UButton size="xs" color="error" variant="ghost" label="Leave share" @click="revokeShare(s.id)" />
+              </div>
+            </li>
+          </ul>
+        </UCard>
+
+        <UCard class="lma-panel">
+          <template #header>
+            <h2 class="text-base font-semibold text-highlighted">Connected Apps &amp; OAuth Consent</h2>
+          </template>
+
+          <form class="space-y-2.5 text-xs mb-4" @submit.prevent="registerApp">
+            <p class="font-medium text-highlighted">Register an external app</p>
+            <div class="grid gap-2 sm:grid-cols-2">
+              <UInput v-model="newAppName" size="xs" placeholder="App name (e.g. jpn-learning)" aria-label="App name" />
+              <UInput v-model="newAppPublisher" size="xs" placeholder="Publisher" aria-label="App publisher" />
+            </div>
+            <div class="flex gap-2">
+              <UInput v-model="newAppRedirect" size="xs" placeholder="https://app.example.com/oauth/callback" class="flex-1" aria-label="Exact redirect URI" />
+              <UButton type="submit" color="primary" size="xs" :loading="registeringApp" label="Register" />
+            </div>
+          </form>
+
+          <div class="pt-3 border-t border-muted space-y-2 text-xs">
+            <p class="font-semibold text-highlighted">Connected App Grants ({{ appGrants.length }})</p>
+            <p v-if="appGrants.length === 0" class="text-muted">
+              No external apps connected to your account yet. Global custom instructions are never shared with apps unless explicitly toggled below.
+            </p>
+            <ul v-else class="space-y-2">
+              <li
+                v-for="g in appGrants"
+                :key="g.id"
+                class="rounded border border-muted bg-default p-2.5 space-y-1.5"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <p class="font-medium text-highlighted">{{ g.app_name || g.app_id }} <span class="text-muted font-normal">by {{ g.app_publisher }}</span></p>
+                    <p class="text-muted">
+                      Models: {{ g.model_allowlist.join(', ') || 'none' }} · Budget: {{ g.daily_runtime_minutes || '∞' }} min/day
+                      <span v-if="g.last_used_at"> · Last used {{ g.last_used_at }}</span>
+                    </p>
+                  </div>
+                  <UBadge :color="g.status === 'active' ? 'success' : 'neutral'" variant="soft" size="xs">
+                    {{ g.status }}
+                  </UBadge>
+                </div>
+                <div v-if="g.status === 'active'" class="flex items-center justify-between gap-2">
+                  <UButton
+                    size="xs"
+                    color="neutral"
+                    variant="outline"
+                    :label="g.allow_instructions ? 'Custom instructions: Shared' : 'Custom instructions: Private'"
+                    @click="toggleAppInstructions(g)"
+                  />
+                  <UButton size="xs" color="error" variant="soft" label="Revoke" @click="revokeAppGrant(g.id)" />
+                </div>
+              </li>
+            </ul>
+          </div>
+        </UCard>
+      </div>
     </section>
   </div>
 </template>

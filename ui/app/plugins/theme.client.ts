@@ -1,6 +1,12 @@
-import { DEFAULT_THEME_ID, THEME_STORAGE_KEY, isDarkTheme, isThemeID, type ThemeID } from '~/types/theme'
+import {
+  THEME_STORAGE_KEY,
+  isDarkTheme,
+  isThemeID,
+  resolveDefaultTheme,
+  type ThemeID,
+} from '~/types/theme'
 
-function readSavedTheme(): ThemeID {
+function getSavedTheme(): ThemeID | null {
   try {
     const raw = localStorage.getItem(THEME_STORAGE_KEY)
     if (isThemeID(raw)) {
@@ -9,19 +15,39 @@ function readSavedTheme(): ThemeID {
   } catch {
     // Ignore storage access errors in restricted environments.
   }
-  return DEFAULT_THEME_ID
+  return null
+}
+
+function getSystemTheme(): ThemeID {
+  const prefersDark = typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-color-scheme: dark)').matches
+  return resolveDefaultTheme(prefersDark)
+}
+
+function applyThemeToDocument(theme: ThemeID) {
+  const dark = isDarkTheme(theme)
+  const colorMode = useColorMode()
+  colorMode.preference = dark ? 'dark' : 'light'
+  document.documentElement.dataset.lmaTheme = theme
+  document.documentElement.classList.toggle('dark', dark)
+  document.documentElement.classList.toggle('light', !dark)
 }
 
 export default defineNuxtPlugin(() => {
-  const savedTheme = readSavedTheme()
-  const dark = isDarkTheme(savedTheme)
+  const initialTheme = getSavedTheme() ?? getSystemTheme()
+  const activeThemeState = useState<ThemeID>('lma-active-theme', () => initialTheme)
+  activeThemeState.value = initialTheme
+  applyThemeToDocument(initialTheme)
 
-  useState<ThemeID>('lma-active-theme', () => savedTheme).value = savedTheme
-
-  const colorMode = useColorMode()
-  colorMode.preference = dark ? 'dark' : 'light'
-
-  document.documentElement.dataset.lmaTheme = savedTheme
-  document.documentElement.classList.toggle('dark', dark)
-  document.documentElement.classList.toggle('light', !dark)
+  // Follow OS light/dark changes automatically when the user has not explicitly saved a theme.
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
+    mediaQuery.addEventListener('change', (event) => {
+      if (getSavedTheme() !== null) return
+      const next = resolveDefaultTheme(event.matches)
+      activeThemeState.value = next
+      applyThemeToDocument(next)
+    })
+  }
 })

@@ -11,9 +11,9 @@ export const themes = [
   {
     id: 'vintage-paper',
     name: 'Vintage Paper',
-    description: 'Warm archival paper with muted plum-slate ink. Reference default.',
+    description: 'Warm archival paper with muted plum-slate ink.',
     colors: ['#c9ada7', '#9a8c98', '#4a4e69', '#22223b', '#f2e9e4'],
-    tags: ['default', 'vintage', 'muted'],
+    tags: ['vintage', 'muted'],
     dark: false,
   },
   {
@@ -99,10 +99,18 @@ export const themes = [
   {
     id: 'sumi-ink',
     name: 'Sumi Ink',
-    description: 'Neutral charcoal with soft jade accents for everyday work.',
+    description: 'Neutral charcoal with soft jade accents for everyday work. System dark default.',
     colors: ['#151719', '#202428', '#E7E9E7', '#A8B1B0', '#8AC6AC', '#D6B27D'],
-    tags: ['neutral', 'everyday', 'dark'],
+    tags: ['default', 'neutral', 'everyday', 'dark'],
     dark: true,
+  },
+  {
+    id: 'sumi-ink-light',
+    name: 'Sumi Ink Light',
+    description: 'Crisp neutral washi paper with deep charcoal ink and jade accents. System light default.',
+    colors: ['#F3F5F4', '#FBFCFB', '#1B2022', '#515D5A', '#2D6A57', '#D5DFDB'],
+    tags: ['default', 'neutral', 'everyday', 'light'],
+    dark: false,
   },
   {
     id: 'midnight-indigo',
@@ -140,8 +148,14 @@ export const themes = [
 
 export type ThemeID = (typeof themes)[number]['id']
 
-export const DEFAULT_THEME_ID: ThemeID = 'vintage-paper'
+export const DEFAULT_LIGHT_THEME_ID: ThemeID = 'sumi-ink-light'
+export const DEFAULT_DARK_THEME_ID: ThemeID = 'sumi-ink'
+export const DEFAULT_THEME_ID: ThemeID = DEFAULT_LIGHT_THEME_ID
 export const THEME_STORAGE_KEY = 'lma-app-theme'
+
+export function resolveDefaultTheme(prefersDark: boolean): ThemeID {
+  return prefersDark ? DEFAULT_DARK_THEME_ID : DEFAULT_LIGHT_THEME_ID
+}
 
 export function isThemeID(value: string | null | undefined): value is ThemeID {
   return themes.some(theme => theme.id === value)

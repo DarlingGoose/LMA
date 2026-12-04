@@ -47,11 +47,16 @@ type PreflightResponse struct {
 	ExpiresAt              time.Time `json:"expires_at"`
 }
 
+type ModelFilter interface {
+	AllowedModelsForRecipient(ctx context.Context, recipientUserID, connectorID string) (map[string]bool, bool)
+}
+
 type Service struct {
 	Store       Store
 	Connectors  tunnel.Store
 	Hub         *tunnel.Hub
 	Policy      authz.Policy
+	ShareFilter ModelFilter
 	SessionUser func(r *http.Request) (*session.UserSessionData, error)
 	Estimator   Estimator
 }
@@ -109,8 +114,20 @@ func (s Service) HandleListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var shareAllowed map[string]bool
+	shareAll := true
+	if rec.OwnerUserID != principal.UserID {
+		shareAll = false
+		if s.ShareFilter != nil {
+			shareAllowed, shareAll = s.ShareFilter.AllowedModelsForRecipient(r.Context(), principal.UserID, connectorID)
+		}
+	}
+
 	items := make([]ModelView, 0, len(models))
 	for _, m := range models {
+		if !shareAll && !shareAllowed[strings.ToLower(strings.TrimSpace(m.Name))] {
+			continue
+		}
 		mv := ModelView{
 			Name:             m.Name,
 			ConnectorID:      connectorID,

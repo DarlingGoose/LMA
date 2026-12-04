@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
@@ -51,6 +52,9 @@ type AgentConfig struct {
 
 	// Optional personal private data store service.
 	DataStore *datastore.LocalStore
+
+	// Optional sandboxed local file connector service.
+	FileSandbox *files.Sandbox
 }
 
 // Agent maintains one outbound tunnel to LMA and multiplexes configured local
@@ -79,8 +83,8 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	if strings.TrimSpace(cfg.Token) == "" {
 		return nil, errors.New("device token is required; run 'lma auth login' first")
 	}
-	if !cfg.EnableOllama && cfg.MCPManager == nil && cfg.DataStore == nil {
-		return nil, errors.New("at least one local service (Ollama, MCP, or Data) must be enabled")
+	if !cfg.EnableOllama && cfg.MCPManager == nil && cfg.DataStore == nil && cfg.FileSandbox == nil {
+		return nil, errors.New("at least one local service (Ollama, MCP, Data, or Files) must be enabled")
 	}
 	var ollamaURL *url.URL
 	if cfg.EnableOllama {
@@ -182,6 +186,7 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	var ollamaCap *tunnel.OllamaCapability
 	var mcpCap *tunnel.MCPCapability
 	var dataCap *tunnel.DataCapability
+	var filesCap *tunnel.FilesCapability
 	healthy := true
 
 	if a.cfg.EnableOllama {
@@ -212,6 +217,10 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 			WriterGeneration: a.cfg.DataStore.WriterGeneration(),
 		}
 	}
+	if a.cfg.FileSandbox != nil {
+		services = append(services, "files")
+		filesCap = a.cfg.FileSandbox.Capability()
+	}
 
 	var hw *tunnel.HardwareSummary
 	if a.cfg.EnableOllama {
@@ -221,6 +230,7 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		Services: services,
 		Ollama:   ollamaCap,
 		MCP:      mcpCap,
+		Files:    filesCap,
 		Data:     dataCap,
 		Hardware: hw,
 	}, healthy
@@ -499,6 +509,22 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 			return
 		}
 		a.handleDataStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+	case tunnel.StreamFile:
+		if a.cfg.FileSandbox == nil {
+			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "file connector service is not enabled on this connector")
+			return
+		}
+		reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+		defer stop()
+		a.cfg.FileSandbox.HandleFileStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
+	case tunnel.StreamExecute:
+		if a.cfg.FileSandbox == nil {
+			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "file execution service is not enabled on this connector")
+			return
+		}
+		reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+		defer stop()
+		a.cfg.FileSandbox.HandleExecuteStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
 	default:
 		writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, fmt.Sprintf("unsupported stream type 0x%02x", streamType))
 	}
