@@ -16,8 +16,8 @@ const pulling = ref(false)
 
 async function loadDevices() {
   try {
-    const res = await api.request<{ devices?: DeviceRecord[] } | DeviceRecord[]>('/v1/devices')
-    devices.value = Array.isArray(res) ? res : (res.devices ?? [])
+    const res = await api.request<{ items?: DeviceRecord[]; devices?: DeviceRecord[] } | DeviceRecord[]>('/v1/devices')
+    devices.value = Array.isArray(res) ? res : (res.items ?? res.devices ?? [])
   } catch {
     devices.value = []
   }
@@ -28,10 +28,10 @@ async function loadModels(connectorId: string) {
   modelsLoading.value = true
   preflight.value = null
   try {
-    const res = await api.request<{ models?: OllamaModelInfo[] } | OllamaModelInfo[]>(
+    const res = await api.request<{ items?: OllamaModelInfo[]; models?: OllamaModelInfo[] } | OllamaModelInfo[]>(
       `/v1/connectors/${encodeURIComponent(connectorId)}/models`,
     )
-    models.value = Array.isArray(res) ? res : (res.models ?? [])
+    models.value = Array.isArray(res) ? res : (res.items ?? res.models ?? [])
   } catch (e) {
     models.value = []
     toast.add({

@@ -18,18 +18,18 @@ async function loadAll() {
   loading.value = true
   try {
     const [srvRes, grantRes, auditRes] = await Promise.allSettled([
-      api.request<{ servers?: MCPServerRecord[] } | MCPServerRecord[]>('/v1/mcp/servers'),
-      api.request<{ grants?: MCPGrantRecord[] } | MCPGrantRecord[]>('/v1/mcp/grants'),
-      api.request<{ events?: MCPAuditRecord[] } | MCPAuditRecord[]>('/v1/mcp/audit'),
+      api.request<{ items?: MCPServerRecord[]; servers?: MCPServerRecord[] } | MCPServerRecord[]>('/v1/mcp/servers'),
+      api.request<{ items?: MCPGrantRecord[]; grants?: MCPGrantRecord[] } | MCPGrantRecord[]>('/v1/mcp/grants'),
+      api.request<{ items?: MCPAuditRecord[]; events?: MCPAuditRecord[] } | MCPAuditRecord[]>('/v1/mcp/audit'),
     ])
     if (srvRes.status === 'fulfilled') {
-      servers.value = Array.isArray(srvRes.value) ? srvRes.value : (srvRes.value.servers ?? [])
+      servers.value = Array.isArray(srvRes.value) ? srvRes.value : (srvRes.value.items ?? srvRes.value.servers ?? [])
     }
     if (grantRes.status === 'fulfilled') {
-      grants.value = Array.isArray(grantRes.value) ? grantRes.value : (grantRes.value.grants ?? [])
+      grants.value = Array.isArray(grantRes.value) ? grantRes.value : (grantRes.value.items ?? grantRes.value.grants ?? [])
     }
     if (auditRes.status === 'fulfilled') {
-      audit.value = Array.isArray(auditRes.value) ? auditRes.value : (auditRes.value.events ?? [])
+      audit.value = Array.isArray(auditRes.value) ? auditRes.value : (auditRes.value.items ?? auditRes.value.events ?? [])
     }
   } finally {
     loading.value = false

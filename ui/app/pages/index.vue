@@ -416,8 +416,9 @@ async function loadModelsForConnector(connectorId: string) {
     const seen = new Map<string, OllamaModelInfo>()
     for (const c of onlineConnectors.value) {
       for (const m of c.capabilities?.ollama?.models ?? []) {
-        if (!seen.has(m)) {
-          seen.set(m, { name: m })
+        const info: OllamaModelInfo = typeof m === 'string' ? { name: m } : m
+        if (info.name && !seen.has(info.name)) {
+          seen.set(info.name, info)
         }
       }
     }
@@ -429,10 +430,10 @@ async function loadModelsForConnector(connectorId: string) {
     return
   }
   try {
-    const res = await api.request<{ models?: OllamaModelInfo[] } | OllamaModelInfo[]>(
+    const res = await api.request<{ items?: OllamaModelInfo[]; models?: OllamaModelInfo[] } | OllamaModelInfo[]>(
       `/v1/connectors/${encodeURIComponent(connectorId)}/models`,
     )
-    availableModels.value = Array.isArray(res) ? res : (res.models ?? [])
+    availableModels.value = Array.isArray(res) ? res : (res.items ?? res.models ?? [])
     if (!selectedModel.value && availableModels.value.length > 0) {
       selectedModel.value = availableModels.value[0]?.name ?? ''
     }
@@ -444,11 +445,11 @@ async function loadModelsForConnector(connectorId: string) {
 
 async function loadMetadata() {
   const [mcpRes, instRes] = await Promise.allSettled([
-    api.request<{ servers?: MCPServerRecord[] } | MCPServerRecord[]>('/v1/mcp/servers'),
+    api.request<{ items?: MCPServerRecord[]; servers?: MCPServerRecord[] } | MCPServerRecord[]>('/v1/mcp/servers'),
     api.request<UserInstructions>('/v1/chat/instructions'),
   ])
   if (mcpRes.status === 'fulfilled') {
-    mcpServers.value = Array.isArray(mcpRes.value) ? mcpRes.value : (mcpRes.value.servers ?? [])
+    mcpServers.value = Array.isArray(mcpRes.value) ? mcpRes.value : (mcpRes.value.items ?? mcpRes.value.servers ?? [])
   }
   if (instRes.status === 'fulfilled') {
     globalInstructions.value = instRes.value
