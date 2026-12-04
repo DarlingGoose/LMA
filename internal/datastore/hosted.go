@@ -126,8 +126,12 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			chat_retention_days INT NULL,
 			memory_retention_days INT NULL,
 			memory_opt_in TINYINT(1) NOT NULL DEFAULT 0,
+			memory_auto_confirm TINYINT(1) NOT NULL DEFAULT 0,
+			memory_extractor_model VARCHAR(255) NOT NULL DEFAULT '',
 			updated_at DATETIME(6) NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_auto_confirm TINYINT(1) NOT NULL DEFAULT 0`,
+		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_extractor_model VARCHAR(255) NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -656,12 +660,12 @@ func (s HostedStore) ForgetMemory(ctx context.Context, projectID, memoryID strin
 func (s HostedStore) GetRetentionPolicy(ctx context.Context, userID string) (RetentionPolicy, error) {
 	var pol RetentionPolicy
 	var chatDays, memDays sql.NullInt64
-	var optIn int
+	var optIn, autoConfirm int
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT user_id, chat_retention_days, memory_retention_days, memory_opt_in, updated_at
+		`SELECT user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, updated_at
 		 FROM lma_retention_policies WHERE user_id=?`,
 		userID,
-	).Scan(&pol.UserID, &chatDays, &memDays, &optIn, &pol.UpdatedAt)
+	).Scan(&pol.UserID, &chatDays, &memDays, &optIn, &autoConfirm, &pol.MemoryExtractorModel, &pol.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RetentionPolicy{UserID: userID}, nil
 	}
@@ -677,16 +681,23 @@ func (s HostedStore) GetRetentionPolicy(ctx context.Context, userID string) (Ret
 		pol.MemoryRetentionDays = &v
 	}
 	pol.MemoryOptIn = optIn != 0
+	pol.MemoryAutoConfirm = autoConfirm != 0
 	return pol, nil
 }
 
 func (s HostedStore) SaveRetentionPolicy(ctx context.Context, pol RetentionPolicy) (RetentionPolicy, error) {
 	pol.UpdatedAt = time.Now().UTC()
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT INTO lma_retention_policies (user_id, chat_retention_days, memory_retention_days, memory_opt_in, updated_at)
-		 VALUES (?,?,?,?,?)
-		 ON DUPLICATE KEY UPDATE chat_retention_days=VALUES(chat_retention_days), memory_retention_days=VALUES(memory_retention_days), memory_opt_in=VALUES(memory_opt_in), updated_at=VALUES(updated_at)`,
-		pol.UserID, pol.ChatRetentionDays, pol.MemoryRetentionDays, boolToInt(pol.MemoryOptIn), pol.UpdatedAt,
+		`INSERT INTO lma_retention_policies (user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, updated_at)
+		 VALUES (?,?,?,?,?,?,?)
+		 ON DUPLICATE KEY UPDATE
+		   chat_retention_days=VALUES(chat_retention_days),
+		   memory_retention_days=VALUES(memory_retention_days),
+		   memory_opt_in=VALUES(memory_opt_in),
+		   memory_auto_confirm=VALUES(memory_auto_confirm),
+		   memory_extractor_model=VALUES(memory_extractor_model),
+		   updated_at=VALUES(updated_at)`,
+		pol.UserID, pol.ChatRetentionDays, pol.MemoryRetentionDays, boolToInt(pol.MemoryOptIn), boolToInt(pol.MemoryAutoConfirm), pol.MemoryExtractorModel, pol.UpdatedAt,
 	)
 	if err != nil {
 		return RetentionPolicy{}, err

@@ -233,3 +233,135 @@ func TestExecutionDisabledByDefaultAndHardenedSpecs(t *testing.T) {
 		t.Fatalf("expected Job kind, got %v", spec["kind"])
 	}
 }
+
+func TestMultiDirectoryLabeledSandbox(t *testing.T) {
+	base := t.TempDir()
+	notesDir := filepath.Join(base, "notes-real")
+	workDir := filepath.Join(base, "work-real")
+	auditPath := filepath.Join(base, "audit.jsonl")
+	if err := os.MkdirAll(notesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notesDir, "todo.md"), []byte("# Todo\nBuy milk\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "spec.txt"), []byte("Project spec v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Duplicate label must be rejected.
+	dupCfg := DefaultConfig()
+	dupCfg.Dirs = []DirMount{
+		{Label: "notes", Path: notesDir},
+		{Label: "Notes", Path: workDir},
+	}
+	dupCfg.AuditLogPath = auditPath
+	if err := dupCfg.Validate(); err == nil {
+		t.Fatal("expected duplicate case-insensitive label to fail validation")
+	}
+
+	// Audit log inside any mounted directory must be rejected.
+	badAuditCfg := DefaultConfig()
+	badAuditCfg.Dirs = []DirMount{
+		{Label: "notes", Path: notesDir},
+		{Label: "work", Path: workDir},
+	}
+	badAuditCfg.AuditLogPath = filepath.Join(workDir, "audit.jsonl")
+	if err := badAuditCfg.Validate(); err == nil {
+		t.Fatal("expected audit log inside second mount to fail validation")
+	}
+
+	cfg := DefaultConfig()
+	cfg.Dirs = []DirMount{
+		{Label: "notes", Path: notesDir},
+		{Label: "work", Path: workDir},
+	}
+	cfg.AuditLogPath = auditPath
+
+	sb, err := NewSandbox(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewSandbox multi-dir failed: %v", err)
+	}
+	defer sb.Close()
+
+	if sb.FriendlyName() != "notes, work" {
+		t.Fatalf("unexpected FriendlyName: %q", sb.FriendlyName())
+	}
+
+	actor := ActorContext{UserID: "u1", ConnectorID: "c1"}
+
+	// Root list returns the two labeled directories.
+	rootEntries, total, err := sb.List(actor, ListOptions{})
+	if err != nil {
+		t.Fatalf("root List failed: %v", err)
+	}
+	if total != 2 || len(rootEntries) != 2 || !rootEntries[0].IsDir || rootEntries[0].Path != "notes" || rootEntries[1].Path != "work" {
+		t.Fatalf("unexpected root entries: total=%d entries=%+v", total, rootEntries)
+	}
+
+	// List inside "notes" returns prefixed path "notes/todo.md".
+	notesEntries, _, err := sb.List(actor, ListOptions{Dir: "notes"})
+	if err != nil {
+		t.Fatalf("notes List failed: %v", err)
+	}
+	if len(notesEntries) != 1 || notesEntries[0].Path != "notes/todo.md" {
+		t.Fatalf("unexpected notes entries: %+v", notesEntries)
+	}
+
+	// Cross-mount search at root finds files across both mounts.
+	searchEntries, _, err := sb.List(actor, ListOptions{Search: "spec"})
+	if err != nil {
+		t.Fatalf("cross-mount search failed: %v", err)
+	}
+	if len(searchEntries) != 1 || searchEntries[0].Path != "work/spec.txt" {
+		t.Fatalf("unexpected cross-mount search entries: %+v", searchEntries)
+	}
+
+	// Read from second mount.
+	data, entry, _, err := sb.ReadBounded(actor, "work/spec.txt", 4096)
+	if err != nil {
+		t.Fatalf("ReadBounded failed: %v", err)
+	}
+	if string(data) != "Project spec v1\n" || entry.Path != "work/spec.txt" {
+		t.Fatalf("unexpected read result: data=%q entry=%+v", string(data), entry)
+	}
+
+	// Upload into "notes", rename within "notes", reject cross-mount rename, then delete.
+	upEntry, err := sb.Upload(actor, "notes/new.txt", 5, strings.NewReader("hello"))
+	if err != nil {
+		t.Fatalf("Upload failed: %v", err)
+	}
+	if upEntry.Path != "notes/new.txt" {
+		t.Fatalf("unexpected upload path: %q", upEntry.Path)
+	}
+	if _, err := sb.Rename(actor, "notes/new.txt", "work/new.txt"); err == nil {
+		t.Fatal("expected cross-mount rename to be rejected")
+	}
+	renEntry, err := sb.Rename(actor, "notes/new.txt", "notes/renamed.txt")
+	if err != nil {
+		t.Fatalf("same-mount rename failed: %v", err)
+	}
+	if renEntry.Path != "notes/renamed.txt" {
+		t.Fatalf("unexpected renamed path: %q", renEntry.Path)
+	}
+	if err := sb.Delete(actor, "notes/renamed.txt"); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+
+	// Quota aggregates across both mounts (todo.md + spec.txt = 2 files).
+	q, err := sb.QuotaStatus()
+	if err != nil {
+		t.Fatalf("QuotaStatus failed: %v", err)
+	}
+	if q.FileCount != 2 || q.UsedBytes == 0 {
+		t.Fatalf("unexpected aggregated quota: %+v", q)
+	}
+
+	// Path traversal across mounts is still rejected.
+	if _, _, _, err := sb.ReadBounded(actor, "notes/../work/spec.txt", 4096); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("expected ErrPathEscape on cross-mount traversal, got %v", err)
+	}
+}

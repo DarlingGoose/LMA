@@ -18,10 +18,15 @@ import (
 	"time"
 
 	"github.com/DarlingGoose/lma/internal/files"
+	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/tunnel"
 	"gopkg.in/yaml.v3"
 )
 
-const ConfigSchemaVersion = 1
+const (
+	ConfigSchemaVersion = 1
+	MCPServerID         = "lma_web"
+)
 
 var (
 	ErrDisabled         = errors.New("web MCP server is disabled by owner configuration")
@@ -441,4 +446,105 @@ func (s *Server) Search(ctx context.Context, actorID, query string) ([]SearchRes
 	}
 	s.recordAudit(actorID, "web.search", u.Hostname(), "allow", int64(len(allowed)), "")
 	return allowed, nil
+}
+
+// Config returns a copy of the server's active configuration.
+func (s *Server) Config() Config {
+	return s.cfg
+}
+
+// MCPSummary returns the tunnel MCPServerSummary so connector.Agent can advertise
+// local direct / FlareSolverr web tools over the standard MCP registry.
+func (s *Server) MCPSummary() tunnel.MCPServerSummary {
+	modeLabel := "Direct"
+	if strings.EqualFold(s.cfg.Mode, "flaresolverr") {
+		modeLabel = "FlareSolverr"
+	}
+	fetchSchema := json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Permitted http(s) URL to retrieve and extract text from"}},"required":["url"]}`)
+	tools := []tunnel.MCPToolSummary{
+		{
+			Name:         "fetch",
+			Description:  fmt.Sprintf("Fetch and extract clean text from an allowed URL via local %s retrieval (domains: %s).", modeLabel, strings.Join(s.cfg.AllowedDomains, ", ")),
+			InputSchema:  fetchSchema,
+			ReadOnlyHint: true,
+		},
+	}
+	if strings.TrimSpace(s.cfg.SearchEndpoint) != "" {
+		searchSchema := json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search query to run against the configured search endpoint"}},"required":["query"]}`)
+		tools = append(tools, tunnel.MCPToolSummary{
+			Name:         "search",
+			Description:  "Search the owner's configured search endpoint and return results filtered to allowed domains.",
+			InputSchema:  searchSchema,
+			ReadOnlyHint: true,
+		})
+	}
+	return tunnel.MCPServerSummary{
+		ID:              MCPServerID,
+		Name:            fmt.Sprintf("Web Research (%s)", modeLabel),
+		Transport:       "builtin-web",
+		CatalogRevision: 1,
+		Healthy:         s.cfg.Enabled,
+		Tools:           tools,
+	}
+}
+
+// CallMCP invokes fetch or search via the standard MCP CallResponse envelope.
+func (s *Server) CallMCP(ctx context.Context, actorID, toolName string, args map[string]any) (mcp.CallResponse, error) {
+	switch toolName {
+	case "fetch":
+		rawURL, _ := args["url"].(string)
+		if strings.TrimSpace(rawURL) == "" {
+			return mcp.CallResponse{}, errors.New("url is required")
+		}
+		res, err := s.Fetch(ctx, actorID, rawURL)
+		if err != nil {
+			return mcp.CallResponse{}, err
+		}
+		var b strings.Builder
+		if res.Title != "" {
+			fmt.Fprintf(&b, "Title: %s\n", res.Title)
+		}
+		fmt.Fprintf(&b, "URL: %s\nMode: %s (HTTP %d)\n\n%s", res.FinalURL, res.Mode, res.StatusCode, res.Text)
+		if res.Truncated {
+			b.WriteString("\n...(truncated)")
+		}
+		return mcp.CallResponse{
+			ServerID:        MCPServerID,
+			ToolName:        "fetch",
+			CatalogRevision: 1,
+			Result: mcp.CallToolResult{
+				Content: []mcp.ContentBlock{{Type: "text", Text: b.String()}},
+			},
+		}, nil
+
+	case "search":
+		q, _ := args["query"].(string)
+		if strings.TrimSpace(q) == "" {
+			return mcp.CallResponse{}, errors.New("query is required")
+		}
+		items, err := s.Search(ctx, actorID, q)
+		if err != nil {
+			return mcp.CallResponse{}, err
+		}
+		var b strings.Builder
+		if len(items) == 0 {
+			fmt.Fprintf(&b, "No allowed-domain search results for %q.", q)
+		} else {
+			fmt.Fprintf(&b, "Search results for %q:\n", q)
+			for i, it := range items {
+				fmt.Fprintf(&b, "%d. %s — %s\n", i+1, it.Title, it.URL)
+			}
+		}
+		return mcp.CallResponse{
+			ServerID:        MCPServerID,
+			ToolName:        "search",
+			CatalogRevision: 1,
+			Result: mcp.CallToolResult{
+				Content: []mcp.ContentBlock{{Type: "text", Text: strings.TrimSpace(b.String())}},
+			},
+		}, nil
+
+	default:
+		return mcp.CallResponse{}, fmt.Errorf("unknown web MCP tool %q", toolName)
+	}
 }

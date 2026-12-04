@@ -1,0 +1,828 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	lmadocs "github.com/DarlingGoose/lma/docs"
+	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/tunnel"
+)
+
+const (
+	BuiltinServerID         = "lma_builtin"
+	BuiltinToolDocsSearch   = "docs_search"
+	BuiltinToolWebSearch    = "web_search"
+	BuiltinToolWebFetch     = "web_fetch"
+	BuiltinToolCurrentTime  = "current_time"
+	BuiltinToolChatSearch   = "chat_search"
+	BuiltinToolMemorySearch = "memory_search"
+
+	defaultWebSearchURL = "https://html.duckduckgo.com/html/"
+	maxWebResponseBytes = 512 << 10
+	maxDocReadBytes     = 8 << 10
+)
+
+type builtinToolContext struct {
+	backend   datastore.Backend
+	projectID string
+	unsaved   bool
+}
+
+func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string]any, map[string]allowedToolSpec) {
+	if len(requested) == 0 {
+		return nil, nil
+	}
+	var defs []map[string]any
+	byName := make(map[string]allowedToolSpec)
+	seen := make(map[string]bool)
+
+	for _, spec := range requested {
+		if spec.ServerID != BuiltinServerID {
+			continue
+		}
+		switch spec.ToolName {
+		case BuiltinToolDocsSearch:
+			alias := BuiltinServerID + "__" + BuiltinToolDocsSearch
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolDocsSearch,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Search Local Model Anywhere's built-in documentation, setup guides, and repository files (README, docs, Compose/Kubernetes manifests), or read a specific guide by path.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"query": map[string]any{
+								"type":        "string",
+								"description": "Keywords to search for across LMA guides and repository docs (leave empty with no path to list available files).",
+							},
+							"path": map[string]any{
+								"type":        "string",
+								"description": "Optional exact document path (e.g. 'docs/DEPLOYMENT.md' or 'README.md') to read its content.",
+							},
+							"max_results": map[string]any{
+								"type":        "integer",
+								"description": "Maximum number of matching sections to return (1-10, default 5).",
+							},
+						},
+					},
+				},
+			})
+
+		case BuiltinToolWebSearch:
+			alias := BuiltinServerID + "__" + BuiltinToolWebSearch
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolWebSearch,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Search the public web for up-to-date information and return matching titles, URLs, and snippets.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"query": map[string]any{
+								"type":        "string",
+								"description": "Search query to look up on the web.",
+							},
+							"max_results": map[string]any{
+								"type":        "integer",
+								"description": "Maximum number of search results to return (1-8, default 5).",
+							},
+						},
+						"required": []string{"query"},
+					},
+				},
+			})
+
+		case BuiltinToolWebFetch:
+			alias := BuiltinServerID + "__" + BuiltinToolWebFetch
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolWebFetch,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Fetch a public http(s) web page URL and extract its title and clean readable text (private/local IPs are blocked).",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"url": map[string]any{
+								"type":        "string",
+								"description": "Public http(s) URL to fetch and read.",
+							},
+							"max_chars": map[string]any{
+								"type":        "integer",
+								"description": "Maximum characters of page text to return (default 8000, max 16000).",
+							},
+						},
+						"required": []string{"url"},
+					},
+				},
+			})
+
+		case BuiltinToolCurrentTime:
+			alias := BuiltinServerID + "__" + BuiltinToolCurrentTime
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolCurrentTime,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Get the current date, time, day of week, and timezone.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"timezone": map[string]any{
+								"type":        "string",
+								"description": "Optional IANA timezone (e.g. 'UTC', 'America/New_York', 'Asia/Tokyo'). Defaults to UTC.",
+							},
+						},
+					},
+				},
+			})
+
+		case BuiltinToolChatSearch:
+			alias := BuiltinServerID + "__" + BuiltinToolChatSearch
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolChatSearch,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Search the user's past chat conversations and messages in the current project.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"query": map[string]any{
+								"type":        "string",
+								"description": "Keywords or phrase to search for in prior chats.",
+							},
+							"limit": map[string]any{
+								"type":        "integer",
+								"description": "Maximum matching snippets to return (1-15, default 5).",
+							},
+						},
+						"required": []string{"query"},
+					},
+				},
+			})
+
+		case BuiltinToolMemorySearch:
+			alias := BuiltinServerID + "__" + BuiltinToolMemorySearch
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolMemorySearch,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Search the user's saved opt-in memories for the current project.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"query": map[string]any{
+								"type":        "string",
+								"description": "Keywords or topic to search in saved project memories.",
+							},
+							"limit": map[string]any{
+								"type":        "integer",
+								"description": "Maximum memory items to return (1-15, default 5).",
+							},
+						},
+						"required": []string{"query"},
+					},
+				},
+			})
+		}
+	}
+	return defs, byName
+}
+
+func (s *Service) invokeBuiltinTool(ctx context.Context, bctx builtinToolContext, spec allowedToolSpec, args map[string]any) (string, error) {
+	switch spec.ToolName {
+	case BuiltinToolDocsSearch:
+		return s.runBuiltinDocsSearch(args)
+	case BuiltinToolWebSearch:
+		return s.runBuiltinWebSearch(ctx, args)
+	case BuiltinToolWebFetch:
+		return s.runBuiltinWebFetch(ctx, args)
+	case BuiltinToolCurrentTime:
+		return s.runBuiltinCurrentTime(args)
+	case BuiltinToolChatSearch:
+		return s.runBuiltinChatSearch(ctx, bctx, args)
+	case BuiltinToolMemorySearch:
+		return s.runBuiltinMemorySearch(ctx, bctx, args)
+	default:
+		return "", fmt.Errorf("unknown built-in tool %q", spec.ToolName)
+	}
+}
+
+type indexedDoc struct {
+	Path    string
+	Content string
+}
+
+func (s *Service) collectRepoDocs() []indexedDoc {
+	byPath := make(map[string]string)
+
+	// 1. Always load embedded Markdown guides from docs/.
+	_ = fs.WalkDir(lmadocs.GuidesFS, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(strings.ToLower(p), ".md") {
+			return nil
+		}
+		raw, rerr := lmadocs.GuidesFS.ReadFile(p)
+		if rerr != nil {
+			return nil
+		}
+		byPath["docs/"+p] = string(raw)
+		return nil
+	})
+
+	// 2. If a local repo checkout is available, also index safe repo-level docs/manifests.
+	repoRoot := strings.TrimSpace(s.RepoRoot)
+	if repoRoot == "" {
+		if wd, err := os.Getwd(); err == nil {
+			if _, statErr := os.Stat(filepath.Join(wd, "README.md")); statErr == nil {
+				repoRoot = wd
+			}
+		}
+	}
+	if repoRoot != "" {
+		safeRelPaths := []string{
+			"README.md",
+			"CONTRIBUTING.md",
+			"SECURITY.md",
+			"compose.yaml",
+			"Dockerfile.api",
+			"Dockerfile.ui",
+			"deploy/k8s/lma-stack.yaml",
+			"deploy/k8s/headless-connector.yaml",
+		}
+		for _, rel := range safeRelPaths {
+			full := filepath.Join(repoRoot, filepath.FromSlash(rel))
+			info, err := os.Stat(full)
+			if err != nil || info.IsDir() || info.Size() > 128<<10 {
+				continue
+			}
+			if raw, err := os.ReadFile(full); err == nil {
+				byPath[rel] = string(raw)
+			}
+		}
+		// Refresh docs/*.md from disk if present so local edits are searchable immediately.
+		if entries, err := os.ReadDir(filepath.Join(repoRoot, "docs")); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
+					continue
+				}
+				full := filepath.Join(repoRoot, "docs", ent.Name())
+				info, err := os.Stat(full)
+				if err != nil || info.Size() > 128<<10 {
+					continue
+				}
+				if raw, err := os.ReadFile(full); err == nil {
+					byPath["docs/"+ent.Name()] = string(raw)
+				}
+			}
+		}
+	}
+
+	paths := make([]string, 0, len(byPath))
+	for p := range byPath {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	out := make([]indexedDoc, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, indexedDoc{Path: p, Content: byPath[p]})
+	}
+	return out
+}
+
+func (s *Service) runBuiltinDocsSearch(args map[string]any) (string, error) {
+	query, _ := args["query"].(string)
+	reqPath, _ := args["path"].(string)
+	query = strings.TrimSpace(query)
+	reqPath = strings.TrimSpace(strings.TrimPrefix(filepath.ToSlash(reqPath), "./"))
+
+	maxResults := 5
+	if rawMax, ok := args["max_results"]; ok {
+		switch v := rawMax.(type) {
+		case float64:
+			maxResults = int(v)
+		case int:
+			maxResults = v
+		}
+	}
+	if maxResults < 1 {
+		maxResults = 1
+	}
+	if maxResults > 10 {
+		maxResults = 10
+	}
+
+	docs := s.collectRepoDocs()
+
+	// Exact path read (allowlisted strictly to indexed docs/manifests).
+	if reqPath != "" {
+		if strings.Contains(reqPath, "..") || strings.HasPrefix(reqPath, "/") {
+			return "", errors.New("invalid document path")
+		}
+		for _, doc := range docs {
+			if strings.EqualFold(doc.Path, reqPath) {
+				content := doc.Content
+				truncated := false
+				if len(content) > maxDocReadBytes {
+					content = content[:maxDocReadBytes]
+					truncated = true
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "# %s\n\n%s", doc.Path, content)
+				if truncated {
+					b.WriteString("\n\n...(truncated)")
+				}
+				return b.String(), nil
+			}
+		}
+		return "", fmt.Errorf("document %q not found in LMA guides/repo index", reqPath)
+	}
+
+	// Empty query: list available documents.
+	if query == "" {
+		var b strings.Builder
+		b.WriteString("Available LMA guides and repository files:\n")
+		for _, doc := range docs {
+			fmt.Fprintf(&b, "- %s\n", doc.Path)
+		}
+		return b.String(), nil
+	}
+
+	terms := tokenizeSearchTerms(query)
+	if len(terms) == 0 {
+		return "", errors.New("query must contain searchable terms")
+	}
+
+	type scoredHit struct {
+		path    string
+		heading string
+		snippet string
+		score   int
+	}
+	var hits []scoredHit
+
+	for _, doc := range docs {
+		sections := splitDocSections(doc.Content)
+		lowerPath := strings.ToLower(doc.Path)
+		for _, sec := range sections {
+			lowerHeading := strings.ToLower(sec.heading)
+			lowerBody := strings.ToLower(sec.body)
+			score := 0
+			matchedTerms := 0
+			for _, term := range terms {
+				termHit := false
+				if strings.Contains(lowerPath, term) {
+					score += 4
+					termHit = true
+				}
+				if strings.Contains(lowerHeading, term) {
+					score += 3
+					termHit = true
+				}
+				if count := strings.Count(lowerBody, term); count > 0 {
+					if count > 5 {
+						count = 5
+					}
+					score += count
+					termHit = true
+				}
+				if termHit {
+					matchedTerms++
+				}
+			}
+			if score == 0 {
+				continue
+			}
+			// Bonus when all query terms appear in the same section.
+			if matchedTerms == len(terms) && len(terms) > 1 {
+				score += 4
+			}
+			snippet := buildSectionSnippet(sec.body, terms, 600)
+			hits = append(hits, scoredHit{
+				path:    doc.Path,
+				heading: sec.heading,
+				snippet: snippet,
+				score:   score,
+			})
+		}
+	}
+
+	if len(hits) == 0 {
+		return fmt.Sprintf("No matches found in LMA guides/repo for %q.", query), nil
+	}
+
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		if hits[i].path != hits[j].path {
+			return hits[i].path < hits[j].path
+		}
+		return hits[i].heading < hits[j].heading
+	})
+
+	if len(hits) > maxResults {
+		hits = hits[:maxResults]
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Found %d matching section(s) in LMA guides/repo for %q:\n\n", len(hits), query)
+	for i, h := range hits {
+		title := h.path
+		if h.heading != "" {
+			title = fmt.Sprintf("%s — %s", h.path, h.heading)
+		}
+		fmt.Fprintf(&b, "%d. **%s**\n%s\n\n", i+1, title, h.snippet)
+	}
+	return strings.TrimSpace(b.String()), nil
+}
+
+type docSection struct {
+	heading string
+	body    string
+}
+
+func splitDocSections(content string) []docSection {
+	lines := strings.Split(content, "\n")
+	var sections []docSection
+	curHeading := ""
+	var curLines []string
+
+	flush := func() {
+		body := strings.TrimSpace(strings.Join(curLines, "\n"))
+		if body != "" || curHeading != "" {
+			sections = append(sections, docSection{heading: curHeading, body: body})
+		}
+		curLines = nil
+	}
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") && strings.Contains(trimmed, " ") {
+			flush()
+			curHeading = strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
+			continue
+		}
+		curLines = append(curLines, line)
+	}
+	flush()
+	if len(sections) == 0 {
+		return []docSection{{body: strings.TrimSpace(content)}}
+	}
+	return sections
+}
+
+func tokenizeSearchTerms(query string) []string {
+	raw := strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
+	})
+	seen := make(map[string]bool, len(raw))
+	var out []string
+	for _, tok := range raw {
+		if len(tok) < 2 || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+	return out
+}
+
+func buildSectionSnippet(body string, terms []string, maxLen int) string {
+	clean := strings.TrimSpace(body)
+	if len(clean) <= maxLen {
+		return clean
+	}
+	lower := strings.ToLower(clean)
+	bestIdx := -1
+	for _, t := range terms {
+		if idx := strings.Index(lower, t); idx >= 0 && (bestIdx == -1 || idx < bestIdx) {
+			bestIdx = idx
+		}
+	}
+	start := 0
+	if bestIdx > 120 {
+		start = bestIdx - 120
+	}
+	end := start + maxLen
+	if end > len(clean) {
+		end = len(clean)
+	}
+	snippet := strings.TrimSpace(clean[start:end])
+	if start > 0 {
+		snippet = "..." + snippet
+	}
+	if end < len(clean) {
+		snippet += "..."
+	}
+	return snippet
+}
+
+// --- Built-in basic web search ---
+
+type webSearchItem struct {
+	Title   string
+	URL     string
+	Snippet string
+}
+
+var (
+	reDDGLink    = regexp.MustCompile(`(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>`)
+	reDDGSnippet = regexp.MustCompile(`(?is)<(?:a|div|span)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>`)
+	reHTMLTags   = regexp.MustCompile(`(?is)<[^>]+>`)
+	reWhitespace = regexp.MustCompile(`\s+`)
+)
+
+func (s *Service) runBuiltinWebSearch(ctx context.Context, args map[string]any) (string, error) {
+	query, _ := args["query"].(string)
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return "", errors.New("query is required")
+	}
+
+	maxResults := 5
+	if rawMax, ok := args["max_results"]; ok {
+		switch v := rawMax.(type) {
+		case float64:
+			maxResults = int(v)
+		case int:
+			maxResults = v
+		}
+	}
+	if maxResults < 1 {
+		maxResults = 1
+	}
+	if maxResults > 8 {
+		maxResults = 8
+	}
+
+	baseURL := strings.TrimSpace(s.WebSearchURL)
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(os.Getenv("LMA_WEB_SEARCH_URL"))
+	}
+	if baseURL == "" {
+		baseURL = defaultWebSearchURL
+	}
+
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid web search URL: %w", err)
+	}
+	q := u.Query()
+	q.Set("q", query)
+	u.RawQuery = q.Encode()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; LMA-BuiltinWebSearch/1.0)")
+	req.Header.Set("Accept", "text/html,application/json;q=0.9,*/*;q=0.5")
+
+	client := s.WebHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("web search request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("web search returned HTTP %d", resp.StatusCode)
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxWebResponseBytes))
+	if err != nil {
+		return "", fmt.Errorf("read web search response: %w", err)
+	}
+
+	var items []webSearchItem
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") || strings.HasPrefix(strings.TrimSpace(string(bodyBytes)), "{") {
+		items = parseJSONSearchResults(bodyBytes, maxResults)
+	} else {
+		items = parseDDGHTMLResults(string(bodyBytes), maxResults)
+	}
+
+	if len(items) == 0 {
+		return fmt.Sprintf("No web search results found for %q.", query), nil
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Web search results for %q:\n\n", query)
+	for i, item := range items {
+		fmt.Fprintf(&b, "%d. **%s**\n   URL: %s\n", i+1, item.Title, item.URL)
+		if item.Snippet != "" {
+			fmt.Fprintf(&b, "   %s\n", item.Snippet)
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimSpace(b.String()), nil
+}
+
+func parseJSONSearchResults(raw []byte, maxResults int) []webSearchItem {
+	var parsed struct {
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Content string `json:"content"`
+			Snippet string `json:"snippet"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	out := make([]webSearchItem, 0, maxResults)
+	for _, r := range parsed.Results {
+		if len(out) >= maxResults {
+			break
+		}
+		title := stripHTML(r.Title)
+		link := strings.TrimSpace(r.URL)
+		if title == "" || link == "" {
+			continue
+		}
+		snip := stripHTML(r.Content)
+		if snip == "" {
+			snip = stripHTML(r.Snippet)
+		}
+		if len(snip) > 320 {
+			snip = snip[:320] + "..."
+		}
+		out = append(out, webSearchItem{Title: title, URL: link, Snippet: snip})
+	}
+	return out
+}
+
+func parseDDGHTMLResults(body string, maxResults int) []webSearchItem {
+	linkMatches := reDDGLink.FindAllStringSubmatch(body, maxResults*2)
+	snippetMatches := reDDGSnippet.FindAllStringSubmatch(body, maxResults*2)
+
+	out := make([]webSearchItem, 0, maxResults)
+	for i, m := range linkMatches {
+		if len(out) >= maxResults {
+			break
+		}
+		rawHref := html.UnescapeString(strings.TrimSpace(m[1]))
+		targetURL := unwrapDDGURL(rawHref)
+		title := stripHTML(m[2])
+		if title == "" || targetURL == "" {
+			continue
+		}
+		snippet := ""
+		if i < len(snippetMatches) && len(snippetMatches[i]) > 1 {
+			snippet = stripHTML(snippetMatches[i][1])
+			if len(snippet) > 320 {
+				snippet = snippet[:320] + "..."
+			}
+		}
+		out = append(out, webSearchItem{
+			Title:   title,
+			URL:     targetURL,
+			Snippet: snippet,
+		})
+	}
+	return out
+}
+
+func unwrapDDGURL(raw string) string {
+	if strings.HasPrefix(raw, "//") {
+		raw = "https:" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if uddg := u.Query().Get("uddg"); uddg != "" {
+		if decoded, err := url.QueryUnescape(uddg); err == nil {
+			return decoded
+		}
+		return uddg
+	}
+	return raw
+}
+
+func connectorHasService(rec tunnel.ConnectorRecord, name string) bool {
+	for _, svc := range rec.Capabilities.Services {
+		if strings.EqualFold(strings.TrimSpace(svc), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveUserFilesConnectors returns online connector IDs (and human-readable labels)
+// owned by userID that advertise the "files" service, preferring activeConn first.
+func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string, activeConn *tunnel.ConnectorRecord) ([]string, []string) {
+	if s.Files == nil {
+		return nil, nil
+	}
+	seen := make(map[string]bool)
+	var ids, labels []string
+
+	addConn := func(rec tunnel.ConnectorRecord) {
+		if rec.ID == "" || seen[rec.ID] {
+			return
+		}
+		if rec.OwnerUserID != userID || !rec.Connected || rec.Draining || rec.RevokedAt != nil {
+			return
+		}
+		if !connectorHasService(rec, "files") {
+			return
+		}
+		seen[rec.ID] = true
+		ids = append(ids, rec.ID)
+		label := rec.DeviceName
+		if label == "" {
+			label = rec.ID
+		} else {
+			label = fmt.Sprintf("%s (%s)", label, rec.ID)
+		}
+		labels = append(labels, label)
+	}
+
+	if activeConn != nil {
+		addConn(*activeConn)
+	}
+	if s.Connectors.DB != nil {
+		if list, err := s.Connectors.ListByOwner(ctx, userID); err == nil {
+			for _, rec := range list {
+				addConn(rec)
+			}
+		}
+	}
+	return ids, labels
+}
+
+func stripHTML(s string) string {
+	noTags := reHTMLTags.ReplaceAllString(s, " ")
+	unescaped := html.UnescapeString(noTags)
+	return strings.TrimSpace(reWhitespace.ReplaceAllString(unescaped, " "))
+}

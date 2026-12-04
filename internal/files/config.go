@@ -41,11 +41,17 @@ type ExecutionLimits struct {
 	AllowNetwork   bool  `yaml:"allow_network" json:"allow_network"`
 }
 
+type DirMount struct {
+	Label string `yaml:"label" json:"label"`
+	Path  string `yaml:"path" json:"path"`
+}
+
 type Config struct {
 	Version       int             `yaml:"version" json:"version"`
 	Profile       string          `yaml:"profile,omitempty" json:"profile,omitempty"`
 	Label         string          `yaml:"label,omitempty" json:"label,omitempty"`
-	RootDir       string          `yaml:"root_dir" json:"root_dir"`
+	RootDir       string          `yaml:"root_dir,omitempty" json:"root_dir,omitempty"`
+	Dirs          []DirMount      `yaml:"dirs,omitempty" json:"dirs,omitempty"`
 	AuditLogPath  string          `yaml:"audit_log_path,omitempty" json:"audit_log_path,omitempty"`
 	AllowRead     bool            `yaml:"allow_read" json:"allow_read"`
 	AllowWrite    bool            `yaml:"allow_write" json:"allow_write"`
@@ -64,6 +70,7 @@ type FlagOverrides struct {
 	Profile       *string
 	Label         *string
 	RootDir       *string
+	Dirs          []DirMount
 	AuditLogPath  *string
 	AllowRead     *bool
 	AllowWrite    *bool
@@ -198,6 +205,9 @@ func mergeNonZero(dst *Config, src Config) {
 	if src.RootDir != "" {
 		dst.RootDir = src.RootDir
 	}
+	if len(src.Dirs) > 0 {
+		dst.Dirs = append([]DirMount(nil), src.Dirs...)
+	}
 	if src.AuditLogPath != "" {
 		dst.AuditLogPath = src.AuditLogPath
 	}
@@ -300,6 +310,9 @@ func applyFlagOverrides(cfg *Config, flags FlagOverrides) {
 	if flags.RootDir != nil && strings.TrimSpace(*flags.RootDir) != "" {
 		cfg.RootDir = strings.TrimSpace(*flags.RootDir)
 	}
+	if len(flags.Dirs) > 0 {
+		cfg.Dirs = append([]DirMount(nil), flags.Dirs...)
+	}
 	if flags.AuditLogPath != nil && strings.TrimSpace(*flags.AuditLogPath) != "" {
 		cfg.AuditLogPath = strings.TrimSpace(*flags.AuditLogPath)
 	}
@@ -332,27 +345,122 @@ func applyFlagOverrides(cfg *Config, flags FlagOverrides) {
 	}
 }
 
-// Validate checks every policy invariant and ensures audit_log_path is outside root_dir.
+// ValidateMountLabel ensures a directory label is a safe single path segment.
+func ValidateMountLabel(label string) error {
+	l := strings.TrimSpace(label)
+	if l == "" || l == "." || l == ".." {
+		return fmt.Errorf("invalid directory label %q", label)
+	}
+	if strings.ContainsAny(l, "/\\\x00") {
+		return fmt.Errorf("directory label %q must not contain path separators", label)
+	}
+	for _, r := range l {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("directory label %q contains control characters", label)
+		}
+	}
+	return nil
+}
+
+// ParseDirMountSpec parses either "label=/abs/path" or "/abs/path".
+func ParseDirMountSpec(raw string) (DirMount, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DirMount{}, errors.New("empty directory specification")
+	}
+	var label, p string
+	if idx := strings.IndexByte(s, '='); idx > 0 {
+		label = strings.TrimSpace(s[:idx])
+		p = strings.TrimSpace(s[idx+1:])
+	} else {
+		p = s
+	}
+	if p == "" {
+		return DirMount{}, fmt.Errorf("missing path in directory specification %q", raw)
+	}
+	if label == "" {
+		label = filepath.Base(filepath.Clean(p))
+	}
+	if err := ValidateMountLabel(label); err != nil {
+		return DirMount{}, err
+	}
+	return DirMount{Label: label, Path: p}, nil
+}
+
+// EffectiveDirs returns the normalized list of mounted directories from Dirs and/or legacy RootDir.
+func (c Config) EffectiveDirs() []DirMount {
+	var out []DirMount
+	seenPath := make(map[string]bool)
+
+	add := func(label, rawPath string) {
+		p := strings.TrimSpace(rawPath)
+		if p == "" {
+			return
+		}
+		cleanP := filepath.Clean(p)
+		if seenPath[cleanP] {
+			return
+		}
+		seenPath[cleanP] = true
+		l := strings.TrimSpace(label)
+		if l == "" {
+			l = filepath.Base(cleanP)
+		}
+		out = append(out, DirMount{Label: l, Path: cleanP})
+	}
+
+	if len(c.Dirs) > 0 {
+		for _, d := range c.Dirs {
+			add(d.Label, d.Path)
+		}
+		if strings.TrimSpace(c.RootDir) != "" {
+			add(c.Label, c.RootDir)
+		}
+		return out
+	}
+	if strings.TrimSpace(c.RootDir) != "" {
+		add(c.Label, c.RootDir)
+	}
+	return out
+}
+
+// Validate checks every policy invariant and ensures audit_log_path is outside all mounted directories.
 func (c Config) Validate() error {
 	if c.Version != ConfigSchemaVersion {
 		return fmt.Errorf("unsupported config version %d", c.Version)
 	}
-	if strings.TrimSpace(c.RootDir) == "" {
-		return errors.New("root_dir is required; run 'lma files setup' or pass --dir <absolute-path> (current working directory is never exposed implicitly)")
+	mounts := c.EffectiveDirs()
+	if len(mounts) == 0 {
+		return errors.New("root_dir or dirs is required; run 'lma files setup' or pass --dir <absolute-path> (current working directory is never exposed implicitly)")
 	}
-	if !filepath.IsAbs(c.RootDir) {
-		return fmt.Errorf("root_dir must be an absolute path: %q", c.RootDir)
-	}
-	info, err := os.Stat(c.RootDir)
-	if err != nil {
-		return fmt.Errorf("root_dir inaccessible: %w", err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("root_dir is not a directory: %q", c.RootDir)
-	}
-	canonRoot, err := filepath.EvalSymlinks(c.RootDir)
-	if err != nil {
-		return fmt.Errorf("resolve root_dir symlinks: %w", err)
+
+	seenLabels := make(map[string]bool, len(mounts))
+	canonRoots := make([]string, 0, len(mounts))
+	for _, m := range mounts {
+		if err := ValidateMountLabel(m.Label); err != nil {
+			return err
+		}
+		lk := strings.ToLower(m.Label)
+		if seenLabels[lk] {
+			return fmt.Errorf("duplicate directory label %q", m.Label)
+		}
+		seenLabels[lk] = true
+
+		if !filepath.IsAbs(m.Path) {
+			return fmt.Errorf("directory %q must be an absolute path: %q", m.Label, m.Path)
+		}
+		info, err := os.Stat(m.Path)
+		if err != nil {
+			return fmt.Errorf("directory %q inaccessible: %w", m.Label, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("directory %q is not a directory: %q", m.Label, m.Path)
+		}
+		canonRoot, err := filepath.EvalSymlinks(m.Path)
+		if err != nil {
+			return fmt.Errorf("resolve directory %q symlinks: %w", m.Label, err)
+		}
+		canonRoots = append(canonRoots, canonRoot)
 	}
 
 	if c.MaxTotalBytes <= 0 {
@@ -384,9 +492,11 @@ func (c Config) Validate() error {
 		if resolvedParent, rerr := filepath.EvalSymlinks(parent); rerr == nil {
 			absAudit = filepath.Join(resolvedParent, filepath.Base(absAudit))
 		}
-		rel, rerr := filepath.Rel(canonRoot, absAudit)
-		if rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return errors.New("audit_log_path must be strictly outside root_dir to prevent remote tampering")
+		for _, canonRoot := range canonRoots {
+			rel, rerr := filepath.Rel(canonRoot, absAudit)
+			if rerr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return errors.New("audit_log_path must be strictly outside all exposed directories to prevent remote tampering")
+			}
 		}
 	}
 

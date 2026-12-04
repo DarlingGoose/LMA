@@ -116,7 +116,8 @@ func (s Service) HandleCreate(w http.ResponseWriter, r *http.Request) {
 
 	recipientID := strings.TrimSpace(req.RecipientUserID)
 	if recipientID == "" && strings.TrimSpace(req.RecipientUsername) != "" && s.Users != nil {
-		u, err := s.Users.GetUserByUsername(r.Context(), strings.TrimSpace(req.RecipientUsername))
+		cleanName := strings.TrimPrefix(strings.TrimSpace(req.RecipientUsername), "@")
+		u, err := s.Users.GetUserByUsername(r.Context(), cleanName)
 		if err != nil || u == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "recipient account not found"})
 			return

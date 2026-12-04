@@ -316,6 +316,12 @@ func (s Store) MarkRevoked(ctx context.Context, connectorID string) error {
 	return err
 }
 
+// DeleteConnector permanently removes a connector record owned by ownerUserID.
+func (s Store) DeleteConnector(ctx context.Context, connectorID, ownerUserID string) error {
+	_, err := s.DB.ExecContext(ctx, `DELETE FROM lma_connectors WHERE id=? AND owner_user_id=?`, connectorID, ownerUserID)
+	return err
+}
+
 // CleanupStale marks connectors whose heartbeat lease has expired as disconnected.
 func (s Store) CleanupStale(ctx context.Context) (int64, error) {
 	now := time.Now().UTC()

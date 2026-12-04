@@ -375,6 +375,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	devices.OnRevoke = func(ctx context.Context, connectorID string) {
 		_ = hub.RevokeConnector(ctx, connectorID)
 	}
+	devices.OnPurge = func(ctx context.Context, connectorID, ownerUserID string) {
+		_ = hub.RevokeConnector(ctx, connectorID)
+		_ = tunnel.Store{DB: db}.DeleteConnector(ctx, connectorID, ownerUserID)
+	}
 	hub.OnCapabilitiesSync = func(ctx context.Context, connectorID, ownerUserID string, caps tunnel.Capabilities, leaseExpiresAt time.Time) {
 		_ = mcpStore.SyncConnectorCatalog(ctx, connectorID, ownerUserID, caps, leaseExpiresAt)
 	}
@@ -694,6 +698,8 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/events", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleConnectorEvents},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleGetConnector},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/prefer", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetPreferred},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/default-model", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetDefaultModel},
+		&mserve.Endpoint{Path: "/v1/models/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleGetPreferences},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleListModels},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull/preflight", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePreflight},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePullModel},

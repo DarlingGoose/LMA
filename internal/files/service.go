@@ -100,6 +100,65 @@ func (s Service) invokeFileOp(ctx context.Context, actor authz.Principal, action
 	return resp, payload, nil
 }
 
+// ListFilesForTool allows the chat engine to list authorized files in a connected
+// sandboxed directory through StreamFile (0x05).
+func (s Service) ListFilesForTool(ctx context.Context, actor authz.Principal, connID, relPath, search string, limit int, convID string) ([]FileEntry, int, error) {
+	if relPath != "" {
+		if _, err := SanitizeRelPath(relPath); err != nil {
+			return nil, 0, err
+		}
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	resp, _, err := s.invokeFileOp(ctx, actor, authz.FilesRead, connID, FileStreamEnvelope{
+		Op:     "list",
+		Path:   relPath,
+		Search: search,
+		Limit:  limit,
+		Actor: ActorContext{
+			UserID:         actor.UserID,
+			ConnectorID:    connID,
+			ConversationID: convID,
+			ToolName:       "lma_files__list",
+		},
+	}, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !resp.OK {
+		return nil, 0, errors.New(resp.Error)
+	}
+	return resp.Entries, resp.Total, nil
+}
+
+// WriteFileForTool allows the chat engine to write a bounded text file into an
+// authorized sandboxed directory (when AllowWrite is enabled in files.yaml).
+func (s Service) WriteFileForTool(ctx context.Context, actor authz.Principal, connID, relPath, content, convID string) (FileEntry, error) {
+	if _, err := SanitizeRelPath(relPath); err != nil {
+		return FileEntry{}, err
+	}
+	raw := []byte(content)
+	resp, _, err := s.invokeFileOp(ctx, actor, authz.FilesWrite, connID, FileStreamEnvelope{
+		Op:           "upload",
+		Path:         relPath,
+		DeclaredSize: int64(len(raw)),
+		Actor: ActorContext{
+			UserID:         actor.UserID,
+			ConnectorID:    connID,
+			ConversationID: convID,
+			ToolName:       "lma_files__write",
+		},
+	}, bytes.NewReader(raw))
+	if err != nil {
+		return FileEntry{}, err
+	}
+	if !resp.OK || resp.Entry == nil {
+		return FileEntry{}, errors.New(resp.Error)
+	}
+	return *resp.Entry, nil
+}
+
 // ReadFileForTool allows the chat engine to read an authorized file through StreamFile (0x05).
 func (s Service) ReadFileForTool(ctx context.Context, actor authz.Principal, connID, relPath, convID string, maxBytes int64) ([]byte, FileEntry, bool, error) {
 	if _, err := SanitizeRelPath(relPath); err != nil {

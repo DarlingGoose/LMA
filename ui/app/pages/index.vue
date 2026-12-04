@@ -22,6 +22,7 @@ const api = useApi()
 const toast = useToast()
 const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
 const { activeProjectId, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
+const { preferredConnectorId, defaultModels, refreshPreferences } = useModelPreferences()
 
 // Sidebar & mobile drawer
 const mobileHistoryOpen = ref(false)
@@ -41,6 +42,7 @@ const searching = ref(false)
 const selectedConnectorId = ref('auto')
 const availableModels = ref<OllamaModelInfo[]>([])
 const selectedModel = ref('')
+const userPickedModel = ref(false)
 const mcpServers = ref<MCPServerRecord[]>([])
 const selectedToolKeys = ref<string[]>([])
 const routePreview = ref<RoutePreviewResponse | null>(null)
@@ -149,6 +151,150 @@ const pendingFollowUps = ref<PendingFollowUp[]>([])
 const queuePaused = ref(false)
 const draftAttachments = ref<AttachmentRef[]>([])
 
+// Inline Attach & Upload File modal state
+const attachModalOpen = ref(false)
+const attachConnectorId = ref('')
+const attachDirPath = ref('')
+const attachEntries = ref<ConnectorFileEntry[]>([])
+const attachLoading = ref(false)
+const attachUploading = ref(false)
+const attachError = ref('')
+const attachPreviewEntry = ref<ConnectorFileEntry | null>(null)
+const attachPreviewText = ref('')
+const attachPreviewImageUrl = ref('')
+
+const fileConnectors = computed(() => {
+  const withFiles = onlineConnectors.value.filter(c => c.capabilities?.files?.enabled)
+  return withFiles.length > 0 ? withFiles : onlineConnectors.value
+})
+
+async function browseAttachDir(path = '') {
+  if (!attachConnectorId.value) return
+  attachLoading.value = true
+  attachError.value = ''
+  attachDirPath.value = path
+  attachPreviewEntry.value = null
+  try {
+    const res = await api.request<{ entries?: ConnectorFileEntry[] }>(
+      `/v1/connectors/${encodeURIComponent(attachConnectorId.value)}/files`,
+      { query: path ? { path } : undefined },
+    )
+    attachEntries.value = (res.entries ?? []).map(e => ({
+      ...e,
+      connector_id: attachConnectorId.value,
+    }))
+  } catch (e) {
+    attachEntries.value = []
+    attachError.value = e instanceof Error ? e.message : 'File connector unavailable. Run `lma connect` with files configured.'
+  } finally {
+    attachLoading.value = false
+  }
+}
+
+async function openAttachModal() {
+  attachModalOpen.value = true
+  attachPreviewEntry.value = null
+  if (!attachConnectorId.value || !fileConnectors.value.some(c => c.id === attachConnectorId.value)) {
+    attachConnectorId.value = fileConnectors.value[0]?.id ?? ''
+  }
+  if (attachConnectorId.value) {
+    await browseAttachDir(attachDirPath.value)
+  }
+}
+
+function attachEntryToDraft(entry: ConnectorFileEntry) {
+  const fileId = entry.id || `${entry.connector_id}:${entry.path}`
+  if (draftAttachments.value.some(a => a.file_id === fileId || a.path === entry.path)) {
+    toast.add({ title: `${entry.name} is already attached`, color: 'info' })
+    return
+  }
+  draftAttachments.value.push({
+    file_id: fileId,
+    connector_id: entry.connector_id,
+    name: entry.name,
+    content_type: entry.content_type || 'application/octet-stream',
+    size_bytes: entry.size_bytes,
+    path: entry.path,
+    auth_state: 'permitted',
+  })
+  toast.add({ title: `Attached ${entry.name}`, color: 'success' })
+}
+
+async function handleChatFileUpload(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const filesList = Array.from(input.files ?? [])
+  if (filesList.length === 0 || !attachConnectorId.value) return
+  attachUploading.value = true
+  attachError.value = ''
+  try {
+    for (const file of filesList) {
+      const targetPath = attachDirPath.value ? `${attachDirPath.value}/${file.name}` : file.name
+      const url = api.resolveUrl(
+        `/v1/connectors/${encodeURIComponent(attachConnectorId.value)}/files/upload?path=${encodeURIComponent(targetPath)}`,
+      )
+      const resp = await fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        body: file,
+      })
+      if (!resp.ok) {
+        const msg = await resp.text()
+        throw new Error(msg || `Upload failed (${resp.status})`)
+      }
+      attachEntryToDraft({
+        id: `${attachConnectorId.value}:${targetPath}`,
+        connector_id: attachConnectorId.value,
+        name: file.name,
+        path: targetPath,
+        is_dir: false,
+        size_bytes: file.size,
+        content_type: file.type || 'application/octet-stream',
+      })
+    }
+    await browseAttachDir(attachDirPath.value)
+  } catch (e) {
+    attachError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    attachUploading.value = false
+    input.value = ''
+  }
+}
+
+async function previewAttachFile(entry: ConnectorFileEntry) {
+  attachPreviewEntry.value = entry
+  attachPreviewText.value = ''
+  attachPreviewImageUrl.value = ''
+  const isImg = (entry.content_type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(entry.name || '')
+  if (isImg) {
+    attachPreviewImageUrl.value = api.resolveUrl(
+      `/v1/connectors/${encodeURIComponent(attachConnectorId.value)}/files/download?path=${encodeURIComponent(entry.path)}`,
+    )
+    return
+  }
+  const url = api.resolveUrl(
+    `/v1/connectors/${encodeURIComponent(attachConnectorId.value)}/files/download?path=${encodeURIComponent(entry.path)}&preview=1`,
+  )
+  try {
+    const resp = await fetch(url, { credentials: 'include' })
+    if (!resp.ok) {
+      attachPreviewText.value = `Preview unavailable (${resp.status}).`
+      return
+    }
+    const text = await resp.text()
+    attachPreviewText.value = text.length > 4000 ? `${text.slice(0, 4000)}\n… (truncated)` : text
+  } catch (e) {
+    attachPreviewText.value = e instanceof Error ? e.message : 'Preview failed.'
+  }
+}
+
+function goAttachParentDir() {
+  if (!attachDirPath.value) return
+  const parts = attachDirPath.value.split('/').filter(Boolean)
+  parts.pop()
+  browseAttachDir(parts.join('/'))
+}
+
 // Manual compaction preview modal
 const compactModalOpen = ref(false)
 const compactLoading = ref(false)
@@ -163,8 +309,29 @@ const compactPreview = ref<{
 
 const onlineConnectors = computed(() => connectors.value.filter(c => c.connected && c.healthy))
 
-const allAvailableTools = computed(() => {
-  const list: Array<{ key: string; serverId: string; toolName: string; connectorId: string; label: string }> = []
+const builtinTools = [
+  {
+    key: 'builtin::lma_builtin::docs_search',
+    serverId: 'lma_builtin',
+    toolName: 'docs_search',
+    connectorId: '',
+    label: 'LMA Guides & Repo Search',
+    description: 'Search built-in LMA docs, setup guides, and repo manifests',
+    builtin: true,
+  },
+  {
+    key: 'builtin::lma_builtin::web_search',
+    serverId: 'lma_builtin',
+    toolName: 'web_search',
+    connectorId: '',
+    label: 'Web Search',
+    description: 'Basic web search for up-to-date information',
+    builtin: true,
+  },
+]
+
+const mcpAvailableTools = computed(() => {
+  const list: Array<{ key: string; serverId: string; toolName: string; connectorId: string; label: string; description?: string; builtin?: boolean }> = []
   for (const srv of mcpServers.value) {
     for (const t of srv.tools ?? []) {
       list.push({
@@ -178,6 +345,11 @@ const allAvailableTools = computed(() => {
   }
   return list
 })
+
+const allAvailableTools = computed(() => [
+  ...builtinTools,
+  ...mcpAvailableTools.value,
+])
 
 const effectiveInstructionsPreview = computed(() => {
   if (chatInstructionsDisabled.value) return 'Disabled for this chat'
@@ -205,18 +377,80 @@ function highlightSnippetParts(snippet: string, query: string): Array<{ text: st
   }))
 }
 
+const CONVERSATION_PAGE_SIZE = 50
+const hasMoreConversations = ref(false)
+const loadingMoreConversations = ref(false)
+
+function formatChatTimestamp(conv: ConversationSummary): string {
+  const raw = conv.last_activity_at || conv.updated_at || conv.created_at
+  if (!raw) return ''
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return ''
+  const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000))
+  if (diffSec < 60) return 'Just now'
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`
+  if (diffSec < 172800) return 'Yesterday'
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+}
+
+function formatChatFullTimestamp(conv: ConversationSummary): string {
+  const raw = conv.last_activity_at || conv.updated_at || conv.created_at
+  if (!raw) return ''
+  const d = new Date(raw)
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString()
+}
+
 async function loadConversations() {
   loadingConversations.value = true
   try {
     const res = await api.request<{ conversations?: ConversationSummary[] } | ConversationSummary[]>(
       '/v1/chat/conversations',
-      { query: activeProjectId.value ? { project_id: activeProjectId.value } : undefined },
+      {
+        query: {
+          project_id: activeProjectId.value || undefined,
+          limit: CONVERSATION_PAGE_SIZE,
+          offset: 0,
+        },
+      },
     )
-    conversations.value = Array.isArray(res) ? res : (res.conversations ?? [])
+    const list = Array.isArray(res) ? res : (res.conversations ?? [])
+    conversations.value = list
+    hasMoreConversations.value = list.length >= CONVERSATION_PAGE_SIZE
   } catch {
     conversations.value = []
+    hasMoreConversations.value = false
   } finally {
     loadingConversations.value = false
+  }
+}
+
+async function loadMoreConversations() {
+  if (loadingMoreConversations.value || !hasMoreConversations.value) return
+  loadingMoreConversations.value = true
+  try {
+    const res = await api.request<{ conversations?: ConversationSummary[] } | ConversationSummary[]>(
+      '/v1/chat/conversations',
+      {
+        query: {
+          project_id: activeProjectId.value || undefined,
+          limit: CONVERSATION_PAGE_SIZE,
+          offset: conversations.value.length,
+        },
+      },
+    )
+    const next = Array.isArray(res) ? res : (res.conversations ?? [])
+    const existingIds = new Set(conversations.value.map(c => c.id))
+    for (const item of next) {
+      if (!existingIds.has(item.id)) {
+        conversations.value.push(item)
+      }
+    }
+    hasMoreConversations.value = next.length >= CONVERSATION_PAGE_SIZE
+  } catch {
+    hasMoreConversations.value = false
+  } finally {
+    loadingMoreConversations.value = false
   }
 }
 
@@ -412,21 +646,54 @@ async function runDividedWork() {
   }
 }
 
+function isModelLoaded(m: OllamaModelInfo): boolean {
+  return Boolean(m.loaded || m.running)
+}
+
+function applyPreferredDefaultModel() {
+  if (availableModels.value.length === 0) return
+  // Sort loaded models first so they are immediately visible at the top.
+  availableModels.value.sort((a, b) => Number(isModelLoaded(b)) - Number(isModelLoaded(a)))
+  const targetConn = selectedConnectorId.value === 'auto' ? preferredConnectorId.value : selectedConnectorId.value
+  const configuredDefault = (targetConn ? defaultModels.value[targetConn] : '') || ''
+  const defaultExists = Boolean(configuredDefault && availableModels.value.some(m => m.name === configuredDefault))
+  const loadedModel = availableModels.value.find(m => isModelLoaded(m))
+  const currentStillExists = availableModels.value.some(m => m.name === selectedModel.value)
+  const currentIsLoaded = availableModels.value.some(m => m.name === selectedModel.value && isModelLoaded(m))
+
+  if (!selectedModel.value || !currentStillExists) {
+    selectedModel.value = (defaultExists ? configuredDefault : '') || loadedModel?.name || availableModels.value[0]?.name || ''
+  } else if (!userPickedModel.value && defaultExists && configuredDefault) {
+    selectedModel.value = configuredDefault
+  } else if (!userPickedModel.value && loadedModel && !currentIsLoaded) {
+    selectedModel.value = loadedModel.name
+  }
+}
+
 async function loadModelsForConnector(connectorId: string) {
   if (!connectorId || connectorId === 'auto') {
+    const runningSet = new Set<string>()
+    for (const c of onlineConnectors.value) {
+      for (const rm of c.capabilities?.ollama?.running_models ?? []) {
+        if (rm?.name) runningSet.add(rm.name)
+      }
+    }
     const seen = new Map<string, OllamaModelInfo>()
     for (const c of onlineConnectors.value) {
       for (const m of c.capabilities?.ollama?.models ?? []) {
-        const info: OllamaModelInfo = typeof m === 'string' ? { name: m } : m
-        if (info.name && !seen.has(info.name)) {
-          seen.set(info.name, info)
+        const raw: OllamaModelInfo = typeof m === 'string' ? { name: m } : { ...m }
+        if (!raw.name) continue
+        const isLoaded = Boolean(raw.loaded || runningSet.has(raw.name))
+        const existing = seen.get(raw.name)
+        if (!existing) {
+          seen.set(raw.name, { ...raw, loaded: isLoaded })
+        } else if (isLoaded && !existing.loaded) {
+          seen.set(raw.name, { ...existing, loaded: true })
         }
       }
     }
     availableModels.value = Array.from(seen.values())
-    if (!selectedModel.value && availableModels.value.length > 0) {
-      selectedModel.value = availableModels.value[0]?.name ?? ''
-    }
+    applyPreferredDefaultModel()
     await refreshRoutePreview()
     return
   }
@@ -434,10 +701,8 @@ async function loadModelsForConnector(connectorId: string) {
     const res = await api.request<{ items?: OllamaModelInfo[]; models?: OllamaModelInfo[] } | OllamaModelInfo[]>(
       `/v1/connectors/${encodeURIComponent(connectorId)}/models`,
     )
-    availableModels.value = Array.isArray(res) ? res : (res.items ?? res.models ?? [])
-    if (!selectedModel.value && availableModels.value.length > 0) {
-      selectedModel.value = availableModels.value[0]?.name ?? ''
-    }
+    availableModels.value = Array.isArray(res) ? [...res] : [...(res.items ?? res.models ?? [])]
+    applyPreferredDefaultModel()
   } catch {
     availableModels.value = []
   }
@@ -853,6 +1118,16 @@ watch(selectedConnectorId, (id) => {
   loadModelsForConnector(id)
 })
 
+const onlineConnectorSignature = computed(() =>
+  onlineConnectors.value
+    .map(c => `${c.id}:${c.capabilities?.ollama?.models?.length ?? 0}:${(c.capabilities?.ollama?.running_models ?? []).map(r => r.name).join(',')}`)
+    .join('|'),
+)
+
+watch(onlineConnectorSignature, () => {
+  loadModelsForConnector(selectedConnectorId.value)
+})
+
 watch(selectedModel, () => {
   refreshRoutePreview()
 })
@@ -872,16 +1147,20 @@ onBeforeUnmount(() => {
 })
 
 onMounted(async () => {
-  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata()])
+  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata(), refreshPreferences()])
   await loadConversations()
   await syncPresence()
   if (import.meta.client) {
     presenceTimer = setInterval(() => { syncPresence() }, 15000)
   }
 
-  if (!selectedConnectorId.value && onlineConnectors.value.length > 0) {
+  if (preferredConnectorId.value && onlineConnectors.value.some(c => c.id === preferredConnectorId.value)) {
+    selectedConnectorId.value = preferredConnectorId.value
+  } else if (!selectedConnectorId.value && onlineConnectors.value.length > 0) {
     selectedConnectorId.value = onlineConnectors.value[0]?.id ?? ''
   }
+  await loadModelsForConnector(selectedConnectorId.value)
+  await loadModelsForConnector(selectedConnectorId.value)
 
   // Pick up file attached from /files browser if present.
   const pendingAttach = useState<ConnectorFileEntry | null>('lma-pending-file-attach', () => null)
@@ -901,9 +1180,9 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="flex-1 flex min-h-0 max-w-[1600px] w-full mx-auto">
+  <div class="h-[calc(100dvh-3.5rem)] overflow-hidden flex min-h-0 max-w-[1600px] w-full mx-auto">
     <!-- Left Sidebar (Desktop) -->
-    <aside class="hidden lg:flex w-72 shrink-0 flex-col border-r border-muted bg-elevated/60 p-3 gap-3">
+    <aside class="hidden lg:flex w-72 shrink-0 flex-col min-h-0 overflow-hidden border-r border-muted bg-elevated/60 p-3 gap-3">
       <WorkspaceProjectSwitcher />
 
       <UButton
@@ -959,7 +1238,7 @@ onMounted(async () => {
       </div>
 
       <!-- Conversation list -->
-      <div class="flex-1 overflow-y-auto space-y-1" aria-label="Chat history">
+      <div class="flex-1 overflow-y-auto space-y-1.5 pr-0.5" aria-label="Chat history">
         <p v-if="loadingConversations" class="text-xs text-muted px-2 py-3">Loading conversations…</p>
         <p v-else-if="conversations.length === 0" class="text-xs text-muted px-2 py-3">
           No saved chats in this project yet.
@@ -967,26 +1246,56 @@ onMounted(async () => {
         <div
           v-for="conv in conversations"
           :key="conv.id"
-          class="group flex items-center justify-between gap-1 rounded-md px-2 py-1.5 text-xs transition-colors"
-          :class="activeConversationId === conv.id ? 'bg-accented font-medium text-highlighted' : 'hover:bg-muted text-default'"
+          class="group rounded-xl border px-2.5 py-2 text-xs transition-all flex items-start justify-between gap-2"
+          :class="activeConversationId === conv.id
+            ? 'border-primary/50 bg-accented/70 shadow-xs'
+            : 'border-muted/70 bg-default/70 hover:border-default hover:bg-default'"
         >
           <button
             type="button"
-            class="flex-1 text-left truncate focus-visible:outline-2 focus-visible:outline-primary rounded"
+            class="flex-1 min-w-0 text-left space-y-1 focus-visible:outline-2 focus-visible:outline-primary rounded"
             @click="openConversation(conv.id)"
           >
-            {{ conv.title || 'Untitled chat' }}
+            <p
+              class="truncate"
+              :class="activeConversationId === conv.id ? 'font-semibold text-highlighted' : 'font-medium text-default'"
+            >
+              {{ conv.title || 'Untitled chat' }}
+            </p>
+            <div class="flex items-center gap-1.5 text-[11px] text-muted">
+              <span :title="formatChatFullTimestamp(conv)" class="shrink-0">
+                {{ formatChatTimestamp(conv) || 'Saved' }}
+              </span>
+              <span
+                v-if="conv.model"
+                class="rounded-full bg-muted/80 px-1.5 py-0.2 font-mono text-[10px] truncate max-w-28"
+                :title="conv.model"
+              >
+                {{ conv.model }}
+              </span>
+            </div>
           </button>
           <UButton
             size="xs"
             color="error"
             variant="ghost"
             icon="i-lucide-trash-2"
-            class="opacity-0 group-hover:opacity-100 focus:opacity-100"
+            class="shrink-0 opacity-60 group-hover:opacity-100 focus:opacity-100"
             aria-label="Delete conversation"
-            @click="deleteConversation(conv.id)"
+            @click.stop="deleteConversation(conv.id)"
           />
         </div>
+        <UButton
+          v-if="hasMoreConversations"
+          size="xs"
+          color="neutral"
+          variant="ghost"
+          block
+          :loading="loadingMoreConversations"
+          label="Load more chats"
+          class="mt-1"
+          @click="loadMoreConversations"
+        />
       </div>
     </aside>
 
@@ -996,24 +1305,64 @@ onMounted(async () => {
         <div class="space-y-3">
           <WorkspaceProjectSwitcher />
           <UButton color="primary" block icon="i-lucide-plus" label="New chat" @click="startNewChat" />
-          <div class="space-y-1">
-            <button
+          <div class="space-y-1.5">
+            <div
               v-for="conv in conversations"
               :key="conv.id"
-              type="button"
-              class="w-full text-left rounded-md px-2.5 py-2 text-xs hover:bg-muted"
-              :class="{ 'bg-accented font-medium': activeConversationId === conv.id }"
-              @click="openConversation(conv.id)"
+              class="rounded-xl border px-2.5 py-2 text-xs flex items-start justify-between gap-2 transition-all"
+              :class="activeConversationId === conv.id
+                ? 'border-primary/50 bg-accented/70'
+                : 'border-muted/70 bg-default/70'"
             >
-              {{ conv.title || 'Untitled chat' }}
-            </button>
+              <button
+                type="button"
+                class="flex-1 min-w-0 text-left space-y-1"
+                @click="openConversation(conv.id)"
+              >
+                <p
+                  class="truncate"
+                  :class="activeConversationId === conv.id ? 'font-semibold text-highlighted' : 'font-medium text-default'"
+                >
+                  {{ conv.title || 'Untitled chat' }}
+                </p>
+                <div class="flex items-center gap-1.5 text-[11px] text-muted">
+                  <span>{{ formatChatTimestamp(conv) || 'Saved' }}</span>
+                  <span
+                    v-if="conv.model"
+                    class="rounded-full bg-muted/80 px-1.5 py-0.2 font-mono text-[10px] truncate max-w-32"
+                  >
+                    {{ conv.model }}
+                  </span>
+                </div>
+              </button>
+              <UButton
+                size="xs"
+                color="error"
+                variant="ghost"
+                icon="i-lucide-trash-2"
+                class="shrink-0"
+                aria-label="Delete conversation"
+                @click.stop="deleteConversation(conv.id)"
+              />
+            </div>
+            <UButton
+              v-if="hasMoreConversations"
+              size="xs"
+              color="neutral"
+              variant="outline"
+              block
+              :loading="loadingMoreConversations"
+              label="Load more chats"
+              class="mt-2"
+              @click="loadMoreConversations"
+            />
           </div>
         </div>
       </template>
     </USlideover>
 
     <!-- Main Chat Area -->
-    <section class="flex-1 flex flex-col min-w-0 min-h-0">
+    <section class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
       <!-- Chat Toolbar: compact 1-row toggle on mobile; full controls on sm+ or when expanded -->
       <div class="border-b border-muted bg-elevated/40 px-3 sm:px-5 py-2 sm:py-2.5 space-y-2">
         <!-- Mobile compact header row -->
@@ -1085,14 +1434,15 @@ onMounted(async () => {
               v-model="selectedModel"
               aria-label="Select model"
               class="rounded-md border border-default bg-elevated px-2.5 py-1 text-xs font-mono text-default max-w-48"
+              @change="userPickedModel = true"
             >
               <option value="" disabled>Select model…</option>
               <option v-for="m in availableModels" :key="m.name" :value="m.name">
-                {{ m.name }}
+                {{ m.name }}{{ isModelLoaded(m) ? ' (loaded)' : '' }}
               </option>
             </select>
 
-            <!-- MCP tool allowlist -->
+            <!-- Built-in & MCP tool allowlist -->
             <UPopover :content="{ align: 'start', sideOffset: 6 }">
               <UButton
                 size="xs"
@@ -1102,25 +1452,47 @@ onMounted(async () => {
                 :label="`Tools (${selectedToolKeys.length})`"
               />
               <template #content>
-                <div class="w-72 p-3 space-y-2">
-                  <p class="text-xs font-semibold text-highlighted">Allowed MCP tools for this chat</p>
-                  <p v-if="allAvailableTools.length === 0" class="text-xs text-muted">
-                    No MCP tools available. Configure servers in <NuxtLink to="/mcp" class="text-primary underline">MCP</NuxtLink>.
-                  </p>
-                  <div v-else class="space-y-1.5 max-h-56 overflow-y-auto">
+                <div class="w-80 p-3 space-y-3">
+                  <div class="space-y-1.5">
+                    <p class="text-xs font-semibold text-highlighted">Built-in tools</p>
                     <label
-                      v-for="tool in allAvailableTools"
+                      v-for="tool in builtinTools"
                       :key="tool.key"
-                      class="flex items-center gap-2 text-xs text-default cursor-pointer"
+                      class="flex items-start gap-2 text-xs text-default cursor-pointer rounded p-1 hover:bg-muted/50"
                     >
                       <input
                         v-model="selectedToolKeys"
                         type="checkbox"
                         :value="tool.key"
-                        class="rounded border-default"
+                        class="mt-0.5 rounded border-default"
                       >
-                      <span class="truncate">{{ tool.label }}</span>
+                      <span class="min-w-0">
+                        <span class="block font-medium text-highlighted">{{ tool.label }}</span>
+                        <span class="block text-[11px] text-muted">{{ tool.description }}</span>
+                      </span>
                     </label>
+                  </div>
+
+                  <div class="border-t border-muted pt-2.5 space-y-1.5">
+                    <p class="text-xs font-semibold text-highlighted">Allowed MCP tools</p>
+                    <p v-if="mcpAvailableTools.length === 0" class="text-xs text-muted">
+                      No MCP tools available. Configure servers in <NuxtLink to="/mcp" class="text-primary underline">MCP</NuxtLink>.
+                    </p>
+                    <div v-else class="space-y-1.5 max-h-48 overflow-y-auto">
+                      <label
+                        v-for="tool in mcpAvailableTools"
+                        :key="tool.key"
+                        class="flex items-center gap-2 text-xs text-default cursor-pointer"
+                      >
+                        <input
+                          v-model="selectedToolKeys"
+                          type="checkbox"
+                          :value="tool.key"
+                          class="rounded border-default"
+                        >
+                        <span class="truncate">{{ tool.label }}</span>
+                      </label>
+                    </div>
                   </div>
                 </div>
               </template>
@@ -1249,7 +1621,7 @@ onMounted(async () => {
       </div>
 
       <!-- Messages & Compaction timeline -->
-      <div class="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-4">
+      <div class="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-5 py-4 space-y-4">
         <div
           v-if="messages.length === 0"
           class="max-w-xl mx-auto my-10 text-center space-y-3 lma-panel p-6"
@@ -1267,66 +1639,81 @@ onMounted(async () => {
         </div>
 
         <!-- Render messages -->
-        <article
+        <div
           v-for="msg in messages"
           :key="msg.id"
-          class="max-w-3xl mx-auto rounded-xl border p-4 space-y-2.5"
-          :class="msg.role === 'user'
-            ? 'border-primary/30 bg-accented/25'
-            : 'border-muted bg-elevated'"
+          class="max-w-3xl mx-auto flex"
+          :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
         >
-          <div class="flex items-center justify-between gap-2 text-xs">
-            <span class="font-semibold text-highlighted capitalize flex items-center gap-1.5">
-              <UIcon
-                :name="msg.role === 'user' ? 'i-lucide-user' : 'i-lucide-bot'"
-                class="size-3.5 text-primary"
-              />
-              {{ msg.role }}
-            </span>
-
-            <div class="flex items-center gap-2 text-muted">
-              <UBadge v-if="msg.actual_route?.model" color="neutral" variant="subtle" size="xs">
-                {{ msg.actual_route.model }}{{ msg.actual_route.device_name ? ` · ${msg.actual_route.device_name}` : '' }}
-              </UBadge>
-              <UBadge v-if="msg.interrupted" color="warning" variant="soft" size="xs">
-                Stopped
-              </UBadge>
-              <span v-if="msg.metrics?.tokens_per_second" title="Completed-turn generation speed">
-                {{ msg.metrics.tokens_per_second.toFixed(1) }} tok/s
-              </span>
-              <span v-if="msg.metrics?.eval_count">
-                · {{ msg.metrics.eval_count }} tokens
-              </span>
-            </div>
-          </div>
-
-          <MarkdownRenderer
-            :content="msg.content || (streaming && msg.role === 'assistant' ? '…' : '')"
-            :streaming="streaming && msg.id === messages[messages.length - 1]?.id"
-          />
-
-          <!-- Attached file cards -->
-          <div v-if="msg.attachments && msg.attachments.length > 0" class="space-y-2 pt-1">
-            <AttachmentCard
-              v-for="att in msg.attachments"
-              :key="att.file_id"
-              :attachment="att"
-            />
-          </div>
-
-          <!-- Tool calls summary -->
-          <div v-if="msg.tool_calls && msg.tool_calls.length > 0" class="flex flex-wrap gap-1.5 pt-1">
-            <UBadge
-              v-for="(tc, idx) in msg.tool_calls"
-              :key="idx"
-              :color="tc.status === 'failed' ? 'error' : tc.status === 'finished' ? 'success' : 'primary'"
-              variant="soft"
-              size="xs"
+          <article
+            class="border space-y-2.5"
+            :class="msg.role === 'user'
+              ? 'max-w-[88%] sm:max-w-[78%] rounded-2xl rounded-br-sm border-primary/30 bg-accented/40 px-4 py-3'
+              : 'w-full rounded-2xl rounded-bl-sm border-muted bg-elevated p-4'"
+          >
+            <div
+              class="flex items-center justify-between gap-2 text-xs"
+              :class="{ 'flex-row-reverse': msg.role === 'user' }"
             >
-              {{ tc.server_id }}/{{ tc.tool_name }} ({{ tc.status }})
-            </UBadge>
-          </div>
-        </article>
+              <span class="font-semibold text-highlighted capitalize flex items-center gap-1.5">
+                <UserAvatar
+                  v-if="msg.role === 'user'"
+                  :username="user?.username || 'You'"
+                  :avatar-url="user?.avatar_url"
+                  size="xs"
+                />
+                <UIcon
+                  v-else
+                  name="i-lucide-bot"
+                  class="size-3.5 text-primary"
+                />
+                {{ msg.role === 'user' ? (user?.username || 'You') : 'Assistant' }}
+              </span>
+
+              <div class="flex items-center gap-2 text-muted">
+                <UBadge v-if="msg.actual_route?.model" color="neutral" variant="subtle" size="xs">
+                  {{ msg.actual_route.model }}{{ msg.actual_route.device_name ? ` · ${msg.actual_route.device_name}` : '' }}
+                </UBadge>
+                <UBadge v-if="msg.interrupted" color="warning" variant="soft" size="xs">
+                  Stopped
+                </UBadge>
+                <span v-if="msg.metrics?.tokens_per_second" title="Completed-turn generation speed">
+                  {{ msg.metrics.tokens_per_second.toFixed(1) }} tok/s
+                </span>
+                <span v-if="msg.metrics?.eval_count">
+                  · {{ msg.metrics.eval_count }} tokens
+                </span>
+              </div>
+            </div>
+
+            <MarkdownRenderer
+              :content="msg.content || (streaming && msg.role === 'assistant' ? '…' : '')"
+              :streaming="streaming && msg.id === messages[messages.length - 1]?.id"
+            />
+
+            <!-- Attached file cards -->
+            <div v-if="msg.attachments && msg.attachments.length > 0" class="space-y-2 pt-1">
+              <AttachmentCard
+                v-for="att in msg.attachments"
+                :key="att.file_id"
+                :attachment="att"
+              />
+            </div>
+
+            <!-- Tool calls summary -->
+            <div v-if="msg.tool_calls && msg.tool_calls.length > 0" class="flex flex-wrap gap-1.5 pt-1">
+              <UBadge
+                v-for="(tc, idx) in msg.tool_calls"
+                :key="idx"
+                :color="tc.status === 'failed' ? 'error' : tc.status === 'finished' ? 'success' : 'primary'"
+                variant="soft"
+                size="xs"
+              >
+                {{ tc.server_id }}/{{ tc.tool_name }} ({{ tc.status }})
+              </UBadge>
+            </div>
+          </article>
+        </div>
 
         <!-- Compaction checkpoints visible in timeline -->
         <div v-if="checkpoints.length > 0" class="max-w-3xl mx-auto space-y-2">
@@ -1343,8 +1730,8 @@ onMounted(async () => {
         </div>
       </div>
 
-      <!-- Composer -->
-      <div class="border-t border-muted bg-default px-3 sm:px-5 py-3">
+      <!-- Composer (pinned to bottom of dynamic viewport on mobile & desktop) -->
+      <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-3 sm:px-5 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
         <div class="max-w-3xl mx-auto">
           <ChatComposer
             :streaming="streaming"
@@ -1362,11 +1749,166 @@ onMounted(async () => {
             @clear-queue="clearFollowUpQueue"
             @stop="stopGeneration"
             @remove-attachment="(fid) => draftAttachments = draftAttachments.filter(a => a.file_id !== fid)"
-            @open-attach="navigateTo('/files')"
+            @open-attach="openAttachModal"
           />
         </div>
       </div>
     </section>
+
+    <!-- Inline Attach & Upload File Modal -->
+    <UModal v-model:open="attachModalOpen" title="Attach or Upload Files">
+      <template #body>
+        <div class="space-y-4 text-xs">
+          <div v-if="fileConnectors.length === 0" class="rounded-lg border border-muted bg-muted/40 p-4 text-muted space-y-2">
+            <p class="font-medium text-highlighted">No online file connector</p>
+            <p>
+              Run <code class="font-mono text-default">lma files setup</code> and <code class="font-mono text-default">lma connect</code> on your machine to upload and attach files.
+            </p>
+          </div>
+
+          <template v-else>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <select
+                v-model="attachConnectorId"
+                aria-label="Select file connector"
+                class="rounded-md border border-default bg-elevated px-2.5 py-1.5 text-xs text-default flex-1 min-w-40"
+                @change="browseAttachDir('')"
+              >
+                <option v-for="c in fileConnectors" :key="c.id" :value="c.id">
+                  {{ c.device_name || c.id.slice(0, 8) }} ({{ c.id.slice(0, 8) }})
+                </option>
+              </select>
+
+              <label class="inline-flex items-center gap-1.5 cursor-pointer rounded-md bg-primary text-inverted px-3 py-1.5 text-xs font-medium hover:opacity-90">
+                <UIcon name="i-lucide-upload" class="size-3.5" />
+                <span>{{ attachUploading ? 'Uploading…' : 'Upload & attach' }}</span>
+                <input
+                  type="file"
+                  multiple
+                  class="sr-only"
+                  :disabled="attachUploading"
+                  @change="handleChatFileUpload"
+                >
+              </label>
+            </div>
+
+            <div class="flex items-center justify-between gap-2 text-muted">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <UButton
+                  v-if="attachDirPath"
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  icon="i-lucide-arrow-up"
+                  aria-label="Parent folder"
+                  @click="goAttachParentDir"
+                />
+                <span class="font-mono truncate">/{{ attachDirPath || '' }}</span>
+              </div>
+              <NuxtLink to="/files" class="text-primary hover:underline shrink-0" @click="attachModalOpen = false">
+                Full file manager →
+              </NuxtLink>
+            </div>
+
+            <UAlert
+              v-if="attachError"
+              color="warning"
+              variant="soft"
+              icon="i-lucide-alert-triangle"
+              :title="attachError"
+            />
+
+            <div v-else-if="attachLoading" class="py-6 text-center text-muted">
+              Loading files…
+            </div>
+
+            <div v-else-if="attachEntries.length === 0" class="rounded-lg border border-dashed border-muted p-6 text-center text-muted">
+              This folder is empty. Click <strong>Upload &amp; attach</strong> above to save a file here and attach it to your chat.
+            </div>
+
+            <ul v-else class="divide-y divide-muted rounded-lg border border-muted bg-default max-h-56 overflow-y-auto">
+              <li
+                v-for="entry in attachEntries"
+                :key="entry.path"
+                class="px-3 py-2 flex items-center justify-between gap-2 hover:bg-muted/40"
+              >
+                <button
+                  type="button"
+                  class="flex items-center gap-2 min-w-0 flex-1 text-left"
+                  @click="entry.is_dir ? browseAttachDir(entry.path) : previewAttachFile(entry)"
+                >
+                  <UIcon
+                    :name="entry.is_dir ? 'i-lucide-folder' : 'i-lucide-file-text'"
+                    class="size-4 shrink-0"
+                    :class="entry.is_dir ? 'text-primary' : 'text-muted'"
+                  />
+                  <span class="truncate text-default font-medium">{{ entry.name }}</span>
+                </button>
+
+                <div v-if="!entry.is_dir" class="flex items-center gap-1 shrink-0">
+                  <UButton
+                    size="xs"
+                    color="neutral"
+                    variant="ghost"
+                    label="Preview"
+                    @click="previewAttachFile(entry)"
+                  />
+                  <UButton
+                    size="xs"
+                    color="primary"
+                    variant="soft"
+                    label="Attach"
+                    @click="attachEntryToDraft(entry)"
+                  />
+                </div>
+              </li>
+            </ul>
+
+            <!-- Inline file preview -->
+            <div v-if="attachPreviewEntry" class="rounded-lg border border-muted bg-muted/30 p-3 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <p class="font-medium text-highlighted truncate">
+                  Preview: {{ attachPreviewEntry.name }}
+                </p>
+                <div class="flex items-center gap-1.5">
+                  <UButton
+                    size="xs"
+                    color="primary"
+                    variant="soft"
+                    label="Attach to chat"
+                    @click="attachEntryToDraft(attachPreviewEntry)"
+                  />
+                  <UButton
+                    size="xs"
+                    color="neutral"
+                    variant="ghost"
+                    icon="i-lucide-x"
+                    aria-label="Close preview"
+                    @click="attachPreviewEntry = null"
+                  />
+                </div>
+              </div>
+              <img
+                v-if="attachPreviewImageUrl"
+                :src="attachPreviewImageUrl"
+                :alt="attachPreviewEntry.name"
+                class="max-h-48 rounded border border-muted object-contain"
+              >
+              <pre
+                v-else
+                class="max-h-40 overflow-auto rounded bg-default p-2 font-mono text-[11px] text-default whitespace-pre-wrap"
+              >{{ attachPreviewText || 'Loading preview…' }}</pre>
+            </div>
+          </template>
+        </div>
+      </template>
+
+      <template #footer>
+        <div class="flex justify-end w-full">
+          <UButton color="primary" label="Done" @click="attachModalOpen = false" />
+        </div>
+      </template>
+    </UModal>
 
     <!-- Optional Divided Work Mode Modal -->
     <UModal v-model:open="dividedModalOpen" title="Divided Work Mode (Multi-Model)">

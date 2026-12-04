@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -69,11 +68,13 @@ func promptLine(ctx context.Context, r *bufio.Reader, out io.Writer, prompt stri
 func newFilesCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "files",
-		Short: "Expose one explicitly chosen local directory via a sandboxed file connector",
-		Long:  "Configure, validate, audit, and connect a sandboxed local directory over LMA's outbound tunnel. Execution is disabled by default.",
+		Short: "Expose one or more explicitly chosen local directories via a sandboxed file connector",
+		Long:  "Configure, validate, audit, and connect sandboxed local directories (with optional labels) over LMA's outbound tunnel. Execution is disabled by default.",
 	}
 	cmd.AddCommand(
 		newFilesSetupCommand(),
+		newFilesAddCommand(),
+		newFilesRemoveCommand(),
 		newFilesConnectCommand(),
 		newFilesStatusCommand(),
 		newFilesAuditCommand(),
@@ -138,11 +139,39 @@ func newFilesSetupCommand() *cobra.Command {
 			cfg.AuditLogPath = defAudit
 
 			if dir, _ := cmd.Flags().GetString("dir"); strings.TrimSpace(dir) != "" {
-				abs, err := filepath.Abs(dir)
+				abs, err := expandUserPath(dir)
 				if err != nil {
 					return err
 				}
 				cfg.RootDir = abs
+			}
+			if extraDirs, _ := cmd.Flags().GetStringArray("add-dir"); len(extraDirs) > 0 {
+				for _, spec := range extraDirs {
+					dm, err := files.ParseDirMountSpec(spec)
+					if err != nil {
+						return fmt.Errorf("--add-dir %q: %w", spec, err)
+					}
+					abs, err := expandUserPath(dm.Path)
+					if err != nil {
+						return err
+					}
+					dm.Path = abs
+					cfg.Dirs = append(cfg.Dirs, dm)
+				}
+			}
+			if maxSize, _ := cmd.Flags().GetString("max-size"); strings.TrimSpace(maxSize) != "" {
+				n, err := ParseHumanBytes(maxSize)
+				if err != nil {
+					return fmt.Errorf("--max-size: %w", err)
+				}
+				cfg.MaxTotalBytes = n
+			}
+			if maxFileSize, _ := cmd.Flags().GetString("max-file-size"); strings.TrimSpace(maxFileSize) != "" {
+				n, err := ParseHumanBytes(maxFileSize)
+				if err != nil {
+					return fmt.Errorf("--max-file-size: %w", err)
+				}
+				cfg.MaxFileBytes = n
 			}
 			if maxB, _ := cmd.Flags().GetInt64("max-bytes"); maxB > 0 {
 				cfg.MaxTotalBytes = maxB
@@ -163,36 +192,159 @@ func newFilesSetupCommand() *cobra.Command {
 				cfg.Profile = profile
 			}
 
-			if !nonInteractive && cfg.RootDir == "" {
-				reader := bufio.NewReader(cmd.InOrStdin())
-				fmt.Fprintln(cmd.OutOrStdout(), "Guided file connector setup (press Ctrl+C or enter 'q' to cancel).")
-				line, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), "Absolute directory path to expose (required): ")
-				if err != nil {
-					return err
-				}
-				if line != "" {
-					abs, err := filepath.Abs(line)
+			useTUI, _ := cmd.Flags().GetBool("tui")
+			if !nonInteractive && ((cfg.RootDir == "" && len(cfg.Dirs) == 0) || useTUI) {
+				if isInteractiveTTY(cmd.InOrStdin(), cmd.OutOrStdout()) {
+					fields := []wizardField{
+						{
+							Key:         "dir",
+							Title:       "Directory to expose",
+							Description: "Path to the local folder you want to share with LMA (~ and relative paths are expanded).",
+							Placeholder: "~/Documents/lma-files",
+							Default:     cfg.RootDir,
+							Kind:        wizardFieldText,
+							Validate: func(v string, _ map[string]string) error {
+								if strings.TrimSpace(v) == "" {
+									return fmt.Errorf("a directory path is required")
+								}
+								abs, err := expandUserPath(v)
+								if err != nil {
+									return err
+								}
+								info, err := os.Stat(abs)
+								if err != nil {
+									return fmt.Errorf("directory does not exist: %s", abs)
+								}
+								if !info.IsDir() {
+									return fmt.Errorf("path is not a directory: %s", abs)
+								}
+								return nil
+							},
+						},
+						{
+							Key:         "label",
+							Title:       "Friendly name",
+							Description: "Shown in the LMA web UI instead of your full local path.",
+							Placeholder: "my-files",
+							Kind:        wizardFieldText,
+							DynamicDefault: func(answers map[string]string) string {
+								if abs, err := expandUserPath(answers["dir"]); err == nil && abs != "" {
+									return filepath.Base(filepath.Clean(abs))
+								}
+								return "files"
+							},
+						},
+						{
+							Key:         "max_total",
+							Title:       "Max total storage quota",
+							Description: "Supports units like 512MB, 2GB, 10GB (or raw bytes).",
+							Placeholder: "2GB",
+							Default:     FormatHumanBytes(cfg.MaxTotalBytes),
+							Kind:        wizardFieldText,
+							Validate: func(v string, _ map[string]string) error {
+								_, err := ParseHumanBytes(v)
+								return err
+							},
+						},
+						{
+							Key:         "max_file",
+							Title:       "Max single-file size",
+							Description: "Must be less than or equal to the total storage quota (e.g. 25MB, 100MB).",
+							Placeholder: "25MB",
+							Kind:        wizardFieldText,
+							DynamicDefault: func(answers map[string]string) string {
+								total, err := ParseHumanBytes(answers["max_total"])
+								if err == nil && total > 0 && cfg.MaxFileBytes > total {
+									return FormatHumanBytes(total)
+								}
+								return FormatHumanBytes(cfg.MaxFileBytes)
+							},
+							Validate: func(v string, answers map[string]string) error {
+								n, err := ParseHumanBytes(v)
+								if err != nil {
+									return err
+								}
+								if total, terr := ParseHumanBytes(answers["max_total"]); terr == nil && n > total {
+									return fmt.Errorf("cannot exceed total quota (%s)", FormatHumanBytes(total))
+								}
+								return nil
+							},
+						},
+						{
+							Key:         "execute",
+							Title:       "Isolated command execution",
+							Description: "Keep disabled unless you explicitly need sandboxed container execution.",
+							Default:     cfg.ExecuteMode,
+							Kind:        wizardFieldSelect,
+							Options: []wizardOption{
+								{Value: "none", Label: "None (Recommended)", Description: "File read/write only; no command execution"},
+								{Value: "docker", Label: "Docker", Description: "Run allowed commands in an isolated container"},
+								{Value: "kubernetes", Label: "Kubernetes", Description: "Run allowed commands as isolated Jobs"},
+							},
+						},
+					}
+
+					answers, err := runWizard(
+						cmd.Context(),
+						cmd.InOrStdin(),
+						cmd.OutOrStdout(),
+						"Local Model Anywhere · File Connector Setup",
+						"Configure ~/.config/lma/files.yaml",
+						fields,
+					)
+					if err != nil {
+						return err
+					}
+					abs, err := expandUserPath(answers["dir"])
 					if err != nil {
 						return err
 					}
 					cfg.RootDir = abs
-				}
-				szLine, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), fmt.Sprintf("Max total bytes [%d]: ", cfg.MaxTotalBytes))
-				if err != nil {
-					return err
-				}
-				if szLine != "" {
-					if n, err := strconv.ParseInt(szLine, 10, 64); err == nil {
+					cfg.Label = strings.TrimSpace(answers["label"])
+					if totalB, err := ParseHumanBytes(answers["max_total"]); err == nil {
+						cfg.MaxTotalBytes = totalB
+					}
+					if fileB, err := ParseHumanBytes(answers["max_file"]); err == nil {
+						cfg.MaxFileBytes = fileB
+					}
+					cfg.ExecuteMode = strings.ToLower(strings.TrimSpace(answers["execute"]))
+				} else {
+					reader := bufio.NewReader(cmd.InOrStdin())
+					fmt.Fprintln(cmd.OutOrStdout(), "Guided file connector setup (press Ctrl+C or enter 'q' to cancel).")
+					line, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), "Directory path to expose (required): ")
+					if err != nil {
+						return err
+					}
+					if line != "" {
+						abs, err := expandUserPath(line)
+						if err != nil {
+							return err
+						}
+						cfg.RootDir = abs
+					}
+					szLine, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), fmt.Sprintf("Max total size [%s]: ", FormatHumanBytes(cfg.MaxTotalBytes)))
+					if err != nil {
+						return err
+					}
+					if szLine != "" {
+						n, err := ParseHumanBytes(szLine)
+						if err != nil {
+							return err
+						}
 						cfg.MaxTotalBytes = n
 					}
+					exLine, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), fmt.Sprintf("Execution mode (none|docker|kubernetes) [%s]: ", cfg.ExecuteMode))
+					if err != nil {
+						return err
+					}
+					if exLine != "" {
+						cfg.ExecuteMode = strings.ToLower(exLine)
+					}
 				}
-				exLine, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), fmt.Sprintf("Execution mode (none|docker|kubernetes) [%s]: ", cfg.ExecuteMode))
-				if err != nil {
-					return err
-				}
-				if exLine != "" {
-					cfg.ExecuteMode = strings.ToLower(exLine)
-				}
+			}
+
+			if cfg.MaxFileBytes > cfg.MaxTotalBytes && cfg.MaxTotalBytes > 0 {
+				cfg.MaxFileBytes = cfg.MaxTotalBytes
 			}
 
 			if cfg.Label == "" && cfg.RootDir != "" {
@@ -204,9 +356,11 @@ func newFilesSetupCommand() *cobra.Command {
 
 			// Preview exact effective policy before writing.
 			fmt.Fprintln(cmd.OutOrStdout(), "Effective file connector policy preview:")
-			fmt.Fprintf(cmd.OutOrStdout(), "  Root directory : %s (friendly name: %s)\n", cfg.RootDir, cfg.Label)
+			for _, m := range cfg.EffectiveDirs() {
+				fmt.Fprintf(cmd.OutOrStdout(), "  Directory      : [%s] %s\n", m.Label, m.Path)
+			}
 			fmt.Fprintf(cmd.OutOrStdout(), "  Permissions    : read=%v write=%v delete=%v rename=%v execute=%s\n", cfg.AllowRead, cfg.AllowWrite, cfg.AllowDelete, cfg.AllowRename, cfg.ExecuteMode)
-			fmt.Fprintf(cmd.OutOrStdout(), "  Quotas         : max_total=%dB max_file=%dB max_count=%d\n", cfg.MaxTotalBytes, cfg.MaxFileBytes, cfg.MaxFileCount)
+			fmt.Fprintf(cmd.OutOrStdout(), "  Quotas         : max_total=%s max_file=%s max_count=%d\n", FormatHumanBytes(cfg.MaxTotalBytes), FormatHumanBytes(cfg.MaxFileBytes), cfg.MaxFileCount)
 			fmt.Fprintf(cmd.OutOrStdout(), "  Allowed types  : %s\n", strings.Join(cfg.AllowedTypes, ", "))
 			fmt.Fprintf(cmd.OutOrStdout(), "  Audit log      : %s\n", cfg.AuditLogPath)
 
@@ -219,14 +373,117 @@ func newFilesSetupCommand() *cobra.Command {
 	}
 	cmd.Flags().String("config", "", "path to files.yaml")
 	cmd.Flags().String("profile", "", "named server profile from config.yaml")
-	cmd.Flags().String("dir", "", "absolute path to expose")
+	cmd.Flags().String("dir", "", "directory path to expose")
+	cmd.Flags().StringArray("add-dir", nil, "additional labeled directory to expose (repeatable, format: label=/path or /path)")
 	cmd.Flags().String("audit-log", "", "path for local append-only audit log (must be outside --dir)")
-	cmd.Flags().Int64("max-bytes", 0, "total directory quota in bytes")
-	cmd.Flags().Int64("max-file-bytes", 0, "per-file size limit in bytes")
+	cmd.Flags().String("max-size", "", "total directory quota with units (e.g. 512MB, 2GB, 10GB)")
+	cmd.Flags().String("max-file-size", "", "per-file size limit with units (e.g. 25MB, 100MB)")
+	cmd.Flags().Int64("max-bytes", 0, "total directory quota in raw bytes")
+	cmd.Flags().Int64("max-file-bytes", 0, "per-file size limit in raw bytes")
 	cmd.Flags().StringSlice("allow-type", nil, "allowed MIME types")
 	cmd.Flags().String("execute", "none", "isolated execution mode: none|docker|kubernetes")
 	cmd.Flags().Bool("non-interactive", false, "disable interactive prompts")
-	cmd.Flags().Bool("tui", false, "use guided terminal wizard")
+	cmd.Flags().Bool("tui", false, "launch the interactive Bubble Tea setup wizard")
+	return cmd
+}
+
+func newFilesAddCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "add",
+		Short: "Add a labeled directory to files.yaml",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfgPath, _ := cmd.Flags().GetString("config")
+			cfg, usedPath, err := files.LoadEffectiveConfig(cfgPath, files.FlagOverrides{}, os.Getenv)
+			if err != nil {
+				return err
+			}
+			rawDir, _ := cmd.Flags().GetString("dir")
+			if strings.TrimSpace(rawDir) == "" {
+				return errors.New("--dir is required")
+			}
+			abs, err := expandUserPath(rawDir)
+			if err != nil {
+				return err
+			}
+			label, _ := cmd.Flags().GetString("label")
+			label = strings.TrimSpace(label)
+			if label == "" {
+				label = filepath.Base(filepath.Clean(abs))
+			}
+			if err := files.ValidateMountLabel(label); err != nil {
+				return err
+			}
+
+			// Migrate existing single RootDir into Dirs so all mounts live cleanly in Dirs.
+			mounts := cfg.EffectiveDirs()
+			for _, m := range mounts {
+				if strings.EqualFold(m.Label, label) {
+					return fmt.Errorf("a directory with label %q already exists (%s)", m.Label, m.Path)
+				}
+				if filepath.Clean(m.Path) == filepath.Clean(abs) {
+					return fmt.Errorf("directory %s is already configured under label %q", abs, m.Label)
+				}
+			}
+			cfg.Dirs = append(mounts, files.DirMount{Label: label, Path: abs})
+			cfg.RootDir = ""
+
+			if err := files.SaveConfig(usedPath, cfg); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Added [%s] %s to %s (%d total directories).\n", label, abs, usedPath, len(cfg.Dirs))
+			return nil
+		},
+	}
+	cmd.Flags().String("config", "", "path to files.yaml")
+	cmd.Flags().String("dir", "", "directory path to add (required)")
+	cmd.Flags().String("label", "", "friendly label for this directory (defaults to folder name)")
+	return cmd
+}
+
+func newFilesRemoveCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "remove",
+		Short: "Remove a labeled directory from files.yaml",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfgPath, _ := cmd.Flags().GetString("config")
+			cfg, usedPath, err := files.LoadEffectiveConfig(cfgPath, files.FlagOverrides{}, os.Getenv)
+			if err != nil {
+				return err
+			}
+			label, _ := cmd.Flags().GetString("label")
+			label = strings.TrimSpace(label)
+			if label == "" {
+				return errors.New("--label is required")
+			}
+
+			mounts := cfg.EffectiveDirs()
+			var remaining []files.DirMount
+			removed := false
+			for _, m := range mounts {
+				if strings.EqualFold(m.Label, label) {
+					removed = true
+					continue
+				}
+				remaining = append(remaining, m)
+			}
+			if !removed {
+				return fmt.Errorf("no configured directory with label %q", label)
+			}
+			if len(remaining) == 0 {
+				return errors.New("cannot remove the last remaining directory; keep at least one directory or delete files.yaml")
+			}
+			cfg.Dirs = remaining
+			cfg.RootDir = ""
+
+			if err := files.SaveConfig(usedPath, cfg); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Removed [%s] from %s (%d remaining).\n", label, usedPath, len(cfg.Dirs))
+			return nil
+		},
+	}
+	cmd.Flags().String("config", "", "path to files.yaml")
+	cmd.Flags().String("label", "", "label of the directory to remove (required)")
 	return cmd
 }
 
@@ -324,6 +581,9 @@ func newFilesStatusCommand() *cobra.Command {
 			auditCount, auditErr := sb.Audit().VerifyIntegrity()
 			fmt.Fprintf(cmd.OutOrStdout(), "Config file     : %s\n", usedPath)
 			fmt.Fprintf(cmd.OutOrStdout(), "Friendly name   : %s\n", q.FriendlyRootName)
+			for _, m := range cfg.EffectiveDirs() {
+				fmt.Fprintf(cmd.OutOrStdout(), "Directory       : [%s] %s\n", m.Label, m.Path)
+			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Usage           : %d / %d bytes (%d / %d files)\n", q.UsedBytes, q.MaxTotalBytes, q.FileCount, q.MaxFileCount)
 			fmt.Fprintf(cmd.OutOrStdout(), "Execute mode    : %s\n", cfg.ExecuteMode)
 			if auditErr != nil {

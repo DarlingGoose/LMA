@@ -5,27 +5,85 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/DarlingGoose/lma/internal/connector"
 	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/spf13/cobra"
 )
+
+func defaultMCPConfigPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "lma", "mcp.yaml"), nil
+}
+
+func fileExists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
 
 func newConnectCommand() *cobra.Command {
 	v := newIsolatedViper()
 	cmd := &cobra.Command{
 		Use:   "connect",
-		Short: "Connect local Ollama and/or MCP servers over one shared outbound tunnel",
-		Long:  "Runs local Ollama and/or MCP connectors in a single process sharing one authenticated WebSocket+yamux tunnel to LMA.",
+		Short: "Connect all configured local services (Ollama, files, data, MCP) over one shared tunnel",
+		Long:  "Runs configured local Ollama, sandboxed files, private data store, and MCP connectors in a single process sharing one authenticated WebSocket+yamux tunnel to LMA.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			enableOllama := v.GetBool("ollama")
-			mcpCfgPath := v.GetString("mcp-config")
-			enableData := v.GetBool("data")
-			if !enableOllama && mcpCfgPath == "" && !enableData {
-				return fmt.Errorf("enable --ollama, --data, and/or pass --mcp-config to connect at least one service")
+
+			// Files: enabled explicitly via --files/--files-config, or auto-enabled
+			// when ~/.config/lma/files.yaml exists and --files=false was not passed.
+			filesCfgPath := strings.TrimSpace(v.GetString("files-config"))
+			filesExplicit := cmd.Flags().Changed("files") || filesCfgPath != ""
+			enableFiles := v.GetBool("files") || filesCfgPath != ""
+			if !filesExplicit {
+				if defPath, err := files.DefaultConfigPath(); err == nil && fileExists(defPath) {
+					enableFiles = true
+					filesCfgPath = defPath
+				}
+			}
+
+			// Data: enabled explicitly via --data/--data-config, or auto-enabled
+			// when ~/.config/lma/data.yaml exists and --data=false was not passed.
+			dataCfgPath := strings.TrimSpace(v.GetString("data-config"))
+			dataExplicit := cmd.Flags().Changed("data") || dataCfgPath != ""
+			enableData := v.GetBool("data") || dataCfgPath != ""
+			if !dataExplicit {
+				if defPath, err := resolveDataConfigPath(""); err == nil && fileExists(defPath) {
+					enableData = true
+					dataCfgPath = defPath
+				}
+			}
+
+			// MCP: enabled explicitly via --mcp/--mcp-config, or auto-enabled
+			// when ~/.config/lma/mcp.yaml exists and --mcp=false was not passed.
+			mcpCfgPath := strings.TrimSpace(v.GetString("mcp-config"))
+			mcpExplicit := cmd.Flags().Changed("mcp") || mcpCfgPath != ""
+			enableMCP := v.GetBool("mcp") || mcpCfgPath != ""
+			if !mcpExplicit {
+				if defPath, err := defaultMCPConfigPath(); err == nil && fileExists(defPath) {
+					enableMCP = true
+					mcpCfgPath = defPath
+				}
+			} else if enableMCP && mcpCfgPath == "" {
+				if defPath, err := defaultMCPConfigPath(); err == nil {
+					mcpCfgPath = defPath
+				}
+			}
+
+			if !enableOllama && !enableFiles && !enableData && !enableMCP {
+				return fmt.Errorf("no services enabled; enable --ollama, --files, --data, and/or --mcp-config")
 			}
 
 			configPath, credPath, err := configFiles()
@@ -57,11 +115,30 @@ func newConnectCommand() *cobra.Command {
 			runCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
+			activeServices := make([]string, 0, 4)
+			if enableOllama {
+				activeServices = append(activeServices, "ollama")
+			}
+
+			var sb *files.Sandbox
+			if enableFiles {
+				fcfg, _, err := files.LoadEffectiveConfig(filesCfgPath, files.FlagOverrides{}, os.Getenv)
+				if err != nil {
+					return fmt.Errorf("load files config: %w", err)
+				}
+				sb, err = files.NewSandbox(fcfg, nil)
+				if err != nil {
+					return fmt.Errorf("initialize file sandbox: %w", err)
+				}
+				defer sb.Close()
+				activeServices = append(activeServices, fmt.Sprintf("files(%s)", sb.FriendlyName()))
+			}
+
 			var mgr *mcp.Manager
-			if mcpCfgPath != "" {
+			if enableMCP && mcpCfgPath != "" {
 				mcpCfg, err := mcp.LoadConfig(mcpCfgPath)
 				if err != nil {
-					return err
+					return fmt.Errorf("load mcp config: %w", err)
 				}
 				mgr, err = mcp.NewManager(mcpCfg, Version, logger)
 				if err != nil {
@@ -71,15 +148,16 @@ func newConnectCommand() *cobra.Command {
 					return err
 				}
 				defer mgr.Close()
+				activeServices = append(activeServices, "mcp")
 			}
 
 			var ls *datastore.LocalStore
 			if enableData {
-				dataCfgPath, err := resolveDataConfigPath(v.GetString("data-config"))
+				resolvedDataCfg, err := resolveDataConfigPath(dataCfgPath)
 				if err != nil {
 					return err
 				}
-				dataCfg, err := datastore.LoadConfig(dataCfgPath)
+				dataCfg, err := datastore.LoadConfig(resolvedDataCfg)
 				if err != nil {
 					return fmt.Errorf("load data config: %w", err)
 				}
@@ -92,6 +170,7 @@ func newConnectCommand() *cobra.Command {
 					return err
 				}
 				defer ls.Close()
+				activeServices = append(activeServices, "data")
 			}
 
 			agent, err := connector.NewAgent(connector.AgentConfig{
@@ -106,13 +185,18 @@ func newConnectCommand() *cobra.Command {
 				EnableOllama:      enableOllama,
 				OllamaURL:         v.GetString("ollama-url"),
 				AllowRemoteOllama: v.GetBool("allow-remote-ollama"),
+				FileSandbox:       sb,
 				MCPManager:        mgr,
 				DataStore:         ls,
 			})
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Connecting device %s (profile %s) to %s...\n", cred.ConnectorID, profile, serverURL)
+			fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"Connecting device %s (profile %s) to %s [services: %s]...\n",
+				cred.ConnectorID, profile, serverURL, strings.Join(activeServices, ", "),
+			)
 			return agent.Run(runCtx)
 		},
 	}
@@ -120,15 +204,24 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().Bool("ollama", true, "enable local Ollama connector on this tunnel")
 	cmd.Flags().String("ollama-url", connector.DefaultOllamaURL, "local Ollama base URL (loopback by default)")
 	cmd.Flags().Bool("allow-remote-ollama", false, "allow connecting to a non-loopback Ollama URL")
+	cmd.Flags().Bool("files", false, "enable sandboxed local files connector (auto-enabled when ~/.config/lma/files.yaml exists)")
+	cmd.Flags().String("files-config", "", "optional path to files.yaml")
+	cmd.Flags().Bool("mcp", false, "enable local MCP connector (auto-enabled when ~/.config/lma/mcp.yaml exists)")
 	cmd.Flags().String("mcp-config", "", "optional YAML file defining approved local MCP servers")
-	cmd.Flags().Bool("data", false, "enable personal local private data store on this tunnel")
+	cmd.Flags().Bool("data", false, "enable personal local private data store (auto-enabled when ~/.config/lma/data.yaml exists)")
 	cmd.Flags().String("data-config", "", "optional path to data.yaml when --data is enabled")
 	cmd.Flags().String("profile", "", "local profile name")
 	cmd.Flags().String("server", "", "API base URL override (must match profile credential origin)")
 	cmd.Flags().String("device-name", "", "display name for this connector")
 	cmd.Flags().Int("capacity", 4, "maximum concurrent streams handled by this connector")
 	cmd.Flags().Duration("heartbeat-interval", 5*time.Second, "capability and health heartbeat interval")
-	for _, key := range []string{"ollama", "ollama-url", "allow-remote-ollama", "mcp-config", "data", "data-config", "profile", "server", "device-name", "capacity", "heartbeat-interval"} {
+	for _, key := range []string{
+		"ollama", "ollama-url", "allow-remote-ollama",
+		"files", "files-config",
+		"mcp", "mcp-config",
+		"data", "data-config",
+		"profile", "server", "device-name", "capacity", "heartbeat-interval",
+	} {
 		_ = v.BindPFlag(key, cmd.Flags().Lookup(key))
 	}
 	return cmd

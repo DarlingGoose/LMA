@@ -86,6 +86,13 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			preferred_connector_id CHAR(36) NOT NULL,
 			updated_at DATETIME(6) NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_connector_model_defaults (
+			user_id VARCHAR(36) NOT NULL,
+			connector_id CHAR(36) NOT NULL,
+			default_model VARCHAR(255) NOT NULL,
+			updated_at DATETIME(6) NOT NULL,
+			PRIMARY KEY (user_id, connector_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS lma_inference_usage (
 			id CHAR(36) PRIMARY KEY,
 			connector_id CHAR(36) NOT NULL,
@@ -282,6 +289,35 @@ func (s Store) SetPreferredConnector(ctx context.Context, userID, connectorID st
 		userID, connectorID, time.Now().UTC(),
 	)
 	return err
+}
+
+func (s Store) SetDefaultModel(ctx context.Context, userID, connectorID, modelName string) error {
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO lma_connector_model_defaults (user_id, connector_id, default_model, updated_at)
+		 VALUES (?, ?, ?, UTC_TIMESTAMP(6))
+		 ON DUPLICATE KEY UPDATE default_model=VALUES(default_model), updated_at=UTC_TIMESTAMP(6)`,
+		userID, connectorID, modelName,
+	)
+	return err
+}
+
+func (s Store) ListDefaultModels(ctx context.Context, userID string) (map[string]string, error) {
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT connector_id, default_model FROM lma_connector_model_defaults WHERE user_id=?`, userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var connID, model string
+		if err := rows.Scan(&connID, &model); err != nil {
+			return nil, err
+		}
+		out[connID] = model
+	}
+	return out, rows.Err()
 }
 
 func (s Store) GetPreferredConnector(ctx context.Context, userID string) (string, error) {

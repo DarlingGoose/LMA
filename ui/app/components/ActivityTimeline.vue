@@ -1,62 +1,153 @@
 <script setup lang="ts">
 import type { ActivityEventItem } from '~/types/api'
 
-defineProps<{
+const props = defineProps<{
   events: ActivityEventItem[]
   streaming?: boolean
 }>()
 
+const expanded = ref(false)
+
+const latestEvent = computed(() => props.events[props.events.length - 1] ?? null)
+const hasError = computed(() => props.events.some(e => e.kind === 'error' || e.status === 'failed'))
+const hasRunningTool = computed(() => props.events.some(e => (e.kind === 'tool' || e.kind === 'compaction') && e.status === 'running'))
+
+// Meaningful steps to show when expanded (skip noisy duplicate status transitions)
+const detailSteps = computed(() =>
+  props.events.filter(e => e.kind === 'tool' || e.kind === 'compaction' || e.kind === 'connection' || e.kind === 'error' || e.kind === 'cancelled'),
+)
+
+const headlineLabel = computed(() => {
+  const last = latestEvent.value
+  if (!last) return ''
+  if (last.kind === 'error') return last.detail || 'Response interrupted'
+  if (last.kind === 'cancelled') return 'Stopped'
+  if (!props.streaming) {
+    const toolCount = props.events.filter(e => e.kind === 'tool').length
+    if (toolCount > 0) return `Used ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}`
+    return `${detailSteps.value.length || props.events.length} ${(detailSteps.value.length || props.events.length) === 1 ? 'step' : 'steps'}`
+  }
+  const lower = last.label.toLowerCase()
+  if (lower.includes('generating')) return 'Streaming…'
+  if (lower.includes('waiting')) return 'Thinking…'
+  if (lower.includes('finalizing')) return 'Finishing…'
+  return `${last.label}…`
+})
+
+// Only show after completion if there were tools, errors, cancellations, or compaction events.
+const shouldRender = computed(() => {
+  if (props.events.length === 0) return false
+  if (props.streaming) return true
+  return detailSteps.value.some(e => e.kind !== 'connection')
+})
+
+const showList = computed(() => {
+  if (detailSteps.value.length === 0) return false
+  if (props.streaming && hasRunningTool.value) return true
+  return expanded.value
+})
+
 function iconFor(ev: ActivityEventItem): string {
-  if (ev.kind === 'connection') return 'i-lucide-plug'
+  if (ev.status === 'running') return 'i-lucide-loader-circle'
+  if (ev.kind === 'error' || ev.status === 'failed') return 'i-lucide-circle-x'
+  if (ev.kind === 'cancelled') return 'i-lucide-square'
   if (ev.kind === 'tool') return 'i-lucide-wrench'
   if (ev.kind === 'compaction') return 'i-lucide-layers'
-  if (ev.kind === 'cancelled') return 'i-lucide-square'
-  if (ev.kind === 'error') return 'i-lucide-alert-circle'
-  return 'i-lucide-activity'
+  if (ev.kind === 'connection') return 'i-lucide-route'
+  return 'i-lucide-check-circle-2'
 }
 </script>
 
 <template>
-  <div
-    v-if="events.length > 0"
-    class="rounded-lg border border-muted bg-muted/30 px-3 py-2 text-xs space-y-1.5"
-    role="status"
-    aria-live="polite"
-    aria-label="Assistant activity timeline"
-  >
-    <div class="flex items-center justify-between">
-      <span class="font-medium text-highlighted flex items-center gap-1.5">
-        <UIcon
-          :name="streaming ? 'i-lucide-loader-circle' : 'i-lucide-check-circle-2'"
-          class="size-3.5 text-primary"
-          :class="{ 'animate-spin': streaming }"
-        />
-        {{ streaming ? 'Live activity' : 'Turn activity' }}
-      </span>
-      <span class="text-muted">{{ events.length }} event{{ events.length === 1 ? '' : 's' }}</span>
+  <div v-if="shouldRender" role="status" aria-live="polite" aria-label="Turn activity">
+    <!-- Active streaming bar -->
+    <div
+      v-if="streaming"
+      class="rounded-lg border border-default/70 bg-elevated/60 px-3 py-2 text-xs space-y-2"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <UIcon
+            :name="hasError ? 'i-lucide-circle-alert' : 'i-lucide-loader-circle'"
+            class="size-3.5 shrink-0"
+            :class="hasError ? 'text-error' : 'animate-spin text-primary'"
+          />
+          <span class="font-medium text-highlighted truncate">{{ headlineLabel }}</span>
+        </div>
+
+        <button
+          v-if="detailSteps.length > 0"
+          type="button"
+          class="inline-flex items-center gap-1 text-[11px] text-muted hover:text-highlighted transition cursor-pointer shrink-0"
+          :aria-expanded="showList"
+          @click="expanded = !expanded"
+        >
+          <span>{{ detailSteps.length }} {{ detailSteps.length === 1 ? 'step' : 'steps' }}</span>
+          <UIcon
+            name="i-lucide-chevron-down"
+            class="size-3 transition-transform"
+            :class="showList ? '' : '-rotate-90'"
+          />
+        </button>
+      </div>
+
+      <div v-if="showList" class="space-y-1 pt-1.5 border-t border-muted/70">
+        <div
+          v-for="ev in detailSteps"
+          :key="ev.id"
+          class="flex items-center gap-2 text-[11px]"
+          :class="ev.status === 'running' ? 'text-primary font-medium' : ev.kind === 'error' || ev.status === 'failed' ? 'text-error' : 'text-muted'"
+        >
+          <UIcon
+            :name="iconFor(ev)"
+            class="size-3.5 shrink-0"
+            :class="{
+              'animate-spin': ev.status === 'running',
+              'text-success': ev.status === 'completed' && ev.kind !== 'error',
+            }"
+          />
+          <span class="truncate">{{ ev.label }}</span>
+          <span v-if="ev.detail" class="truncate opacity-75">· {{ ev.detail }}</span>
+        </div>
+      </div>
     </div>
 
-    <ol class="space-y-1">
-      <li
-        v-for="ev in events"
-        :key="ev.id"
-        class="flex items-start gap-2 text-muted"
+    <!-- Completed compact collapsible pill -->
+    <div v-else class="space-y-1.5">
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-md border border-muted bg-elevated/50 px-2.5 py-1 text-[11px] text-muted hover:text-highlighted hover:bg-elevated transition cursor-pointer"
+        :aria-expanded="expanded"
+        @click="expanded = !expanded"
       >
         <UIcon
-          :name="iconFor(ev)"
-          class="size-3.5 mt-0.5 shrink-0"
-          :class="{
-            'text-error': ev.kind === 'error' || ev.status === 'failed',
-            'text-warning': ev.kind === 'cancelled',
-            'text-primary': ev.status === 'running',
-            'text-success': ev.status === 'completed',
-          }"
+          :name="hasError ? 'i-lucide-circle-alert' : 'i-lucide-check-circle-2'"
+          class="size-3.5"
+          :class="hasError ? 'text-error' : 'text-success'"
         />
-        <div class="min-w-0 flex-1">
-          <span class="text-default font-medium">{{ ev.label }}</span>
-          <span v-if="ev.detail" class="ml-1.5 text-muted">{{ ev.detail }}</span>
+        <span>{{ headlineLabel }}</span>
+        <UIcon
+          name="i-lucide-chevron-down"
+          class="size-3 transition-transform"
+          :class="expanded ? '' : '-rotate-90'"
+        />
+      </button>
+
+      <div
+        v-if="expanded"
+        class="rounded-lg border border-muted bg-elevated/40 px-3 py-2 space-y-1"
+      >
+        <div
+          v-for="ev in detailSteps"
+          :key="ev.id"
+          class="flex items-center gap-2 text-[11px] text-muted"
+          :class="{ 'text-error': ev.kind === 'error' || ev.status === 'failed' }"
+        >
+          <UIcon :name="iconFor(ev)" class="size-3.5 shrink-0" />
+          <span class="truncate">{{ ev.label }}</span>
+          <span v-if="ev.detail" class="truncate opacity-75">· {{ ev.detail }}</span>
         </div>
-      </li>
-    </ol>
+      </div>
+    </div>
   </div>
 </template>

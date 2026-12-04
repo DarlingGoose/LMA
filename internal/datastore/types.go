@@ -139,11 +139,13 @@ type MemoryRecord struct {
 }
 
 type RetentionPolicy struct {
-	UserID              string    `json:"user_id"`
-	ChatRetentionDays   *int      `json:"chat_retention_days,omitempty"`
-	MemoryRetentionDays *int      `json:"memory_retention_days,omitempty"`
-	MemoryOptIn         bool      `json:"memory_opt_in"`
-	UpdatedAt           time.Time `json:"updated_at"`
+	UserID               string    `json:"user_id"`
+	ChatRetentionDays    *int      `json:"chat_retention_days,omitempty"`
+	MemoryRetentionDays  *int      `json:"memory_retention_days,omitempty"`
+	MemoryOptIn          bool      `json:"memory_opt_in"`
+	MemoryAutoConfirm    bool      `json:"memory_auto_confirm"`
+	MemoryExtractorModel string    `json:"memory_extractor_model,omitempty"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 type SearchQuery struct {

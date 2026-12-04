@@ -24,14 +24,73 @@ const emit = defineEmits<{
   openAttach: []
 }>()
 
+const api = useApi()
 const draft = ref('')
 const editingId = ref<string | null>(null)
 const editingText = ref('')
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
 
+// Slack-style @username mention autocomplete
+const mentionResults = ref<Array<{ username: string }>>([])
+const mentionOpen = ref(false)
+const mentionActiveIndex = ref(0)
+const mentionRange = ref<{ start: number; end: number } | null>(null)
+let mentionTimer: ReturnType<typeof setTimeout> | null = null
+
+function updateMentionTrigger() {
+  const el = textareaRef.value
+  const pos = el?.selectionStart ?? draft.value.length
+  const before = draft.value.slice(0, pos)
+  const match = before.match(/(?:^|\s)@([a-zA-Z0-9._-]*)$/)
+  if (!match) {
+    mentionOpen.value = false
+    mentionResults.value = []
+    mentionRange.value = null
+    return
+  }
+  const q = match[1] ?? ''
+  const atOffset = before.lastIndexOf('@')
+  mentionRange.value = { start: atOffset, end: pos }
+  if (mentionTimer) clearTimeout(mentionTimer)
+  mentionTimer = setTimeout(async () => {
+    try {
+      const res = await api.request<{ users?: Array<{ username: string }> }>('/v1/users/search', {
+        query: { q },
+      })
+      mentionResults.value = res.users ?? []
+      mentionActiveIndex.value = 0
+      mentionOpen.value = mentionResults.value.length > 0
+    } catch {
+      mentionResults.value = []
+      mentionOpen.value = false
+    }
+  }, 150)
+}
+
+function insertMention(username: string) {
+  const range = mentionRange.value
+  if (!range) return
+  const replacement = `@${username} `
+  draft.value = draft.value.slice(0, range.start) + replacement + draft.value.slice(range.end)
+  mentionOpen.value = false
+  mentionResults.value = []
+  mentionRange.value = null
+  const nextPos = range.start + replacement.length
+  nextTick(() => {
+    textareaRef.value?.focus()
+    textareaRef.value?.setSelectionRange(nextPos, nextPos)
+  })
+}
+
+onBeforeUnmount(() => {
+  if (mentionTimer) clearTimeout(mentionTimer)
+})
+
 function handleSubmit() {
   const text = draft.value.trim()
   if (!text) return
+  mentionOpen.value = false
+  mentionResults.value = []
   if (props.streaming) {
     emit('queueFollowUp', text)
   } else {
@@ -42,6 +101,31 @@ function handleSubmit() {
 }
 
 function handleKeydown(ev: KeyboardEvent) {
+  if (mentionOpen.value && mentionResults.value.length > 0) {
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault()
+      mentionActiveIndex.value = (mentionActiveIndex.value + 1) % mentionResults.value.length
+      return
+    }
+    if (ev.key === 'ArrowUp') {
+      ev.preventDefault()
+      mentionActiveIndex.value = (mentionActiveIndex.value - 1 + mentionResults.value.length) % mentionResults.value.length
+      return
+    }
+    if (ev.key === 'Enter' || ev.key === 'Tab') {
+      const picked = mentionResults.value[mentionActiveIndex.value]
+      if (picked) {
+        ev.preventDefault()
+        insertMention(picked.username)
+        return
+      }
+    }
+    if (ev.key === 'Escape') {
+      ev.preventDefault()
+      mentionOpen.value = false
+      return
+    }
+  }
   if (ev.key === 'Enter' && !ev.shiftKey) {
     ev.preventDefault()
     handleSubmit()
@@ -207,9 +291,34 @@ defineExpose({
 
     <!-- Composer box (stays enabled during streaming for queued follow-ups) -->
     <form
-      class="rounded-xl border border-default bg-elevated p-2.5 focus-within:border-primary transition-colors"
+      class="relative rounded-xl border border-default bg-elevated p-2.5 focus-within:border-primary transition-colors"
       @submit.prevent="handleSubmit"
     >
+      <!-- Slack-style @mention autocomplete popover -->
+      <div
+        v-if="mentionOpen && mentionResults.length > 0"
+        role="listbox"
+        aria-label="Mention a public user"
+        class="absolute left-2.5 right-2.5 bottom-full mb-1.5 z-50 max-h-48 overflow-y-auto rounded-lg border border-muted bg-elevated shadow-lg divide-y divide-muted"
+      >
+        <button
+          v-for="(u, idx) in mentionResults"
+          :key="u.username"
+          type="button"
+          role="option"
+          :aria-selected="idx === mentionActiveIndex"
+          class="w-full text-left px-3 py-1.5 text-xs flex items-center justify-between gap-2 transition-colors"
+          :class="idx === mentionActiveIndex ? 'bg-accented/60 text-highlighted' : 'hover:bg-muted/60 text-default'"
+          @mousedown.prevent="insertMention(u.username)"
+        >
+          <span class="flex items-center gap-2 min-w-0">
+            <UserAvatar :username="u.username" size="xs" />
+            <span class="font-medium truncate">@{{ u.username }}</span>
+          </span>
+          <span class="text-[11px] text-muted shrink-0">Public</span>
+        </button>
+      </div>
+
       <textarea
         ref="textareaRef"
         v-model="draft"
@@ -220,6 +329,8 @@ defineExpose({
           : 'Message your local model… (Enter to send, Shift+Enter for newline)'"
         aria-label="Chat message composer"
         class="w-full resize-none bg-transparent text-base sm:text-sm text-default placeholder:text-dimmed focus:outline-none"
+        @input="updateMentionTrigger"
+        @click="updateMentionTrigger"
         @keydown="handleKeydown"
       />
 

@@ -57,6 +57,7 @@ export interface WorkspaceInvitationRecord {
 export interface ConnectorCapabilities {
   ollama?: {
     models?: Array<string | OllamaModelInfo>
+    running_models?: Array<{ name: string }>
     gpu_info?: string
   }
   mcp?: {
@@ -120,6 +121,7 @@ export interface OllamaModelInfo {
   digest?: string
   modified_at?: string
   running?: boolean
+  loaded?: boolean
 }
 
 export interface ModelPullPreflight {
@@ -332,6 +334,7 @@ export interface ConversationSummary {
   instruction_override?: string
   instructions_disabled?: boolean
   updated_at: string
+  last_activity_at?: string
   created_at?: string
 }
 

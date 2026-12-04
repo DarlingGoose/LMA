@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -47,6 +48,10 @@ func newDataSetupCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			nonInteractive, _ := cmd.Flags().GetBool("non-interactive")
+			useTUI, _ := cmd.Flags().GetBool("tui")
+			explicitFlags := cmd.Flags().Changed("storage-dir") || cmd.Flags().Changed("encrypt") || cmd.Flags().Changed("backup-dir") || cmd.Flags().Changed("key-file")
+
 			storageDir := v.GetString("storage-dir")
 			if storageDir == "" {
 				storageDir, err = datastore.DefaultStorageDir()
@@ -54,25 +59,77 @@ func newDataSetupCommand() *cobra.Command {
 					return err
 				}
 			} else {
-				storageDir, err = filepath.Abs(storageDir)
+				storageDir, err = expandUserPath(storageDir)
 				if err != nil {
 					return err
 				}
 			}
 			encrypt := v.GetBool("encrypt")
 			keyFile := v.GetString("key-file")
+			backupDir := v.GetString("backup-dir")
+
+			if !nonInteractive && (!explicitFlags || useTUI) && isInteractiveTTY(cmd.InOrStdin(), cmd.OutOrStdout()) {
+				encDefault := "no"
+				if encrypt {
+					encDefault = "yes"
+				}
+				answers, err := runWizard(
+					cmd.Context(),
+					cmd.InOrStdin(),
+					cmd.OutOrStdout(),
+					"Local Model Anywhere · Local Private Data Setup",
+					"Configure ~/.config/lma/data.yaml",
+					[]wizardField{
+						{
+							Key:         "storage_dir",
+							Title:       "Local data directory",
+							Description: "Where your private chats, memories, and instructions will be stored locally.",
+							Placeholder: storageDir,
+							Default:     storageDir,
+							Kind:        wizardFieldText,
+						},
+						{
+							Key:         "encrypt",
+							Title:       "Encrypt local data at rest?",
+							Description: "Generates a 256-bit key file (0600) next to data.yaml.",
+							Default:     encDefault,
+							Kind:        wizardFieldSelect,
+							Options: []wizardOption{
+								{Value: "yes", Label: "Yes (Recommended)", Description: "Encrypt stored chats & memories with AES-256-GCM"},
+								{Value: "no", Label: "No", Description: "Store unencrypted SQLite files on local disk"},
+							},
+						},
+						{
+							Key:         "backup_dir",
+							Title:       "Backup directory (optional)",
+							Description: "Leave blank to skip configuring a default backup folder.",
+							Placeholder: "(optional)",
+							Default:     backupDir,
+							Kind:        wizardFieldText,
+						},
+					},
+				)
+				if err != nil {
+					return err
+				}
+				if abs, err := expandUserPath(answers["storage_dir"]); err == nil && abs != "" {
+					storageDir = abs
+				}
+				encrypt = answers["encrypt"] == "yes"
+				backupDir = strings.TrimSpace(answers["backup_dir"])
+			}
+
 			if encrypt && keyFile == "" {
 				keyFile = filepath.Join(filepath.Dir(cfgPath), "data.key")
 			}
 			if keyFile != "" {
-				keyFile, err = filepath.Abs(keyFile)
+				keyFile, err = expandUserPath(keyFile)
 				if err != nil {
 					return err
 				}
 			}
-			backupDir := v.GetString("backup-dir")
 			if backupDir != "" {
-				backupDir, err = filepath.Abs(backupDir)
+				backupDir, err = expandUserPath(backupDir)
 				if err != nil {
 					return err
 				}
@@ -124,6 +181,8 @@ func newDataSetupCommand() *cobra.Command {
 	cmd.Flags().Bool("encrypt", false, "enable AES-256-GCM encryption at rest with a user-owned key")
 	cmd.Flags().String("key-file", "", "path to user-only (0600) 32-byte encryption key file")
 	cmd.Flags().String("backup-dir", "", "optional default directory for local backups")
+	cmd.Flags().Bool("non-interactive", false, "disable interactive setup wizard")
+	cmd.Flags().Bool("tui", false, "launch the interactive Bubble Tea setup wizard")
 	for _, k := range []string{"config", "storage-dir", "encrypt", "key-file", "backup-dir"} {
 		_ = v.BindPFlag(k, cmd.Flags().Lookup(k))
 	}

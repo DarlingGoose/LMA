@@ -47,6 +47,7 @@ type Service struct {
 	Policy        authz.Policy
 	OnAudit       func(ctx context.Context, ev AuditEvent)
 	OnRevoke      func(ctx context.Context, connectorID string)
+	OnPurge       func(ctx context.Context, connectorID, ownerUserID string)
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
@@ -575,6 +576,32 @@ func (s Service) Devices(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.Policy.Check(r.Context(), principal, authz.Resource{ScopeKind: authz.UserScope, ScopeID: userID, ConnectorID: id}, authz.ConnectorRevoke); err != nil {
 			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if r.URL.Query().Get("purge") == "true" {
+			if s.OnRevoke != nil {
+				s.OnRevoke(r.Context(), id)
+			}
+			result, err := s.DB.ExecContext(r.Context(), `DELETE FROM lma_devices WHERE id=? AND user_id=?`, id, userID)
+			if err != nil {
+				http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			count, _ := result.RowsAffected()
+			if s.OnPurge != nil {
+				s.OnPurge(r.Context(), id, userID)
+			}
+			if count == 0 {
+				// Still allow cleaning up an orphaned connector row if OnPurge ran.
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			s.audit(r.Context(), AuditEvent{
+				ActorKind: string(authz.BrowserPrincipal), ActorID: userID,
+				ScopeKind: string(authz.UserScope), ScopeID: userID,
+				Operation: string(authz.ConnectorRevoke), TargetID: id, Decision: "purge", StatusCode: http.StatusNoContent,
+			})
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		result, err := s.DB.ExecContext(r.Context(), `UPDATE lma_devices SET revoked_at=UTC_TIMESTAMP(6) WHERE id=? AND user_id=? AND revoked_at IS NULL`, id, userID)
