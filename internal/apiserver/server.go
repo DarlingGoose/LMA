@@ -903,10 +903,33 @@ func isWebSocketUpgrade(r *http.Request) bool {
 		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
 }
 
+// isAllowedOrigin accepts either the configured browser UI origin (PublicURL)
+// or a true same-origin request matching the API's own Host and scheme (e.g.
+// HTML form POSTs on /v1/auth/cli/authorize when the API runs on a separate
+// subdomain such as https://lma-api.example.com).
+func isAllowedOrigin(origin, allowed, scheme string, r *http.Request) bool {
+	if origin == "" {
+		return false
+	}
+	if strings.EqualFold(origin, allowed) {
+		return true
+	}
+	if r != nil && r.Host != "" && scheme != "" {
+		if strings.EqualFold(origin, scheme+"://"+r.Host) {
+			return true
+		}
+	}
+	return false
+}
+
 // originGuard rejects cross-site browser mutations and cross-site WebSocket
 // upgrades even when no Origin header is sent. Native clients must use bearer
 // authentication on their separate API routes.
 func originGuard(allowed string) func(http.Handler) http.Handler {
+	allowedScheme := "https"
+	if u, err := url.Parse(allowed); err == nil && u.Scheme != "" {
+		allowedScheme = u.Scheme
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if isWebSocketUpgrade(r) {
@@ -914,7 +937,7 @@ func originGuard(allowed string) func(http.Handler) http.Handler {
 				// browser WebSocket upgrades must present the exact allowed Origin.
 				if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
 					origin := r.Header.Get("Origin")
-					if !strings.EqualFold(origin, allowed) {
+					if !isAllowedOrigin(origin, allowed, allowedScheme, r) {
 						http.Error(w, "forbidden websocket origin", http.StatusForbidden)
 						return
 					}
@@ -922,12 +945,12 @@ func originGuard(allowed string) func(http.Handler) http.Handler {
 			}
 			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && !isNativeBearerPath(r) {
 				origin := r.Header.Get("Origin")
-				if !strings.EqualFold(origin, allowed) {
+				if !isAllowedOrigin(origin, allowed, allowedScheme, r) {
 					http.Error(w, "forbidden origin", http.StatusForbidden)
 					return
 				}
 			}
-			if origin := r.Header.Get("Origin"); origin != "" && !strings.EqualFold(origin, allowed) {
+			if origin := r.Header.Get("Origin"); origin != "" && !isAllowedOrigin(origin, allowed, allowedScheme, r) {
 				http.Error(w, "forbidden origin", http.StatusForbidden)
 				return
 			}

@@ -26,7 +26,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const defaultServer = "https://lma.darlinggoose.com/api"
+const defaultServer = "https://lma-api.darlinggoose.com"
 
 type profileConfig struct {
 	Version       int    `yaml:"version"`
@@ -141,11 +141,8 @@ func normalizeServer(raw string) (string, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")) {
 		return "", errors.New("server requires HTTPS except for loopback development")
 	}
-	if u.Path == "" && u.Scheme == "https" {
-		u.Path = "/api"
-	}
 	if u.Path != "" && u.Path != "/api" {
-		return "", errors.New("server API base must end in /api or be the local root")
+		return "", errors.New("server API base must be the root origin or end in /api")
 	}
 	return u.String(), nil
 }
@@ -171,7 +168,7 @@ func newAuthCommand() *cobra.Command {
 			return loginCLI(cmd, server, profile, noBrowser)
 		},
 	}
-	login.Flags().StringVar(&server, "server", "", "API base URL (overrides LMA_SERVER_URL, profile config, and default https://lma.darlinggoose.com/api)")
+	login.Flags().StringVar(&server, "server", "", "API base URL (overrides LMA_SERVER_URL, profile config, and default https://lma-api.darlinggoose.com)")
 	login.Flags().StringVar(&profile, "profile", "", "local profile name (defaults to active_profile or 'default')")
 	login.Flags().BoolVar(&noBrowser, "no-browser", false, "print the authorization URL without opening a browser")
 	login.Flags().BoolVar(&deviceFlow, "device", false, "use headless RFC 8628 device authorization (no browser or loopback port required)")

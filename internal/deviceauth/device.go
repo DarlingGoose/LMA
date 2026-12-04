@@ -161,7 +161,85 @@ func (s Service) currentUser(w http.ResponseWriter, r *http.Request) (string, bo
 	return u.UserID, true
 }
 
-var consentPage = template.Must(template.New("consent").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Connect LMA CLI</title><h1>Connect this device?</h1><p>The LMA CLI is requesting access to your account. Approve only if you started this sign-in.</p><form method="post"><input type="hidden" name="request_id" value="{{.ID}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button name="decision" value="allow">Allow</button><button name="decision" value="deny">Deny</button></form></html>`))
+var consentPage = template.Must(template.New("consent").Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect LMA CLI — Local Model Anywhere</title>
+<style>
+  :root {
+    --bg: #f3f5f4; --surface: #fbfcfb; --muted-bg: #e8ecea;
+    --border: rgba(27,32,34,.14); --text: #1b2022; --muted: #515d5a;
+    --primary: #2d6a57; --primary-hover: #225243; --on-primary: #ffffff;
+    --danger-bg: rgba(185,28,28,.08); --danger-text: #b91c1c; --danger-border: rgba(185,28,28,.22);
+    --shadow: 0 2px 6px rgba(27,32,34,.05), 0 14px 32px rgba(27,32,34,.08);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151719; --surface: #202428; --muted-bg: #1a1d20;
+      --border: rgba(231,233,231,.14); --text: #e7e9e7; --muted: #a8b1b0;
+      --primary: #8ac6ac; --primary-hover: #a0d4be; --on-primary: #151719;
+      --danger-bg: rgba(248,113,113,.12); --danger-text: #fca5a5; --danger-border: rgba(248,113,113,.28);
+      --shadow: 0 4px 12px rgba(0,0,0,.32), 0 18px 42px rgba(0,0,0,.38);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    padding: 1.25rem; background: var(--bg); color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.5;
+  }
+  .card {
+    width: 100%; max-width: 26rem; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 0.9rem;
+    box-shadow: var(--shadow); padding: 1.75rem;
+  }
+  .badge {
+    display: inline-flex; align-items: center; gap: 0.4rem;
+    font-size: 0.75rem; font-weight: 600; color: var(--primary);
+    background: var(--muted-bg); padding: 0.25rem 0.6rem; border-radius: 999px;
+    margin-bottom: 0.85rem;
+  }
+  h1 { margin: 0 0 0.5rem; font-size: 1.35rem; font-weight: 650; letter-spacing: -0.015em; }
+  p { margin: 0 0 1.25rem; font-size: 0.9rem; color: var(--muted); }
+  .notice {
+    background: var(--muted-bg); border: 1px solid var(--border); border-radius: 0.6rem;
+    padding: 0.75rem 0.9rem; font-size: 0.8125rem; color: var(--muted); margin-bottom: 1.25rem;
+  }
+  .actions { display: flex; gap: 0.65rem; }
+  button {
+    flex: 1; cursor: pointer; font: inherit; font-size: 0.875rem; font-weight: 600;
+    padding: 0.625rem 1rem; border-radius: 0.55rem; border: 1px solid transparent;
+    transition: background-color 120ms ease, opacity 120ms ease;
+  }
+  button.allow { background: var(--primary); color: var(--on-primary); }
+  button.allow:hover { background: var(--primary-hover); }
+  button.deny { background: var(--danger-bg); color: var(--danger-text); border-color: var(--danger-border); }
+  button.deny:hover { opacity: 0.88; }
+  button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">Local Model Anywhere · CLI</div>
+    <h1>Connect this device?</h1>
+    <p>The LMA CLI is requesting access to your account. Approve only if you started this sign-in.</p>
+    <div class="notice">
+      Approving issues a revocable device token for this machine. You can revoke it anytime from <strong>Devices</strong>.
+    </div>
+    <form method="post">
+      <input type="hidden" name="request_id" value="{{.ID}}">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <div class="actions">
+        <button class="deny" type="submit" name="decision" value="deny">Deny</button>
+        <button class="allow" type="submit" name="decision" value="allow">Allow</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>`))
 
 func (s Service) Authorize(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {

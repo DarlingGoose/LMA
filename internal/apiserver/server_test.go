@@ -62,6 +62,15 @@ func TestOriginGuardRejectsCrossSiteWritesAndWebSockets(t *testing.T) {
 		t.Fatalf("same-origin POST: status %d, want 204", res.Code)
 	}
 
+	// Same-host API subdomain form POST (e.g. CLI authorize approval page).
+	apiReq := httptest.NewRequest(http.MethodPost, "https://api.my-lma.example/v1/auth/cli/authorize", nil)
+	apiReq.Header.Set("Origin", "https://api.my-lma.example")
+	apiRes := httptest.NewRecorder()
+	handler.ServeHTTP(apiRes, apiReq)
+	if apiRes.Code != http.StatusNoContent {
+		t.Fatalf("same-host API subdomain POST: status %d, want 204", apiRes.Code)
+	}
+
 	// Browser WebSocket upgrade requires exact Origin.
 	for _, origin := range []string{"", "https://evil.example"} {
 		wsReq := httptest.NewRequest(http.MethodGet, "/v1/connectors/events", nil)
