@@ -1,35 +1,37 @@
-# Copy with `lma files setup`; this example is not loaded automatically.
+# Copy or generate with `lma files setup`; this example is not loaded automatically.
 # Linux default: ${XDG_CONFIG_HOME:-~/.config}/lma/files.yaml
 version: 1
 # Selects a server profile from config.yaml; no credentials live in this file.
 profile: default
-directory: /absolute/path/to/lma-files
 
-permissions:
-  read: true
-  write: true
-  rename: false
-  delete: false
+# Expose one or more labeled local directories.
+# Single-directory configs may also use `root_dir: /abs/path` and `label: my-files`.
+dirs:
+  - label: notes
+    path: /absolute/path/to/notes
+  - label: projects
+    path: /absolute/path/to/projects
 
-limits:
-  total_bytes: 1073741824    # 1 GiB across the selected directory
-  per_file_bytes: 52428800   # 50 MiB per file
-  max_files: 1000
+allow_read: true
+allow_write: true
+allow_rename: false
+allow_delete: false
 
-allowed_extensions:
-  - .txt
-  - .md
-  - .pdf
-allowed_mime_types:
+max_total_bytes: 1073741824   # 1 GiB across all exposed directories
+max_file_bytes: 52428800      # 50 MiB per file
+max_file_count: 1000
+
+allowed_types:
   - text/plain
   - text/markdown
+  - text/csv
+  - application/json
+  - image/png
+  - image/jpeg
+  - image/webp
   - application/pdf
 
-execution:
-  mode: none                 # none, docker, or kubernetes
-  require_approval: true    # cannot be disabled for remote requests
-  network: none
+execute_mode: none            # none, docker, or kubernetes
 
-audit:
-  # Must be outside `directory`; actual OS state path is resolved by setup.
-  path: /absolute/path/outside/lma-files/files-audit.jsonl
+# Must be strictly outside all exposed directories.
+audit_log_path: /absolute/path/outside/exposed-dirs/files-audit.jsonl

@@ -5,6 +5,13 @@ import type { DeviceRecord, ModelPullPreflight, OllamaModelInfo } from '~/types/
 const api = useApi()
 const toast = useToast()
 const { connectors, refresh: refreshConnectors, loading } = useConnectors()
+const {
+  preferredConnectorId,
+  defaultModels,
+  refreshPreferences,
+  setPreferredConnector,
+  setDefaultModel,
+} = useModelPreferences()
 
 const devices = ref<DeviceRecord[]>([])
 const selectedConnectorId = ref('')
@@ -46,10 +53,20 @@ async function loadModels(connectorId: string) {
 
 async function setPreferred(connectorId: string) {
   try {
-    await api.request(`/v1/connectors/${encodeURIComponent(connectorId)}/prefer`, { method: 'PUT' })
+    await setPreferredConnector(connectorId)
     toast.add({ title: 'Preferred connector updated', color: 'success' })
   } catch (e) {
     toast.add({ title: 'Failed to set preferred connector', description: String(e), color: 'error' })
+  }
+}
+
+async function chooseDefaultModel(modelName: string) {
+  if (!selectedConnectorId.value) return
+  try {
+    await setDefaultModel(selectedConnectorId.value, modelName)
+    toast.add({ title: `Default model set to ${modelName}`, color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Failed to set default model', description: String(e), color: 'error' })
   }
 }
 
@@ -111,9 +128,24 @@ async function revokeDevice(id: string) {
   }
 }
 
+async function removeDevice(id: string) {
+  try {
+    await api.request('/v1/devices', { method: 'DELETE', query: { id, purge: 'true' } })
+    if (selectedConnectorId.value === id) {
+      selectedConnectorId.value = ''
+      models.value = []
+    }
+    toast.add({ title: 'Device removed', color: 'success' })
+    await Promise.all([loadDevices(), refreshConnectors()])
+  } catch (e) {
+    toast.add({ title: 'Remove failed', description: String(e), color: 'error' })
+  }
+}
+
 onMounted(async () => {
-  await Promise.allSettled([refreshConnectors(), loadDevices()])
-  const firstOnline = connectors.value.find(c => c.connected && c.healthy)
+  await Promise.allSettled([refreshConnectors(), loadDevices(), refreshPreferences()])
+  const firstOnline = connectors.value.find(c => c.id === preferredConnectorId.value && c.connected && c.healthy)
+    ?? connectors.value.find(c => c.connected && c.healthy)
   if (firstOnline) {
     await loadModels(firstOnline.id)
   }
@@ -155,9 +187,9 @@ onMounted(async () => {
           <p class="text-muted">Approves this machine in your browser with a device-scoped token.</p>
         </div>
         <div class="rounded-lg border border-muted bg-muted/40 p-3 space-y-1.5">
-          <p class="font-semibold text-highlighted">2. Connect Ollama &amp; MCP</p>
-          <pre class="font-mono text-[11px] overflow-x-auto text-default">lma connect --ollama</pre>
-          <p class="text-muted">Opens a single outbound TLS tunnel — no inbound firewall ports required.</p>
+          <p class="font-semibold text-highlighted">2. Connect all configured services</p>
+          <pre class="font-mono text-[11px] overflow-x-auto text-default">lma connect</pre>
+          <p class="text-muted">Auto-connects Ollama plus any configured files, data, and MCP services over one tunnel.</p>
         </div>
         <div class="rounded-lg border border-muted bg-muted/40 p-3 space-y-1.5">
           <p class="font-semibold text-highlighted">3. Optional local data store</p>
@@ -187,11 +219,20 @@ onMounted(async () => {
           >
             <div class="flex items-center justify-between gap-2">
               <div class="min-w-0">
-                <p class="font-medium text-highlighted truncate">
-                  {{ c.device_name || c.id }}
-                </p>
+                <div class="flex items-center gap-2 min-w-0">
+                  <p class="font-medium text-highlighted truncate">
+                    {{ c.device_name || c.id }}
+                  </p>
+                  <code
+                    class="text-[11px] font-mono text-muted bg-muted/60 px-1.5 py-0.5 rounded shrink-0"
+                    :title="c.id"
+                  >
+                    {{ c.id.slice(0, 8) }}
+                  </code>
+                </div>
                 <p class="text-xs text-muted">
                   Active {{ c.active_count }}/{{ c.capacity || 1 }}
+                  <span v-if="c.capabilities?.files?.enabled"> · Files</span>
                   <span v-if="c.capabilities?.data?.enabled"> · Local data</span>
                   <span v-if="c.capabilities?.mcp?.servers?.length"> · {{ c.capabilities.mcp.servers.length }} MCP</span>
                 </p>
@@ -205,21 +246,32 @@ onMounted(async () => {
               </UBadge>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <UButton
+                  size="xs"
+                  color="primary"
+                  variant="soft"
+                  label="Inspect models"
+                  :disabled="!c.connected"
+                  @click="loadModels(c.id)"
+                />
+                <UButton
+                  size="xs"
+                  :color="preferredConnectorId === c.id ? 'primary' : 'neutral'"
+                  :variant="preferredConnectorId === c.id ? 'solid' : 'outline'"
+                  :icon="preferredConnectorId === c.id ? 'i-lucide-star' : undefined"
+                  :label="preferredConnectorId === c.id ? 'Preferred' : 'Set preferred'"
+                  @click="setPreferred(c.id)"
+                />
+              </div>
               <UButton
                 size="xs"
-                color="primary"
-                variant="soft"
-                label="Inspect models"
-                :disabled="!c.connected"
-                @click="loadModels(c.id)"
-              />
-              <UButton
-                size="xs"
-                color="neutral"
-                variant="outline"
-                label="Set preferred"
-                @click="setPreferred(c.id)"
+                color="error"
+                variant="ghost"
+                icon="i-lucide-trash-2"
+                label="Remove"
+                @click="removeDevice(c.id)"
               />
             </div>
           </li>
@@ -287,14 +339,24 @@ onMounted(async () => {
                   <span v-if="m.running" class="text-success ml-1">· Loaded</span>
                 </p>
               </div>
-              <UButton
-                size="xs"
-                color="error"
-                variant="ghost"
-                icon="i-lucide-trash-2"
-                aria-label="Delete model"
-                @click="deleteModel(m.name)"
-              />
+              <div class="flex items-center gap-1.5 shrink-0">
+                <UButton
+                  size="xs"
+                  :color="defaultModels[selectedConnectorId] === m.name ? 'primary' : 'neutral'"
+                  :variant="defaultModels[selectedConnectorId] === m.name ? 'soft' : 'outline'"
+                  :icon="defaultModels[selectedConnectorId] === m.name ? 'i-lucide-star' : undefined"
+                  :label="defaultModels[selectedConnectorId] === m.name ? 'Default' : 'Set default'"
+                  @click="chooseDefaultModel(m.name)"
+                />
+                <UButton
+                  size="xs"
+                  color="error"
+                  variant="ghost"
+                  icon="i-lucide-trash-2"
+                  aria-label="Delete model"
+                  @click="deleteModel(m.name)"
+                />
+              </div>
             </li>
           </ul>
         </div>
@@ -316,17 +378,36 @@ onMounted(async () => {
           :key="d.id"
           class="py-2.5 flex items-center justify-between gap-3 text-xs"
         >
-          <div>
-            <p class="font-medium text-highlighted">{{ d.device_name || d.id }}</p>
-            <p class="text-muted">Authorized {{ d.created_at }}</p>
+          <div class="min-w-0 space-y-0.5">
+            <div class="flex items-center gap-2">
+              <code class="font-mono text-highlighted" :title="d.id">{{ d.id.slice(0, 8) }}</code>
+              <span v-if="d.device_name" class="font-medium text-highlighted truncate">{{ d.device_name }}</span>
+              <UBadge v-if="d.revoked_at" color="neutral" variant="subtle" size="xs">Revoked</UBadge>
+              <UBadge v-else color="success" variant="soft" size="xs">Active</UBadge>
+            </div>
+            <p class="text-muted">
+              Authorized {{ new Date(d.created_at).toLocaleString() }}
+              <span class="hidden sm:inline font-mono"> · {{ d.id }}</span>
+            </p>
           </div>
-          <UButton
-            size="xs"
-            color="error"
-            variant="soft"
-            label="Revoke"
-            @click="revokeDevice(d.id)"
-          />
+          <div class="flex items-center gap-1.5 shrink-0">
+            <UButton
+              v-if="!d.revoked_at"
+              size="xs"
+              color="warning"
+              variant="soft"
+              label="Revoke"
+              @click="revokeDevice(d.id)"
+            />
+            <UButton
+              size="xs"
+              color="error"
+              variant="soft"
+              icon="i-lucide-trash-2"
+              label="Remove"
+              @click="removeDevice(d.id)"
+            />
+          </div>
         </div>
       </div>
     </UCard>

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,10 +46,15 @@ type Service struct {
 	Policy             authz.Policy
 	SessionUser        func(*http.Request) (*session.UserSessionData, error)
 	Speed              *SpeedTracker
-	ContextBudgetChars int
-	KeepRecentMessages int
-	OnAudit            AuditCallback
+	ContextBudgetChars   int
+	KeepRecentMessages   int
+	MemoryExtractorModel string
+	OnAudit              AuditCallback
 	OnItemDeleted      func(ctx context.Context, ownerID, itemKind, itemID string)
+	RepoRoot           string
+	WebSearchURL       string
+	WebHTTPClient      *http.Client
+	WebLookupIP        func(string) ([]net.IP, error)
 
 	mu            sync.Mutex
 	activeTurns   map[string]activeTurnEntry
@@ -519,9 +525,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		conv             datastore.Conversation
 		history          []datastore.Message
 		latestCP         *datastore.CompactionCheckpoint
-		userInst         datastore.UserInstructions
-		recalledMemories []datastore.MemoryRecord
-		instRevID        string
+		userInst             datastore.UserInstructions
+		recalledMemories     []datastore.MemoryRecord
+		memoryOptIn          bool
+		memoryAutoConfirm    bool
+		memoryExtractorModel string
+		instRevID            string
 	)
 
 	if !unsaved && backend != nil {
@@ -575,7 +584,10 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		userInst, _ = backend.GetInstructions(r.Context(), userID)
 		if retPol, err := backend.GetRetentionPolicy(r.Context(), userID); err == nil && retPol.MemoryOptIn {
-			recalledMemories, _ = backend.SearchMemories(r.Context(), projID, req.Content, 5)
+			memoryOptIn = true
+			memoryAutoConfirm = retPol.MemoryAutoConfirm
+			memoryExtractorModel = retPol.MemoryExtractorModel
+			recalledMemories = recallMemoriesForTurn(r.Context(), backend, projID, req.Content, 5)
 		}
 	}
 
@@ -658,36 +670,125 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	ollamaMessages, usedRevID := buildPromptMessages(proj, conv, userInst, recalledMemories, latestCP, history, req.EphemeralMessages, req.Content, unsaved)
 	instRevID = usedRevID
 
-	// Build Ollama tool definitions for explicitly allowed MCP tools.
+	// Build Ollama tool definitions for explicitly allowed MCP and built-in tools.
 	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, req.AllowedTools)
+	if !unsaved && backend != nil {
+		ollamaTools, toolMap = registerBuiltInMemoryAndHistoryTools(ollamaTools, toolMap, true, memoryOptIn)
+	}
+	if builtinDefs, builtinMap := s.resolveBuiltinTools(req.AllowedTools); len(builtinDefs) > 0 {
+		if toolMap == nil {
+			toolMap = make(map[string]allowedToolSpec, len(builtinMap))
+		}
+		for k, v := range builtinMap {
+			toolMap[k] = v
+		}
+		ollamaTools = append(ollamaTools, builtinDefs...)
+	}
+
+	// Detect online file connectors owned by this user so the model can list/read
+	// (and write when allow_write is enabled) authorized sandboxed files directly.
+	filesConnIDs, filesConnLabels, writableFilesConns := s.resolveUserFilesConnectors(r.Context(), userID, connRec)
+	defaultFilesConnID := ""
+	if len(filesConnIDs) > 0 {
+		defaultFilesConnID = filesConnIDs[0]
+	}
+
 	attachedByID := make(map[string]datastore.AttachmentRef, len(req.Attachments))
 	if s.Files != nil && len(req.Attachments) > 0 {
 		for _, att := range req.Attachments {
 			attachedByID[att.FileID] = att
 			attachedByID[att.Name] = att
 		}
+		if defaultFilesConnID == "" {
+			defaultFilesConnID = req.Attachments[0].ConnectorID
+		}
+	}
+
+	if s.Files != nil && defaultFilesConnID != "" {
 		if toolMap == nil {
 			toolMap = make(map[string]allowedToolSpec)
 		}
+		if len(filesConnIDs) > 0 {
+			toolMap["lma_files__list"] = allowedToolSpec{
+				ServerID:    "lma_files",
+				ToolName:    "list",
+				ConnectorID: defaultFilesConnID,
+			}
+			listDesc := "List files and folders inside the user's connected local sandboxed directory."
+			if len(filesConnLabels) > 0 {
+				listDesc += " Connected file locations: " + strings.Join(filesConnLabels, ", ") + "."
+			}
+			ollamaTools = append(ollamaTools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "lma_files__list",
+					"description": listDesc,
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"path":         map[string]any{"type": "string", "description": "Optional relative subdirectory path (empty for root)"},
+							"search":       map[string]any{"type": "string", "description": "Optional filename substring filter"},
+							"limit":        map[string]any{"type": "integer", "description": "Max entries to return (default 50)"},
+							"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple file connectors are online"},
+						},
+					},
+				},
+			})
+		}
+
 		toolMap["lma_files__read"] = allowedToolSpec{
 			ServerID:    "lma_files",
 			ToolName:    "read",
-			ConnectorID: req.Attachments[0].ConnectorID,
+			ConnectorID: defaultFilesConnID,
 		}
 		ollamaTools = append(ollamaTools, map[string]any{
 			"type": "function",
 			"function": map[string]any{
 				"name":        "lma_files__read",
-				"description": "Read bounded content of a file explicitly attached to this chat turn by file_id or name.",
+				"description": "Read bounded content of a file from the user's connected sandboxed directory or an attached chat file by relative path or file_id.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"file": map[string]any{"type": "string", "description": "Attached file_id or relative name"},
+						"file":         map[string]any{"type": "string", "description": "Relative file path (e.g. 'notes.md') or attached file_id"},
+						"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple file connectors are online"},
 					},
 					"required": []string{"file"},
 				},
 			},
 		})
+
+		if len(writableFilesConns) > 0 {
+			defaultWriteConnID := defaultFilesConnID
+			if !writableFilesConns[defaultWriteConnID] {
+				for _, id := range filesConnIDs {
+					if writableFilesConns[id] {
+						defaultWriteConnID = id
+						break
+					}
+				}
+			}
+			toolMap["lma_files__write"] = allowedToolSpec{
+				ServerID:    "lma_files",
+				ToolName:    "write",
+				ConnectorID: defaultWriteConnID,
+			}
+			ollamaTools = append(ollamaTools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "lma_files__write",
+					"description": "Create or overwrite a text/markdown/json/csv file inside the user's connected writable sandboxed directory (e.g. 'notes/summary.md').",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"file":         map[string]any{"type": "string", "description": "Relative file path inside the sandbox (include the directory label prefix when multiple directories are mounted, e.g. 'notes/summary.md')"},
+							"content":      map[string]any{"type": "string", "description": "UTF-8 text content to write to the file"},
+							"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple writable file connectors are online"},
+						},
+						"required": []string{"file", "content"},
+					},
+				},
+			})
+		}
 	}
 
 	turnCtx, cancelTurn := context.WithCancel(baseExecCtx)
@@ -750,6 +851,23 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				sendEvent("text_delta", map[string]any{"delta": delta})
 			},
 		)
+		// If the selected model does not support tool calling and no output was emitted yet,
+		// retry once without tool definitions so non-tool models continue working smoothly.
+		if streamErr != nil && len(ollamaTools) > 0 && !emittedOutput && !errors.Is(turnCtx.Err(), context.Canceled) &&
+			strings.Contains(strings.ToLower(streamErr.Error()), "does not support tools") {
+			ollamaTools = nil
+			roundText, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
+				turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, nil,
+				func(delta string) {
+					if !emittedOutput {
+						emittedOutput = true
+						sendEvent("status", map[string]any{"state": "generating"})
+					}
+					assistantText.WriteString(delta)
+					sendEvent("text_delta", map[string]any{"delta": delta})
+				},
+			)
+		}
 		// Recoverable pre-output fallback only when connector is Auto AND no output or tool side effect occurred.
 		if streamErr != nil && !routeDec.Pinned && !errors.Is(turnCtx.Err(), context.Canceled) && routing.CanFallback(emittedOutput, sideEffectGuard.HasAny()) {
 			fbDec, fbConn, fbErr := s.resolveChatRoute(turnCtx, actor, "auto", req.Model, routeDec.Digest, nil, triedConnectors)
@@ -847,13 +965,94 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				toolOut string
 				toolErr error
 			)
-			if spec.ServerID == "lma_files" && spec.ToolName == "read" && s.Files != nil {
+			if spec.ServerID == BuiltinServerID {
+				toolOut, toolErr = s.invokeBuiltinTool(turnCtx, builtinToolContext{
+					backend:   backend,
+					projectID: projID,
+					unsaved:   unsaved,
+				}, spec, tc.Function.Arguments)
+			} else if spec.ServerID == "lma_files" && spec.ToolName == "write" && s.Files != nil {
 				fileKey, _ := tc.Function.Arguments["file"].(string)
-				att, okAtt := attachedByID[strings.TrimSpace(fileKey)]
-				if !okAtt {
+				fileContent, _ := tc.Function.Arguments["content"].(string)
+				fileKey = strings.TrimSpace(fileKey)
+				targetConnID := spec.ConnectorID
+				if reqConn, _ := tc.Function.Arguments["connector_id"].(string); strings.TrimSpace(reqConn) != "" {
+					if writableFilesConns[strings.TrimSpace(reqConn)] {
+						targetConnID = strings.TrimSpace(reqConn)
+					}
+				}
+				if fileKey == "" || targetConnID == "" || !writableFilesConns[targetConnID] {
+					toolErr = errors.New("write access is not enabled for the selected file connector")
+				} else {
+					writtenEntry, ferr := s.Files.WriteFileForTool(turnCtx, actor, targetConnID, fileKey, fileContent, conv.ID)
+					if ferr != nil {
+						toolErr = ferr
+					} else {
+						toolOut = fmt.Sprintf("Wrote %s (%d bytes).", writtenEntry.Path, writtenEntry.SizeBytes)
+					}
+				}
+			} else if spec.ServerID == "lma_files" && spec.ToolName == "list" && s.Files != nil {
+				targetConnID := defaultFilesConnID
+				if reqConn, _ := tc.Function.Arguments["connector_id"].(string); strings.TrimSpace(reqConn) != "" {
+					for _, id := range filesConnIDs {
+						if id == strings.TrimSpace(reqConn) {
+							targetConnID = id
+							break
+						}
+					}
+				}
+				relPath, _ := tc.Function.Arguments["path"].(string)
+				searchQ, _ := tc.Function.Arguments["search"].(string)
+				limit := 50
+				if rawLim, ok := tc.Function.Arguments["limit"]; ok {
+					switch v := rawLim.(type) {
+					case float64:
+						limit = int(v)
+					case int:
+						limit = v
+					}
+				}
+				entries, total, ferr := s.Files.ListFilesForTool(turnCtx, actor, targetConnID, strings.TrimSpace(relPath), strings.TrimSpace(searchQ), limit, conv.ID)
+				if ferr != nil {
+					toolErr = ferr
+				} else if len(entries) == 0 {
+					toolOut = "No files found in the connected sandboxed directory."
+				} else {
+					var fb strings.Builder
+					fmt.Fprintf(&fb, "Found %d item(s) (showing %d):\n", total, len(entries))
+					for _, e := range entries {
+						kind := "file"
+						if e.IsDir {
+							kind = "dir"
+						}
+						fmt.Fprintf(&fb, "- %s (%s, %d bytes)\n", e.Path, kind, e.SizeBytes)
+					}
+					toolOut = strings.TrimSpace(fb.String())
+				}
+			} else if spec.ServerID == "lma_files" && spec.ToolName == "read" && s.Files != nil {
+				fileKey, _ := tc.Function.Arguments["file"].(string)
+				fileKey = strings.TrimSpace(fileKey)
+				targetConnID := ""
+				targetPath := ""
+				if att, okAtt := attachedByID[fileKey]; okAtt {
+					targetConnID = att.ConnectorID
+					targetPath = att.Name
+				} else if len(filesConnIDs) > 0 && fileKey != "" {
+					targetConnID = defaultFilesConnID
+					if reqConn, _ := tc.Function.Arguments["connector_id"].(string); strings.TrimSpace(reqConn) != "" {
+						for _, id := range filesConnIDs {
+							if id == strings.TrimSpace(reqConn) {
+								targetConnID = id
+								break
+							}
+						}
+					}
+					targetPath = fileKey
+				}
+				if targetConnID == "" || targetPath == "" {
 					toolErr = errors.New("file is not attached or granted to this chat turn")
 				} else {
-					data, _, truncated, ferr := s.Files.ReadFileForTool(turnCtx, actor, att.ConnectorID, att.Name, conv.ID, files.DefaultMaxPreview)
+					data, _, truncated, ferr := s.Files.ReadFileForTool(turnCtx, actor, targetConnID, targetPath, conv.ID, files.DefaultMaxPreview)
 					if ferr != nil {
 						toolErr = ferr
 					} else {
@@ -863,6 +1062,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
+			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments); handled {
+				toolOut, toolErr = out, berr
 			} else {
 				toolOut, toolErr = s.invokeMCPTool(turnCtx, actor, spec, tc.Function.Arguments)
 			}
@@ -943,6 +1144,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		if interrupted && s.FollowUps.DB != nil && conv.ID != "" {
 			_ = s.FollowUps.PauseAll(saveCtx, conv.ID, userID, "previous turn "+interruptWhy)
+		}
+		if !interrupted && memoryOptIn && strings.TrimSpace(assistantMsg.Content) != "" {
+			go s.autoCaptureMemoryCandidates(actor, backend, projID, userID, conv.ID, assistantMsg.ID, req.Content, assistantMsg.Content, activeConnectorID, memoryExtractorModel, memoryAutoConfirm)
 		}
 	}
 
@@ -1243,7 +1447,10 @@ func buildPromptMessages(
 			sysParts = append(sysParts, layer.Content)
 		}
 	}
-	if memBlock := FormatUntrustedMemories(recalledMemories); memBlock != "" {
+	if !unsaved {
+		sysParts = append(sysParts, "You have access to `lma_chat__search_history` and `lma_chat__read_conversation` to search and read the user's earlier conversations in this project when they ask about past discussions. If long-term memory tools (`lma_memory__search`, `lma_memory__remember`) are available, use them to recall or save durable preferences.")
+	}
+	if memBlock := FormatUntrustedMemoriesForUser(recalledMemories, userInst.UserID); memBlock != "" {
 		sysParts = append(sysParts, memBlock)
 	}
 	if latestCP != nil && strings.TrimSpace(latestCP.Summary) != "" {
@@ -1769,10 +1976,12 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ProjectID           string `json:"project_id"`
-		ChatRetentionDays   *int   `json:"chat_retention_days"`
-		MemoryRetentionDays *int   `json:"memory_retention_days"`
-		MemoryOptIn         bool   `json:"memory_opt_in"`
+		ProjectID            string `json:"project_id"`
+		ChatRetentionDays    *int   `json:"chat_retention_days"`
+		MemoryRetentionDays  *int   `json:"memory_retention_days"`
+		MemoryOptIn          bool   `json:"memory_opt_in"`
+		MemoryAutoConfirm    bool   `json:"memory_auto_confirm"`
+		MemoryExtractorModel string `json:"memory_extractor_model"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -1797,10 +2006,12 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved, err := backend.SaveRetentionPolicy(r.Context(), datastore.RetentionPolicy{
-		UserID:              userID,
-		ChatRetentionDays:   req.ChatRetentionDays,
-		MemoryRetentionDays: req.MemoryRetentionDays,
-		MemoryOptIn:         req.MemoryOptIn,
+		UserID:               userID,
+		ChatRetentionDays:    req.ChatRetentionDays,
+		MemoryRetentionDays:  req.MemoryRetentionDays,
+		MemoryOptIn:          req.MemoryOptIn,
+		MemoryAutoConfirm:    req.MemoryAutoConfirm,
+		MemoryExtractorModel: strings.TrimSpace(req.MemoryExtractorModel),
 	})
 	if err != nil {
 		writeErrForStore(w, err)

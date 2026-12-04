@@ -257,7 +257,8 @@ func (s Service) HandleCreateInvitation(w http.ResponseWriter, r *http.Request) 
 			writeErr(w, http.StatusBadRequest, "invalid_request", "username lookup unavailable")
 			return
 		}
-		u, err := s.Users.GetUserByUsername(r.Context(), strings.TrimSpace(req.InviteeUsername))
+		cleanName := strings.TrimPrefix(strings.TrimSpace(req.InviteeUsername), "@")
+		u, err := s.Users.GetUserByUsername(r.Context(), cleanName)
 		if err != nil || u == nil || u.ID == "" {
 			writeErr(w, http.StatusNotFound, "not_found", "invited user not found")
 			return

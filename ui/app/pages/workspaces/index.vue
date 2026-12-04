@@ -370,8 +370,13 @@ onMounted(refreshAll)
               </select>
             </UFormField>
 
-            <UFormField label="Username">
-              <UInput v-model="inviteUsername" placeholder="Enter username" size="sm" class="w-full" />
+            <UFormField label="Username" hint="Type @username to search public users, or enter an exact username.">
+              <UserAutocompleteInput
+                v-model="inviteUsername"
+                placeholder="@username or exact username"
+                size="sm"
+                aria-label="Workspace invite username"
+              />
             </UFormField>
 
             <UButton type="submit" color="primary" size="sm" label="Send invitation" />

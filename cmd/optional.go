@@ -203,7 +203,91 @@ func newWebCommand() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(setup, disable)
+	status := &cobra.Command{
+		Use:   "status",
+		Short: "Show effective web MCP configuration (direct or FlareSolverr)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfgPath, err := webmcp.DefaultConfigPath()
+			if err != nil {
+				return err
+			}
+			cfg, err := webmcp.LoadConfig(cfgPath)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Config: %s | Enabled: %v | Mode: %s | FlareSolverr: %s | Domains: %v\n",
+				cfgPath, cfg.Enabled, cfg.Mode, cfg.FlareSolverrURL, cfg.AllowedDomains)
+			return nil
+		},
+	}
+
+	connect := &cobra.Command{
+		Use:   "connect",
+		Short: "Connect the local web MCP server (direct or FlareSolverr) to LMA over an outbound tunnel",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfgPath, _ := cmd.Flags().GetString("config")
+			if strings.TrimSpace(cfgPath) == "" {
+				var err error
+				cfgPath, err = webmcp.DefaultConfigPath()
+				if err != nil {
+					return err
+				}
+			}
+			cfg, err := webmcp.LoadConfig(cfgPath)
+			if err != nil {
+				return fmt.Errorf("load web.yaml (run 'lma web setup' first): %w", err)
+			}
+			if !cfg.Enabled {
+				return fmt.Errorf("web MCP server is disabled in %s; run 'lma web setup' to enable", cfgPath)
+			}
+			webSrv, err := webmcp.NewServer(cfg, nil, nil)
+			if err != nil {
+				return err
+			}
+
+			configPath, credPath, err := configFiles()
+			if err != nil {
+				return err
+			}
+			profiles, err := loadProfiles(configPath)
+			if err != nil {
+				return err
+			}
+			serverFlag, _ := cmd.Flags().GetString("server")
+			profileFlag, _ := cmd.Flags().GetString("profile")
+			serverURL, profile, err := resolveServerURL(serverFlag, os.Getenv("LMA_SERVER_URL"), profileFlag, profiles)
+			if err != nil {
+				return err
+			}
+			cred, err := loadBoundCredential(credPath, profile, serverURL)
+			if err != nil {
+				return err
+			}
+
+			host, _ := os.Hostname()
+			agent, err := connector.NewAgent(connector.AgentConfig{
+				ServerURL:     serverURL,
+				ConnectorID:   cred.ConnectorID,
+				Token:         cred.AccessToken,
+				DeviceName:    host + "-web",
+				ClientVersion: Version,
+				WebMCP:        webSrv,
+				Logger:        slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil)),
+			})
+			if err != nil {
+				return err
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			fmt.Fprintf(cmd.OutOrStdout(), "Connecting web MCP server (mode=%s, domains=%v) to %s (profile=%s)...\n", cfg.Mode, cfg.AllowedDomains, serverURL, profile)
+			return agent.Run(ctx)
+		},
+	}
+	connect.Flags().String("config", "", "path to web.yaml")
+	connect.Flags().String("server", "", "LMA server URL override")
+	connect.Flags().String("profile", "", "named server profile")
+
+	cmd.AddCommand(setup, connect, status, disable)
 	return cmd
 }
 

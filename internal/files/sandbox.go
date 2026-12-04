@@ -62,13 +62,22 @@ type ListOptions struct {
 	Limit  int
 }
 
+type sandboxMount struct {
+	label     string
+	canonRoot string
+	root      *os.Root
+}
+
 // Sandbox enforces canonical-root confinement, MIME/extension checks, atomic
 // uploads, concurrent quota reservations, and fail-closed local auditing.
 type Sandbox struct {
-	cfg       Config
-	canonRoot string
-	root      *os.Root
-	audit     *AuditLogger
+	cfg          Config
+	canonRoot    string
+	root         *os.Root
+	mounts       []sandboxMount
+	mountByLabel map[string]*sandboxMount
+	multiMount   bool
+	audit        *AuditLogger
 
 	quotaMu       sync.Mutex
 	reservedBytes int64
@@ -86,27 +95,57 @@ func NewSandbox(cfg Config, audit *AuditLogger) (*Sandbox, error) {
 			return nil, err
 		}
 	}
-	canonRoot, err := filepath.EvalSymlinks(cfg.RootDir)
-	if err != nil {
-		return nil, err
+	dirMounts := cfg.EffectiveDirs()
+	mounts := make([]sandboxMount, 0, len(dirMounts))
+	closeOpened := func() {
+		for _, m := range mounts {
+			if m.root != nil {
+				_ = m.root.Close()
+			}
+		}
 	}
-	root, err := os.OpenRoot(canonRoot)
-	if err != nil {
-		return nil, fmt.Errorf("open sandbox root: %w", err)
+	for _, dm := range dirMounts {
+		canonRoot, err := filepath.EvalSymlinks(dm.Path)
+		if err != nil {
+			closeOpened()
+			return nil, err
+		}
+		root, err := os.OpenRoot(canonRoot)
+		if err != nil {
+			closeOpened()
+			return nil, fmt.Errorf("open sandbox root %q: %w", dm.Label, err)
+		}
+		mounts = append(mounts, sandboxMount{
+			label:     dm.Label,
+			canonRoot: canonRoot,
+			root:      root,
+		})
 	}
-	return &Sandbox{
-		cfg:       cfg,
-		canonRoot: canonRoot,
-		root:      root,
-		audit:     audit,
-	}, nil
+	s := &Sandbox{
+		cfg:          cfg,
+		canonRoot:    mounts[0].canonRoot,
+		root:         mounts[0].root,
+		mounts:       mounts,
+		mountByLabel: make(map[string]*sandboxMount, len(mounts)),
+		multiMount:   len(mounts) > 1,
+		audit:        audit,
+	}
+	for i := range s.mounts {
+		s.mountByLabel[strings.ToLower(s.mounts[i].label)] = &s.mounts[i]
+	}
+	return s, nil
 }
 
 func (s *Sandbox) Close() error {
-	if s.root != nil {
-		return s.root.Close()
+	var firstErr error
+	for _, m := range s.mounts {
+		if m.root != nil {
+			if err := m.root.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *Sandbox) Config() Config {
@@ -118,10 +157,53 @@ func (s *Sandbox) Audit() *AuditLogger {
 }
 
 func (s *Sandbox) FriendlyName() string {
+	if len(s.mounts) > 1 {
+		labels := make([]string, 0, len(s.mounts))
+		for _, m := range s.mounts {
+			labels = append(labels, m.label)
+		}
+		return strings.Join(labels, ", ")
+	}
 	if s.cfg.Label != "" {
 		return s.cfg.Label
 	}
+	if len(s.mounts) == 1 && s.mounts[0].label != "" {
+		return s.mounts[0].label
+	}
 	return filepath.Base(s.canonRoot)
+}
+
+func (s *Sandbox) resolveMountPath(rel string) (*sandboxMount, string, error) {
+	if !s.multiMount {
+		return &s.mounts[0], rel, nil
+	}
+	if rel == "." || rel == "" {
+		return nil, ".", nil
+	}
+	label := rel
+	subRel := "."
+	if idx := strings.IndexByte(rel, '/'); idx >= 0 {
+		label = rel[:idx]
+		subRel = rel[idx+1:]
+		if subRel == "" {
+			subRel = "."
+		}
+	}
+	m, ok := s.mountByLabel[strings.ToLower(label)]
+	if !ok {
+		return nil, "", fmt.Errorf("%w: unknown directory label %q", os.ErrNotExist, label)
+	}
+	return m, subRel, nil
+}
+
+func (s *Sandbox) externalPath(m *sandboxMount, innerRel string) string {
+	if !s.multiMount {
+		return innerRel
+	}
+	if innerRel == "." || innerRel == "" {
+		return m.label
+	}
+	return path.Join(m.label, innerRel)
 }
 
 func fileIDForRel(rel string) string {
@@ -144,6 +226,11 @@ func SanitizeRelPath(raw string) (string, error) {
 	}
 	for _, r := range p {
 		if r < 0x20 || r == 0x7f {
+			return "", ErrPathEscape
+		}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
 			return "", ErrPathEscape
 		}
 	}
@@ -228,8 +315,8 @@ func (s *Sandbox) isAllowedMIME(filename, detected string) (string, bool) {
 	return extMIME, false
 }
 
-func (s *Sandbox) detectFileMIME(rel string) (string, bool, error) {
-	f, err := s.root.Open(rel)
+func (s *Sandbox) detectFileMIMEInRoot(root *os.Root, rel string) (string, bool, error) {
+	f, err := root.Open(rel)
 	if err != nil {
 		return "", false, err
 	}
@@ -255,24 +342,29 @@ func (s *Sandbox) detectFileMIME(rel string) (string, bool, error) {
 }
 
 func (s *Sandbox) scanUsageLocked() (usedBytes int64, fileCount int, err error) {
-	err = fs.WalkDir(s.root.FS(), ".", func(p string, d fs.DirEntry, werr error) error {
-		if werr != nil || p == "." {
+	for _, m := range s.mounts {
+		werr := fs.WalkDir(m.root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || p == "." {
+				return nil
+			}
+			if d.Type()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			info, ierr := d.Info()
+			if ierr != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+			usedBytes += info.Size()
+			fileCount++
 			return nil
+		})
+		if werr != nil && err == nil {
+			err = werr
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, ierr := d.Info()
-		if ierr != nil || !info.Mode().IsRegular() {
-			return nil
-		}
-		usedBytes += info.Size()
-		fileCount++
-		return nil
-	})
+	}
 	return usedBytes, fileCount, err
 }
 
@@ -313,9 +405,9 @@ func (s *Sandbox) List(actor ActorContext, opts ListOptions) ([]FileEntry, int, 
 	needle := strings.ToLower(strings.TrimSpace(opts.Search))
 	var entries []FileEntry
 
-	if needle != "" {
-		_ = fs.WalkDir(s.root.FS(), relDir, func(p string, d fs.DirEntry, werr error) error {
-			if werr != nil || p == relDir {
+	walkMountSearch := func(m *sandboxMount, startRel string) {
+		_ = fs.WalkDir(m.root.FS(), startRel, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil || p == startRel {
 				return nil
 			}
 			if d.Type()&fs.ModeSymlink != 0 {
@@ -328,24 +420,25 @@ func (s *Sandbox) List(actor ActorContext, opts ListOptions) ([]FileEntry, int, 
 			if ierr != nil {
 				return nil
 			}
+			extPath := s.externalPath(m, p)
 			if d.IsDir() {
 				entries = append(entries, FileEntry{
-					ID:         fileIDForRel(p),
+					ID:         fileIDForRel(extPath),
 					Name:       d.Name(),
-					Path:       p,
+					Path:       extPath,
 					IsDir:      true,
 					ModifiedAt: info.ModTime().UTC(),
 				})
 				return nil
 			}
-			ct, ok, derr := s.detectFileMIME(p)
+			ct, ok, derr := s.detectFileMIMEInRoot(m.root, p)
 			if derr != nil || !ok {
 				return nil
 			}
 			entries = append(entries, FileEntry{
-				ID:          fileIDForRel(p),
+				ID:          fileIDForRel(extPath),
 				Name:        d.Name(),
-				Path:        p,
+				Path:        extPath,
 				IsDir:       false,
 				SizeBytes:   info.Size(),
 				ContentType: ct,
@@ -353,51 +446,83 @@ func (s *Sandbox) List(actor ActorContext, opts ListOptions) ([]FileEntry, int, 
 			})
 			return nil
 		})
-	} else {
-		dirF, err := s.root.Open(relDir)
-		if err != nil {
-			return nil, 0, err
+	}
+
+	if s.multiMount && relDir == "." {
+		if needle != "" {
+			for i := range s.mounts {
+				walkMountSearch(&s.mounts[i], ".")
+			}
+		} else {
+			for i := range s.mounts {
+				m := &s.mounts[i]
+				mod := time.Now().UTC()
+				if st, serr := os.Stat(m.canonRoot); serr == nil {
+					mod = st.ModTime().UTC()
+				}
+				entries = append(entries, FileEntry{
+					ID:         fileIDForRel(m.label),
+					Name:       m.label,
+					Path:       m.label,
+					IsDir:      true,
+					ModifiedAt: mod,
+				})
+			}
 		}
-		dirEntries, rerr := dirF.ReadDir(-1)
-		_ = dirF.Close()
+	} else {
+		m, innerDir, rerr := s.resolveMountPath(relDir)
 		if rerr != nil {
 			return nil, 0, rerr
 		}
-		for _, d := range dirEntries {
-			if d.Type()&fs.ModeSymlink != 0 || strings.HasPrefix(d.Name(), ".lma-upload-") {
-				continue
+		if needle != "" {
+			walkMountSearch(m, innerDir)
+		} else {
+			dirF, err := m.root.Open(innerDir)
+			if err != nil {
+				return nil, 0, err
 			}
-			childRel := d.Name()
-			if relDir != "." {
-				childRel = path.Join(relDir, d.Name())
+			dirEntries, rerr := dirF.ReadDir(-1)
+			_ = dirF.Close()
+			if rerr != nil {
+				return nil, 0, rerr
 			}
-			info, ierr := d.Info()
-			if ierr != nil {
-				continue
-			}
-			if d.IsDir() {
+			for _, d := range dirEntries {
+				if d.Type()&fs.ModeSymlink != 0 || strings.HasPrefix(d.Name(), ".lma-upload-") {
+					continue
+				}
+				childRel := d.Name()
+				if innerDir != "." {
+					childRel = path.Join(innerDir, d.Name())
+				}
+				extPath := s.externalPath(m, childRel)
+				info, ierr := d.Info()
+				if ierr != nil {
+					continue
+				}
+				if d.IsDir() {
+					entries = append(entries, FileEntry{
+						ID:         fileIDForRel(extPath),
+						Name:       d.Name(),
+						Path:       extPath,
+						IsDir:      true,
+						ModifiedAt: info.ModTime().UTC(),
+					})
+					continue
+				}
+				ct, ok, derr := s.detectFileMIMEInRoot(m.root, childRel)
+				if derr != nil || !ok {
+					continue
+				}
 				entries = append(entries, FileEntry{
-					ID:         fileIDForRel(childRel),
-					Name:       d.Name(),
-					Path:       childRel,
-					IsDir:      true,
-					ModifiedAt: info.ModTime().UTC(),
+					ID:          fileIDForRel(extPath),
+					Name:        d.Name(),
+					Path:        extPath,
+					IsDir:       false,
+					SizeBytes:   info.Size(),
+					ContentType: ct,
+					ModifiedAt:  info.ModTime().UTC(),
 				})
-				continue
 			}
-			ct, ok, derr := s.detectFileMIME(childRel)
-			if derr != nil || !ok {
-				continue
-			}
-			entries = append(entries, FileEntry{
-				ID:          fileIDForRel(childRel),
-				Name:        d.Name(),
-				Path:        childRel,
-				IsDir:       false,
-				SizeBytes:   info.Size(),
-				ContentType: ct,
-				ModifiedAt:  info.ModTime().UTC(),
-			})
 		}
 	}
 
@@ -455,11 +580,20 @@ func (s *Sandbox) ReadBounded(actor ActorContext, rawRel string, maxBytes int64)
 		_ = s.audit.Record(AuditEntry{ActorUserID: actor.UserID, ConnectorID: actor.ConnectorID, Operation: "read", RelativePath: rawRel, Outcome: "deny", Error: ErrPathEscape.Error()})
 		return nil, FileEntry{}, false, ErrPathEscape
 	}
+	m, innerRel, rerr := s.resolveMountPath(rel)
+	if rerr != nil || m == nil || innerRel == "." {
+		errOut := rerr
+		if errOut == nil {
+			errOut = ErrPathEscape
+		}
+		_ = s.audit.Record(AuditEntry{ActorUserID: actor.UserID, ConnectorID: actor.ConnectorID, Operation: "read", RelativePath: rel, Outcome: "deny", Error: errOut.Error()})
+		return nil, FileEntry{}, false, errOut
+	}
 	if maxBytes <= 0 || maxBytes > s.cfg.MaxFileBytes {
 		maxBytes = s.cfg.MaxFileBytes
 	}
 
-	f, err := s.root.Open(rel)
+	f, err := m.root.Open(innerRel)
 	if err != nil {
 		_ = s.audit.Record(AuditEntry{ActorUserID: actor.UserID, ConnectorID: actor.ConnectorID, Operation: "read", RelativePath: rel, Outcome: "deny", Error: err.Error()})
 		return nil, FileEntry{}, false, err
@@ -533,6 +667,15 @@ func (s *Sandbox) Upload(actor ActorContext, rawRel string, declaredSize int64, 
 		_ = s.audit.Record(AuditEntry{ActorUserID: actor.UserID, ConnectorID: actor.ConnectorID, Operation: "upload", RelativePath: rawRel, Outcome: "deny", Error: ErrPathEscape.Error()})
 		return FileEntry{}, ErrPathEscape
 	}
+	m, innerRel, rerr := s.resolveMountPath(rel)
+	if rerr != nil || m == nil || innerRel == "." {
+		errOut := rerr
+		if errOut == nil {
+			errOut = errors.New("select a labeled directory before uploading (e.g. '<label>/filename.txt')")
+		}
+		_ = s.audit.Record(AuditEntry{ActorUserID: actor.UserID, ConnectorID: actor.ConnectorID, Operation: "upload", RelativePath: rel, Outcome: "deny", Error: errOut.Error()})
+		return FileEntry{}, errOut
+	}
 	if declaredSize > s.cfg.MaxFileBytes {
 		_ = s.audit.Record(AuditEntry{ActorUserID: actor.UserID, ConnectorID: actor.ConnectorID, Operation: "upload", RelativePath: rel, Outcome: "deny", Error: ErrQuotaExceeded.Error()})
 		return FileEntry{}, ErrQuotaExceeded
@@ -566,9 +709,9 @@ func (s *Sandbox) Upload(actor ActorContext, rawRel string, declaredSize int64, 
 	}()
 
 	// Ensure parent directory exists inside root.
-	parentRel := path.Dir(rel)
+	parentRel := path.Dir(innerRel)
 	if parentRel != "." && parentRel != "" {
-		if err := s.root.MkdirAll(parentRel, 0o750); err != nil {
+		if err := m.root.MkdirAll(parentRel, 0o750); err != nil {
 			return FileEntry{}, err
 		}
 	}
@@ -577,14 +720,14 @@ func (s *Sandbox) Upload(actor ActorContext, rawRel string, declaredSize int64, 
 	if parentRel != "." && parentRel != "" {
 		tmpRel = path.Join(parentRel, tmpRel)
 	}
-	tmpF, err := s.root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+	tmpF, err := m.root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
 		return FileEntry{}, err
 	}
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = s.root.Remove(tmpRel)
+			_ = m.root.Remove(tmpRel)
 		}
 	}()
 
@@ -660,7 +803,7 @@ func (s *Sandbox) Upload(actor ActorContext, rawRel string, declaredSize int64, 
 		return FileEntry{}, fmt.Errorf("%w: %v", ErrAuditFailed, err)
 	}
 
-	if err := s.root.Rename(tmpRel, rel); err != nil {
+	if err := m.root.Rename(tmpRel, innerRel); err != nil {
 		return FileEntry{}, err
 	}
 	cleanupTmp = false
@@ -680,7 +823,18 @@ func (s *Sandbox) Rename(actor ActorContext, oldRaw, newRaw string) (FileEntry, 
 	if err != nil || newRel == "." {
 		return FileEntry{}, ErrPathEscape
 	}
-	ct, ok, err := s.detectFileMIME(oldRel)
+	oldMount, oldInner, rerr := s.resolveMountPath(oldRel)
+	if rerr != nil || oldMount == nil || oldInner == "." {
+		return FileEntry{}, ErrPathEscape
+	}
+	newMount, newInner, rerr := s.resolveMountPath(newRel)
+	if rerr != nil || newMount == nil || newInner == "." {
+		return FileEntry{}, ErrPathEscape
+	}
+	if oldMount != newMount {
+		return FileEntry{}, errors.New("cannot rename across different file directories")
+	}
+	ct, ok, err := s.detectFileMIMEInRoot(oldMount.root, oldInner)
 	if err != nil {
 		return FileEntry{}, err
 	}
@@ -688,7 +842,7 @@ func (s *Sandbox) Rename(actor ActorContext, oldRaw, newRaw string) (FileEntry, 
 		return FileEntry{}, ErrDisallowedType
 	}
 	// Ensure destination extension is also compatible with content type.
-	if _, dstOk := s.isAllowedMIME(newRel, ct); !dstOk {
+	if _, dstOk := s.isAllowedMIME(newInner, ct); !dstOk {
 		return FileEntry{}, ErrDisallowedType
 	}
 
@@ -703,10 +857,10 @@ func (s *Sandbox) Rename(actor ActorContext, oldRaw, newRaw string) (FileEntry, 
 		return FileEntry{}, fmt.Errorf("%w: %v", ErrAuditFailed, err)
 	}
 
-	if err := s.root.Rename(oldRel, newRel); err != nil {
+	if err := oldMount.root.Rename(oldInner, newInner); err != nil {
 		return FileEntry{}, err
 	}
-	info, _ := s.root.Stat(newRel)
+	info, _ := oldMount.root.Stat(newInner)
 	var sz int64
 	mod := time.Now().UTC()
 	if info != nil {
@@ -733,6 +887,11 @@ func (s *Sandbox) Delete(actor ActorContext, rawRel string) error {
 		_ = s.audit.Record(AuditEntry{ActorUserID: actor.UserID, ConnectorID: actor.ConnectorID, Operation: "delete", RelativePath: rawRel, Outcome: "deny", Error: ErrPathEscape.Error()})
 		return ErrPathEscape
 	}
+	m, innerRel, rerr := s.resolveMountPath(rel)
+	if rerr != nil || m == nil || innerRel == "." {
+		_ = s.audit.Record(AuditEntry{ActorUserID: actor.UserID, ConnectorID: actor.ConnectorID, Operation: "delete", RelativePath: rel, Outcome: "deny", Error: ErrPathEscape.Error()})
+		return ErrPathEscape
+	}
 	if err := s.audit.Record(AuditEntry{
 		ActorUserID:  actor.UserID,
 		ConnectorID:  actor.ConnectorID,
@@ -743,5 +902,5 @@ func (s *Sandbox) Delete(actor ActorContext, rawRel string) error {
 	}); err != nil {
 		return fmt.Errorf("%w: %v", ErrAuditFailed, err)
 	}
-	return s.root.Remove(rel)
+	return m.root.Remove(innerRel)
 }

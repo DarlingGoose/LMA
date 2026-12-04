@@ -22,6 +22,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/tunnel"
+	"github.com/DarlingGoose/lma/internal/webmcp"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
@@ -59,6 +60,9 @@ type AgentConfig struct {
 
 	// Optional isolated OpenCode remote coding workspace.
 	OpenCodeWorkspace *opencode.WorkspaceManager
+
+	// Optional local web search & fetch MCP server (direct or local FlareSolverr).
+	WebMCP *webmcp.Server
 }
 
 // Agent maintains one outbound tunnel to LMA and multiplexes configured local
@@ -87,8 +91,8 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	if strings.TrimSpace(cfg.Token) == "" {
 		return nil, errors.New("device token is required; run 'lma auth login' first")
 	}
-	if !cfg.EnableOllama && cfg.MCPManager == nil && cfg.DataStore == nil && cfg.FileSandbox == nil && cfg.OpenCodeWorkspace == nil {
-		return nil, errors.New("at least one local service (Ollama, MCP, Data, Files, or OpenCode) must be enabled")
+	if !cfg.EnableOllama && cfg.MCPManager == nil && cfg.DataStore == nil && cfg.FileSandbox == nil && cfg.OpenCodeWorkspace == nil && cfg.WebMCP == nil {
+		return nil, errors.New("at least one local service (Ollama, MCP, Web, Data, Files, or OpenCode) must be enabled")
 	}
 	var ollamaURL *url.URL
 	if cfg.EnableOllama {
@@ -211,6 +215,16 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		if !mcpHealthy && !a.cfg.EnableOllama && a.cfg.DataStore == nil {
 			healthy = false
 		}
+	}
+	if a.cfg.WebMCP != nil {
+		if a.cfg.MCPManager == nil {
+			services = append(services, "mcp")
+		}
+		services = append(services, "web")
+		if mcpCap == nil {
+			mcpCap = &tunnel.MCPCapability{}
+		}
+		mcpCap.Servers = append(mcpCap.Servers, a.cfg.WebMCP.MCPSummary())
 	}
 	if a.cfg.DataStore != nil {
 		services = append(services, "data")
@@ -505,7 +519,7 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 		}
 		a.handleOllamaStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamMCPCall:
-		if a.cfg.MCPManager == nil {
+		if a.cfg.MCPManager == nil && a.cfg.WebMCP == nil {
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "mcp service is not enabled on this connector")
 			return
 		}
@@ -683,7 +697,17 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 		defer cancelDeadline()
 	}
 
-	callResp, err := a.cfg.MCPManager.Call(reqCtx, callReq)
+	var (
+		callResp mcp.CallResponse
+		err      error
+	)
+	if callReq.ServerID == webmcp.MCPServerID && a.cfg.WebMCP != nil {
+		callResp, err = a.cfg.WebMCP.CallMCP(reqCtx, a.cfg.ConnectorID, callReq.ToolName, callReq.Arguments)
+	} else if a.cfg.MCPManager != nil {
+		callResp, err = a.cfg.MCPManager.Call(reqCtx, callReq)
+	} else {
+		err = errors.New("requested MCP server is not enabled on this connector")
+	}
 	if err != nil {
 		code := tunnel.ErrCodeUpstreamError
 		msg := err.Error()

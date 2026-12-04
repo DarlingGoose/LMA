@@ -82,6 +82,21 @@ const retention = ref<RetentionPolicy>({
   chat_retention_days: 90,
   memory_retention_days: 180,
   memory_opt_in: false,
+  memory_auto_confirm: false,
+  memory_extractor_model: '',
+})
+const pendingMemoryCount = computed(() =>
+  memories.value.filter(m => m.status === 'candidate').length,
+)
+const extractorModelChoices = computed(() => {
+  const seen = new Set<string>()
+  for (const c of connectors.value) {
+    for (const m of c.capabilities?.ollama?.models ?? []) {
+      const name = typeof m === 'string' ? m : m?.name
+      if (name) seen.add(name)
+    }
+  }
+  return Array.from(seen).sort()
 })
 const savingRetention = ref(false)
 const purgeScope = ref<'chats' | 'memories' | 'all'>('chats')
@@ -154,6 +169,8 @@ async function saveRetention() {
         chat_retention_days: Number(retention.value.chat_retention_days),
         memory_retention_days: Number(retention.value.memory_retention_days),
         memory_opt_in: retention.value.memory_opt_in,
+        memory_auto_confirm: Boolean(retention.value.memory_auto_confirm),
+        memory_extractor_model: retention.value.memory_extractor_model || '',
       },
     })
     toast.add({ title: 'Retention & memory preferences saved', color: 'success' })
@@ -313,7 +330,9 @@ const outgoingShares = ref<ShareRecordUI[]>([])
 const incomingShares = ref<ShareRecordUI[]>([])
 const shareConnectorId = ref('')
 const shareRecipient = ref('')
-const shareModelsText = ref('')
+const shareModels = ref<string[]>([])
+const shareAvailableModels = ref<string[]>([])
+const loadingShareModels = ref(false)
 const shareTimezone = ref('UTC')
 const shareDailyMinutes = ref(60)
 const shareMaxConcurrency = ref(1)
@@ -322,12 +341,55 @@ const shareAllowAppUse = ref(false)
 const creatingShare = ref(false)
 const refreshingShares = ref(false)
 
-// Opt-in @username discoverability & autocomplete search
+// Opt-in @username discoverability
 const discoverable = ref(Boolean(user.value?.discoverable))
 const savingDiscoverable = ref(false)
-const userSearchResults = ref<Array<{ username: string }>>([])
-const searchingUsers = ref(false)
-let userSearchTimer: ReturnType<typeof setTimeout> | null = null
+
+async function loadModelsForShareConnector(connectorId: string) {
+  const owned = connectors.value.filter(c => !c.shared)
+  const fallbackFromCaps = () => {
+    const seen = new Set<string>()
+    const list = connectorId ? owned.filter(c => c.id === connectorId) : owned
+    for (const c of list) {
+      for (const m of c.capabilities?.ollama?.models ?? []) {
+        const name = typeof m === 'string' ? m : m?.name
+        if (name) seen.add(name)
+      }
+    }
+    return Array.from(seen).sort()
+  }
+
+  if (!connectorId) {
+    shareAvailableModels.value = fallbackFromCaps()
+    return
+  }
+
+  loadingShareModels.value = true
+  try {
+    const res = await api.request<{ models?: Array<{ name: string }> } | Array<{ name: string }>>(
+      `/v1/connectors/${encodeURIComponent(connectorId)}/models`,
+    )
+    const raw = Array.isArray(res) ? res : (res.models ?? [])
+    const names = raw.map(m => m.name).filter(Boolean)
+    shareAvailableModels.value = names.length > 0 ? Array.from(new Set(names)).sort() : fallbackFromCaps()
+  } catch {
+    shareAvailableModels.value = fallbackFromCaps()
+  } finally {
+    loadingShareModels.value = false
+  }
+}
+
+watch(shareConnectorId, (id) => {
+  loadModelsForShareConnector(id)
+})
+
+watch(
+  () => connectors.value,
+  () => {
+    loadModelsForShareConnector(shareConnectorId.value)
+  },
+  { immediate: true },
+)
 
 watch(
   () => user.value?.discoverable,
@@ -360,36 +422,6 @@ async function toggleDiscoverable(next: boolean) {
   }
 }
 
-function handleRecipientInput() {
-  const raw = shareRecipient.value.trim()
-  if (userSearchTimer) {
-    clearTimeout(userSearchTimer)
-  }
-  const clean = raw.replace(/^@/, '')
-  if (!clean) {
-    userSearchResults.value = []
-    return
-  }
-  userSearchTimer = setTimeout(async () => {
-    searchingUsers.value = true
-    try {
-      const res = await api.request<{ users?: Array<{ username: string }> }>('/v1/users/search', {
-        query: { q: clean },
-      })
-      userSearchResults.value = res.users ?? []
-    } catch {
-      userSearchResults.value = []
-    } finally {
-      searchingUsers.value = false
-    }
-  }, 180)
-}
-
-function selectRecipientSuggestion(username: string) {
-  shareRecipient.value = `@${username}`
-  userSearchResults.value = []
-}
-
 function formatUsedMinutes(seconds?: number): string {
   const s = Number(seconds || 0)
   if (s <= 0) return '0m'
@@ -415,16 +447,12 @@ async function createShare() {
   if (!shareConnectorId.value || !shareRecipient.value.trim()) return
   creatingShare.value = true
   try {
-    const models = shareModelsText.value
-      .split(',')
-      .map(s => s.trim())
-      .filter(Boolean)
     await api.request('/v1/shares', {
       method: 'POST',
       body: {
         connector_id: shareConnectorId.value,
         recipient_username: shareRecipient.value.trim(),
-        model_allowlist: models,
+        model_allowlist: shareModels.value,
         capabilities: {
           'model.use': { enabled: true, allow_app_use: shareAllowAppUse.value },
         },
@@ -435,7 +463,7 @@ async function createShare() {
       },
     })
     shareRecipient.value = ''
-    shareModelsText.value = ''
+    shareModels.value = []
     toast.add({ title: 'Share invitation sent', color: 'success' })
     await loadShares()
   } catch (e) {
@@ -731,12 +759,21 @@ onMounted(async () => {
         role="tab"
         :aria-selected="activeTab === tab.id"
         :icon="tab.icon"
-        :label="tab.label"
         size="sm"
         :color="activeTab === tab.id ? 'primary' : 'neutral'"
         :variant="activeTab === tab.id ? 'soft' : 'ghost'"
         @click="activeTab = tab.id"
-      />
+      >
+        <span>{{ tab.label }}</span>
+        <UBadge
+          v-if="tab.id === 'memory' && pendingMemoryCount > 0"
+          color="warning"
+          variant="soft"
+          size="xs"
+        >
+          {{ pendingMemoryCount }} to review
+        </UBadge>
+      </UButton>
     </div>
 
     <!-- 1. Appearance & Themes -->
@@ -926,6 +963,36 @@ onMounted(async () => {
         </template>
 
         <div class="space-y-4">
+          <!-- Memory extraction model & auto-confirm controls -->
+          <div class="grid gap-3 sm:grid-cols-2 rounded-lg border border-muted bg-muted/30 p-3 text-xs">
+            <UFormField
+              label="Memory extraction model"
+              hint="Optional small/fast local model for background memory extraction."
+            >
+              <select
+                v-model="retention.memory_extractor_model"
+                aria-label="Memory extraction model"
+                class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+              >
+                <option value="">Lightweight heuristic (no extra GPU call)</option>
+                <option v-for="m in extractorModelChoices" :key="m" :value="m">
+                  {{ m }}
+                </option>
+              </select>
+            </UFormField>
+
+            <div class="flex flex-col justify-between gap-2">
+              <USwitch
+                v-model="retention.memory_auto_confirm"
+                label="Auto-confirm extracted memories"
+                description="Skip manual candidate review and activate new memories immediately."
+              />
+              <div class="flex justify-end">
+                <UButton size="xs" color="primary" variant="soft" :loading="savingRetention" label="Save memory settings" @click="saveRetention" />
+              </div>
+            </div>
+          </div>
+
           <form class="flex gap-2" @submit.prevent="loadMemories">
             <UInput
               v-model="memorySearch"
@@ -1117,35 +1184,21 @@ onMounted(async () => {
             label="Recipient username"
             hint="Type @username to search opted-in users, or enter any exact username."
           >
-            <div class="relative">
-              <UInput
-                v-model="shareRecipient"
-                placeholder="@username or exact username"
-                size="sm"
-                class="w-full"
-                autocomplete="off"
-                @input="handleRecipientInput"
-              />
-              <div
-                v-if="userSearchResults.length > 0"
-                class="mt-1 rounded-lg border border-muted bg-elevated shadow-sm divide-y divide-muted overflow-hidden"
-              >
-                <button
-                  v-for="u in userSearchResults"
-                  :key="u.username"
-                  type="button"
-                  class="w-full text-left px-2.5 py-1.5 text-xs hover:bg-muted/60 flex items-center justify-between gap-2"
-                  @click="selectRecipientSuggestion(u.username)"
-                >
-                  <span class="font-medium text-highlighted">@{{ u.username }}</span>
-                  <span class="text-muted">Discoverable</span>
-                </button>
-              </div>
-            </div>
+            <UserAutocompleteInput
+              v-model="shareRecipient"
+              placeholder="@username or exact username"
+              size="sm"
+              aria-label="Share recipient username"
+            />
           </UFormField>
 
-          <UFormField label="Allowed models (comma-separated)" hint="Empty list grants no models.">
-            <UInput v-model="shareModelsText" placeholder="e.g. llama3:latest" size="sm" class="w-full" />
+          <UFormField label="Allowed models" hint="Select from downloaded models on this connector. Empty list grants no models.">
+            <ModelChipSelect
+              v-model="shareModels"
+              :available-models="shareAvailableModels"
+              :loading="loadingShareModels"
+              placeholder="Search downloaded models…"
+            />
           </UFormField>
 
           <div class="grid gap-2 sm:grid-cols-3">
@@ -1301,7 +1354,12 @@ onMounted(async () => {
 
           <form class="space-y-2.5 text-xs mb-4" @submit.prevent="createItemShare">
             <div class="grid gap-2 sm:grid-cols-2">
-              <UInput v-model="itemShareRecipient" size="xs" placeholder="Recipient username" aria-label="Item share recipient" />
+              <UserAutocompleteInput
+                v-model="itemShareRecipient"
+                size="xs"
+                placeholder="@username or exact username"
+                aria-label="Item share recipient"
+              />
               <select
                 v-model="itemShareKind"
                 aria-label="Item type to share"

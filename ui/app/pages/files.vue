@@ -90,19 +90,33 @@ async function loadAudit() {
   }
 }
 
-async function browse(path = currentPath.value) {
+const pageSize = ref(24)
+const currentPage = ref(1)
+const totalEntries = ref(0)
+
+const totalPages = computed(() => Math.max(1, Math.ceil(totalEntries.value / pageSize.value)))
+const pageStart = computed(() => (totalEntries.value === 0 ? 0 : (currentPage.value - 1) * pageSize.value + 1))
+const pageEnd = computed(() => Math.min(totalEntries.value, (currentPage.value - 1) * pageSize.value + entries.value.length))
+
+async function browse(path = currentPath.value, resetPage = false) {
   if (!selectedConnectorId.value) return
+  if (resetPage || path !== currentPath.value) {
+    currentPage.value = 1
+  }
   loading.value = true
   errorNotice.value = ''
   currentPath.value = path
   try {
-    const res = await api.request<{ entries?: ConnectorFileEntry[] }>(
+    const offset = (currentPage.value - 1) * pageSize.value
+    const res = await api.request<{ entries?: ConnectorFileEntry[]; total?: number }>(
       `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files`,
       {
         query: {
           path: path || undefined,
           search: searchQuery.value.trim() || undefined,
           sort: sortBy.value,
+          limit: pageSize.value,
+          offset,
         },
       },
     )
@@ -110,15 +124,29 @@ async function browse(path = currentPath.value) {
       ...e,
       connector_id: selectedConnectorId.value,
     }))
+    totalEntries.value = typeof res.total === 'number' ? res.total : entries.value.length
+    if (currentPage.value > 1 && entries.value.length === 0 && totalEntries.value > 0) {
+      currentPage.value = Math.max(1, Math.ceil(totalEntries.value / pageSize.value))
+      await browse(path, false)
+      return
+    }
     await loadQuota()
   } catch (e) {
     entries.value = []
+    totalEntries.value = 0
     errorNotice.value = e instanceof Error
       ? e.message
-      : 'File connector is offline or unavailable. Run `lma files connect` on your machine.'
+      : 'File connector is offline or unavailable. Run `lma connect` on your machine.'
   } finally {
     loading.value = false
   }
+}
+
+function goToPage(nextPage: number) {
+  const clamped = Math.min(Math.max(1, nextPage), totalPages.value)
+  if (clamped === currentPage.value) return
+  currentPage.value = clamped
+  browse(currentPath.value, false)
 }
 
 async function handleFileUpload(ev: Event) {
@@ -155,6 +183,29 @@ async function handleFileUpload(ev: Event) {
   }
 }
 
+const viewMode = ref<'list' | 'grid'>('list')
+
+function setViewMode(mode: 'list' | 'grid') {
+  viewMode.value = mode
+  if (import.meta.client) {
+    try {
+      localStorage.setItem('lma-files-view-mode', mode)
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+}
+
+function isImageEntry(entry: ConnectorFileEntry): boolean {
+  if ((entry.content_type || '').startsWith('image/')) return true
+  return /\.(png|jpe?g|webp|gif|svg)$/i.test(entry.name || '')
+}
+
+function fileDownloadUrl(entry: ConnectorFileEntry, preview = false): string {
+  const base = `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files/download?path=${encodeURIComponent(entry.path)}`
+  return api.resolveUrl(preview ? `${base}&preview=1` : base)
+}
+
 async function openPreview(entry: ConnectorFileEntry) {
   previewTitle.value = entry.name
   previewText.value = ''
@@ -162,13 +213,12 @@ async function openPreview(entry: ConnectorFileEntry) {
   previewTruncated.value = false
   previewOpen.value = true
 
-  const url = api.resolveUrl(
-    `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files/download?path=${encodeURIComponent(entry.path)}&preview=1`,
-  )
-  if ((entry.content_type || '').startsWith('image/')) {
-    previewImageUrl.value = url
+  // Images must load the full file — &preview=1 truncates at 64 KiB and cuts off PNG/JPEG data.
+  if (isImageEntry(entry)) {
+    previewImageUrl.value = fileDownloadUrl(entry, false)
     return
   }
+  const url = fileDownloadUrl(entry, true)
   try {
     const resp = await fetch(url, { credentials: 'include' })
     if (!resp.ok) {
@@ -211,12 +261,56 @@ function attachToChat(entry: ConnectorFileEntry) {
   navigateTo('/')
 }
 
+let pollTimer: ReturnType<typeof setInterval> | null = null
+
+function refreshCurrentDirIfVisible() {
+  if (import.meta.client && document.visibilityState === 'visible' && selectedConnectorId.value && !loading.value) {
+    browse(currentPath.value)
+  }
+}
+
+watch(
+  () => fileConnectors.value.map(c => `${c.id}:${c.connected}`).join('|'),
+  () => {
+    if (!selectedConnectorId.value && fileConnectors.value[0]) {
+      selectedConnectorId.value = fileConnectors.value[0].id
+      browse('')
+    }
+  },
+)
+
 onMounted(async () => {
+  if (import.meta.client) {
+    try {
+      const saved = localStorage.getItem('lma-files-view-mode')
+      if (saved === 'grid' || saved === 'list') {
+        viewMode.value = saved
+      }
+    } catch {
+      // Ignore storage failures.
+    }
+  }
   await refreshConnectors()
   const first = fileConnectors.value[0]
   if (first) {
     selectedConnectorId.value = first.id
     await browse('')
+  }
+  if (import.meta.client) {
+    window.addEventListener('focus', refreshCurrentDirIfVisible)
+    document.addEventListener('visibilitychange', refreshCurrentDirIfVisible)
+    pollTimer = setInterval(refreshCurrentDirIfVisible, 15000)
+  }
+})
+
+onBeforeUnmount(() => {
+  if (import.meta.client) {
+    window.removeEventListener('focus', refreshCurrentDirIfVisible)
+    document.removeEventListener('visibilitychange', refreshCurrentDirIfVisible)
+  }
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
   }
 })
 </script>
@@ -300,7 +394,7 @@ onMounted(async () => {
             </template>
           </nav>
 
-          <form class="flex items-center gap-1.5" @submit.prevent="browse(currentPath)">
+          <form class="flex items-center gap-1.5" @submit.prevent="browse(currentPath, true)">
             <UInput
               v-model="searchQuery"
               size="xs"
@@ -312,13 +406,33 @@ onMounted(async () => {
               v-model="sortBy"
               aria-label="Sort files"
               class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default"
-              @change="browse(currentPath)"
+              @change="browse(currentPath, true)"
             >
               <option value="name">Name</option>
               <option value="size">Size</option>
               <option value="modified">Modified</option>
             </select>
             <UButton type="submit" size="xs" color="neutral" variant="outline" label="Go" />
+            <div class="inline-flex items-center rounded-md border border-default p-0.5 bg-default" role="group" aria-label="View mode">
+              <UButton
+                type="button"
+                size="xs"
+                :color="viewMode === 'list' ? 'primary' : 'neutral'"
+                :variant="viewMode === 'list' ? 'soft' : 'ghost'"
+                icon="i-lucide-list"
+                aria-label="List view"
+                @click="setViewMode('list')"
+              />
+              <UButton
+                type="button"
+                size="xs"
+                :color="viewMode === 'grid' ? 'primary' : 'neutral'"
+                :variant="viewMode === 'grid' ? 'soft' : 'ghost'"
+                icon="i-lucide-layout-grid"
+                aria-label="Grid view"
+                @click="setViewMode('grid')"
+              />
+            </div>
           </form>
         </div>
       </template>
@@ -337,9 +451,85 @@ onMounted(async () => {
       </div>
 
       <div v-else-if="entries.length === 0" class="py-8 text-center text-sm text-muted">
-        No permitted files in this folder. Upload a file or run <code class="font-mono">lma files connect</code>.
+        No permitted files in this folder. Upload a file or run <code class="font-mono">lma connect</code>.
       </div>
 
+      <!-- Grid view -->
+      <div
+        v-else-if="viewMode === 'grid'"
+        class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3"
+      >
+        <div
+          v-for="entry in entries"
+          :key="entry.path"
+          class="rounded-xl border border-muted bg-default overflow-hidden flex flex-col justify-between text-xs hover:border-accented transition-colors"
+        >
+          <button
+            type="button"
+            class="aspect-[4/3] w-full bg-muted/40 flex items-center justify-center overflow-hidden focus-visible:outline-2 focus-visible:outline-primary"
+            @click="entry.is_dir ? browse(entry.path) : openPreview(entry)"
+          >
+            <img
+              v-if="!entry.is_dir && isImageEntry(entry)"
+              :src="fileDownloadUrl(entry, false)"
+              :alt="entry.name"
+              loading="lazy"
+              class="w-full h-full object-cover"
+            >
+            <UIcon
+              v-else-if="entry.is_dir"
+              name="i-lucide-folder"
+              class="size-10 text-primary"
+            />
+            <UIcon
+              v-else
+              name="i-lucide-file-text"
+              class="size-9 text-muted"
+            />
+          </button>
+
+          <div class="p-2.5 space-y-2">
+            <div class="min-w-0">
+              <p class="font-medium text-highlighted truncate" :title="entry.name">
+                {{ entry.name }}
+              </p>
+              <p class="text-[11px] text-muted truncate">
+                {{ entry.is_dir ? 'Folder' : formatBytes(entry.size_bytes) }}
+              </p>
+            </div>
+
+            <div v-if="!entry.is_dir" class="flex items-center justify-between gap-1">
+              <UButton
+                size="xs"
+                color="primary"
+                variant="soft"
+                label="Attach"
+                @click="attachToChat(entry)"
+              />
+              <div class="flex items-center gap-0.5">
+                <UButton
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  icon="i-lucide-eye"
+                  aria-label="Preview file"
+                  @click="openPreview(entry)"
+                />
+                <UButton
+                  size="xs"
+                  color="error"
+                  variant="ghost"
+                  icon="i-lucide-trash-2"
+                  aria-label="Delete file"
+                  @click="deleteFile(entry)"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- List view -->
       <ul v-else class="divide-y divide-muted">
         <li
           v-for="entry in entries"
@@ -403,6 +593,37 @@ onMounted(async () => {
           </div>
         </li>
       </ul>
+
+      <template v-if="totalEntries > pageSize" #footer>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+          <span>
+            Showing <strong class="text-highlighted">{{ pageStart }}–{{ pageEnd }}</strong> of <strong class="text-highlighted">{{ totalEntries }}</strong>
+          </span>
+          <div class="flex items-center gap-1.5">
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-chevron-left"
+              label="Prev"
+              :disabled="currentPage <= 1 || loading"
+              @click="goToPage(currentPage - 1)"
+            />
+            <span class="px-2 text-default font-medium">
+              Page {{ currentPage }} / {{ totalPages }}
+            </span>
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              trailing-icon="i-lucide-chevron-right"
+              label="Next"
+              :disabled="currentPage >= totalPages || loading"
+              @click="goToPage(currentPage + 1)"
+            />
+          </div>
+        </div>
+      </template>
     </UCard>
 
     <!-- Local CLI Audit Log Panel -->

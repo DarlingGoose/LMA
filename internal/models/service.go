@@ -175,6 +175,62 @@ func (s Service) HandleSetPreferred(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// HandleGetPreferences serves GET /v1/models/preferences.
+func (s Service) HandleGetPreferences(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireBrowserPrincipal(w, r)
+	if !ok {
+		return
+	}
+	prefConn, _ := s.Store.GetPreferredConnector(r.Context(), principal.UserID)
+	defaults, err := s.Store.ListDefaultModels(r.Context(), principal.UserID)
+	if err != nil {
+		defaults = map[string]string{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"preferred_connector_id": prefConn,
+		"default_models":         defaults,
+	})
+}
+
+// HandleSetDefaultModel serves PUT /v1/connectors/{connectorId}/default-model.
+func (s Service) HandleSetDefaultModel(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireBrowserPrincipal(w, r)
+	if !ok {
+		return
+	}
+	connectorID := mux.Vars(r)["connectorId"]
+	if _, err := uuid.Parse(connectorID); err != nil {
+		http.Error(w, "invalid connector id", http.StatusBadRequest)
+		return
+	}
+	rec, err := s.Connectors.GetConnector(r.Context(), connectorID)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if err := s.Policy.Check(r.Context(), principal, authz.Resource{ScopeKind: authz.UserScope, ScopeID: rec.OwnerUserID, ConnectorID: rec.ID}, authz.ConnectorRead); err != nil {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var body struct {
+		Model string `json:"model"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Model) == "" {
+		http.Error(w, "model is required", http.StatusBadRequest)
+		return
+	}
+	if err := s.Store.SetDefaultModel(r.Context(), principal.UserID, connectorID, strings.TrimSpace(body.Model)); err != nil {
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"connector_id":  connectorID,
+		"default_model": strings.TrimSpace(body.Model),
+	})
+}
+
 // HandlePreflight serves POST /v1/connectors/{connectorId}/models/pull/preflight.
 func (s Service) HandlePreflight(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireBrowserPrincipal(w, r)

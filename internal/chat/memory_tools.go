@@ -1,0 +1,427 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/DarlingGoose/lma/internal/authz"
+	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/tunnel"
+	"github.com/google/uuid"
+)
+
+const (
+	ToolSearchHistory    = "lma_chat__search_history"
+	ToolReadConversation = "lma_chat__read_conversation"
+	ToolMemorySearch     = "lma_memory__search"
+	ToolMemorySave       = "lma_memory__remember"
+)
+
+// registerBuiltInMemoryAndHistoryTools appends project-scoped history search and
+// (when memory_opt_in is true) memory search/remember tools for the current turn.
+func registerBuiltInMemoryAndHistoryTools(
+	ollamaTools []map[string]any,
+	toolMap map[string]allowedToolSpec,
+	allowHistory bool,
+	memoryOptIn bool,
+) ([]map[string]any, map[string]allowedToolSpec) {
+	if toolMap == nil {
+		toolMap = make(map[string]allowedToolSpec)
+	}
+	if allowHistory {
+		toolMap[ToolSearchHistory] = allowedToolSpec{ServerID: "lma_chat", ToolName: "search_history"}
+		ollamaTools = append(ollamaTools, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        ToolSearchHistory,
+				"description": "Search the user's past conversations in the current project by keyword or topic to recall earlier discussions. Returns conversation_id and snippets.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string", "description": "Keywords or topic to search in past chats"},
+						"limit": map[string]any{"type": "integer", "description": "Maximum results to return (1-10)"},
+					},
+					"required": []string{"query"},
+				},
+			},
+		})
+		toolMap[ToolReadConversation] = allowedToolSpec{ServerID: "lma_chat", ToolName: "read_conversation"}
+		ollamaTools = append(ollamaTools, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        ToolReadConversation,
+				"description": "Read bounded messages from a specific past conversation in the current project (using conversation_id returned by lma_chat__search_history).",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"conversation_id": map[string]any{"type": "string", "description": "Conversation ID from lma_chat__search_history"},
+						"limit":           map[string]any{"type": "integer", "description": "Maximum recent messages to read (1-20)"},
+					},
+					"required": []string{"conversation_id"},
+				},
+			},
+		})
+	}
+	if memoryOptIn {
+		toolMap[ToolMemorySearch] = allowedToolSpec{ServerID: "lma_memory", ToolName: "search"}
+		ollamaTools = append(ollamaTools, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        ToolMemorySearch,
+				"description": "Search the user's confirmed long-term memories in the current project.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string", "description": "Topic or keywords to look up"},
+					},
+					"required": []string{"query"},
+				},
+			},
+		})
+		toolMap[ToolMemorySave] = allowedToolSpec{ServerID: "lma_memory", ToolName: "remember"}
+		ollamaTools = append(ollamaTools, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        ToolMemorySave,
+				"description": "Propose a durable fact or preference to save into the user's opt-in long-term memory (saved as a candidate for user review).",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"content": map[string]any{"type": "string", "description": "Concise, self-contained fact or preference to remember"},
+					},
+					"required": []string{"content"},
+				},
+			},
+		})
+	}
+	return ollamaTools, toolMap
+}
+
+func (s *Service) invokeBuiltInHistoryOrMemoryTool(
+	ctx context.Context,
+	backend datastore.Backend,
+	projID, userID, convID, msgID string,
+	memoryOptIn bool,
+	memoryAutoConfirm bool,
+	spec allowedToolSpec,
+	args map[string]any,
+) (string, bool, error) {
+	if backend == nil {
+		return "", false, errors.New("storage backend is offline")
+	}
+
+	switch spec.ServerID + "__" + spec.ToolName {
+	case ToolSearchHistory:
+		query, _ := args["query"].(string)
+		query = strings.TrimSpace(query)
+		if query == "" {
+			return "", true, errors.New("query is required")
+		}
+		limit := 6
+		if l, ok := args["limit"].(float64); ok && int(l) > 0 && int(l) <= 10 {
+			limit = int(l)
+		}
+		hits, err := backend.SearchMessages(ctx, datastore.SearchQuery{
+			ProjectID: projID,
+			Query:     query,
+			Limit:     limit,
+		})
+		if err != nil {
+			return "", true, err
+		}
+		if len(hits) == 0 {
+			return "No matching past messages found in this project.", true, nil
+		}
+		var sb strings.Builder
+		for i, h := range hits {
+			fmt.Fprintf(&sb, "%d. [id=%s | %s] (%s): %s\n",
+				i+1, h.ConversationID, h.ConversationTitle, h.CreatedAt.Format("2006-01-02"), h.Snippet)
+		}
+		return sb.String(), true, nil
+
+	case ToolReadConversation:
+		targetConvID, _ := args["conversation_id"].(string)
+		targetConvID = strings.TrimSpace(targetConvID)
+		if targetConvID == "" {
+			return "", true, errors.New("conversation_id is required")
+		}
+		limit := 12
+		if l, ok := args["limit"].(float64); ok && int(l) > 0 && int(l) <= 20 {
+			limit = int(l)
+		}
+		conv, err := backend.GetConversation(ctx, projID, targetConvID)
+		if err != nil {
+			return "", true, errors.New("conversation not found in this project")
+		}
+		msgs, err := backend.ListMessages(ctx, projID, targetConvID)
+		if err != nil {
+			return "", true, err
+		}
+		if len(msgs) > limit {
+			msgs = msgs[len(msgs)-limit:]
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Conversation %q (%s):\n", conv.Title, conv.ID)
+		for _, m := range msgs {
+			text := strings.TrimSpace(m.Content)
+			if len(text) > 1000 {
+				text = text[:1000] + "…"
+			}
+			fmt.Fprintf(&sb, "- [%s]: %s\n", m.Role, text)
+		}
+		return sb.String(), true, nil
+
+	case ToolMemorySearch:
+		if !memoryOptIn {
+			return "", true, errors.New("long-term memory is disabled")
+		}
+		query, _ := args["query"].(string)
+		mems, err := backend.SearchMemories(ctx, projID, strings.TrimSpace(query), 8)
+		if err != nil {
+			return "", true, err
+		}
+		if len(mems) == 0 {
+			mems, _ = backend.ListMemories(ctx, projID, "confirmed")
+			if len(mems) > 5 {
+				mems = mems[:5]
+			}
+		}
+		if len(mems) == 0 {
+			return "No confirmed memories found in this project.", true, nil
+		}
+		var sb strings.Builder
+		for i, m := range mems {
+			fmt.Fprintf(&sb, "%d. %s\n", i+1, m.Content)
+		}
+		return sb.String(), true, nil
+
+	case ToolMemorySave:
+		if !memoryOptIn {
+			return "", true, errors.New("long-term memory is disabled")
+		}
+		content, _ := args["content"].(string)
+		content = strings.TrimSpace(content)
+		if content == "" {
+			return "", true, errors.New("content is required")
+		}
+		if len(content) > 500 {
+			content = content[:500]
+		}
+		status := "candidate"
+		if memoryAutoConfirm {
+			status = "confirmed"
+		}
+		saved, err := backend.UpsertMemory(ctx, datastore.MemoryRecord{
+			ProjectID:            projID,
+			OwnerUserID:          userID,
+			Status:               status,
+			Content:              content,
+			SourceConversationID: convID,
+			SourceMessageID:      msgID,
+		})
+		if err != nil {
+			return "", true, err
+		}
+		return fmt.Sprintf("Saved memory (%s, status=%s): %s", saved.ID, saved.Status, saved.Content), true, nil
+	}
+
+	return "", false, nil
+}
+
+// recallMemoriesForTurn combines keyword-matched confirmed memories with recent confirmed
+// memories so generic prompts like "what do you remember about me?" still receive context.
+func recallMemoriesForTurn(ctx context.Context, backend datastore.Backend, projID, prompt string, limit int) []datastore.MemoryRecord {
+	if backend == nil || limit <= 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []datastore.MemoryRecord
+	if matched, err := backend.SearchMemories(ctx, projID, prompt, limit); err == nil {
+		for _, m := range matched {
+			if !seen[m.ID] {
+				seen[m.ID] = true
+				out = append(out, m)
+			}
+		}
+	}
+	if len(out) < limit {
+		if recent, err := backend.ListMemories(ctx, projID, "confirmed"); err == nil {
+			for _, m := range recent {
+				if len(out) >= limit {
+					break
+				}
+				if !seen[m.ID] {
+					seen[m.ID] = true
+					out = append(out, m)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ExtractHeuristicMemoryCandidates extracts explicit durable user facts/preferences
+// without requiring an extra model call.
+func ExtractHeuristicMemoryCandidates(userPrompt string) []string {
+	text := strings.TrimSpace(userPrompt)
+	if len(text) < 8 || len(text) > 1200 {
+		return nil
+	}
+	lower := strings.ToLower(text)
+	triggers := []string{
+		"remember that ",
+		"my name is ",
+		"i prefer ",
+		"i always ",
+		"i work as ",
+		"i work on ",
+		"i live in ",
+		"my favorite ",
+		"please remember ",
+		"call me ",
+	}
+	matched := false
+	for _, trig := range triggers {
+		if strings.Contains(lower, trig) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return nil
+	}
+	// Keep concise single-fact candidate bounded to 280 chars.
+	cleaned := strings.Join(strings.Fields(text), " ")
+	if len(cleaned) > 280 {
+		cleaned = cleaned[:280]
+	}
+	return []string{cleaned}
+}
+
+// autoCaptureMemoryCandidates runs after a completed persisted turn when memory_opt_in=true.
+// If a dedicated memory-extraction model is configured on Service, it calls that model;
+// otherwise it uses ExtractHeuristicMemoryCandidates with zero extra GPU overhead.
+func (s *Service) autoCaptureMemoryCandidates(
+	actor authz.Principal,
+	backend datastore.Backend,
+	projID, userID, convID, msgID, userPrompt, assistantReply, fallbackConnectorID string,
+	extractorModel string,
+	autoConfirm bool,
+) {
+	if backend == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	modelToUse := strings.TrimSpace(extractorModel)
+	if modelToUse == "" {
+		modelToUse = strings.TrimSpace(s.MemoryExtractorModel)
+	}
+	var candidates []string
+	if modelToUse != "" && fallbackConnectorID != "" && s.Hub != nil {
+		if extracted := s.extractMemoriesViaModel(ctx, actor, fallbackConnectorID, modelToUse, userPrompt, assistantReply); len(extracted) > 0 {
+			candidates = extracted
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = ExtractHeuristicMemoryCandidates(userPrompt)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	// Deduplicate against existing candidate/confirmed memories in this project.
+	existing, _ := backend.ListMemories(ctx, projID, "")
+	existSet := make(map[string]bool, len(existing))
+	for _, m := range existing {
+		existSet[strings.ToLower(strings.TrimSpace(m.Content))] = true
+	}
+
+	status := "candidate"
+	if autoConfirm {
+		status = "confirmed"
+	}
+	for _, c := range candidates {
+		norm := strings.ToLower(strings.TrimSpace(c))
+		if norm == "" || existSet[norm] {
+			continue
+		}
+		existSet[norm] = true
+		_, _ = backend.UpsertMemory(ctx, datastore.MemoryRecord{
+			ProjectID:            projID,
+			OwnerUserID:          userID,
+			Status:               status,
+			Content:              strings.TrimSpace(c),
+			SourceConversationID: convID,
+			SourceMessageID:      msgID,
+		})
+	}
+}
+
+func (s *Service) extractMemoriesViaModel(ctx context.Context, actor authz.Principal, connID, model, userPrompt, assistantReply string) []string {
+	payload, _ := json.Marshal(map[string]any{
+		"model":  model,
+		"stream": false,
+		"messages": []map[string]string{
+			{
+				"role":    "system",
+				"content": `Extract 0 to 3 durable user facts or preferences from this exchange. Return ONLY a JSON array of short strings, e.g. ["Prefers Go and MariaDB"]. Return [] if nothing durable was shared.`,
+			},
+			{
+				"role":    "user",
+				"content": "User: " + userPrompt + "\nAssistant: " + assistantReply,
+			},
+		},
+	})
+	var out strings.Builder
+	err := s.Hub.RouteStream(ctx, tunnel.RouteRequest{
+		ConnectorID: connID,
+		StreamType:  tunnel.StreamModel,
+		Actor:       actor,
+		Action:      authz.ModelUse,
+		Envelope: tunnel.StreamEnvelope{
+			RequestID:   uuid.NewString(),
+			Service:     "ollama",
+			TargetID:    "/api/chat",
+			Method:      "POST",
+			ContentType: "application/json",
+		},
+		Body: payload,
+	}, nil, func(chunk []byte) error {
+		out.Write(chunk)
+		return nil
+	})
+	if err != nil {
+		return nil
+	}
+	var resp struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal([]byte(out.String()), &resp) != nil {
+		return nil
+	}
+	raw := strings.TrimSpace(resp.Message.Content)
+	start := strings.Index(raw, "[")
+	end := strings.LastIndex(raw, "]")
+	if start < 0 || end <= start {
+		return nil
+	}
+	var list []string
+	if json.Unmarshal([]byte(raw[start:end+1]), &list) != nil {
+		return nil
+	}
+	var clean []string
+	for _, item := range list {
+		if s := strings.TrimSpace(item); s != "" && len(s) <= 280 {
+			clean = append(clean, s)
+		}
+	}
+	return clean
+}
