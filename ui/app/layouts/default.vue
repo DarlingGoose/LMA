@@ -14,6 +14,7 @@ const navItems = [
   { label: 'Devices', to: '/devices', icon: 'i-lucide-laptop' },
   { label: 'MCP', to: '/mcp', icon: 'i-lucide-wrench' },
   { label: 'Files', to: '/files', icon: 'i-lucide-folder-open' },
+  { label: 'OpenCode', to: '/opencode', icon: 'i-lucide-terminal' },
   { label: 'Workspaces', to: '/workspaces', icon: 'i-lucide-layers' },
   { label: 'Settings', to: '/settings', icon: 'i-lucide-settings' },
   { label: 'Docs', to: '/doc', icon: 'i-lucide-book-open' },
@@ -137,6 +138,8 @@ watch(() => route.path, () => {
               </span>
             </UBadge>
           </NuxtLink>
+
+          <NotificationsPopover />
 
           <ConnectorActivityIndicator />
 

@@ -20,6 +20,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -55,6 +56,9 @@ type AgentConfig struct {
 
 	// Optional sandboxed local file connector service.
 	FileSandbox *files.Sandbox
+
+	// Optional isolated OpenCode remote coding workspace.
+	OpenCodeWorkspace *opencode.WorkspaceManager
 }
 
 // Agent maintains one outbound tunnel to LMA and multiplexes configured local
@@ -83,8 +87,8 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	if strings.TrimSpace(cfg.Token) == "" {
 		return nil, errors.New("device token is required; run 'lma auth login' first")
 	}
-	if !cfg.EnableOllama && cfg.MCPManager == nil && cfg.DataStore == nil && cfg.FileSandbox == nil {
-		return nil, errors.New("at least one local service (Ollama, MCP, Data, or Files) must be enabled")
+	if !cfg.EnableOllama && cfg.MCPManager == nil && cfg.DataStore == nil && cfg.FileSandbox == nil && cfg.OpenCodeWorkspace == nil {
+		return nil, errors.New("at least one local service (Ollama, MCP, Data, Files, or OpenCode) must be enabled")
 	}
 	var ollamaURL *url.URL
 	if cfg.EnableOllama {
@@ -220,6 +224,9 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	if a.cfg.FileSandbox != nil {
 		services = append(services, "files")
 		filesCap = a.cfg.FileSandbox.Capability()
+	}
+	if a.cfg.OpenCodeWorkspace != nil {
+		services = append(services, "opencode")
 	}
 
 	var hw *tunnel.HardwareSummary
@@ -518,6 +525,16 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 		defer stop()
 		a.cfg.FileSandbox.HandleFileStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamExecute:
+		if env.Service == "opencode" {
+			if a.cfg.OpenCodeWorkspace == nil {
+				writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "opencode workspace is not enabled on this connector")
+				return
+			}
+			reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+			defer stop()
+			a.cfg.OpenCodeWorkspace.HandleTunnelStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
+			return
+		}
 		if a.cfg.FileSandbox == nil {
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "file execution service is not enabled on this connector")
 			return

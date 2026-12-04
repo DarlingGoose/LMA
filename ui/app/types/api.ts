@@ -40,6 +40,20 @@ export interface RegistrationInvite {
   active: boolean
 }
 
+export interface WorkspaceInvitationRecord {
+  id: string
+  workspace_id: string
+  workspace_name?: string
+  inviter_user_id: string
+  inviter_username?: string
+  invitee_user_id: string
+  role: string
+  all_projects_access?: boolean
+  status: string
+  expires_at?: string
+  created_at: string
+}
+
 export interface ConnectorCapabilities {
   ollama?: {
     models?: string[]

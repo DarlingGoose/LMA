@@ -5,16 +5,24 @@ definePageMeta({
   layout: 'auth',
 })
 
-usePageSeo({
-  title: 'Sign in — Local Model Anywhere',
-  description: 'Sign in or create an account to reach your local Ollama models, MCP tools, and private data stores.',
-  path: '/login',
-  type: 'website',
-})
-
 const route = useRoute()
 const { login, register, verifyTotp, registrationPolicy, fetchRegistrationPolicy } = useAuth()
 const { activeTheme, themes, setTheme } = useTheme()
+
+const hasInviteParam = computed(() =>
+  typeof route.query.invite === 'string' && route.query.invite.trim().length > 0,
+)
+
+usePageSeo({
+  title: () => hasInviteParam.value
+    ? "You're invited to Local Model Anywhere"
+    : 'Sign in — Local Model Anywhere',
+  description: () => hasInviteParam.value
+    ? 'Use this invite link to create your account on Local Model Anywhere and reach shared local Ollama models, MCP tools, and workspaces.'
+    : 'Sign in or create an account to reach your local Ollama models, MCP tools, and private data stores.',
+  path: '/login',
+  type: 'website',
+})
 
 const initialInvite = typeof route.query.invite === 'string' ? route.query.invite.trim() : ''
 const mode = ref<'login' | 'register' | 'totp'>(
@@ -226,6 +234,15 @@ async function handleSubmit() {
 
         <UCard class="lma-panel">
           <form class="space-y-4" @submit.prevent="handleSubmit">
+            <UAlert
+              v-if="mode === 'register' && hasInviteParam && !errorMessage"
+              color="primary"
+              variant="soft"
+              icon="i-lucide-ticket"
+              title="You've been invited!"
+              description="Your invite code is pre-filled below. Pick a username and password to finish creating your account."
+            />
+
             <UAlert
               v-if="errorMessage"
               color="error"

@@ -195,6 +195,22 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			INDEX (invitee_user_id, status),
 			INDEX (workspace_id, status)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_workspace_invite_links (
+			id CHAR(36) PRIMARY KEY,
+			workspace_id CHAR(36) NOT NULL,
+			code_hash CHAR(64) NOT NULL UNIQUE,
+			code_prefix VARCHAR(24) NOT NULL,
+			role VARCHAR(16) NOT NULL DEFAULT 'member',
+			all_projects_access TINYINT(1) NOT NULL DEFAULT 1,
+			max_uses INT NOT NULL DEFAULT 1,
+			used_count INT NOT NULL DEFAULT 0,
+			created_by VARCHAR(36) NOT NULL,
+			expires_at DATETIME(6) NULL,
+			revoked_at DATETIME(6) NULL,
+			created_at DATETIME(6) NOT NULL,
+			INDEX (workspace_id, created_at),
+			INDEX (expires_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS lma_projects (
 			id CHAR(36) PRIMARY KEY,
 			workspace_id CHAR(36) NOT NULL,
