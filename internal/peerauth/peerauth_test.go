@@ -14,9 +14,11 @@ func TestPeerAuthSignVerifyAndRejectReplay(t *testing.T) {
 	secret := []byte(strings.Repeat("p", 32))
 	fixedNow := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	signer := Signer{PodID: "pod-a", Secret: secret, Now: func() time.Time { return fixedNow }}
+	nonces := NewMemoryNonceStore()
+	nonces.nowFn = func() time.Time { return fixedNow }
 	verifier := Verifier{
 		Secret:         secret,
-		Nonces:         NewMemoryNonceStore(),
+		Nonces:         nonces,
 		RequirePrivate: true,
 		Now:            func() time.Time { return fixedNow },
 	}
@@ -45,9 +47,11 @@ func TestPeerAuthRejectsPublicIPTamperAndClockSkew(t *testing.T) {
 	secret := []byte(strings.Repeat("p", 32))
 	fixedNow := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	signer := Signer{PodID: "pod-a", Secret: secret, Now: func() time.Time { return fixedNow }}
+	nonces := NewMemoryNonceStore()
+	nonces.nowFn = func() time.Time { return fixedNow }
 	verifier := Verifier{
 		Secret:         secret,
-		Nonces:         NewMemoryNonceStore(),
+		Nonces:         nonces,
 		RequirePrivate: true,
 		Now:            func() time.Time { return fixedNow },
 	}
