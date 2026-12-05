@@ -124,10 +124,13 @@ async function confirmPull() {
 
 async function deleteModel(modelName: string) {
   if (!selectedConnectorId.value) return
+  if (import.meta.client && !window.confirm(`Delete model "${modelName}" from this Ollama connector?`)) {
+    return
+  }
   try {
     await api.request(
       `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/models/${encodeURIComponent(modelName)}`,
-      { method: 'DELETE' },
+      { method: 'DELETE', query: { confirm: 'true' } },
     )
     toast.add({ title: `Removed ${modelName}`, color: 'success' })
     await loadModels(selectedConnectorId.value)

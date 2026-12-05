@@ -50,6 +50,8 @@ type AgentConfig struct {
 	EnableOllama      bool
 	OllamaURL         string
 	AllowRemoteOllama bool
+	MaxRAMPercent     int // 1..100 ceiling; 0 = unlimited
+	MaxVRAMPercent    int // 1..100 ceiling; 0 = unlimited
 
 	// Optional MCP service.
 	MCPManager *mcp.Manager
@@ -625,6 +627,10 @@ func writeStreamErr(stream *yamux.Stream, streamType byte, reqID string, gen int
 func (a *Agent) handleOllamaStream(parentCtx context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
 	if err := ValidateOllamaEndpoint(env.Method, env.TargetID); err != nil {
 		writeStreamErr(stream, tunnel.StreamModel, env.RequestID, gen, tunnel.ErrCodeForbidden, err.Error())
+		return
+	}
+	if err := a.checkMemoryLimits(parentCtx, env.TargetID); err != nil {
+		writeStreamErr(stream, tunnel.StreamModel, env.RequestID, gen, tunnel.ErrCodeConnectorBusy, err.Error())
 		return
 	}
 	if !a.tryAcquire() {

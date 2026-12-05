@@ -298,6 +298,20 @@ func newConnectCommand() *cobra.Command {
 				}
 			}
 
+			maxRAMPct := 90
+			if profiles.MaxRAMPercent > 0 {
+				maxRAMPct = profiles.MaxRAMPercent
+			}
+			if cmd.Flags().Changed("max-ram-percent") || os.Getenv("LMA_MAX_RAM_PERCENT") != "" {
+				maxRAMPct = v.GetInt("max-ram-percent")
+			}
+			maxVRAMPct := 90
+			if profiles.MaxVRAMPercent > 0 {
+				maxVRAMPct = profiles.MaxVRAMPercent
+			}
+			if cmd.Flags().Changed("max-vram-percent") || os.Getenv("LMA_MAX_VRAM_PERCENT") != "" {
+				maxVRAMPct = v.GetInt("max-vram-percent")
+			}
 			agent, err := connector.NewAgent(connector.AgentConfig{
 				ServerURL:         serverURL,
 				ConnectorID:       cred.ConnectorID,
@@ -310,6 +324,8 @@ func newConnectCommand() *cobra.Command {
 				EnableOllama:      enableOllama,
 				OllamaURL:         v.GetString("ollama-url"),
 				AllowRemoteOllama: v.GetBool("allow-remote-ollama"),
+				MaxRAMPercent:     maxRAMPct,
+				MaxVRAMPercent:    maxVRAMPct,
 				FileSandbox:              sb,
 				MCPManager:               mgr,
 				WebMCP:                   webSrv,
@@ -338,6 +354,8 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().Bool("ollama", true, "enable local Ollama connector on this tunnel")
 	cmd.Flags().String("ollama-url", connector.DefaultOllamaURL, "local Ollama base URL (loopback by default)")
 	cmd.Flags().Bool("allow-remote-ollama", false, "allow connecting to a non-loopback Ollama URL")
+	cmd.Flags().Int("max-ram-percent", 90, "reject new inference when host RAM usage reaches this percent (1-100, 0=unlimited)")
+	cmd.Flags().Int("max-vram-percent", 90, "reject new inference when host GPU VRAM usage reaches this percent (1-100, 0=unlimited)")
 	cmd.Flags().Bool("files", false, "enable sandboxed local files connector (auto-enabled when ~/.config/lma/files.yaml exists)")
 	cmd.Flags().String("files-config", "", "optional path to files.yaml")
 	cmd.Flags().Bool("mcp", false, "enable local MCP connector (auto-enabled when ~/.config/lma/mcp.yaml exists)")
@@ -355,7 +373,7 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().Int("capacity", 4, "maximum concurrent streams handled by this connector")
 	cmd.Flags().Duration("heartbeat-interval", 5*time.Second, "capability and health heartbeat interval")
 	for _, key := range []string{
-		"ollama", "ollama-url", "allow-remote-ollama",
+		"ollama", "ollama-url", "allow-remote-ollama", "max-ram-percent", "max-vram-percent",
 		"files", "files-config",
 		"mcp", "mcp-config",
 		"data", "data-config",

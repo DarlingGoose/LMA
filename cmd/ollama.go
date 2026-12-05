@@ -63,14 +63,31 @@ func newOllamaConnectCommand() *cobra.Command {
 			}
 
 			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), &slog.HandlerOptions{Level: slog.LevelInfo}))
-			agent, err := connector.NewOllamaAgent(connector.OllamaAgentConfig{
+			maxRAMPct := 90
+			if profiles.MaxRAMPercent > 0 {
+				maxRAMPct = profiles.MaxRAMPercent
+			}
+			if cmd.Flags().Changed("max-ram-percent") || os.Getenv("LMA_MAX_RAM_PERCENT") != "" {
+				maxRAMPct = v.GetInt("max-ram-percent")
+			}
+			maxVRAMPct := 90
+			if profiles.MaxVRAMPercent > 0 {
+				maxVRAMPct = profiles.MaxVRAMPercent
+			}
+			if cmd.Flags().Changed("max-vram-percent") || os.Getenv("LMA_MAX_VRAM_PERCENT") != "" {
+				maxVRAMPct = v.GetInt("max-vram-percent")
+			}
+			agent, err := connector.NewAgent(connector.AgentConfig{
 				ServerURL:         serverURL,
 				ConnectorID:       cred.ConnectorID,
 				Token:             cred.AccessToken,
 				DeviceName:        v.GetString("device-name"),
 				ClientVersion:     Version,
+				EnableOllama:      true,
 				OllamaURL:         v.GetString("ollama-url"),
 				AllowRemoteOllama: v.GetBool("allow-remote-ollama"),
+				MaxRAMPercent:     maxRAMPct,
+				MaxVRAMPercent:    maxVRAMPct,
 				Capacity:          v.GetInt("capacity"),
 				HeartbeatInterval: v.GetDuration("heartbeat-interval"),
 				Logger:            logger,
@@ -91,10 +108,12 @@ func newOllamaConnectCommand() *cobra.Command {
 	cmd.Flags().String("server", "", "API base URL override (must match profile credential origin)")
 	cmd.Flags().String("ollama-url", connector.DefaultOllamaURL, "local Ollama base URL (loopback by default)")
 	cmd.Flags().Bool("allow-remote-ollama", false, "allow connecting to a non-loopback Ollama URL")
+	cmd.Flags().Int("max-ram-percent", 90, "reject new inference when host RAM usage reaches this percent (1-100, 0=unlimited)")
+	cmd.Flags().Int("max-vram-percent", 90, "reject new inference when host GPU VRAM usage reaches this percent (1-100, 0=unlimited)")
 	cmd.Flags().String("device-name", "", "display name for this connector (defaults to hostname)")
 	cmd.Flags().Int("capacity", 2, "maximum concurrent Ollama requests handled by this device")
 	cmd.Flags().Duration("heartbeat-interval", 5*time.Second, "capability and health heartbeat interval")
-	for _, key := range []string{"config", "profile", "server", "ollama-url", "allow-remote-ollama", "device-name", "capacity", "heartbeat-interval"} {
+	for _, key := range []string{"config", "profile", "server", "ollama-url", "allow-remote-ollama", "max-ram-percent", "max-vram-percent", "device-name", "capacity", "heartbeat-interval"} {
 		_ = v.BindPFlag(key, cmd.Flags().Lookup(key))
 	}
 	return cmd

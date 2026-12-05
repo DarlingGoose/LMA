@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/DarlingGoose/lma/internal/connector"
@@ -71,6 +72,38 @@ func newSetupCommand() *cobra.Command {
 					Placeholder: connector.DefaultOllamaURL,
 					Kind:        wizardFieldText,
 					SkipWhen:    func(a map[string]string) bool { return !hasFeatureSelected(a, "ollama") },
+				},
+				{
+					Key:         "ollama_max_ram_percent",
+					Title:       "Max host RAM usage (%)",
+					Description: "Reject new inference when host RAM reaches this percent (1-100, or 0 for unlimited).",
+					Default:     "90",
+					Placeholder: "90",
+					Kind:        wizardFieldText,
+					SkipWhen:    func(a map[string]string) bool { return !hasFeatureSelected(a, "ollama") },
+					Validate: func(v string, _ map[string]string) error {
+						n, err := strconv.Atoi(strings.TrimSpace(v))
+						if err != nil || n < 0 || n > 100 {
+							return errors.New("enter a number from 0 to 100")
+						}
+						return nil
+					},
+				},
+				{
+					Key:         "ollama_max_vram_percent",
+					Title:       "Max GPU VRAM usage (%)",
+					Description: "Reject new inference when GPU VRAM reaches this percent (1-100, or 0 for unlimited).",
+					Default:     "90",
+					Placeholder: "90",
+					Kind:        wizardFieldText,
+					SkipWhen:    func(a map[string]string) bool { return !hasFeatureSelected(a, "ollama") },
+					Validate: func(v string, _ map[string]string) error {
+						n, err := strconv.Atoi(strings.TrimSpace(v))
+						if err != nil || n < 0 || n > 100 {
+							return errors.New("enter a number from 0 to 100")
+						}
+						return nil
+					},
 				},
 
 				// --- Sandboxed Files ---
@@ -388,17 +421,26 @@ func newSetupCommand() *cobra.Command {
 				fmt.Fprintf(out, "  ✓ Web MCP saved to %s (mode=%s)\n", webCfgPath, wcfg.Mode)
 			}
 
-			// Persist remote-plugin-install choice in ~/.config/lma/config.yaml so
-			// `lma connect` picks it up automatically without needing the flag each time.
-			if hasFeatureSelected(answers, "plugins") {
+			// Persist connector settings (RAM/VRAM ceilings & remote-plugin-install) in ~/.config/lma/config.yaml
+			// so `lma connect` picks them up automatically without needing flags each time.
+			if hasFeatureSelected(answers, "plugins") || hasFeatureSelected(answers, "ollama") {
 				if cfgPath, _, cerr := configFiles(); cerr == nil {
 					if pcfg, lerr := loadProfiles(cfgPath); lerr == nil {
-						pcfg.AllowRemotePluginInstall = answers["plugins_remote_install"] == "yes"
+						if hasFeatureSelected(answers, "plugins") {
+							pcfg.AllowRemotePluginInstall = answers["plugins_remote_install"] == "yes"
+						}
+						if hasFeatureSelected(answers, "ollama") {
+							if n, nerr := strconv.Atoi(strings.TrimSpace(answers["ollama_max_ram_percent"])); nerr == nil && n >= 0 && n <= 100 {
+								pcfg.MaxRAMPercent = n
+							}
+							if n, nerr := strconv.Atoi(strings.TrimSpace(answers["ollama_max_vram_percent"])); nerr == nil && n >= 0 && n <= 100 {
+								pcfg.MaxVRAMPercent = n
+							}
+						}
 						if b, merr := yaml.Marshal(pcfg); merr == nil {
 							_ = atomicPrivateFile(cfgPath, b)
-							if pcfg.AllowRemotePluginInstall {
-								fmt.Fprintf(out, "  ✓ Saved allow_remote_plugin_install: true in %s\n", cfgPath)
-							}
+							fmt.Fprintf(out, "  ✓ Saved connector limits in %s (max_ram=%d%%, max_vram=%d%%, allow_remote_plugin_install=%v)\n",
+								cfgPath, pcfg.MaxRAMPercent, pcfg.MaxVRAMPercent, pcfg.AllowRemotePluginInstall)
 						}
 					}
 				}
