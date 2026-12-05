@@ -101,7 +101,7 @@ watch(() => route.path, () => {
 <template>
   <div class="min-h-screen flex flex-col bg-default text-default">
     <header class="sticky top-0 z-40 h-14 border-b border-muted bg-elevated/95 backdrop-blur">
-      <div class="h-full max-w-[1600px] mx-auto px-3 sm:px-4 flex items-center justify-between gap-2">
+      <div class="h-full w-full px-3 sm:px-5 flex items-center justify-between gap-2">
         <!-- Left: mobile menu + brand + primary navigation -->
         <div class="flex items-center gap-2 sm:gap-4 min-w-0">
           <UButton

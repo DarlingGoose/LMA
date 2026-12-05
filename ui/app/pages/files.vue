@@ -212,6 +212,13 @@ const previewCanPresent = computed(() => {
   return /\b(?:marp|presentation):\s*true/i.test(previewText.value) || /\n---\n/.test(previewText.value)
 })
 
+const previewArtifactLang = computed<'html' | 'svg' | null>(() => {
+  const lower = previewTitle.value.toLowerCase()
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html'
+  if (lower.endsWith('.svg')) return 'svg'
+  return null
+})
+
 async function openPreview(entry: ConnectorFileEntry) {
   previewTitle.value = entry.name
   previewText.value = ''
@@ -220,8 +227,9 @@ async function openPreview(entry: ConnectorFileEntry) {
   previewAsSlides.value = false
   previewOpen.value = true
 
-  // Images must load the full file — &preview=1 truncates at 64 KiB and cuts off PNG/JPEG data.
-  if (isImageEntry(entry)) {
+  // Raster images load full binary; SVGs/HTMLs load as text and render in the sandboxed HtmlArtifactPreview.
+  const isSvgFile = entry.name.toLowerCase().endsWith('.svg') || entry.content_type === 'image/svg+xml'
+  if (isImageEntry(entry) && !isSvgFile) {
     previewImageUrl.value = fileDownloadUrl(entry, false)
     return
   }
@@ -688,6 +696,12 @@ onBeforeUnmount(() => {
           <SlideDeckViewer
             v-else-if="previewAsSlides"
             :source="previewText"
+            :title="previewTitle"
+          />
+          <HtmlArtifactPreview
+            v-else-if="previewArtifactLang && previewText"
+            :code="previewText"
+            :language="previewArtifactLang"
             :title="previewTitle"
           />
           <pre

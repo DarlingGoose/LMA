@@ -260,7 +260,9 @@ func (s *Sandbox) isAllowedMIME(filename, detected string) (string, bool) {
 	switch ext {
 	case ".md", ".markdown":
 		extMIME = "text/markdown"
-	case ".txt", ".log", ".yaml", ".yml", ".go", ".ts", ".js", ".py", ".sh":
+	case ".html", ".htm":
+		extMIME = "text/html"
+	case ".txt", ".log", ".yaml", ".yml", ".go", ".ts", ".js", ".css", ".py", ".sh":
 		extMIME = "text/plain"
 	case ".csv":
 		extMIME = "text/csv"
@@ -272,6 +274,8 @@ func (s *Sandbox) isAllowedMIME(filename, detected string) (string, bool) {
 		extMIME = "image/jpeg"
 	case ".webp":
 		extMIME = "image/webp"
+	case ".svg":
+		extMIME = "image/svg+xml"
 	case ".pdf":
 		extMIME = "application/pdf"
 	case ".wav":
@@ -299,6 +303,11 @@ func (s *Sandbox) isAllowedMIME(filename, detected string) (string, bool) {
 		}
 		// Reject raw binary bytes masquerading as text.
 		if baseDetected == "application/octet-stream" {
+			return baseDetected, false
+		}
+	case extMIME == "image/svg+xml":
+		// Go's http.DetectContentType detects SVG as text/xml or text/plain.
+		if !strings.HasPrefix(baseDetected, "text/") && baseDetected != "image/svg+xml" && baseDetected != "application/xml" {
 			return baseDetected, false
 		}
 	case strings.HasPrefix(extMIME, "image/"):

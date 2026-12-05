@@ -317,7 +317,17 @@ func (s Service) HandleDownload(w http.ResponseWriter, r *http.Request) {
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	w.Header().Set("Content-Type", ct)
+	// Never serve raw HTML or SVG executable on the LMA origin; clients render them
+	// strictly inside a null-origin sandboxed srcdoc iframe.
+	if ct == "text/html" || ct == "image/svg+xml" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		if r.URL.Query().Get("preview") != "1" {
+			w.Header().Set("Content-Disposition", "attachment")
+		}
+	} else {
+		w.Header().Set("Content-Type", ct)
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if resp.Truncated {
 		w.Header().Set("X-LMA-Preview-Truncated", "true")

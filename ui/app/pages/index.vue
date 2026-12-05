@@ -2072,7 +2072,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="h-[calc(100dvh-3.5rem)] overflow-hidden flex min-h-0 max-w-[1600px] w-full mx-auto">
+  <div class="h-[calc(100dvh-3.5rem)] overflow-hidden flex min-h-0 w-full">
     <!-- Left Sidebar (Desktop) -->
     <aside class="hidden lg:flex w-72 shrink-0 flex-col min-h-0 overflow-hidden border-r border-muted bg-elevated/60 p-3 gap-3">
       <WorkspaceProjectSwitcher />
@@ -2587,7 +2587,7 @@ onMounted(async () => {
         <div
           v-for="(msg, msgIdx) in messages"
           :key="msg.id"
-          class="max-w-3xl mx-auto flex flex-col"
+          class="w-full flex flex-col"
           :class="msg.role === 'user' ? 'items-end' : 'items-start'"
         >
           <!-- User label outside the bubble (iMessage-style) -->
@@ -2818,7 +2818,7 @@ onMounted(async () => {
         </div>
 
         <!-- Compaction checkpoints visible in timeline -->
-        <div v-if="checkpoints.length > 0" class="max-w-3xl mx-auto space-y-2">
+        <div v-if="checkpoints.length > 0" class="w-full space-y-2">
           <CompactionEventCard
             v-for="cp in checkpoints"
             :key="cp.id"
@@ -2829,7 +2829,7 @@ onMounted(async () => {
 
       <!-- Composer (pinned to bottom of dynamic viewport on mobile & desktop) -->
       <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-2 sm:px-5 pt-1.5 sm:pt-2.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <div class="max-w-3xl mx-auto space-y-2">
+        <div class="w-full space-y-2">
           <!-- Inline tool permission prompt when a tool is set to "Ask" -->
           <div
             v-if="pendingToolApproval"

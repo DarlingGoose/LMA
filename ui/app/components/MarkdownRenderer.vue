@@ -9,15 +9,16 @@ const props = withDefaults(defineProps<{
 })
 
 interface ContentSegment {
-  kind: 'markdown' | 'slides'
+  kind: 'markdown' | 'slides' | 'artifact'
   content: string
+  lang?: 'html' | 'svg'
 }
 
-// Split out ```slides / ```marp / ```presentation fenced blocks so they render
-// in the interactive SlideDeckViewer while normal Markdown renders safely.
+// Split out ```slides / ```marp / ```presentation and ```html / ```svg fenced blocks
+// so slides render in SlideDeckViewer and HTML/SVG blocks get an opt-in sandboxed UI preview.
 const segments = computed<ContentSegment[]>(() => {
   const raw = props.content || ''
-  const fenceRe = /```(?:slides|marp|presentation)\s*\n([\s\S]*?)```/gi
+  const fenceRe = /```(slides|marp|presentation|html|htm|svg)\s*\n([\s\S]*?)```/gi
   const out: ContentSegment[] = []
   let lastIndex = 0
   let match: RegExpExecArray | null
@@ -27,9 +28,18 @@ const segments = computed<ContentSegment[]>(() => {
       const before = raw.slice(lastIndex, match.index).trim()
       if (before) out.push({ kind: 'markdown', content: before })
     }
-    const deck = (match[1] ?? '').trim()
-    if (deck) {
-      out.push({ kind: 'slides', content: deck })
+    const tag = (match[1] ?? '').toLowerCase()
+    const body = (match[2] ?? '').trim()
+    if (body) {
+      if (tag === 'slides' || tag === 'marp' || tag === 'presentation') {
+        out.push({ kind: 'slides', content: body })
+      } else {
+        out.push({
+          kind: 'artifact',
+          lang: tag === 'svg' ? 'svg' : 'html',
+          content: body,
+        })
+      }
     }
     lastIndex = match.index + match[0].length
   }
@@ -68,6 +78,11 @@ async function handleClick(event: MouseEvent) {
       <SlideDeckViewer
         v-if="seg.kind === 'slides'"
         :source="seg.content"
+      />
+      <HtmlArtifactPreview
+        v-else-if="seg.kind === 'artifact'"
+        :code="seg.content"
+        :language="seg.lang || 'html'"
       />
       <!-- Safe: renderSafeMarkdown escapes all raw HTML and restricts URL protocols -->
       <!-- eslint-disable-next-line vue/no-v-html -->
