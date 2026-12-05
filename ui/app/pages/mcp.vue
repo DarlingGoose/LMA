@@ -10,6 +10,17 @@ const audit = ref<MCPAuditRecord[]>([])
 const loading = ref(false)
 const expandedSchemas = ref<Record<string, boolean>>({})
 
+// Sidebar, search, filter & collapsible sections
+const sidebarOpen = ref(true)
+const serverSearch = ref('')
+const toolSearch = ref('')
+const policyFilter = ref<'all' | 'allow' | 'ask' | 'deny'>('all')
+const selectedServerKey = ref('') // '' means All servers
+const collapsedServers = ref<Record<string, boolean>>({})
+const builtinToolsOpen = ref(false)
+const grantsOpen = ref(false)
+const auditOpen = ref(false)
+
 const grantConnectorId = ref('')
 const grantServerId = ref('')
 const grantToolName = ref('')
@@ -17,6 +28,10 @@ const grantScope = ref('')
 
 function resolveServerId(srv: MCPServerRecord): string {
   return srv.server_id || srv.id || srv.name
+}
+
+function serverKey(srv: MCPServerRecord): string {
+  return `${srv.connector_id}:${resolveServerId(srv)}`
 }
 
 function resolveServerStatus(srv: MCPServerRecord): string {
@@ -54,13 +69,73 @@ function toggleSchema(key: string) {
   }
 }
 
+function toggleServerCollapsed(key: string) {
+  collapsedServers.value = {
+    ...collapsedServers.value,
+    [key]: !collapsedServers.value[key],
+  }
+}
+
+function setAllServersCollapsed(collapsed: boolean) {
+  const next: Record<string, boolean> = {}
+  for (const s of servers.value) {
+    next[serverKey(s)] = collapsed
+  }
+  collapsedServers.value = next
+}
+
+const totalToolCount = computed(() =>
+  servers.value.reduce((acc, s) => acc + (s.tools?.length ?? 0), 0),
+)
+
+const filteredSidebarServers = computed(() => {
+  const q = serverSearch.value.trim().toLowerCase()
+  if (!q) return servers.value
+  return servers.value.filter((srv) => {
+    const sid = resolveServerId(srv).toLowerCase()
+    const name = (srv.name || '').toLowerCase()
+    const conn = (srv.connector_id || '').toLowerCase()
+    if (sid.includes(q) || name.includes(q) || conn.includes(q)) return true
+    return (srv.tools ?? []).some(t =>
+      t.name.toLowerCase().includes(q) || (t.description || '').toLowerCase().includes(q),
+    )
+  })
+})
+
+function filteredToolsForServer(srv: MCPServerRecord): MCPToolRecord[] {
+  const list = srv.tools ?? []
+  const q = toolSearch.value.trim().toLowerCase()
+  const pf = policyFilter.value
+  return list.filter((t) => {
+    if (pf !== 'all' && resolveToolPolicyMode(t) !== pf) return false
+    if (!q) return true
+    return (
+      t.name.toLowerCase().includes(q)
+      || (t.description || '').toLowerCase().includes(q)
+      || resolveServerId(srv).toLowerCase().includes(q)
+      || (srv.name || '').toLowerCase().includes(q)
+    )
+  })
+}
+
+const visibleServers = computed(() => {
+  const base = selectedServerKey.value
+    ? servers.value.filter(s => serverKey(s) === selectedServerKey.value)
+    : filteredSidebarServers.value
+
+  const hasToolFilter = Boolean(toolSearch.value.trim()) || policyFilter.value !== 'all'
+  if (!hasToolFilter) return base
+  return base.filter(s => filteredToolsForServer(s).length > 0)
+})
+
 function prefillGrant(srv: MCPServerRecord, tool: MCPToolRecord) {
   grantConnectorId.value = srv.connector_id
   grantServerId.value = resolveServerId(srv)
   grantToolName.value = tool.name
+  grantsOpen.value = true
   toast.add({
     title: `Selected ${resolveServerId(srv)}/${tool.name}`,
-    description: 'Enter a grantee scope (e.g. user:uuid) and click Grant access.',
+    description: 'Enter a grantee scope (e.g. user:uuid) in Tool Grants below and click Grant access.',
     color: 'info',
   })
 }
@@ -110,6 +185,9 @@ async function loadAll() {
         ...s,
         server_id: resolveServerId(s),
       }))
+      if (selectedServerKey.value && !servers.value.some(s => serverKey(s) === selectedServerKey.value)) {
+        selectedServerKey.value = ''
+      }
     }
     if (grantRes.status === 'fulfilled') {
       grants.value = Array.isArray(grantRes.value) ? grantRes.value : (grantRes.value.items ?? grantRes.value.grants ?? [])
@@ -178,17 +256,35 @@ onMounted(loadAll)
 </script>
 
 <template>
-  <div class="max-w-6xl w-full mx-auto p-4 sm:p-6 space-y-6">
+  <div class="max-w-[1440px] w-full mx-auto p-4 sm:p-6 space-y-5">
+    <!-- Page Header -->
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h1 class="text-xl font-semibold text-highlighted">MCP Servers, Tools &amp; Grants</h1>
         <p class="text-sm text-muted">
-          Inspect connected MCP servers, view supported tools &amp; parameter schemas, configure approval policies, and manage shared tool grants.
+          Search connected MCP servers and plugins, inspect parameter schemas, configure approval policies, and manage shared tool grants.
         </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <UButton
+          size="xs"
+          color="neutral"
+          variant="outline"
+          :icon="sidebarOpen ? 'i-lucide-panel-left-close' : 'i-lucide-panel-left-open'"
+          :label="sidebarOpen ? 'Hide sidebar' : 'Show sidebar'"
+          @click="sidebarOpen = !sidebarOpen"
+        />
+        <UButton
+          to="/plugins"
+          size="xs"
+          icon="i-lucide-blocks"
+          color="neutral"
+          variant="ghost"
+          label="Plugin Store"
+        />
         <UButton
           to="/settings?tab=integrations"
+          size="xs"
           icon="i-lucide-key-round"
           color="neutral"
           variant="ghost"
@@ -196,12 +292,14 @@ onMounted(loadAll)
         />
         <UButton
           to="/doc/custom-mcp-sdk"
+          size="xs"
           icon="i-lucide-plug"
           color="neutral"
           variant="ghost"
           label="Build a Go plugin"
         />
         <UButton
+          size="xs"
           icon="i-lucide-refresh-cw"
           color="neutral"
           variant="outline"
@@ -212,253 +310,430 @@ onMounted(loadAll)
       </div>
     </div>
 
-    <div class="grid gap-6 lg:grid-cols-2">
-      <!-- Servers & tools -->
-      <UCard class="lma-panel">
-        <template #header>
-          <div class="flex items-center justify-between gap-2">
-            <h2 class="text-sm font-semibold text-highlighted">Connected MCP Servers ({{ servers.length }})</h2>
-            <span class="text-xs text-muted">
-              {{ servers.reduce((acc, s) => acc + (s.tools?.length ?? 0), 0) }} tools discovered
-            </span>
-          </div>
-        </template>
-
-        <div v-if="servers.length === 0" class="py-8 text-center text-sm text-muted space-y-2">
-          <p>
-            No MCP servers registered yet. Add servers to <code class="font-mono">~/.config/lma/mcp.yaml</code> and run <code class="font-mono">lma connect</code>.
-          </p>
-          <NuxtLink to="/doc/custom-mcp-sdk" class="inline-block text-xs text-primary hover:underline">
-            Read the Go MCP Plugin SDK guide →
-          </NuxtLink>
-        </div>
-
-        <div v-else class="space-y-4">
-          <div
-            v-for="srv in servers"
-            :key="`${srv.connector_id}:${resolveServerId(srv)}`"
-            class="rounded-xl border border-muted bg-default p-3.5 space-y-3"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <div class="min-w-0">
-                <div class="flex items-center gap-2">
-                  <p class="text-sm font-semibold text-highlighted truncate">{{ srv.name || resolveServerId(srv) }}</p>
-                  <UBadge color="neutral" variant="subtle" size="xs">
-                    {{ srv.tools?.length ?? 0 }} tool{{ (srv.tools?.length ?? 0) === 1 ? '' : 's' }}
-                  </UBadge>
-                  <UBadge v-if="srv.auth?.type === 'oauth2'" color="info" variant="soft" size="xs">
-                    OAuth2 ({{ srv.auth.credential_scope || 'owner' }})
-                  </UBadge>
-                </div>
-                <p class="text-xs text-muted font-mono">
-                  {{ resolveServerId(srv) }} · {{ srv.transport }} · connector {{ srv.connector_id.slice(0, 8) }}
-                </p>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <UButton
-                  v-if="srv.auth?.type === 'oauth2'"
-                  size="xs"
-                  color="primary"
-                  variant="soft"
-                  icon="i-lucide-key-round"
-                  label="Sign in"
-                  @click="startServerOAuth(srv)"
-                />
-                <UBadge
-                  :color="resolveServerStatus(srv) === 'online' ? 'success' : 'neutral'"
-                  variant="soft"
-                  size="xs"
-                >
-                  {{ resolveServerStatus(srv) }}
-                </UBadge>
-              </div>
-            </div>
-
-            <div v-if="!srv.tools || srv.tools.length === 0" class="text-xs text-muted py-1">
-              No tools advertised by this server yet.
-            </div>
-
-            <div v-else class="space-y-2">
-              <div
-                v-for="tool in srv.tools"
-                :key="tool.name"
-                class="rounded-lg border border-muted bg-muted/30 p-2.5 text-xs space-y-2"
-              >
-                <div class="flex flex-wrap items-start justify-between gap-2">
-                  <div class="min-w-0 flex-1 space-y-0.5">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <code class="font-mono font-semibold text-highlighted">{{ tool.name }}</code>
-                      <UBadge v-if="tool.read_only_hint" color="success" variant="subtle" size="xs">
-                        Read-only
-                      </UBadge>
-                      <UBadge v-if="tool.destructive_hint" color="error" variant="subtle" size="xs">
-                        Destructive
-                      </UBadge>
-                    </div>
-                    <p class="text-muted leading-relaxed">
-                      {{ tool.description || 'No description provided.' }}
-                    </p>
-                  </div>
-
-                  <div class="flex items-center gap-1 shrink-0" role="group" :aria-label="`Policy for ${tool.name}`">
-                    <UButton
-                      v-for="mode in (['allow', 'ask', 'deny'] as const)"
-                      :key="mode"
-                      size="xs"
-                      :color="resolveToolPolicyMode(tool) === mode ? 'primary' : 'neutral'"
-                      :variant="resolveToolPolicyMode(tool) === mode ? 'soft' : 'ghost'"
-                      :label="mode"
-                      @click="setToolPolicy(srv, tool.name, mode)"
-                    />
-                  </div>
-                </div>
-
-                <!-- Parameter summary + quick Grant button -->
-                <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-muted/60">
-                  <button
-                    type="button"
-                    class="text-[11px] text-primary hover:underline inline-flex items-center gap-1"
-                    @click="toggleSchema(`${srv.connector_id}:${resolveServerId(srv)}:${tool.name}`)"
-                  >
-                    <UIcon
-                      :name="expandedSchemas[`${srv.connector_id}:${resolveServerId(srv)}:${tool.name}`] ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'"
-                      class="size-3"
-                    />
-                    <span>
-                      Parameters ({{ schemaProperties(tool).length }})
-                    </span>
-                  </button>
-
-                  <UButton
-                    size="xs"
-                    color="neutral"
-                    variant="ghost"
-                    icon="i-lucide-share-2"
-                    label="Use in Grant"
-                    @click="prefillGrant(srv, tool)"
-                  />
-                </div>
-
-                <!-- Expanded parameter schema -->
-                <div
-                  v-if="expandedSchemas[`${srv.connector_id}:${resolveServerId(srv)}:${tool.name}`]"
-                  class="rounded-md bg-default border border-muted p-2 space-y-1 text-[11px]"
-                >
-                  <p v-if="schemaProperties(tool).length === 0" class="text-muted">
-                    Takes no arguments.
-                  </p>
-                  <div
-                    v-for="param in schemaProperties(tool)"
-                    :key="param.name"
-                    class="flex flex-wrap items-baseline gap-1.5"
-                  >
-                    <code class="font-mono text-highlighted font-medium">{{ param.name }}</code>
-                    <span class="text-muted">({{ param.type }}{{ param.required ? ', required' : '' }})</span>
-                    <span v-if="param.description" class="text-muted">— {{ param.description }}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </UCard>
-
-      <!-- Grants, Built-in Tools & Audit -->
-      <div class="space-y-6">
+    <!-- Main Split Layout: Collapsible Sidebar + Tools Workspace -->
+    <div class="flex flex-col lg:flex-row gap-5 items-start">
+      <!-- Collapsible Left Sidebar -->
+      <aside
+        v-if="sidebarOpen"
+        class="w-full lg:w-72 shrink-0 space-y-4"
+        aria-label="MCP servers sidebar"
+      >
         <UCard class="lma-panel">
           <template #header>
-            <h2 class="text-sm font-semibold text-highlighted">Tool Grants</h2>
+            <div class="flex items-center justify-between gap-2">
+              <h2 class="text-xs font-semibold uppercase tracking-wide text-highlighted">
+                Servers ({{ servers.length }})
+              </h2>
+              <span class="text-[11px] text-muted">{{ totalToolCount }} tools</span>
+            </div>
           </template>
 
-          <form class="grid gap-2 sm:grid-cols-2 mb-4" @submit.prevent="createGrant">
-            <UInput v-model="grantConnectorId" placeholder="Connector ID" size="sm" aria-label="Connector ID" />
-            <UInput v-model="grantServerId" placeholder="Server ID" size="sm" aria-label="Server ID" />
-            <UInput v-model="grantToolName" placeholder="Tool name" size="sm" aria-label="Tool name" />
-            <UInput v-model="grantScope" placeholder="Scope (e.g. user:uuid)" size="sm" aria-label="Grantee scope" />
-            <div class="sm:col-span-2 flex justify-end">
-              <UButton type="submit" color="primary" size="xs" label="Grant access" />
-            </div>
-          </form>
+          <div class="space-y-3">
+            <UInput
+              v-model="serverSearch"
+              size="xs"
+              icon="i-lucide-search"
+              placeholder="Filter servers or tools…"
+              aria-label="Filter connected MCP servers"
+            />
 
-          <div v-if="grants.length === 0" class="text-xs text-muted py-3">
-            No active tool grants. Click <strong>Use in Grant</strong> on any tool to share it.
+            <div class="max-h-[26rem] overflow-y-auto pr-1 space-y-1">
+              <button
+                type="button"
+                class="w-full text-left rounded-lg px-2.5 py-2 text-xs flex items-center justify-between gap-2 transition-colors"
+                :class="selectedServerKey === ''
+                  ? 'bg-accented/70 text-highlighted font-semibold border border-primary/40'
+                  : 'hover:bg-muted/60 text-default border border-transparent'"
+                @click="selectedServerKey = ''"
+              >
+                <span class="truncate">All servers</span>
+                <UBadge color="neutral" variant="subtle" size="xs">{{ totalToolCount }}</UBadge>
+              </button>
+
+              <p v-if="filteredSidebarServers.length === 0" class="text-xs text-muted px-2 py-3 text-center">
+                No matching servers.
+              </p>
+
+              <button
+                v-for="srv in filteredSidebarServers"
+                :key="serverKey(srv)"
+                type="button"
+                class="w-full text-left rounded-lg px-2.5 py-2 text-xs flex items-center justify-between gap-2 transition-colors"
+                :class="selectedServerKey === serverKey(srv)
+                  ? 'bg-accented/70 text-highlighted font-semibold border border-primary/40'
+                  : 'hover:bg-muted/60 text-default border border-transparent'"
+                @click="selectedServerKey = serverKey(srv)"
+              >
+                <span class="flex items-center gap-2 min-w-0">
+                  <span
+                    class="size-2 rounded-full shrink-0"
+                    :class="resolveServerStatus(srv) === 'online' ? 'bg-success' : 'bg-muted-foreground/50'"
+                  />
+                  <span class="truncate">{{ srv.name || resolveServerId(srv) }}</span>
+                </span>
+                <UBadge color="neutral" variant="subtle" size="xs" class="shrink-0">
+                  {{ srv.tools?.length ?? 0 }}
+                </UBadge>
+              </button>
+            </div>
           </div>
-          <ul v-else class="space-y-2">
-            <li
-              v-for="g in grants"
-              :key="g.id"
-              class="flex items-center justify-between gap-2 rounded border border-muted bg-default p-2.5 text-xs"
-            >
-              <div class="min-w-0">
-                <p class="font-mono text-highlighted truncate">{{ g.server_id }}/{{ g.tool_name }}</p>
-                <p class="text-muted">Scope: {{ g.grantee_scope }}</p>
-              </div>
-              <UButton
-                size="xs"
-                color="error"
-                variant="soft"
-                label="Revoke"
-                @click="revokeGrant(g.id)"
-              />
-            </li>
-          </ul>
         </UCard>
 
+        <!-- Collapsible Built-in Tools reference in sidebar -->
         <UCard class="lma-panel">
           <template #header>
-            <div class="flex items-center justify-between gap-2">
-              <h2 class="text-sm font-semibold text-highlighted">Built-in LMA Tools</h2>
-              <NuxtLink to="/" class="text-xs text-primary hover:underline">
-                Configure in Chat →
-              </NuxtLink>
-            </div>
+            <button
+              type="button"
+              class="w-full flex items-center justify-between gap-2 text-left"
+              @click="builtinToolsOpen = !builtinToolsOpen"
+            >
+              <span class="text-xs font-semibold uppercase tracking-wide text-highlighted">
+                Built-in Tools ({{ builtinToolsReference.length }})
+              </span>
+              <UIcon
+                :name="builtinToolsOpen ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'"
+                class="size-4 text-muted"
+              />
+            </button>
           </template>
 
-          <ul class="space-y-2 text-xs">
-            <li
+          <div v-if="builtinToolsOpen" class="space-y-2 text-xs">
+            <div
               v-for="bt in builtinToolsReference"
               :key="bt.name"
-              class="rounded-lg border border-muted bg-default p-2.5 flex items-center justify-between gap-2"
+              class="rounded-lg border border-muted bg-default p-2 space-y-0.5"
             >
-              <div class="min-w-0">
+              <div class="flex items-center justify-between gap-1">
                 <code class="font-mono font-medium text-highlighted">{{ bt.name }}</code>
-                <p class="text-muted">{{ bt.desc }}</p>
+                <UBadge color="neutral" variant="subtle" size="xs">{{ bt.badge }}</UBadge>
               </div>
-              <UBadge color="neutral" variant="subtle" size="xs">{{ bt.badge }}</UBadge>
-            </li>
-          </ul>
+              <p class="text-[11px] text-muted">{{ bt.desc }}</p>
+            </div>
+            <NuxtLink to="/" class="block text-[11px] text-primary hover:underline pt-1">
+              Configure in Chat →
+            </NuxtLink>
+          </div>
+          <p v-else class="text-[11px] text-muted">
+            Click to view built-in web, docs, time, and file tools.
+          </p>
         </UCard>
+      </aside>
 
+      <!-- Main Right Workspace -->
+      <div class="flex-1 min-w-0 space-y-5 w-full">
+        <!-- Connected MCP Servers & Tools -->
         <UCard class="lma-panel">
           <template #header>
-            <h2 class="text-sm font-semibold text-highlighted">Recent Tool Audit ({{ audit.length }})</h2>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <h2 class="text-sm font-semibold text-highlighted">
+                  Connected MCP Servers ({{ visibleServers.length }})
+                </h2>
+                <UButton
+                  v-if="selectedServerKey"
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  icon="i-lucide-x"
+                  label="Show all"
+                  @click="selectedServerKey = ''"
+                />
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5">
+                <UInput
+                  v-model="toolSearch"
+                  size="xs"
+                  icon="i-lucide-search"
+                  placeholder="Search tools…"
+                  class="w-44 sm:w-56"
+                  aria-label="Search MCP tools"
+                />
+                <select
+                  v-model="policyFilter"
+                  aria-label="Filter tools by policy"
+                  class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default"
+                >
+                  <option value="all">All policies</option>
+                  <option value="allow">Allow</option>
+                  <option value="ask">Ask</option>
+                  <option value="deny">Deny</option>
+                </select>
+                <UButton
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  label="Collapse all"
+                  @click="setAllServersCollapsed(true)"
+                />
+                <UButton
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  label="Expand all"
+                  @click="setAllServersCollapsed(false)"
+                />
+              </div>
+            </div>
           </template>
 
-          <div v-if="audit.length === 0" class="text-xs text-muted py-3">
-            No MCP tool calls audited yet.
+          <div v-if="servers.length === 0" class="py-8 text-center text-sm text-muted space-y-2">
+            <p>
+              No MCP servers registered yet. Install plugins from the <NuxtLink to="/plugins" class="text-primary underline">Plugin Store</NuxtLink> or add servers to <code class="font-mono">~/.config/lma/mcp.yaml</code> and run <code class="font-mono">lma connect</code>.
+            </p>
+            <NuxtLink to="/doc/plugins" class="inline-block text-xs text-primary hover:underline">
+              Read the Plugins &amp; MCP guide →
+            </NuxtLink>
           </div>
-          <ul v-else class="space-y-1.5 max-h-60 overflow-y-auto text-xs">
-            <li
-              v-for="ev in audit"
-              :key="ev.id"
-              class="rounded border border-muted bg-default px-2.5 py-2 flex items-center justify-between gap-2"
+
+          <div v-else-if="visibleServers.length === 0" class="py-8 text-center text-xs text-muted">
+            No MCP tools matched your search or policy filter.
+          </div>
+
+          <div v-else class="space-y-3 max-h-[40rem] overflow-y-auto pr-1">
+            <div
+              v-for="srv in visibleServers"
+              :key="serverKey(srv)"
+              class="rounded-xl border border-muted bg-default p-3.5 space-y-3"
             >
-              <div class="min-w-0">
-                <p class="font-mono text-highlighted truncate">
-                  {{ ev.server_id && ev.tool_name ? `${ev.server_id}/${ev.tool_name}` : `${ev.operation} · ${ev.target_id}` }}
-                </p>
-                <p class="text-muted">{{ ev.actor_id }} · {{ new Date(ev.created_at).toLocaleString() }}</p>
+              <!-- Collapsible server header -->
+              <div class="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  class="flex items-center gap-2 min-w-0 text-left flex-1"
+                  @click="toggleServerCollapsed(serverKey(srv))"
+                >
+                  <UIcon
+                    :name="collapsedServers[serverKey(srv)] ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'"
+                    class="size-4 text-muted shrink-0"
+                  />
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <p class="text-sm font-semibold text-highlighted truncate">{{ srv.name || resolveServerId(srv) }}</p>
+                      <UBadge color="neutral" variant="subtle" size="xs">
+                        {{ filteredToolsForServer(srv).length }}/{{ srv.tools?.length ?? 0 }} tools
+                      </UBadge>
+                      <UBadge v-if="srv.auth?.type === 'oauth2'" color="info" variant="soft" size="xs">
+                        OAuth2 ({{ srv.auth.credential_scope || 'owner' }})
+                      </UBadge>
+                    </div>
+                    <p class="text-xs text-muted font-mono truncate">
+                      {{ resolveServerId(srv) }} · {{ srv.transport }} · connector {{ srv.connector_id.slice(0, 8) }}
+                    </p>
+                  </div>
+                </button>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <UButton
+                    v-if="srv.auth?.type === 'oauth2'"
+                    size="xs"
+                    color="primary"
+                    variant="soft"
+                    icon="i-lucide-key-round"
+                    label="Sign in"
+                    @click="startServerOAuth(srv)"
+                  />
+                  <UBadge
+                    :color="resolveServerStatus(srv) === 'online' ? 'success' : 'neutral'"
+                    variant="soft"
+                    size="xs"
+                  >
+                    {{ resolveServerStatus(srv) }}
+                  </UBadge>
+                </div>
               </div>
-              <UBadge
-                :color="ev.decision === 'allow' ? 'success' : 'error'"
-                variant="soft"
-                size="xs"
-              >
-                {{ ev.decision }}
-              </UBadge>
-            </li>
-          </ul>
+
+              <!-- Tools list (collapsible) -->
+              <template v-if="!collapsedServers[serverKey(srv)]">
+                <div v-if="filteredToolsForServer(srv).length === 0" class="text-xs text-muted py-1 pl-6">
+                  No matching tools on this server.
+                </div>
+
+                <div v-else class="space-y-2 pl-0 sm:pl-5">
+                  <div
+                    v-for="tool in filteredToolsForServer(srv)"
+                    :key="tool.name"
+                    class="rounded-lg border border-muted bg-muted/30 p-2.5 text-xs space-y-2"
+                  >
+                    <div class="flex flex-wrap items-start justify-between gap-2">
+                      <div class="min-w-0 flex-1 space-y-0.5">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <code class="font-mono font-semibold text-highlighted">{{ tool.name }}</code>
+                          <UBadge v-if="tool.read_only_hint" color="success" variant="subtle" size="xs">
+                            Read-only
+                          </UBadge>
+                          <UBadge v-if="tool.destructive_hint" color="error" variant="subtle" size="xs">
+                            Destructive
+                          </UBadge>
+                        </div>
+                        <p class="text-muted leading-relaxed">
+                          {{ tool.description || 'No description provided.' }}
+                        </p>
+                      </div>
+
+                      <div class="flex items-center gap-1 shrink-0" role="group" :aria-label="`Policy for ${tool.name}`">
+                        <UButton
+                          v-for="mode in (['allow', 'ask', 'deny'] as const)"
+                          :key="mode"
+                          size="xs"
+                          :color="resolveToolPolicyMode(tool) === mode ? 'primary' : 'neutral'"
+                          :variant="resolveToolPolicyMode(tool) === mode ? 'soft' : 'ghost'"
+                          :label="mode"
+                          @click="setToolPolicy(srv, tool.name, mode)"
+                        />
+                      </div>
+                    </div>
+
+                    <!-- Parameter summary + quick Grant button -->
+                    <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-muted/60">
+                      <button
+                        type="button"
+                        class="text-[11px] text-primary hover:underline inline-flex items-center gap-1"
+                        @click="toggleSchema(`${serverKey(srv)}:${tool.name}`)"
+                      >
+                        <UIcon
+                          :name="expandedSchemas[`${serverKey(srv)}:${tool.name}`] ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'"
+                          class="size-3"
+                        />
+                        <span>Parameters ({{ schemaProperties(tool).length }})</span>
+                      </button>
+
+                      <UButton
+                        size="xs"
+                        color="neutral"
+                        variant="ghost"
+                        icon="i-lucide-share-2"
+                        label="Use in Grant"
+                        @click="prefillGrant(srv, tool)"
+                      />
+                    </div>
+
+                    <!-- Expanded parameter schema -->
+                    <div
+                      v-if="expandedSchemas[`${serverKey(srv)}:${tool.name}`]"
+                      class="rounded-md bg-default border border-muted p-2 space-y-1 text-[11px]"
+                    >
+                      <p v-if="schemaProperties(tool).length === 0" class="text-muted">
+                        Takes no arguments.
+                      </p>
+                      <div
+                        v-for="param in schemaProperties(tool)"
+                        :key="param.name"
+                        class="flex flex-wrap items-baseline gap-1.5"
+                      >
+                        <code class="font-mono text-highlighted font-medium">{{ param.name }}</code>
+                        <span class="text-muted">({{ param.type }}{{ param.required ? ', required' : '' }})</span>
+                        <span v-if="param.description" class="text-muted">— {{ param.description }}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </div>
         </UCard>
+
+        <!-- Collapsible Tool Grants & Recent Tool Audit -->
+        <div class="grid gap-5 md:grid-cols-2">
+          <UCard class="lma-panel">
+            <template #header>
+              <button
+                type="button"
+                class="w-full flex items-center justify-between gap-2 text-left"
+                @click="grantsOpen = !grantsOpen"
+              >
+                <h2 class="text-sm font-semibold text-highlighted">Tool Grants ({{ grants.length }})</h2>
+                <UIcon
+                  :name="grantsOpen ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'"
+                  class="size-4 text-muted"
+                />
+              </button>
+            </template>
+
+            <div v-if="grantsOpen">
+              <form class="grid gap-2 sm:grid-cols-2 mb-4" @submit.prevent="createGrant">
+                <UInput v-model="grantConnectorId" placeholder="Connector ID" size="sm" aria-label="Connector ID" />
+                <UInput v-model="grantServerId" placeholder="Server ID" size="sm" aria-label="Server ID" />
+                <UInput v-model="grantToolName" placeholder="Tool name" size="sm" aria-label="Tool name" />
+                <UInput v-model="grantScope" placeholder="Scope (e.g. user:uuid)" size="sm" aria-label="Grantee scope" />
+                <div class="sm:col-span-2 flex justify-end">
+                  <UButton type="submit" color="primary" size="xs" label="Grant access" />
+                </div>
+              </form>
+
+              <div v-if="grants.length === 0" class="text-xs text-muted py-3">
+                No active tool grants. Click <strong>Use in Grant</strong> on any tool to share it.
+              </div>
+              <ul v-else class="space-y-2 max-h-60 overflow-y-auto pr-1">
+                <li
+                  v-for="g in grants"
+                  :key="g.id"
+                  class="flex items-center justify-between gap-2 rounded border border-muted bg-default p-2.5 text-xs"
+                >
+                  <div class="min-w-0">
+                    <p class="font-mono text-highlighted truncate">{{ g.server_id }}/{{ g.tool_name }}</p>
+                    <p class="text-muted">Scope: {{ g.grantee_scope }}</p>
+                  </div>
+                  <UButton
+                    size="xs"
+                    color="error"
+                    variant="soft"
+                    label="Revoke"
+                    @click="revokeGrant(g.id)"
+                  />
+                </li>
+              </ul>
+            </div>
+            <p v-else class="text-xs text-muted">
+              Expand to manage per-tool sharing grants ({{ grants.length }} active).
+            </p>
+          </UCard>
+
+          <UCard class="lma-panel">
+            <template #header>
+              <button
+                type="button"
+                class="w-full flex items-center justify-between gap-2 text-left"
+                @click="auditOpen = !auditOpen"
+              >
+                <h2 class="text-sm font-semibold text-highlighted">Recent Tool Audit ({{ audit.length }})</h2>
+                <UIcon
+                  :name="auditOpen ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'"
+                  class="size-4 text-muted"
+                />
+              </button>
+            </template>
+
+            <div v-if="auditOpen">
+              <div v-if="audit.length === 0" class="text-xs text-muted py-3">
+                No MCP tool calls audited yet.
+              </div>
+              <ul v-else class="space-y-1.5 max-h-60 overflow-y-auto pr-1 text-xs">
+                <li
+                  v-for="ev in audit"
+                  :key="ev.id"
+                  class="rounded border border-muted bg-default px-2.5 py-2 flex items-center justify-between gap-2"
+                >
+                  <div class="min-w-0">
+                    <p class="font-mono text-highlighted truncate">
+                      {{ ev.server_id && ev.tool_name ? `${ev.server_id}/${ev.tool_name}` : `${ev.operation} · ${ev.target_id}` }}
+                    </p>
+                    <p class="text-muted">{{ ev.actor_id }} · {{ new Date(ev.created_at).toLocaleString() }}</p>
+                  </div>
+                  <UBadge
+                    :color="ev.decision === 'allow' ? 'success' : 'error'"
+                    variant="soft"
+                    size="xs"
+                  >
+                    {{ ev.decision }}
+                  </UBadge>
+                </li>
+              </ul>
+            </div>
+            <p v-else class="text-xs text-muted">
+              Expand to inspect recent MCP tool call decisions ({{ audit.length }} recorded).
+            </p>
+          </UCard>
+        </div>
       </div>
     </div>
   </div>

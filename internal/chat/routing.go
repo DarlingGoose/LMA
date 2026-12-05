@@ -219,7 +219,7 @@ func (s *Service) HandleDividedTask(w http.ResponseWriter, r *http.Request) {
 				return "", role.ConnectorID, "", fmt.Errorf("route failed for role %s: %w", role.Name, rErr)
 			}
 			var out strings.Builder
-			_, _, _, sErr := s.streamOllamaRound(
+			_, _, _, _, sErr := s.streamOllamaRound(
 				subCtx,
 				actor,
 				connRec.ID,
@@ -229,6 +229,7 @@ func (s *Service) HandleDividedTask(w http.ResponseWriter, r *http.Request) {
 				func(delta string) {
 					out.WriteString(delta)
 				},
+				nil,
 			)
 			if sErr != nil {
 				return "", connRec.ID, connRec.DeviceName, sErr

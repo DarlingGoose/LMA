@@ -35,6 +35,7 @@ type ToolCallRecord struct {
 	ToolName    string `json:"tool_name"`
 	ConnectorID string `json:"connector_id"`
 	Status      string `json:"status"`
+	Summary     string `json:"summary,omitempty"`
 	DurationMS  int64  `json:"duration_ms,omitempty"`
 	Error       string `json:"error,omitempty"`
 }

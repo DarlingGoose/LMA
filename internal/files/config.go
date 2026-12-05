@@ -24,11 +24,13 @@ const (
 var DefaultAllowedTypes = []string{
 	"text/plain",
 	"text/markdown",
+	"text/html",
 	"text/csv",
 	"application/json",
 	"image/png",
 	"image/jpeg",
 	"image/webp",
+	"image/svg+xml",
 	"application/pdf",
 	"audio/wav",
 	"audio/mpeg",

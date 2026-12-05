@@ -692,7 +692,7 @@ Every operation is enforced on both the API server (\`files.read\`, \`files.writ
 ## Local Tamper-Evident Audit & Optional Execution
 
 - Every read, upload, rename, delete, and execution is written to a SHA-256 hash-chained local JSONL audit log strictly **outside** \`root_dir\` (fail-closed if unwritable). Verify anytime with \`lma files audit --verify\`.
-- **Execution is disabled by default** (\`execute_mode: none\`). When explicitly enabled (\`docker\` or \`kubernetes\`) and individually approved per run, only a read-only copy of approved inputs is staged inside a hardened container (\`--network=none --read-only --cap-drop=ALL --user=65534:65534\`, no host home or Docker socket).`,
+- **Execution is disabled by default** (\`execute_mode: none\`). When explicitly enabled (\`execute_mode: docker\` or \`kubernetes\`) in \`files.yaml\`, LMA exposes ephemeral **Go** (\`lma_sandbox__run_go\` using \`golang:1.27-bookworm\`) and **Python \`uv\`** (\`lma_sandbox__run_python\` using \`ghcr.io/astral-sh/uv:python3.12-bookworm-slim\`) chat tools with mandatory per-run **Allow / Deny** approval. Each run copies only the requested sandboxed files into an ephemeral \`--rm\` container (\`--network=none --read-only --cap-drop=ALL --user=65534:65534\`, no host home or Docker socket), with optional per-run \`allow_network\` only when both \`files.yaml\` and your approval allow it.`,
     relatedSlugs: ['mcp-tools', 'private-data'],
   },
   {

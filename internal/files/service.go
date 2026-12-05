@@ -317,7 +317,17 @@ func (s Service) HandleDownload(w http.ResponseWriter, r *http.Request) {
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	w.Header().Set("Content-Type", ct)
+	// Never serve raw HTML or SVG executable on the LMA origin; clients render them
+	// strictly inside a null-origin sandboxed srcdoc iframe.
+	if ct == "text/html" || ct == "image/svg+xml" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		if r.URL.Query().Get("preview") != "1" {
+			w.Header().Set("Content-Disposition", "attachment")
+		}
+	} else {
+		w.Header().Set("Content-Type", ct)
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if resp.Truncated {
 		w.Header().Set("X-LMA-Preview-Truncated", "true")
@@ -406,6 +416,38 @@ func (s Service) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// ExecuteForTool runs an approved ephemeral sandbox workload over StreamExecute (0x06).
+func (s Service) ExecuteForTool(ctx context.Context, actor authz.Principal, connID string, req ExecuteRequest) (ExecuteResult, error) {
+	bodyBytes, _ := json.Marshal(req)
+	var respBuf bytes.Buffer
+	err := s.Hub.RouteStream(
+		ctx,
+		tunnel.RouteRequest{
+			ConnectorID: connID,
+			StreamType:  tunnel.StreamExecute,
+			Actor:       actor,
+			Action:      authz.FilesExecute,
+			Body:        bodyBytes,
+		},
+		func(_ tunnel.StreamEnvelope) error { return nil },
+		func(chunk []byte) error {
+			respBuf.Write(chunk)
+			return nil
+		},
+	)
+	if err != nil {
+		return ExecuteResult{}, err
+	}
+	var resp FileStreamResponse
+	if _, decErr := DecodeFramedPayload(respBuf.Bytes(), &resp); decErr != nil {
+		return ExecuteResult{}, decErr
+	}
+	if !resp.OK || resp.Exec == nil {
+		return ExecuteResult{}, errors.New(resp.Error)
+	}
+	return *resp.Exec, nil
 }
 
 // HandleExecute serves POST /v1/connectors/{connectorId}/files/execute.

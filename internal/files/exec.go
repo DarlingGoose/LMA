@@ -22,10 +22,14 @@ var (
 )
 
 type ExecuteRequest struct {
-	ApprovalToken string   `json:"approval_token"`
-	Image         string   `json:"image"`
-	Command       []string `json:"command"`
-	InputFiles    []string `json:"input_files"`
+	ApprovalToken string       `json:"approval_token"`
+	Runtime       string       `json:"runtime,omitempty"`       // "" | "go" | "python_uv"
+	Image         string       `json:"image,omitempty"`
+	Command       []string     `json:"command,omitempty"`
+	Code          string       `json:"code,omitempty"`          // optional inline script/main.go staged in /scratch
+	Packages      []string     `json:"packages,omitempty"`      // optional go get / uv --with packages (requires allow_network)
+	AllowNetwork  bool         `json:"allow_network,omitempty"` // per-run opt-in; honored only if connector config also allows network
+	InputFiles    []string     `json:"input_files,omitempty"`
 	Actor         ActorContext `json:"actor"`
 }
 
@@ -43,6 +47,14 @@ type ExecuteResult struct {
 // directory mount, no Docker socket, no network by default, dropped capabilities,
 // read-only rootfs, non-root user, and strict CPU/memory/PID limits.
 func BuildDockerArgs(cfg Config, jobID, inputDir, scratchDir, image string, command []string) []string {
+	return BuildDockerArgsWithOptions(cfg, jobID, inputDir, scratchDir, RuntimeSpec{
+		Image:        image,
+		Command:      command,
+		TmpfsOptions: "/tmp:rw,noexec,nosuid,size=32m",
+	}, cfg.ExecLimits.AllowNetwork)
+}
+
+func BuildDockerArgsWithOptions(cfg Config, jobID, inputDir, scratchDir string, spec RuntimeSpec, allowNetwork bool) []string {
 	lim := cfg.ExecLimits
 	if lim.MemoryMB <= 0 {
 		lim.MemoryMB = 256
@@ -54,8 +66,12 @@ func BuildDockerArgs(cfg Config, jobID, inputDir, scratchDir, image string, comm
 		lim.PIDsLimit = 64
 	}
 	networkMode := "none"
-	if lim.AllowNetwork {
+	if allowNetwork && lim.AllowNetwork {
 		networkMode = "bridge"
+	}
+	tmpfs := spec.TmpfsOptions
+	if tmpfs == "" {
+		tmpfs = "/tmp:rw,noexec,nosuid,size=32m"
 	}
 	cpus := fmt.Sprintf("%.2f", float64(lim.CPUMillicores)/1000.0)
 	args := []string{
@@ -71,13 +87,16 @@ func BuildDockerArgs(cfg Config, jobID, inputDir, scratchDir, image string, comm
 		"--memory", fmt.Sprintf("%dm", lim.MemoryMB),
 		"--memory-swap", fmt.Sprintf("%dm", lim.MemoryMB),
 		"--cpus", cpus,
-		"--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
+		"--tmpfs", tmpfs,
 		"-v", inputDir + ":/inputs:ro",
 		"-v", scratchDir + ":/scratch:rw",
 		"-w", "/scratch",
-		image,
 	}
-	args = append(args, command...)
+	for k, v := range spec.Env {
+		args = append(args, "-e", k+"="+v)
+	}
+	args = append(args, spec.Image)
+	args = append(args, spec.Command...)
 	return args
 }
 
@@ -165,8 +184,10 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 		_ = s.audit.Record(AuditEntry{ActorUserID: req.Actor.UserID, ConnectorID: req.Actor.ConnectorID, Operation: "execute", Outcome: "deny", Error: ErrApprovalRequired.Error()})
 		return ExecuteResult{}, ErrApprovalRequired
 	}
-	if strings.TrimSpace(req.Image) == "" || len(req.Command) == 0 {
-		return ExecuteResult{}, errors.New("image and command are required")
+	effectiveNetwork := req.AllowNetwork && s.cfg.ExecLimits.AllowNetwork
+	spec, err := PrepareRuntimeSpec(req, effectiveNetwork)
+	if err != nil {
+		return ExecuteResult{}, err
 	}
 
 	jobID := uuid.NewString()
@@ -183,7 +204,7 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 	if err := os.MkdirAll(inputDir, 0o700); err != nil {
 		return ExecuteResult{}, err
 	}
-	if err := os.MkdirAll(scratchDir, 0o700); err != nil {
+	if err := os.MkdirAll(scratchDir, 0o777); err != nil {
 		return ExecuteResult{}, err
 	}
 
@@ -192,8 +213,31 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 		if rerr != nil {
 			return ExecuteResult{}, fmt.Errorf("stage input %q: %w", rel, rerr)
 		}
-		dst := filepath.Join(inputDir, filepath.Base(entry.Path))
-		if werr := os.WriteFile(dst, data, 0o400); werr != nil {
+		cleanRel, cerr := safeStageRelPath(entry.Path)
+		if cerr != nil {
+			return ExecuteResult{}, cerr
+		}
+		dstIn := filepath.Join(inputDir, filepath.FromSlash(cleanRel))
+		_ = os.MkdirAll(filepath.Dir(dstIn), 0o755)
+		if werr := os.WriteFile(dstIn, data, 0o444); werr != nil {
+			return ExecuteResult{}, werr
+		}
+		// For Go/Python runtimes, also stage a writable working copy inside /scratch so `go run` / `uv run` can operate on project layouts.
+		if strings.TrimSpace(req.Runtime) != "" {
+			dstScratch := filepath.Join(scratchDir, filepath.FromSlash(cleanRel))
+			_ = os.MkdirAll(filepath.Dir(dstScratch), 0o777)
+			if werr := os.WriteFile(dstScratch, data, 0o644); werr != nil {
+				return ExecuteResult{}, werr
+			}
+		}
+	}
+	for name, content := range spec.InlineFiles {
+		cleanRel, cerr := safeStageRelPath(name)
+		if cerr != nil {
+			return ExecuteResult{}, cerr
+		}
+		dst := filepath.Join(scratchDir, filepath.FromSlash(cleanRel))
+		if werr := os.WriteFile(dst, []byte(content), 0o644); werr != nil {
 			return ExecuteResult{}, werr
 		}
 	}
@@ -228,7 +272,7 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 		if _, err := exec.LookPath("docker"); err != nil {
 			return ExecuteResult{}, fmt.Errorf("%w: docker binary not found", ErrRuntimeUnavailable)
 		}
-		args := BuildDockerArgs(s.cfg, jobID, inputDir, scratchDir, req.Image, req.Command)
+		args := BuildDockerArgsWithOptions(s.cfg, jobID, inputDir, scratchDir, spec, effectiveNetwork)
 		cmd := exec.CommandContext(runCtx, "docker", args...)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &limitedWriter{w: &stdout, max: maxOut}
@@ -257,8 +301,8 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 		if _, err := exec.LookPath("kubectl"); err != nil {
 			return ExecuteResult{}, fmt.Errorf("%w: kubectl binary not found", ErrRuntimeUnavailable)
 		}
-		spec := BuildKubernetesJobSpec(s.cfg, jobID, req.Image, req.Command)
-		specBytes, _ := json.Marshal(spec)
+		k8sSpec := BuildKubernetesJobSpec(s.cfg, jobID, spec.Image, spec.Command)
+		specBytes, _ := json.Marshal(k8sSpec)
 		cmd := exec.CommandContext(runCtx, "kubectl", "apply", "-f", "-")
 		cmd.Stdin = bytes.NewReader(specBytes)
 		var stdout, stderr bytes.Buffer

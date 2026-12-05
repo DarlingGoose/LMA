@@ -806,6 +806,10 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 			opErr = err
 			break
 		}
+		if missing := plugins.CheckDependencies(p); len(missing) > 0 {
+			opErr = plugins.FormatMissingDependenciesError(missing)
+			break
+		}
 		targetID = p.ID
 		destPath := filepath.Join(dir, p.ID+".yaml")
 		opErr = plugins.SaveFile(destPath, p)

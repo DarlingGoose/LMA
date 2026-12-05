@@ -316,6 +316,60 @@ const BUILTIN_TEST_PROMPTS: Record<string, string[]> = {
   ],
 }
 
+function getManifestDependencies(p: StorePluginItem): Array<{ name: string; hint?: string }> {
+  const manifest = p.yaml_manifest || ''
+  const lines = manifest.split(/\r?\n/)
+  const seen = new Set<string>()
+  const out: Array<{ name: string; hint?: string }> = []
+  const add = (name: string, hint?: string) => {
+    const clean = name.trim().replace(/^["']|["']$/g, '')
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    out.push({ name: clean, hint })
+  }
+
+  let inDeps = false
+  let currentName = ''
+  let currentHint = ''
+  const flushDep = () => {
+    if (currentName) add(currentName, currentHint || undefined)
+    currentName = ''
+    currentHint = ''
+  }
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (/^dependencies:\s*$/.test(trimmed)) {
+      inDeps = true
+      continue
+    }
+    if (inDeps) {
+      if (line.length > 0 && !/^\s/.test(line)) {
+        flushDep()
+        inDeps = false
+      } else {
+        const nameMatch = trimmed.match(/^-?\s*name:\s*(.+)$/)
+        if (nameMatch?.[1]) {
+          flushDep()
+          currentName = nameMatch[1].trim().replace(/^["']|["']$/g, '')
+          continue
+        }
+        const hintMatch = trimmed.match(/^install_hint:\s*(.+)$/)
+        if (hintMatch?.[1]) {
+          currentHint = hintMatch[1].trim().replace(/^["']|["']$/g, '')
+          continue
+        }
+      }
+    }
+    const cmdMatch = trimmed.match(/^command:\s*(.+)$/)
+    if (cmdMatch?.[1]) {
+      add(cmdMatch[1])
+    }
+  }
+  flushDep()
+  return out
+}
+
 function getTestPrompts(plugin: StorePluginItem): string[] {
   const fromYaml: string[] = []
   if (plugin.yaml_manifest) {
@@ -609,6 +663,32 @@ onMounted(() => {
             :title="`${trustLabel(inspectedPlugin.trust_tier)} source`"
             description="This plugin is from a trusted source, but you should still review its YAML manifest to understand what it runs locally."
           />
+
+          <!-- Required system binaries checked on target machine before install -->
+          <div
+            v-if="getManifestDependencies(inspectedPlugin).length > 0"
+            class="rounded-lg border border-muted bg-default p-3 space-y-1.5"
+          >
+            <p class="font-semibold text-highlighted flex items-center gap-1.5">
+              <UIcon name="i-lucide-package-check" class="size-3.5 text-primary" />
+              Required System Dependencies
+            </p>
+            <p class="text-[11px] text-muted">
+              Verified on your machine before installation — installation is blocked if any required command is missing.
+            </p>
+            <div class="flex flex-wrap gap-1.5 pt-1">
+              <UBadge
+                v-for="dep in getManifestDependencies(inspectedPlugin)"
+                :key="dep.name"
+                color="neutral"
+                variant="soft"
+                size="xs"
+                :title="dep.hint ? `Install: ${dep.hint}` : undefined"
+              >
+                <code class="font-mono">{{ dep.name }}</code>
+              </UBadge>
+            </div>
+          </div>
 
           <div class="space-y-1.5">
             <p class="font-semibold text-highlighted">Full YAML Manifest</p>

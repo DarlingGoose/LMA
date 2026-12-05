@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { DOC_GUIDES } from '~/data/docs'
+import type { SlashCommandItem } from '~/components/ChatComposer.vue'
 import type {
   ActivityEventItem,
   AttachmentRef,
@@ -22,6 +24,13 @@ const api = useApi()
 const toast = useToast()
 const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
 const { activeProjectId, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
+const {
+  artifact: activeArtifact,
+  panelOpen: artifactPanelOpen,
+  openArtifact,
+  togglePanel: toggleArtifactPanel,
+  closePanel: closeArtifactPanel,
+} = useChatArtifact()
 const { preferredConnectorId, defaultModels, refreshPreferences } = useModelPreferences()
 const { effectiveTimezone } = useUserTimezone()
 
@@ -80,6 +89,11 @@ function setBuiltinToolPolicy(key: string, mode: ToolPolicyMode) {
       // Ignore storage errors.
     }
   }
+}
+
+const expandedToolPreviewKey = ref<string | null>(null)
+function toggleToolPreview(key: string) {
+  expandedToolPreviewKey.value = expandedToolPreviewKey.value === key ? null : key
 }
 
 const activeToolCount = computed(() => {
@@ -578,6 +592,259 @@ const allAvailableTools = computed(() => [
   ...mcpAvailableTools.value,
 ])
 
+const slashCommands = computed<SlashCommandItem[]>(() => {
+  const base: SlashCommandItem[] = [
+    {
+      command: 'help',
+      usage: 'help [topic]',
+      description: 'Show available slash commands or search LMA docs (e.g. /help mcp, /help files)',
+      category: 'Help & Docs',
+      icon: 'i-lucide-help-circle',
+    },
+    {
+      command: 'docs',
+      usage: 'docs <question>',
+      description: 'Search built-in LMA documentation and guides with the assistant',
+      category: 'Help & Docs',
+      icon: 'i-lucide-book-open',
+    },
+    {
+      command: 'slides',
+      usage: 'slides <topic>',
+      description: 'Generate an interactive Markdown presentation deck right in chat',
+      category: 'Tools',
+      icon: 'i-lucide-presentation',
+    },
+    {
+      command: 'web',
+      usage: 'web <query>',
+      description: 'Search the live web using the web_search tool',
+      category: 'Tools',
+      icon: 'i-lucide-globe',
+    },
+    {
+      command: 'fetch',
+      usage: 'fetch <url>',
+      description: 'Fetch and summarize a public web page using web_fetch',
+      category: 'Tools',
+      icon: 'i-lucide-link',
+    },
+    {
+      command: 'memory',
+      usage: 'memory <query>',
+      description: 'Search your opt-in project memories',
+      category: 'Tools',
+      icon: 'i-lucide-brain',
+    },
+    {
+      command: 'time',
+      usage: 'time',
+      description: 'Ask the model for the current date and time via current_time',
+      category: 'Tools',
+      icon: 'i-lucide-clock',
+      immediate: true,
+    },
+    {
+      command: 'files',
+      usage: 'files [question]',
+      description: 'Open Attach/Upload files modal, or ask about your sandboxed files',
+      category: 'Actions',
+      icon: 'i-lucide-folder-open',
+    },
+    {
+      command: 'preview',
+      usage: 'preview <https://url>',
+      description: 'Open a website in the collapsible right-hand preview panel',
+      category: 'Actions',
+      icon: 'i-lucide-panel-right',
+    },
+    {
+      command: 'new',
+      usage: 'new',
+      description: 'Start a fresh chat conversation',
+      category: 'Actions',
+      icon: 'i-lucide-plus',
+      immediate: true,
+    },
+    {
+      command: 'compact',
+      usage: 'compact',
+      description: 'Preview and compact older turns in this conversation',
+      category: 'Actions',
+      icon: 'i-lucide-layers',
+      immediate: true,
+    },
+    {
+      command: 'divided',
+      usage: 'divided',
+      description: 'Open Divided Work multi-model mode',
+      category: 'Actions',
+      icon: 'i-lucide-git-branch',
+      immediate: true,
+    },
+  ]
+
+  const mcpCmds: SlashCommandItem[] = mcpAvailableTools.value.map(t => ({
+    command: t.toolName,
+    usage: `${t.toolName} [prompt]`,
+    description: t.description || `Run MCP tool ${t.label}`,
+    category: 'MCP Plugins',
+    icon: 'i-lucide-plug',
+  }))
+
+  return [...base, ...mcpCmds]
+})
+
+function handleSlashCommand(command: string, args: string) {
+  const cmd = command.toLowerCase().trim()
+  const q = args.trim()
+
+  if (cmd === 'help' || cmd === 'about') {
+    const matches = q
+      ? DOC_GUIDES.filter(g =>
+          g.title.toLowerCase().includes(q.toLowerCase())
+          || g.summary.toLowerCase().includes(q.toLowerCase())
+          || g.slug.toLowerCase().includes(q.toLowerCase())
+          || g.markdown.toLowerCase().includes(q.toLowerCase()),
+        )
+      : DOC_GUIDES
+
+    const lines: string[] = []
+    if (q) {
+      lines.push(`### LMA Help — Results for \`${q}\``)
+      if (matches.length === 0) {
+        lines.push(`No documentation guides matched \`${q}\`. Try \`/docs ${q}\` to ask the assistant, or browse [About & Guides](/doc).`)
+      } else {
+        for (const g of matches.slice(0, 5)) {
+          lines.push(`- **[${g.title}](/doc/${g.slug})** — ${g.summary}`)
+        }
+        lines.push('', `Tip: Run \`/docs ${q}\` to have your local model read and summarize these docs for you.`)
+      }
+    } else {
+      lines.push('### Local Model Anywhere — Slash Commands & Docs')
+      lines.push('Type `/` in the chat bar to browse commands and connected MCP tools:')
+      lines.push('')
+      lines.push('- `/help [topic]` — Show this guide or search LMA docs instantly')
+      lines.push('- `/docs <question>` — Ask the model to search LMA guides & docs')
+      lines.push('- `/web <query>` — Search the live web (`web_search`)')
+      lines.push('- `/fetch <url>` — Fetch and summarize a web page (`web_fetch`)')
+      lines.push('- `/slides <topic>` — Generate an interactive Markdown slide presentation in chat')
+      lines.push('- `/files [question]` — Attach/upload files or ask about your sandboxed directory')
+      lines.push('- `/memory <query>` — Search opt-in project memories')
+      lines.push('- `/compact`, `/divided`, `/new` — Compact chat, open Divided Work, or start a new chat')
+      if (mcpAvailableTools.value.length > 0) {
+        lines.push(`- **Connected MCP tools**: ${mcpAvailableTools.value.map(t => `\`/${t.toolName}\``).join(', ')}`)
+      }
+      lines.push('', '**Documentation Guides:**')
+      for (const g of DOC_GUIDES) {
+        lines.push(`- [${g.title}](/doc/${g.slug}) — ${g.summary}`)
+      }
+    }
+
+    messages.value.push({
+      id: `local-help-${Date.now()}`,
+      role: 'assistant',
+      content: lines.join('\n'),
+      created_at: new Date().toISOString(),
+    })
+    scrollToBottom(true)
+    return
+  }
+
+  if (cmd === 'preview') {
+    if (!q || !/^https?:\/\//i.test(q)) {
+      toast.add({ title: 'Enter a valid http(s) URL', description: 'Example: /preview https://example.com', color: 'warning' })
+      return
+    }
+    openArtifact({
+      id: `url-${Date.now()}`,
+      kind: 'url',
+      title: q.replace(/^https?:\/\//i, '').slice(0, 48),
+      content: q,
+    })
+    return
+  }
+
+  if (cmd === 'new') {
+    startNewChat()
+    return
+  }
+  if (cmd === 'compact') {
+    if (!activeConversationId.value || unsavedSession.value) {
+      toast.add({ title: 'Nothing to compact yet', description: 'Send a few messages in a saved chat first.', color: 'info' })
+      return
+    }
+    openCompactPreview()
+    return
+  }
+  if (cmd === 'divided') {
+    dividedModalOpen.value = true
+    return
+  }
+  if (cmd === 'files') {
+    if (!q) {
+      openAttachModal()
+      return
+    }
+    sendMessage(`Using my connected sandboxed files: ${q}`)
+    return
+  }
+
+  const ensureBuiltinEnabled = (key: string) => {
+    if ((builtinToolPolicies.value[key] ?? 'off') === 'off') {
+      setBuiltinToolPolicy(key, 'ask')
+    }
+  }
+
+  if (cmd === 'slides') {
+    const topic = q || 'Local Model Anywhere overview'
+    sendMessage(
+      `Create a concise, well-structured Markdown presentation about: ${topic}.\n`
+      + 'Wrap the entire deck inside a single fenced ```slides code block, separating each slide with a line containing only `---`. '
+      + 'Include 5 to 7 slides with clear headings, crisp bullet points, and optional speaker notes using `<!-- notes: ... -->`.',
+    )
+    return
+  }
+
+  if (cmd === 'web') {
+    ensureBuiltinEnabled('builtin::lma_builtin::web_search')
+    sendMessage(q ? `Use web_search to look up: ${q}` : 'Search the web for the latest news.')
+    return
+  }
+  if (cmd === 'fetch') {
+    ensureBuiltinEnabled('builtin::lma_builtin::web_fetch')
+    sendMessage(q ? `Use web_fetch to read and summarize: ${q}` : 'Which URL would you like me to fetch?')
+    return
+  }
+  if (cmd === 'docs') {
+    ensureBuiltinEnabled('builtin::lma_builtin::docs_search')
+    sendMessage(q ? `Use docs_search to answer this about Local Model Anywhere: ${q}` : 'Use docs_search to summarize Local Model Anywhere features.')
+    return
+  }
+  if (cmd === 'memory') {
+    ensureBuiltinEnabled('builtin::lma_builtin::memory_search')
+    sendMessage(q ? `Use memory_search to check my saved memories about: ${q}` : 'Search my saved memories.')
+    return
+  }
+  if (cmd === 'time') {
+    ensureBuiltinEnabled('builtin::lma_builtin::current_time')
+    sendMessage('Use current_time to tell me the current date and time.')
+    return
+  }
+
+  // Dynamic MCP tool slash command
+  const mcpTool = mcpAvailableTools.value.find(t => t.toolName.toLowerCase() === cmd)
+  if (mcpTool) {
+    if (!selectedToolKeys.value.includes(mcpTool.key)) {
+      selectedToolKeys.value = [...selectedToolKeys.value, mcpTool.key]
+    }
+    sendMessage(q ? `Use the ${mcpTool.toolName} tool: ${q}` : `Run the ${mcpTool.toolName} tool and summarize the result.`)
+    return
+  }
+
+  sendMessage(`/${cmd}${q ? ` ${q}` : ''}`)
+}
+
 const effectiveInstructionsPreview = computed(() => {
   if (chatInstructionsDisabled.value) return 'Disabled for this chat'
   const parts: string[] = []
@@ -626,6 +893,46 @@ function formatChatFullTimestamp(conv: ConversationSummary): string {
   if (!raw) return ''
   const d = new Date(raw)
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleString()
+}
+
+const lastSyncedConvUpdatedAt = ref('')
+
+async function refreshConversationsQuietly() {
+  if (isLocalOffline.value) return
+  try {
+    const res = await api.request<{ conversations?: ConversationSummary[] } | ConversationSummary[]>(
+      '/v1/chat/conversations',
+      {
+        query: {
+          project_id: activeProjectId.value || undefined,
+          limit: Math.max(CONVERSATION_PAGE_SIZE, conversations.value.length),
+          offset: 0,
+        },
+      },
+    )
+    const list = Array.isArray(res) ? res : (res.conversations ?? [])
+    conversations.value = list
+    hasMoreConversations.value = list.length >= CONVERSATION_PAGE_SIZE
+
+    // If the currently open conversation was updated from another device (e.g. phone),
+    // quietly sync its messages without clobbering the user's composer draft.
+    if (activeConversationId.value && !streaming.value && !unsavedSession.value) {
+      const currentMeta = list.find(c => c.id === activeConversationId.value)
+      if (currentMeta?.updated_at && currentMeta.updated_at !== lastSyncedConvUpdatedAt.value) {
+        const detail = await api.request<ConversationDetail>(
+          `/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}`,
+          { query: activeProjectId.value ? { project_id: activeProjectId.value } : undefined },
+        )
+        if (!streaming.value && activeConversationId.value === currentMeta.id) {
+          messages.value = detail.messages ?? []
+          checkpoints.value = detail.checkpoints ?? []
+          lastSyncedConvUpdatedAt.value = currentMeta.updated_at
+        }
+      }
+    }
+  } catch {
+    // Keep existing list on transient network errors.
+  }
 }
 
 async function loadConversations() {
@@ -1676,8 +1983,19 @@ watch([activeConversationId, streaming, hideMyPresence], () => {
   syncPresence()
 })
 
+function handleTabReturn() {
+  if (document.visibilityState === 'visible') {
+    refreshConversationsQuietly()
+    syncPresence()
+  }
+}
+
 onBeforeUnmount(() => {
   if (presenceTimer) clearInterval(presenceTimer)
+  if (import.meta.client) {
+    document.removeEventListener('visibilitychange', handleTabReturn)
+    window.removeEventListener('focus', handleTabReturn)
+  }
 })
 
 onMounted(async () => {
@@ -1698,7 +2016,16 @@ onMounted(async () => {
   await loadConversations()
   await syncPresence()
   if (import.meta.client) {
-    presenceTimer = setInterval(() => { syncPresence() }, 15000)
+    document.addEventListener('visibilitychange', handleTabReturn)
+    window.addEventListener('focus', handleTabReturn)
+    presenceTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        syncPresence()
+        if (!streaming.value) {
+          refreshConversationsQuietly()
+        }
+      }
+    }, 15000)
   }
 
   if (preferredConnectorId.value && onlineConnectors.value.some(c => c.id === preferredConnectorId.value)) {
@@ -1773,7 +2100,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="h-[calc(100dvh-3.5rem)] overflow-hidden flex min-h-0 max-w-[1600px] w-full mx-auto">
+  <div class="h-[calc(100dvh-3.5rem)] overflow-hidden flex min-h-0 w-full">
     <!-- Left Sidebar (Desktop) -->
     <aside class="hidden lg:flex w-72 shrink-0 flex-col min-h-0 overflow-hidden border-r border-muted bg-elevated/60 p-3 gap-3">
       <WorkspaceProjectSwitcher />
@@ -2156,6 +2483,15 @@ onMounted(async () => {
               @click="toggleWebPreviews"
             />
             <UButton
+              v-if="activeArtifact"
+              size="xs"
+              :color="artifactPanelOpen ? 'primary' : 'neutral'"
+              :variant="artifactPanelOpen ? 'soft' : 'outline'"
+              :icon="artifactPanelOpen ? 'i-lucide-panel-right-close' : 'i-lucide-panel-right-open'"
+              :label="artifactPanelOpen ? 'Hide panel' : 'Show panel'"
+              @click="toggleArtifactPanel"
+            />
+            <UButton
               size="xs"
               color="neutral"
               variant="outline"
@@ -2288,7 +2624,7 @@ onMounted(async () => {
         <div
           v-for="(msg, msgIdx) in messages"
           :key="msg.id"
-          class="max-w-3xl mx-auto flex flex-col"
+          class="w-full flex flex-col"
           :class="msg.role === 'user' ? 'items-end' : 'items-start'"
         >
           <!-- User label outside the bubble (iMessage-style) -->
@@ -2392,15 +2728,23 @@ onMounted(async () => {
               class="flex flex-wrap items-center gap-1.5 pt-1"
             >
               <template v-if="msg.tool_calls && msg.tool_calls.length > 0 && !(streaming && msgIdx === messages.length - 1)">
-                <UBadge
+                <button
                   v-for="(tc, idx) in msg.tool_calls"
                   :key="idx"
-                  :color="tc.status === 'failed' ? 'error' : tc.status === 'finished' ? 'success' : 'primary'"
-                  variant="soft"
-                  size="xs"
+                  type="button"
+                  class="inline-flex focus-visible:outline-2 focus-visible:outline-primary rounded"
+                  :class="tc.summary ? 'cursor-pointer' : 'cursor-default'"
+                  :title="tc.summary ? 'Click to preview tool output' : undefined"
+                  @click="tc.summary && toggleToolPreview(`${msg.id}:${idx}`)"
                 >
-                  {{ tc.server_id }}/{{ tc.tool_name }} ({{ tc.status }})
-                </UBadge>
+                  <UBadge
+                    :color="tc.status === 'failed' ? 'error' : tc.status === 'finished' ? 'success' : 'primary'"
+                    variant="soft"
+                    size="xs"
+                  >
+                    {{ tc.server_id }}/{{ tc.tool_name }} ({{ tc.status }}){{ tc.summary ? ' ▾' : '' }}
+                  </UBadge>
+                </button>
               </template>
               <NuxtLink
                 v-if="turnMemorySummary[msg.id]?.recalledCount"
@@ -2431,6 +2775,14 @@ onMounted(async () => {
               </NuxtLink>
             </div>
 
+            <!-- Expanded inline tool output preview -->
+            <div
+              v-if="msg.tool_calls && expandedToolPreviewKey?.startsWith(`${msg.id}:`)"
+              class="rounded-lg border border-muted bg-muted/40 px-3 py-2 text-[11px] font-mono text-muted whitespace-pre-wrap break-words"
+            >
+              {{ msg.tool_calls[Number(expandedToolPreviewKey.split(':')[1])]?.summary }}
+            </div>
+
             <!-- Inline edit box for user messages -->
             <div v-if="editingUserMsgId === msg.id" class="pt-2 space-y-2">
               <UTextarea v-model="editingUserText" :rows="2" size="xs" class="w-full" />
@@ -2452,11 +2804,10 @@ onMounted(async () => {
               />
             </div>
 
-            <!-- Compact message actions (Copy, Regenerate, Edit & Resend) -->
+            <!-- Compact assistant message actions (Copy, Regenerate) -->
             <div
-              v-if="msg.content && editingUserMsgId !== msg.id"
-              class="flex items-center gap-1 pt-1 opacity-75 hover:opacity-100 focus-within:opacity-100 transition-opacity"
-              :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
+              v-if="msg.role !== 'user' && msg.content"
+              class="flex items-center justify-start gap-1 pt-1 opacity-75 hover:opacity-100 focus-within:opacity-100 transition-opacity"
             >
               <UButton
                 size="xs"
@@ -2475,21 +2826,36 @@ onMounted(async () => {
                 label="Regenerate"
                 @click="regenerateFromAssistant(msgIdx)"
               />
-              <UButton
-                v-if="msg.role === 'user' && !streaming"
-                size="xs"
-                color="neutral"
-                variant="ghost"
-                icon="i-lucide-pencil"
-                label="Edit & resend"
-                @click="startEditUserMessage(msg)"
-              />
             </div>
           </article>
+
+          <!-- Compact user message actions outside the pill box -->
+          <div
+            v-if="msg.role === 'user' && msg.content && editingUserMsgId !== msg.id"
+            class="flex items-center justify-end gap-1 mt-1 px-1 opacity-70 hover:opacity-100 focus-within:opacity-100 transition-opacity"
+          >
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted hover:text-highlighted hover:bg-muted/60 transition-colors"
+              @click="copyMessageContent(msg.content)"
+            >
+              <UIcon name="i-lucide-copy" class="size-3" />
+              <span>Copy</span>
+            </button>
+            <button
+              v-if="!streaming"
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted hover:text-highlighted hover:bg-muted/60 transition-colors"
+              @click="startEditUserMessage(msg)"
+            >
+              <UIcon name="i-lucide-pencil" class="size-3" />
+              <span>Edit &amp; resend</span>
+            </button>
+          </div>
         </div>
 
         <!-- Compaction checkpoints visible in timeline -->
-        <div v-if="checkpoints.length > 0" class="max-w-3xl mx-auto space-y-2">
+        <div v-if="checkpoints.length > 0" class="w-full space-y-2">
           <CompactionEventCard
             v-for="cp in checkpoints"
             :key="cp.id"
@@ -2499,8 +2865,8 @@ onMounted(async () => {
       </div>
 
       <!-- Composer (pinned to bottom of dynamic viewport on mobile & desktop) -->
-      <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-3 sm:px-5 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <div class="max-w-3xl mx-auto space-y-2">
+      <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-2 sm:px-5 pt-1.5 sm:pt-2.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+        <div class="w-full space-y-2">
           <!-- Inline tool permission prompt when a tool is set to "Ask" -->
           <div
             v-if="pendingToolApproval"
@@ -2558,7 +2924,9 @@ onMounted(async () => {
             :draft-attachments="draftAttachments"
             :effective-instructions-preview="effectiveInstructionsPreview"
             :prefill-prompt="prefillPrompt"
+            :slash-commands="slashCommands"
             @send="sendMessage"
+            @slash-command="handleSlashCommand"
             @queue-follow-up="queueFollowUp"
             @update-follow-up="updateFollowUp"
             @remove-follow-up="removeFollowUp"
@@ -2574,6 +2942,110 @@ onMounted(async () => {
         </div>
       </div>
     </section>
+
+    <!-- Collapsible Right-Hand Artifact / Preview Panel (wide screens: xl+) -->
+    <aside
+      v-if="activeArtifact && artifactPanelOpen"
+      class="hidden xl:flex w-[46%] min-w-[420px] max-w-[820px] shrink-0 flex-col min-h-0 overflow-hidden border-l border-muted bg-elevated/60"
+      aria-label="Preview panel"
+    >
+      <div class="px-4 py-2.5 border-b border-muted bg-elevated flex items-center justify-between gap-2 text-xs shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <UIcon
+            :name="activeArtifact.kind === 'slides' ? 'i-lucide-presentation' : activeArtifact.kind === 'html' ? 'i-lucide-code-2' : 'i-lucide-globe'"
+            class="size-4 text-primary shrink-0"
+          />
+          <span class="font-semibold text-highlighted truncate">{{ activeArtifact.title }}</span>
+          <UBadge color="primary" variant="soft" size="xs" class="capitalize shrink-0">
+            {{ activeArtifact.kind === 'html' ? 'Live HTML' : activeArtifact.kind === 'url' ? 'Website' : 'Slides' }}
+          </UBadge>
+        </div>
+        <div class="flex items-center gap-1 shrink-0">
+          <UButton
+            v-if="activeArtifact.kind === 'url'"
+            :to="activeArtifact.content"
+            target="_blank"
+            rel="noopener noreferrer"
+            size="xs"
+            color="neutral"
+            variant="ghost"
+            icon="i-lucide-external-link"
+            aria-label="Open in new tab"
+          />
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="ghost"
+            icon="i-lucide-panel-right-close"
+            aria-label="Collapse preview panel"
+            @click="closeArtifactPanel"
+          />
+        </div>
+      </div>
+
+      <div class="flex-1 min-h-0 overflow-y-auto p-3 flex flex-col">
+        <SlideDeckViewer
+          v-if="activeArtifact.kind === 'slides'"
+          :source="activeArtifact.content"
+          :title="activeArtifact.title"
+          in-side-panel
+          class="my-0"
+        />
+        <iframe
+          v-else-if="activeArtifact.kind === 'html'"
+          sandbox="allow-scripts"
+          :srcdoc="activeArtifact.content"
+          :title="activeArtifact.title"
+          class="w-full flex-1 min-h-[400px] rounded-lg border border-muted bg-white"
+        />
+        <div v-else-if="activeArtifact.kind === 'url'" class="flex-1 flex flex-col gap-2 min-h-0">
+          <iframe
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            :src="activeArtifact.content"
+            :title="activeArtifact.title"
+            class="w-full flex-1 min-h-[400px] rounded-lg border border-muted bg-white"
+          />
+          <p class="text-[11px] text-muted px-1">
+            Some websites block embedded frames via <code class="font-mono">X-Frame-Options</code>. Use the external link icon above to open directly.
+          </p>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Slideover fallback for Preview Panel on smaller screens (< xl) -->
+    <USlideover
+      v-if="activeArtifact"
+      :open="artifactPanelOpen"
+      side="right"
+      :title="activeArtifact.title"
+      class="xl:hidden"
+      @update:open="(v) => { if (!v) closeArtifactPanel() }"
+    >
+      <template #body>
+        <div class="h-full flex flex-col gap-3">
+          <SlideDeckViewer
+            v-if="activeArtifact.kind === 'slides'"
+            :source="activeArtifact.content"
+            :title="activeArtifact.title"
+            in-side-panel
+          />
+          <iframe
+            v-else-if="activeArtifact.kind === 'html'"
+            sandbox="allow-scripts"
+            :srcdoc="activeArtifact.content"
+            :title="activeArtifact.title"
+            class="w-full flex-1 min-h-[65vh] rounded-lg border border-muted bg-white"
+          />
+          <iframe
+            v-else-if="activeArtifact.kind === 'url'"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            :src="activeArtifact.content"
+            :title="activeArtifact.title"
+            class="w-full flex-1 min-h-[65vh] rounded-lg border border-muted bg-white"
+          />
+        </div>
+      </template>
+    </USlideover>
 
     <!-- Inline Attach & Upload File Modal -->
     <UModal v-model:open="attachModalOpen" title="Attach or Upload Files">

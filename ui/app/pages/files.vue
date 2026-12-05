@@ -206,15 +206,30 @@ function fileDownloadUrl(entry: ConnectorFileEntry, preview = false): string {
   return api.resolveUrl(preview ? `${base}&preview=1` : base)
 }
 
+const previewAsSlides = ref(false)
+const previewCanPresent = computed(() => {
+  if (!previewTitle.value.toLowerCase().endsWith('.md') || !previewText.value) return false
+  return /\b(?:marp|presentation):\s*true/i.test(previewText.value) || /\n---\n/.test(previewText.value)
+})
+
+const previewArtifactLang = computed<'html' | 'svg' | null>(() => {
+  const lower = previewTitle.value.toLowerCase()
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html'
+  if (lower.endsWith('.svg')) return 'svg'
+  return null
+})
+
 async function openPreview(entry: ConnectorFileEntry) {
   previewTitle.value = entry.name
   previewText.value = ''
   previewImageUrl.value = ''
   previewTruncated.value = false
+  previewAsSlides.value = false
   previewOpen.value = true
 
-  // Images must load the full file — &preview=1 truncates at 64 KiB and cuts off PNG/JPEG data.
-  if (isImageEntry(entry)) {
+  // Raster images load full binary; SVGs/HTMLs load as text and render in the sandboxed HtmlArtifactPreview.
+  const isSvgFile = entry.name.toLowerCase().endsWith('.svg') || entry.content_type === 'image/svg+xml'
+  if (isImageEntry(entry) && !isSvgFile) {
     previewImageUrl.value = fileDownloadUrl(entry, false)
     return
   }
@@ -226,6 +241,9 @@ async function openPreview(entry: ConnectorFileEntry) {
     }
     previewTruncated.value = resp.headers.get('X-LMA-Preview-Truncated') === 'true'
     previewText.value = await resp.text()
+    if (entry.name.toLowerCase().endsWith('.md') && /\b(?:marp|presentation):\s*true/i.test(previewText.value)) {
+      previewAsSlides.value = true
+    }
   } catch (e) {
     previewText.value = `Preview unavailable: ${e instanceof Error ? e.message : String(e)}`
   }
@@ -656,15 +674,36 @@ onBeforeUnmount(() => {
     </UCard>
 
     <!-- Bounded Preview Modal -->
-    <UModal v-model:open="previewOpen" :title="previewTitle || 'File Preview'">
+    <UModal v-model:open="previewOpen" :title="previewTitle || 'File Preview'" :ui="{ content: previewAsSlides ? 'sm:max-w-4xl' : undefined }">
       <template #body>
-        <div class="space-y-2 text-xs">
+        <div class="space-y-3 text-xs">
+          <div v-if="previewCanPresent" class="flex justify-end">
+            <UButton
+              size="xs"
+              :color="previewAsSlides ? 'primary' : 'neutral'"
+              :variant="previewAsSlides ? 'soft' : 'outline'"
+              :icon="previewAsSlides ? 'i-lucide-file-code' : 'i-lucide-presentation'"
+              :label="previewAsSlides ? 'View raw Markdown' : 'Present as slides'"
+              @click="previewAsSlides = !previewAsSlides"
+            />
+          </div>
           <img
             v-if="previewImageUrl"
             :src="previewImageUrl"
             :alt="previewTitle"
             class="max-h-96 mx-auto rounded border border-muted object-contain"
           >
+          <SlideDeckViewer
+            v-else-if="previewAsSlides"
+            :source="previewText"
+            :title="previewTitle"
+          />
+          <HtmlArtifactPreview
+            v-else-if="previewArtifactLang && previewText"
+            :code="previewText"
+            :language="previewArtifactLang"
+            :title="previewTitle"
+          />
           <pre
             v-else
             class="max-h-96 overflow-auto rounded bg-muted p-3 font-mono text-xs text-default"

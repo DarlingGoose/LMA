@@ -13,10 +13,21 @@ const previewText = ref('')
 const previewImageUrl = ref('')
 const previewAudioUrl = ref('')
 
-const isImage = computed(() => props.attachment.content_type.startsWith('image/'))
+const isSvg = computed(() =>
+  props.attachment.content_type === 'image/svg+xml'
+  || props.attachment.name.toLowerCase().endsWith('.svg'),
+)
+const isHtml = computed(() =>
+  props.attachment.content_type === 'text/html'
+  || props.attachment.name.toLowerCase().endsWith('.html')
+  || props.attachment.name.toLowerCase().endsWith('.htm'),
+)
+const isImage = computed(() => props.attachment.content_type.startsWith('image/') && !isSvg.value)
 const isAudio = computed(() => props.attachment.content_type.startsWith('audio/'))
 const isTextOrMarkdown = computed(() =>
-  props.attachment.content_type.startsWith('text/')
+  isHtml.value
+  || isSvg.value
+  || props.attachment.content_type.startsWith('text/')
   || props.attachment.content_type === 'application/json'
   || props.attachment.name.endsWith('.md'),
 )
@@ -175,6 +186,12 @@ async function togglePreview() {
         controls
         preload="none"
         class="w-full max-w-md"
+      />
+      <HtmlArtifactPreview
+        v-else-if="(isHtml || isSvg) && previewText"
+        :code="previewText"
+        :language="isSvg ? 'svg' : 'html'"
+        :title="attachment.name"
       />
       <MarkdownRenderer
         v-else-if="attachment.name.endsWith('.md') && previewText"
