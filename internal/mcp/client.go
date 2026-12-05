@@ -54,7 +54,10 @@ type jsonRPCMessage struct {
 
 type initializeResult struct {
 	ProtocolVersion string `json:"protocolVersion"`
-	ServerInfo      struct {
+	Capabilities    struct {
+		Prompts json.RawMessage `json:"prompts,omitempty"`
+	} `json:"capabilities,omitempty"`
+	ServerInfo struct {
 		Name    string `json:"name"`
 		Version string `json:"version"`
 	} `json:"serverInfo"`
@@ -149,6 +152,7 @@ type Client struct {
 
 	mu              sync.RWMutex
 	protocolVersion string
+	supportsPrompts bool
 	healthy         bool
 	closed          bool
 
@@ -235,8 +239,12 @@ func (c *Client) Start(ctx context.Context) error {
 	// Send notifications/initialized (best-effort notification; no response expected).
 	_ = c.notify(initCtx, "notifications/initialized", map[string]any{})
 
+	rawPromptsCap := bytes.TrimSpace(res.Capabilities.Prompts)
+	supportsPrompts := len(rawPromptsCap) > 0 && string(rawPromptsCap) != "null"
+
 	c.mu.Lock()
 	c.protocolVersion = res.ProtocolVersion
+	c.supportsPrompts = supportsPrompts
 	c.healthy = true
 	c.mu.Unlock()
 	return nil
@@ -475,6 +483,15 @@ func (c *Client) ListPrompts(ctx context.Context) ([]tunnel.MCPPromptSummary, er
 	if !c.Healthy() {
 		return nil, &tunnel.TunnelError{Code: tunnel.ErrCodeConnectionLost, Message: "mcp server is not running"}
 	}
+	c.mu.RLock()
+	hasPrompts := c.supportsPrompts
+	c.mu.RUnlock()
+	if !hasPrompts {
+		return nil, nil
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
 	var prompts []tunnel.MCPPromptSummary
 	cursor := ""
 	for page := 0; page < 10; page++ {
@@ -483,7 +500,7 @@ func (c *Client) ListPrompts(ctx context.Context) ([]tunnel.MCPPromptSummary, er
 			params["cursor"] = cursor
 		}
 		var res listPromptsResult
-		if err := c.call(ctx, "prompts/list", params, &res); err != nil {
+		if err := c.call(listCtx, "prompts/list", params, &res); err != nil {
 			// Many MCP servers only expose tools and return "Method not found" (-32601)
 			// or "not supported" for prompts/list. Treat that gracefully as zero prompts.
 			lower := strings.ToLower(err.Error())
