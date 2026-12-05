@@ -87,6 +87,14 @@ const activeToolCount = computed(() => {
   return builtinEnabled + selectedToolKeys.value.length
 })
 
+const {
+  init: initNotifications,
+  registerPendingApproval,
+  clearPendingApproval,
+  clearConversationApprovals,
+  notifyReplyFinished,
+} = useNotifications()
+
 async function respondToolApproval(decision: 'allow_once' | 'allow_chat' | 'deny') {
   const current = pendingToolApproval.value
   if (!current) return
@@ -99,6 +107,7 @@ async function respondToolApproval(decision: 'allow_once' | 'allow_chat' | 'deny
     if (decision === 'allow_chat') {
       chatSessionApprovedTools.value[`${current.server_id}::${current.tool_name}`] = true
     }
+    clearPendingApproval(current.call_id)
     pendingToolApproval.value = null
   } catch (e) {
     toast.add({ title: 'Could not submit tool decision', description: String(e), color: 'error' })
@@ -303,7 +312,7 @@ const effectiveContextUsage = computed(() => {
     usedTokens,
     limitTokens: modelLimit,
     percent: pct,
-    autoCompactAt: serverContextUsage.value?.auto_compact_at_percent ?? 75,
+    autoCompactAt: serverContextUsage.value?.auto_compact_at_percent ?? 80,
     source,
   }
 })
@@ -1190,14 +1199,28 @@ async function sendMessage(content: string) {
             scrollToBottom()
           }
         } else if (ev.event === 'tool_approval_required') {
+          const callId = String(payload.call_id || '')
+          const serverId = String(payload.server_id || '')
+          const toolName = String(payload.tool_name || '')
           pendingToolApproval.value = {
-            call_id: String(payload.call_id || ''),
-            server_id: String(payload.server_id || ''),
-            tool_name: String(payload.tool_name || ''),
+            call_id: callId,
+            server_id: serverId,
+            tool_name: toolName,
             arguments: payload.arguments && typeof payload.arguments === 'object' ? payload.arguments : undefined,
           }
+          const convId = activeConversationId.value || String(payload.conversation_id || '')
+          const convTitle = conversations.value.find(c => c.id === convId)?.title
+          registerPendingApproval({
+            call_id: callId,
+            conversation_id: convId,
+            conversation_title: convTitle,
+            server_id: serverId,
+            tool_name: toolName,
+            created_at: new Date().toISOString(),
+          }, isViewingRun())
           pushRunActivity('status', `Waiting for approval: ${payload.tool_name}`, undefined, 'running')
         } else if (ev.event === 'tool_started') {
+          clearPendingApproval(String(payload.call_id || ''))
           if (pendingToolApproval.value?.call_id === payload.call_id) {
             pendingToolApproval.value = null
           }
@@ -1274,6 +1297,10 @@ async function sendMessage(content: string) {
           }
         } else if (ev.event === 'final') {
           rekeyRunIfNeeded(payload.conversation_id, Boolean(payload.unsaved))
+          const doneConvId = String(payload.conversation_id || activeConversationId.value || '')
+          clearConversationApprovals(doneConvId)
+          const doneTitle = conversations.value.find(c => c.id === doneConvId)?.title
+          notifyReplyFinished(doneConvId, doneTitle)
           if (payload.unsaved && isViewingRun()) {
             unsavedSession.value = true
           }
@@ -1690,13 +1717,18 @@ onMounted(async () => {
     }
   }
 
-  // Handle "Try in Chat" deep links from the Plugin Store (/?prompt=...&plugin=...&connector=...)
+  // Handle "Try in Chat" and notification deep links (/?prompt=...&plugin=...&connector=... or /?conversation=...)
+  initNotifications()
   const route = useRoute()
   const router = useRouter()
+  const qConversation = typeof route.query.conversation === 'string' ? route.query.conversation.trim() : ''
   const qPrompt = typeof route.query.prompt === 'string' ? route.query.prompt.trim() : ''
   const qPlugin = typeof route.query.plugin === 'string' ? route.query.plugin.trim() : ''
   const qConnector = typeof route.query.connector === 'string' ? route.query.connector.trim() : ''
-  if (qPrompt || qPlugin) {
+  if (qConversation) {
+    await openConversation(qConversation)
+    void router.replace({ query: {} })
+  } else if (qPrompt || qPlugin) {
     startNewChat()
     if (qConnector && onlineConnectors.value.some(c => c.id === qConnector)) {
       selectedConnectorId.value = qConnector

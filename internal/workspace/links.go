@@ -393,15 +393,36 @@ func (s Service) HandleRevokeInviteLink(w http.ResponseWriter, r *http.Request) 
 }
 
 // HandlePreviewInviteLink serves GET /v1/workspaces/join/preview?code=...
+// Signed-in users receive full membership/expiry details; unauthenticated callers
+// (such as SSR OpenGraph link-preview crawlers or signed-out invitees) receive only
+// the workspace name and role for active links, never internal IDs or member data.
 func (s Service) HandlePreviewInviteLink(w http.ResponseWriter, r *http.Request) {
-	userID, ok := s.requireBrowserUser(w, r)
-	if !ok {
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	if code == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "code is required")
 		return
 	}
-	code := r.URL.Query().Get("code")
+	userID := ""
+	if strings.TrimSpace(r.Header.Get("Authorization")) == "" && s.SessionUser != nil {
+		if ses, err := s.SessionUser(r); err == nil && ses != nil && ses.UserID != "" {
+			userID = ses.UserID
+		}
+	}
 	preview, err := s.Store.PreviewInviteLink(r.Context(), code, userID)
 	if err != nil {
 		writeErrForWorkspace(w, err)
+		return
+	}
+	if userID == "" {
+		if !preview.Active {
+			writeErr(w, http.StatusNotFound, "not_found", "invite link unavailable")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"workspace_name": preview.WorkspaceName,
+			"role":           preview.Role,
+			"active":         true,
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, preview)

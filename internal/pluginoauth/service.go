@@ -52,16 +52,33 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return nil
 	}
-	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS lma_plugin_oauth_states (
-		state_hash CHAR(64) PRIMARY KEY,
-		user_id VARCHAR(36) NOT NULL,
-		payload_json MEDIUMTEXT NOT NULL,
-		expires_at DATETIME(6) NOT NULL,
-		used_at DATETIME(6) NULL,
-		INDEX idx_plugin_oauth_exp (expires_at)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
-	if err != nil {
-		return fmt.Errorf("migrate plugin oauth state schema: %w", err)
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS lma_plugin_oauth_states (
+			state_hash CHAR(64) PRIMARY KEY,
+			user_id VARCHAR(36) NOT NULL,
+			payload_json MEDIUMTEXT NOT NULL,
+			expires_at DATETIME(6) NOT NULL,
+			used_at DATETIME(6) NULL,
+			INDEX idx_plugin_oauth_exp (expires_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_oauth_providers (
+			id VARCHAR(64) PRIMARY KEY,
+			name VARCHAR(128) NOT NULL,
+			auth_url VARCHAR(512) NOT NULL,
+			token_url VARCHAR(512) NOT NULL,
+			client_id VARCHAR(256) NOT NULL,
+			client_secret_enc MEDIUMBLOB NULL,
+			default_scopes_json TEXT NULL,
+			extra_auth_params_json TEXT NULL,
+			enabled TINYINT(1) NOT NULL DEFAULT 1,
+			updated_by VARCHAR(36) NOT NULL DEFAULT '',
+			updated_at DATETIME(6) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migrate plugin oauth schema: %w", err)
+		}
 	}
 	return nil
 }
@@ -149,8 +166,10 @@ type ServerAuthLookup func(ctx context.Context, connectorID, serverID string) (*
 type Service struct {
 	Resolver     *Resolver
 	States       *StateStore
+	Providers    *ProviderStore
 	PublicAPIURL string // e.g. https://lma.darlinggoose.com/api
 	SessionUser  func(*http.Request) (*session.UserSessionData, error)
+	IsAdmin      func(ctx context.Context, userID string) bool
 	LookupAuth   ServerAuthLookup
 }
 
@@ -267,6 +286,30 @@ func (s Service) HandleStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Hydrate from admin-configured OAuth Provider Registry if this provider is enabled.
+	var extraAuthParams map[string]string
+	provLookupKey := strings.ToLower(strings.TrimSpace(req.Provider))
+	if provLookupKey == "" {
+		provLookupKey = strings.ToLower(strings.TrimSpace(req.IntegrationKey))
+	}
+	if s.Providers != nil && provLookupKey != "" {
+		if pcfg, perr := s.Providers.Get(r.Context(), provLookupKey); perr == nil && pcfg.Enabled {
+			if req.AuthURL == "" {
+				req.AuthURL = pcfg.AuthURL
+			}
+			if req.TokenURL == "" {
+				req.TokenURL = pcfg.TokenURL
+			}
+			if req.ClientID == "" {
+				req.ClientID = pcfg.ClientID
+			}
+			if len(req.Scopes) == 0 && len(pcfg.DefaultScopes) > 0 {
+				req.Scopes = append([]string(nil), pcfg.DefaultScopes...)
+			}
+			extraAuthParams = pcfg.ExtraAuthParams
+		}
+	}
+
 	// Auto-discover RFC 9728 / RFC 8414 metadata if auth_url or token_url is missing.
 	if (strings.TrimSpace(req.AuthURL) == "" || strings.TrimSpace(req.TokenURL) == "") && strings.TrimSpace(req.ResourceURL) != "" {
 		meta, err := DiscoverMetadata(r.Context(), s.Resolver.HTTPClient, req.ResourceURL)
@@ -324,7 +367,7 @@ func (s Service) HandleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	authURL, err := BuildAuthorizeURL(req.AuthURL, req.ClientID, redirectURI, rawState, challenge, req.Scopes, req.ResourceURL)
+	authURL, err := BuildAuthorizeURLWithParams(req.AuthURL, req.ClientID, redirectURI, rawState, challenge, req.Scopes, req.ResourceURL, extraAuthParams)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
@@ -395,12 +438,19 @@ func (s Service) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	exchangeSecret := pending.ClientSecret
+	if exchangeSecret == "" && s.Providers != nil && strings.TrimSpace(pending.Provider) != "" {
+		if pcfg, perr := s.Providers.Get(r.Context(), pending.Provider); perr == nil && pcfg.Enabled {
+			exchangeSecret = pcfg.ClientSecret
+		}
+	}
+
 	tr, err := ExchangeCode(
 		r.Context(),
 		s.Resolver.HTTPClient,
 		pending.TokenURL,
 		pending.ClientID,
-		pending.ClientSecret,
+		exchangeSecret,
 		pending.RedirectURI,
 		code,
 		pending.CodeVerifier,
@@ -557,6 +607,183 @@ func (s Service) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "integration_key": intKey})
+}
+
+func (s Service) callbackURL(r *http.Request) string {
+	base := strings.TrimRight(strings.TrimSpace(s.PublicAPIURL), "/")
+	if base == "" && r != nil {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		base = scheme + "://" + r.Host
+	}
+	return base + "/v1/integrations/oauth/callback"
+}
+
+func (s Service) requireAdminUser(w http.ResponseWriter, r *http.Request) (string, bool) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return "", false
+	}
+	if s.IsAdmin == nil || !s.IsAdmin(r.Context(), userID) {
+		writeErr(w, http.StatusForbidden, "forbidden", "administrator access required")
+		return "", false
+	}
+	return userID, true
+}
+
+// HandleListPublicProviders serves GET /v1/integrations/oauth/providers
+// returning non-secret readiness status for built-in and admin-configured providers.
+func (s Service) HandleListPublicProviders(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireBrowserUser(w, r); !ok {
+		return
+	}
+	configured := map[string]ProviderConfig{}
+	if s.Providers != nil {
+		if list, err := s.Providers.List(r.Context()); err == nil {
+			for _, p := range list {
+				configured[p.ID] = p
+			}
+		}
+	}
+	seen := map[string]bool{}
+	out := make([]ProviderPublicInfo, 0, len(BuiltinProviderTemplates())+len(configured))
+	for _, tpl := range BuiltinProviderTemplates() {
+		seen[tpl.ID] = true
+		info := ProviderPublicInfo{
+			ID:            tpl.ID,
+			Name:          tpl.Name,
+			DefaultScopes: tpl.DefaultScopes,
+		}
+		if c, ok := configured[tpl.ID]; ok {
+			info.Name = c.Name
+			info.Configured = true
+			info.Enabled = c.Enabled
+			if len(c.DefaultScopes) > 0 {
+				info.DefaultScopes = c.DefaultScopes
+			}
+		}
+		out = append(out, info)
+	}
+	for id, c := range configured {
+		if seen[id] {
+			continue
+		}
+		out = append(out, ProviderPublicInfo{
+			ID:            c.ID,
+			Name:          c.Name,
+			Configured:    true,
+			Enabled:       c.Enabled,
+			DefaultScopes: c.DefaultScopes,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"providers":    out,
+		"callback_url": s.callbackURL(r),
+	})
+}
+
+// HandleAdminListProviders serves GET /v1/admin/oauth-providers.
+func (s Service) HandleAdminListProviders(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdminUser(w, r); !ok {
+		return
+	}
+	var list []ProviderConfig
+	if s.Providers != nil {
+		var err error
+		list, err = s.Providers.List(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal_error", "failed to load oauth providers")
+			return
+		}
+	}
+	if list == nil {
+		list = []ProviderConfig{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"providers":    list,
+		"templates":    BuiltinProviderTemplates(),
+		"callback_url": s.callbackURL(r),
+	})
+}
+
+// HandleAdminUpsertProvider serves PUT /v1/admin/oauth-providers/{providerId}.
+func (s Service) HandleAdminUpsertProvider(w http.ResponseWriter, r *http.Request) {
+	adminID, ok := s.requireAdminUser(w, r)
+	if !ok {
+		return
+	}
+	if s.Providers == nil {
+		writeErr(w, http.StatusServiceUnavailable, "unavailable", "oauth provider registry unavailable")
+		return
+	}
+	providerID := strings.TrimSpace(mux.Vars(r)["providerId"])
+	if providerID == "" {
+		providerID = strings.TrimSpace(r.PathValue("providerId"))
+	}
+	var req struct {
+		Name            string            `json:"name"`
+		AuthURL         string            `json:"auth_url"`
+		TokenURL        string            `json:"token_url"`
+		ClientID        string            `json:"client_id"`
+		ClientSecret    string            `json:"client_secret"`
+		DefaultScopes   []string          `json:"default_scopes"`
+		ExtraAuthParams map[string]string `json:"extra_auth_params"`
+		Enabled         *bool             `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	saved, err := s.Providers.Upsert(r.Context(), ProviderConfig{
+		ID:              providerID,
+		Name:            req.Name,
+		AuthURL:         req.AuthURL,
+		TokenURL:        req.TokenURL,
+		ClientID:        req.ClientID,
+		ClientSecret:    req.ClientSecret,
+		DefaultScopes:   req.DefaultScopes,
+		ExtraAuthParams: req.ExtraAuthParams,
+		Enabled:         enabled,
+		UpdatedBy:       adminID,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider":     saved,
+		"callback_url": s.callbackURL(r),
+	})
+}
+
+// HandleAdminDeleteProvider serves DELETE /v1/admin/oauth-providers/{providerId}.
+func (s Service) HandleAdminDeleteProvider(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdminUser(w, r); !ok {
+		return
+	}
+	if s.Providers == nil {
+		writeErr(w, http.StatusServiceUnavailable, "unavailable", "oauth provider registry unavailable")
+		return
+	}
+	providerID := strings.TrimSpace(mux.Vars(r)["providerId"])
+	if providerID == "" {
+		providerID = strings.TrimSpace(r.PathValue("providerId"))
+	}
+	if err := s.Providers.Delete(r.Context(), providerID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "not_found", "oauth provider not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "internal_error", "failed to delete oauth provider")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": providerID})
 }
 
 func containsString(list []string, target string) bool {

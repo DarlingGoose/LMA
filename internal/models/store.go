@@ -24,6 +24,7 @@ type VerifiedCapabilityRecord struct {
 	OllamaVersion    string
 	Capabilities     []string
 	CapabilitySource string
+	ContextLength    int
 	VerifiedAt       time.Time
 }
 
@@ -53,9 +54,11 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			ollama_version VARCHAR(64) NOT NULL DEFAULT '',
 			capabilities_json TEXT NOT NULL,
 			capability_source VARCHAR(32) NOT NULL DEFAULT 'unknown',
+			context_length INT NOT NULL DEFAULT 0,
 			verified_at DATETIME(6) NOT NULL,
 			PRIMARY KEY (connector_id, model_name)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`ALTER TABLE lma_model_capabilities ADD COLUMN IF NOT EXISTS context_length INT NOT NULL DEFAULT 0`,
 		`CREATE TABLE IF NOT EXISTS lma_model_preflights (
 			token_hash BINARY(32) PRIMARY KEY,
 			connector_id CHAR(36) NOT NULL,
@@ -122,12 +125,12 @@ func (s Store) SaveCapabilities(ctx context.Context, rec VerifiedCapabilityRecor
 		rec.VerifiedAt = time.Now().UTC()
 	}
 	_, err = s.DB.ExecContext(ctx, `INSERT INTO lma_model_capabilities
-		(connector_id, model_name, digest, ollama_version, capabilities_json, capability_source, verified_at)
-		VALUES (?,?,?,?,?,?,?)
+		(connector_id, model_name, digest, ollama_version, capabilities_json, capability_source, context_length, verified_at)
+		VALUES (?,?,?,?,?,?,?,?)
 		ON DUPLICATE KEY UPDATE digest=VALUES(digest), ollama_version=VALUES(ollama_version),
 		  capabilities_json=VALUES(capabilities_json), capability_source=VALUES(capability_source),
-		  verified_at=VALUES(verified_at)`,
-		rec.ConnectorID, rec.ModelName, rec.Digest, rec.OllamaVersion, string(capsJSON), rec.CapabilitySource, rec.VerifiedAt.UTC(),
+		  context_length=VALUES(context_length), verified_at=VALUES(verified_at)`,
+		rec.ConnectorID, rec.ModelName, rec.Digest, rec.OllamaVersion, string(capsJSON), rec.CapabilitySource, rec.ContextLength, rec.VerifiedAt.UTC(),
 	)
 	return err
 }
@@ -138,7 +141,7 @@ func (s Store) DeleteCapabilities(ctx context.Context, connectorID, modelName st
 }
 
 func (s Store) ListCapabilities(ctx context.Context, connectorID string) (map[string]VerifiedCapabilityRecord, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT model_name, digest, ollama_version, capabilities_json, capability_source, verified_at
+	rows, err := s.DB.QueryContext(ctx, `SELECT model_name, digest, ollama_version, capabilities_json, capability_source, context_length, verified_at
 		FROM lma_model_capabilities WHERE connector_id=?`, connectorID)
 	if err != nil {
 		return nil, err
@@ -149,7 +152,7 @@ func (s Store) ListCapabilities(ctx context.Context, connectorID string) (map[st
 		var rec VerifiedCapabilityRecord
 		var capsJSON string
 		rec.ConnectorID = connectorID
-		if err := rows.Scan(&rec.ModelName, &rec.Digest, &rec.OllamaVersion, &capsJSON, &rec.CapabilitySource, &rec.VerifiedAt); err != nil {
+		if err := rows.Scan(&rec.ModelName, &rec.Digest, &rec.OllamaVersion, &capsJSON, &rec.CapabilitySource, &rec.ContextLength, &rec.VerifiedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(capsJSON), &rec.Capabilities)

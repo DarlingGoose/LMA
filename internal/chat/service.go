@@ -679,8 +679,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	budget := s.ContextBudgetChars
 	if budget <= 0 {
 		if modelCtxTokens > 0 {
-			// Trigger auto-compaction at ~75% of the model's context window (approx 4 chars/token).
-			budget = int(float64(modelCtxTokens) * 0.75 * 4)
+			// Full model context window in approx chars (4 chars/token); ShouldAutoCompact triggers at 80%.
+			budget = modelCtxTokens * 4
 		} else {
 			budget = DefaultContextBudgetChars
 		}
@@ -1459,7 +1459,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		"used_tokens":             usedTokens,
 		"limit_tokens":            limitTokens,
 		"percent":                 pct,
-		"auto_compact_at_percent": 75,
+		"auto_compact_at_percent": 80,
 		"auto_compact_enabled":    conv.AutoCompact,
 		"source":                  ctxSource,
 	}

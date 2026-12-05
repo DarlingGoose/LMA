@@ -162,11 +162,23 @@ func RandomToken(n int) (string, error) {
 
 // BuildAuthorizeURL constructs an OAuth 2.1 + PKCE S256 authorization URL.
 func BuildAuthorizeURL(authURL, clientID, redirectURI, state, codeChallenge string, scopes []string, resourceURL string) (string, error) {
+	return BuildAuthorizeURLWithParams(authURL, clientID, redirectURI, state, codeChallenge, scopes, resourceURL, nil)
+}
+
+// BuildAuthorizeURLWithParams constructs an OAuth 2.1 + PKCE S256 authorization
+// URL with optional provider-specific query parameters (such as Google's
+// access_type=offline and prompt=consent).
+func BuildAuthorizeURLWithParams(authURL, clientID, redirectURI, state, codeChallenge string, scopes []string, resourceURL string, extraParams map[string]string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(authURL))
 	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", errors.New("invalid authorization_endpoint URL")
 	}
 	q := u.Query()
+	for k, v := range extraParams {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			q.Set(strings.TrimSpace(k), strings.TrimSpace(v))
+		}
+	}
 	q.Set("response_type", "code")
 	if strings.TrimSpace(clientID) != "" {
 		q.Set("client_id", strings.TrimSpace(clientID))
@@ -284,6 +296,7 @@ type BackendResolver func(ctx context.Context, userID string) (datastore.Backend
 // stored in either HostedStore or `lma data` (LocalStore / RemoteStore).
 type Resolver struct {
 	ResolveBackend BackendResolver
+	Providers      *ProviderStore
 	HTTPClient     *http.Client
 
 	mu    sync.Mutex
@@ -355,11 +368,31 @@ func (r *Resolver) ResolveValidToken(ctx context.Context, userID, integrationKey
 	if !needsRefresh(cred, time.Now().UTC()) {
 		return cred, nil
 	}
-	if strings.TrimSpace(cred.RefreshToken) == "" || strings.TrimSpace(cred.TokenURL) == "" {
+	tokenURL := strings.TrimSpace(cred.TokenURL)
+	clientID := strings.TrimSpace(cred.ClientID)
+	clientSecret := strings.TrimSpace(cred.ClientSecret)
+	if r.Providers != nil {
+		provKey := strings.TrimSpace(cred.Provider)
+		if provKey == "" {
+			provKey = integrationKey
+		}
+		if pcfg, perr := r.Providers.Get(ctx, provKey); perr == nil && pcfg.Enabled {
+			if tokenURL == "" {
+				tokenURL = pcfg.TokenURL
+			}
+			if clientID == "" {
+				clientID = pcfg.ClientID
+			}
+			if clientSecret == "" {
+				clientSecret = pcfg.ClientSecret
+			}
+		}
+	}
+	if strings.TrimSpace(cred.RefreshToken) == "" || tokenURL == "" {
 		return datastore.OAuthCredential{}, ErrAuthRequired
 	}
 
-	tr, err := RefreshAccessToken(ctx, r.HTTPClient, cred.TokenURL, cred.ClientID, cred.ClientSecret, cred.RefreshToken, cred.ResourceURL)
+	tr, err := RefreshAccessToken(ctx, r.HTTPClient, tokenURL, clientID, clientSecret, cred.RefreshToken, cred.ResourceURL)
 	if err != nil {
 		return datastore.OAuthCredential{}, fmt.Errorf("%w: %v", ErrAuthRequired, err)
 	}

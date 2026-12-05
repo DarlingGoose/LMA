@@ -229,3 +229,36 @@ func ParseShowCapabilities(showJSON []byte) ([]string, string) {
 	}
 	return out, CapabilitySourceLocalShow
 }
+
+// ParseShowContextLength extracts the model's context window (in tokens) from
+// Ollama's /api/show JSON payload (`model_info.<arch>.context_length`).
+func ParseShowContextLength(showJSON []byte) int {
+	var parsed struct {
+		ModelInfo map[string]any `json:"model_info"`
+	}
+	if err := json.Unmarshal(showJSON, &parsed); err != nil || len(parsed.ModelInfo) == 0 {
+		return 0
+	}
+	best := 0
+	for k, v := range parsed.ModelInfo {
+		lk := strings.ToLower(k)
+		if lk != "context_length" && !strings.HasSuffix(lk, ".context_length") {
+			continue
+		}
+		var n int
+		switch val := v.(type) {
+		case float64:
+			n = int(val)
+		case int:
+			n = val
+		case json.Number:
+			if parsedInt, err := val.Int64(); err == nil {
+				n = int(parsedInt)
+			}
+		}
+		if n > best {
+			best = n
+		}
+	}
+	return best
+}

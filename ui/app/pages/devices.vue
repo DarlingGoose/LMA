@@ -160,6 +160,33 @@ async function removeDevice(id: string) {
   }
 }
 
+function formatCapabilityBadge(cap: string): { label: string; color: 'primary' | 'info' | 'success' | 'warning' | 'neutral' } {
+  switch (cap.toLowerCase()) {
+    case 'vision':
+    case 'vision_input':
+      return { label: 'Vision', color: 'info' }
+    case 'tools':
+      return { label: 'Tools', color: 'primary' }
+    case 'thinking':
+      return { label: 'Thinking', color: 'warning' }
+    case 'embedding':
+      return { label: 'Embeddings', color: 'neutral' }
+    case 'completion':
+      return { label: 'Text', color: 'neutral' }
+    default:
+      return { label: cap, color: 'neutral' }
+  }
+}
+
+function formatContextLength(tokens?: number): string {
+  if (!tokens || tokens <= 0) return ''
+  if (tokens >= 1024) {
+    const k = tokens / 1024
+    return Number.isInteger(k) ? `${k}k ctx` : `${Math.round(k)}k ctx`
+  }
+  return `${tokens} ctx`
+}
+
 onMounted(async () => {
   await Promise.allSettled([refreshConnectors(), loadDevices(), refreshPreferences()])
   const firstOnline = connectors.value.find(c => c.id === preferredConnectorId.value && c.connected && c.healthy)
@@ -368,13 +395,30 @@ onMounted(async () => {
               :key="m.name"
               class="flex items-center justify-between gap-2 rounded-lg border border-muted bg-default px-3 py-2 text-xs"
             >
-              <div class="min-w-0">
-                <p class="font-mono font-medium text-highlighted truncate">{{ m.name }}</p>
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <p class="font-mono font-medium text-highlighted truncate">{{ m.name }}</p>
+                  <UBadge v-if="m.loaded || m.running" color="success" variant="soft" size="xs">
+                    Loaded
+                  </UBadge>
+                </div>
                 <p class="text-muted">
                   {{ m.size ? `${(m.size / (1024 ** 3)).toFixed(2)} GB` : 'Size unknown' }}
-                  <span v-if="m.context_length" class="ml-1">· {{ Math.round(m.context_length / 1024) }}k ctx</span>
-                  <span v-if="m.running" class="text-success ml-1">· Loaded</span>
+                  <span v-if="m.parameter_size"> · {{ m.parameter_size }}</span>
+                  <span v-if="m.quantization"> · {{ m.quantization }}</span>
+                  <span v-if="m.context_length"> · {{ formatContextLength(m.context_length) }}</span>
                 </p>
+                <div v-if="m.capabilities && m.capabilities.length > 0" class="flex flex-wrap items-center gap-1 pt-0.5">
+                  <UBadge
+                    v-for="cap in m.capabilities"
+                    :key="cap"
+                    :color="formatCapabilityBadge(cap).color"
+                    variant="subtle"
+                    size="xs"
+                  >
+                    {{ formatCapabilityBadge(cap).label }}
+                  </UBadge>
+                </div>
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 <UButton
