@@ -179,7 +179,55 @@ lma auth login --device --server https://lma.darlinggoose.com --profile prod
 \`\`\`
 
 Open the printed verification URL on any signed-in device, review the requested connector name and origin, and click **Approve**. For Kubernetes deployments, mount a dedicated PVC or a read-only projected Secret (without \`subPath\`) via \`--credential-file\` — see \`deploy/k8s/headless-connector.yaml\`.`,
-    relatedSlugs: ['getting-started', 'mcp-tools', 'self-hosting'],
+    relatedSlugs: ['getting-started', 'chat-and-tools', 'mcp-tools', 'self-hosting'],
+  },
+  {
+    slug: 'chat-and-tools',
+    title: 'Chat, Built-in Tools & Memory',
+    summary: 'Loaded-model defaults, Auto/Ask/Off tool permissions, inline file uploads & PDF extraction, follow-up queues, Divided Work, and opt-in memory.',
+    category: 'Getting Started',
+    icon: 'i-lucide-message-square',
+    status: 'ready',
+    readingTime: '6 min read',
+    plannedTopics: [
+      'Automatic loaded-model selection and compact mobile chat controls',
+      'Built-in tools with persistent Auto / Ask / Off permission policies',
+      'Inline Attach & Upload modal with full image previews and 16 MiB PDF extraction',
+      'Follow-up message queue, Divided Work, Compaction, and opt-in Long-Term Memory',
+    ],
+    markdown: `## Model Selection & Loaded-Model Defaults
+
+When your Ollama connector comes online or reconnects, Chat automatically sorts currently VRAM-resident models to the top of the model dropdown (marked \`(loaded)\`) and selects a loaded model by default unless you manually pick a different one.
+
+- **Mobile layout**: The top toolbar collapses into a single compact row (**Model & tools** toggle), the chat input stays pinned to the bottom of the dynamic viewport (\`100dvh\`), and inputs use \`16px\` font size on mobile to prevent browser auto-zoom.
+- **Chat sidebar**: Displays conversations as bordered cards with relative timestamps, model pills, individual delete buttons (desktop & mobile), and **Load more chats** pagination (50 per page).
+
+## Built-in Tools & \`Auto / Ask / Off\` Policies
+
+Click **Tools** in the Chat toolbar to configure each built-in tool between three persistent modes (saved in your browser):
+- **Auto**: Runs automatically whenever the model invokes it (default for local tools: \`docs_search\`, \`current_time\`, \`chat_search\`, \`memory_search\`).
+- **Ask**: Advertises the tool to the model, and pauses with an inline **Allow once / Allow for this chat / Deny** card showing the exact arguments before executing (default for outbound \`web_search\` and \`web_fetch\`).
+- **Off**: Hidden from the model completely.
+
+## Inline File Upload, Preview & PDF Extraction
+
+Click **Attach file** in the composer to open an inline modal without leaving your chat:
+- **Upload & attach**: Upload one or more files directly into your connected sandboxed directory and attach them immediately.
+- **Preview & attach**: Browse folders, preview full images or text snippets inline, and attach existing files.
+- **Automatic context**: Attached PNG/JPEG/WebP images are passed to Ollama's vision \`images\` array; attached text/code files and PDFs (up to 16 MiB with automatic text extraction) are automatically summarized into the prompt context so the model knows which file you attached.
+
+## Follow-Up Queue, Divided Work & Compaction
+
+- **Follow-up queue**: Keep typing while a model is streaming to queue follow-up messages (reorder, edit, pause/resume, or clear).
+- **Divided work**: Split a complex prompt across multiple roles (sequential or parallel) with per-role model/connector assignment.
+- **Compaction**: Click **Compact now** to preview and apply a deterministic summary checkpoint when long conversations approach the context budget.
+
+## Opt-in Long-Term Memory
+
+Enable **Long-Term Memory** in **Settings → Memory (Opt-in)** to capture durable preferences and facts:
+- Choose **Lightweight heuristic** (zero GPU overhead), **Currently loaded model (if tool-capable)** (uses your warm VRAM model via Ollama \`/api/show\` capability check, with a configurable **fallback** to heuristic or a specific model), or a dedicated small local model.
+- Toggle **Auto-confirm** to activate memories immediately, or review and approve/forget candidates manually.`,
+    relatedSlugs: ['ollama-connector', 'sandboxed-files', 'mcp-tools'],
   },
   {
     slug: 'mcp-tools',
@@ -375,7 +423,103 @@ lma plugin publish ~/.config/lma/plugins/mytool.yaml --slug mytool --tag homelab
 \`\`\`
 
 LMA automatically validates your YAML schema and blocks publishing if \`env\` fields appear to contain real API keys or tokens — always use placeholders such as \`REPLACE_WITH_YOUR_TOKEN\`.`,
-    relatedSlugs: ['mcp-tools', 'custom-mcp-sdk', 'sandboxed-files'],
+    relatedSlugs: ['plugin-oauth', 'mcp-tools', 'custom-mcp-sdk', 'sandboxed-files'],
+  },
+  {
+    slug: 'plugin-oauth',
+    title: 'Per-User OAuth2 for Plugins & MCP',
+    summary: 'Sign in per user to remote MCP servers and plugins via OAuth 2.1 + PKCE, with shared-connector trust consent and encrypted offline storage in lma data.',
+    category: 'Connectors & Tools',
+    icon: 'i-lucide-key-round',
+    status: 'ready',
+    readingTime: '5 min read',
+    plannedTopics: [
+      'Owner-scoped vs. per-caller OAuth2 brokering on shared connectors',
+      'RFC 9728 / RFC 8414 automatic endpoint discovery for Streamable HTTP MCP servers',
+      'Storing OAuth2 tokens encrypted at rest in Hosted MySQL or offline local lma data',
+      'Shared-connector trust consent and CLI login (lma plugin auth / lma mcp auth)',
+    ],
+    markdown: `## Two OAuth2 Modes
+
+LMA supports **OAuth 2.1 + PKCE (S256)** for both \`kind: mcp\` servers and \`kind: command\` plugins:
+
+1. **Owner-scoped (\`credential_scope: owner\`, default)** — Connects to remote \`streamable_http\` MCP servers (such as Linear, GitHub, Notion, or Sentry) using the connector owner's OAuth2 token, with automatic token refresh and offline support via local \`lma data\`.
+2. **Per-caller brokering (\`credential_scope: caller\`)** — On shared connectors, LMA resolves the **calling user's** OAuth2 token (never falling back to the owner's token) and forwards it ephemerally for that single tool call, redacting it from logs and outputs.
+
+---
+
+## YAML Configuration
+
+### Remote Streamable HTTP MCP Server (auto-discovery)
+
+\`\`\`yaml
+# ~/.config/lma/plugins/linear.yaml
+version: 1
+id: linear
+name: Linear MCP
+kind: mcp
+enabled: true
+transport: streamable_http
+url: https://mcp.linear.app/mcp
+allow_remote_http: true
+auth:
+  type: oauth2
+  credential_scope: caller   # "owner" (default) or "caller"
+  provider: linear
+  inject: bearer_header
+  client_id: "your-client-id"
+  scopes: ["read", "write"]
+\`\`\`
+
+If \`auth_url\` and \`token_url\` are omitted on a \`streamable_http\` server, LMA automatically discovers them via **RFC 9728** (\`/.well-known/oauth-protected-resource\`) and **RFC 8414** (\`/.well-known/oauth-authorization-server\`).
+
+### Command Plugin (ephemeral env injection)
+
+\`\`\`yaml
+auth:
+  type: oauth2
+  credential_scope: caller
+  provider: github
+  inject: env
+  env_var: GITHUB_TOKEN
+  auth_url: https://github.com/login/oauth/authorize
+  token_url: https://github.com/login/oauth/access_token
+  client_id: "your-client-id"
+  scopes: ["repo", "read:user"]
+\`\`\`
+
+---
+
+## Encrypted Storage & Offline \`lma data\`
+
+- **Hosted mode**: Tokens are encrypted at rest with AES-256-GCM inside \`lma_user_oauth_credentials\`.
+- **Local \`lma data\` mode**: Tokens are stored exclusively inside your encrypted local \`lma-data.db\` file on your own device and accessed over \`StreamData\`. If your \`lma data\` connector is offline, LMA fails closed instead of silently writing tokens to the hosted database.
+- **Offline connector use**: When \`lma connect\` runs alongside \`lma data\`, the connector resolves and refreshes owner OAuth2 tokens directly from your local \`lma data\` store.
+- **Serialized refresh**: Concurrent tool calls serialize token refreshes with optimistic CAS versioning so rotating refresh tokens are never invalidated by races.
+
+---
+
+## Managing Logins & Shared-Connector Trust
+
+### In the Web UI
+- Open **Settings → Integrations & OAuth** (\`/settings?tab=integrations\`) to authorize new integrations, view connected scopes/expiry, disconnect accounts, and manage **Trusted shared connectors**.
+- On **MCP Servers** (\`/mcp\`), servers advertising OAuth2 display an \`OAuth2\` badge and a **Sign in** button.
+- **Trust boundary**: You implicitly trust your own connectors. Before LMA forwards your OAuth2 token to a shared connector owned by another user, you must explicitly trust that \`connector_id\`.
+
+### In the CLI (Local \`lma data\`)
+
+\`\`\`sh
+# Sign in via loopback PKCE callback and store encrypted tokens in local lma data
+lma plugin auth login linear
+# (or: lma mcp auth login linear)
+
+# List stored credentials (tokens are never printed)
+lma plugin auth status
+
+# Remove a stored credential
+lma plugin auth logout linear
+\`\`\``,
+    relatedSlugs: ['plugins', 'mcp-tools', 'private-data', 'sharing-and-apps'],
   },
   {
     slug: 'custom-mcp-sdk',
@@ -514,8 +658,11 @@ Then open **Chat → Tools** (or **MCP** in the top nav) to enable \`home-k8s / 
 Local file access is opt-in and confined to one explicitly chosen directory — LMA **never** silently exposes your current working directory.
 
 \`\`\`sh
-# Guided or non-interactive setup (writes ~/.config/lma/files.yaml with 0600 permissions)
-lma files setup --dir /absolute/path/to/shared-docs --max-bytes 536870912
+# Interactive Bubble Tea setup wizard (supports human-readable sizes like 2GB, 512MB, 25MB)
+lma files setup
+
+# Or non-interactive setup with human-readable quotas (writes ~/.config/lma/files.yaml, mode 0600)
+lma files setup --dir ~/shared-docs --max-size 2GB --max-file-size 50MB --non-interactive
 
 # Validate effective policy (precedence: flags > LMA_FILES_* env > files.yaml > defaults)
 lma files config validate
@@ -536,9 +683,9 @@ Every operation is enforced on both the API server (\`files.read\`, \`files.writ
 
 ## Browsing & Attaching Files in Chat
 
-- **Inline slide-up tray**: Click **Attach file** in the chat composer to slide up a compact overlay above the input box — upload directly or pick from your sandboxed folder without leaving chat.
-- **Full explorer**: Open **Files** in the top bar for nested breadcrumbs, filename search, sorting, quota usage, bounded preview, download, and delete. Your host's absolute path is never shown in the UI.
-- **AI capabilities**: Attached text/code files and PDFs (automatic bounded text extraction) are readable via \`lma_files__read\`; attached \`png\`/\`jpeg\`/\`webp\` images are passed to Ollama's vision \`images\` array; audio files include a lazy on-click player.
+- **Inline Attach & Upload modal**: Click **Attach file** in the chat composer to upload files directly into your sandboxed directory or browse/preview existing files without leaving chat.
+- **Full explorer (\`/files\`)**: Supports **List & Grid views** (with live image thumbnails in Grid view), **24-item pagination** (\`Prev / Next\`), nested breadcrumbs, filename search, sorting, quota usage, full image previews, bounded text previews, download, delete, and automatic refresh when you switch back to the browser tab.
+- **AI capabilities**: Attached text/code files and PDFs (automatic text extraction up to 16 MiB) are automatically inlined into the chat turn and readable via \`lma_files__read\`; attached \`png\`/\`jpeg\`/\`webp\` images are passed to Ollama's vision \`images\` array.
 
 ## Local Tamper-Evident Audit & Optional Execution
 
@@ -618,9 +765,10 @@ Every user automatically receives a private **Personal** workspace with a **Defa
 - Chats, full-text search, compaction checkpoints, custom instructions, and opt-in memories are strictly scoped to the active \`project_id\`.
 - Creating separate projects for different topics keeps history search (\`lma_chat__search_history\`) and memory recall cleanly isolated.
 
-## Shared Workspaces & Explicit Membership
+## Shared Workspaces, Invite Links & Notifications
 
-Open **Workspaces** in the top navigation bar to create a **Shared** workspace, invite existing LMA accounts, and assign explicit per-project roles (\`owner\`, \`editor\`, or \`viewer\`).
+Open **Workspaces** in the top navigation bar to create a **Shared** workspace, invite existing LMA accounts directly by username, or generate a **Shareable Workspace Invite Link** (\`/workspaces/join?code=lma_wsinv_...\`) with configurable role (\`editor\` or \`viewer\`), max uses, expiration, and instant revocation.
+- **Notifications bell**: Pending workspace invitations (and incoming shared devices or chats) appear in the top-bar **Notifications** bell and at the top of \`/workspaces\` with one-click **Join / Accept / Decline** buttons.
 - **Storage transparency**: Before an invited member contributes to a shared project, LMA clearly displays where new shared content will be stored (hosted database vs. an owner's local data connector).
 - **Separate from hardware sharing**: Joining a workspace never automatically grants access to another member's GPU connector or local files — connector access always requires its own explicit share.
 
@@ -654,9 +802,10 @@ Inside a **shared** project (never in personal \`Default\` projects):
     markdown: `## Sharing a Connector with Another User
 
 Open **Settings → Sharing & Apps** to invite an existing LMA account to use selected capabilities of a specific connector. Your device token and local credentials never leave your machine or the server.
-- **Explicit acceptance**: Invitations start \`pending\` and grant nothing until the recipient accepts — there are no public share links.
-- **Strict allowlists**: Defaults to \`model.use\` only with \`allow_app_use: false\`. An empty model allowlist grants zero models; allowing all current and future models requires separate explicit confirmation.
-- **Schedules, budgets, & priority**: Configure an IANA timezone, daily access window (e.g. \`09:00–17:00\`), expiration / max lifespan days, daily active-runtime minutes (queue wait is never charged), concurrency limit, and bounded scheduling priority.
+- **Opt-in \`@username\` discoverability**: Accounts are **private by default**. Users can opt in during registration or anytime under **Settings → Sharing & Apps → Profile Discoverability** to appear in \`@username\` autocomplete; private accounts can still be invited by typing their exact username.
+- **Explicit acceptance & notifications**: Invitations start \`pending\` and appear in the recipient's top-bar **Notifications** bell and **Incoming Shared Connectors** list; nothing is granted until accepted.
+- **Live usage tracking**: **Outgoing Shares** shows a live **In use (N active)** badge and today's active runtime used vs. your daily quota.
+- **Strict allowlists & schedules**: Defaults to \`model.use\` only with \`allow_app_use: false\`. Configure an IANA timezone, daily access window (e.g. \`09:00–17:00\`), expiration / max lifespan days, daily active-runtime minutes (queue wait is never charged), concurrency limit, and bounded scheduling priority.
 - **Instant revocation**: Revoking a share immediately blocks new requests across all API pods and cancels active streams using that grant.
 
 ## Sharing Selected Chats & Memories

@@ -130,8 +130,10 @@ type MemoryRecord struct {
 	ProjectID            string     `json:"project_id"`
 	OwnerUserID          string     `json:"owner_user_id"`
 	Status               string     `json:"status"` // candidate | confirmed | forgotten
+	Category             string     `json:"category,omitempty"` // general | preference | fact | project | workflow
 	Content              string     `json:"content"`
 	Tags                 []string   `json:"tags,omitempty"`
+	Embedding            []float32  `json:"-"`
 	SourceConversationID string     `json:"source_conversation_id,omitempty"`
 	SourceMessageID      string     `json:"source_message_id,omitempty"`
 	RetainOnChatDelete   bool       `json:"retain_on_chat_delete,omitempty"`
@@ -147,6 +149,7 @@ type RetentionPolicy struct {
 	MemoryOptIn          bool      `json:"memory_opt_in"`
 	MemoryAutoConfirm    bool      `json:"memory_auto_confirm"`
 	MemoryExtractorModel string    `json:"memory_extractor_model,omitempty"`
+	MemoryEmbeddingModel string    `json:"memory_embedding_model,omitempty"`
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 

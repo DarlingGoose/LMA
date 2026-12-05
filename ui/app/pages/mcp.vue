@@ -65,6 +65,29 @@ function prefillGrant(srv: MCPServerRecord, tool: MCPToolRecord) {
   })
 }
 
+async function startServerOAuth(srv: MCPServerRecord) {
+  try {
+    const res = await api.request<{ authorize_url: string }>('/v1/integrations/oauth/start', {
+      method: 'POST',
+      body: {
+        connector_id: srv.connector_id,
+        server_id: resolveServerId(srv),
+        provider: srv.auth?.provider || resolveServerId(srv),
+        trust_connector: Boolean(srv.shared),
+      },
+    })
+    if (res.authorize_url) {
+      window.location.href = res.authorize_url
+    }
+  } catch (e) {
+    toast.add({
+      title: 'OAuth2 login failed to start',
+      description: e instanceof Error ? e.message : String(e),
+      color: 'error',
+    })
+  }
+}
+
 const builtinToolsReference = [
   { name: 'web_search', desc: 'Search the live web (default: Ask before running)', badge: 'Built-in' },
   { name: 'web_fetch', desc: 'Fetch and read a public web page URL (default: Ask)', badge: 'Built-in' },
@@ -165,6 +188,13 @@ onMounted(loadAll)
       </div>
       <div class="flex items-center gap-2">
         <UButton
+          to="/settings?tab=integrations"
+          icon="i-lucide-key-round"
+          color="neutral"
+          variant="ghost"
+          label="OAuth2 Logins"
+        />
+        <UButton
           to="/doc/custom-mcp-sdk"
           icon="i-lucide-plug"
           color="neutral"
@@ -216,18 +246,32 @@ onMounted(loadAll)
                   <UBadge color="neutral" variant="subtle" size="xs">
                     {{ srv.tools?.length ?? 0 }} tool{{ (srv.tools?.length ?? 0) === 1 ? '' : 's' }}
                   </UBadge>
+                  <UBadge v-if="srv.auth?.type === 'oauth2'" color="info" variant="soft" size="xs">
+                    OAuth2 ({{ srv.auth.credential_scope || 'owner' }})
+                  </UBadge>
                 </div>
                 <p class="text-xs text-muted font-mono">
                   {{ resolveServerId(srv) }} · {{ srv.transport }} · connector {{ srv.connector_id.slice(0, 8) }}
                 </p>
               </div>
-              <UBadge
-                :color="resolveServerStatus(srv) === 'online' ? 'success' : 'neutral'"
-                variant="soft"
-                size="xs"
-              >
-                {{ resolveServerStatus(srv) }}
-              </UBadge>
+              <div class="flex items-center gap-1.5">
+                <UButton
+                  v-if="srv.auth?.type === 'oauth2'"
+                  size="xs"
+                  color="primary"
+                  variant="soft"
+                  icon="i-lucide-key-round"
+                  label="Sign in"
+                  @click="startServerOAuth(srv)"
+                />
+                <UBadge
+                  :color="resolveServerStatus(srv) === 'online' ? 'success' : 'neutral'"
+                  variant="soft"
+                  size="xs"
+                >
+                  {{ resolveServerStatus(srv) }}
+                </UBadge>
+              </div>
             </div>
 
             <div v-if="!srv.tools || srv.tools.length === 0" class="text-xs text-muted py-1">

@@ -223,11 +223,11 @@ const howItWorksSteps = [
             Guides &amp; Documentation
           </h2>
           <p class="text-sm text-muted">
-            Starter documentation stubs under <code class="px-1 py-0.5 rounded bg-muted text-xs">/doc/*</code> — pick a topic to explore or expand.
+            Guides covering setup, connectors, chat tools, plugins, privacy, sharing, and self-hosting under <code class="px-1 py-0.5 rounded bg-muted text-xs">/doc/*</code>.
           </p>
         </div>
-        <UBadge color="neutral" variant="soft" size="sm">
-          Docs in progress
+        <UBadge color="primary" variant="soft" size="sm">
+          11 guides
         </UBadge>
       </div>
 

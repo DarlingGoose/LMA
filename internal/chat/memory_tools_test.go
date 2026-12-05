@@ -20,8 +20,8 @@ func TestRegisterBuiltInMemoryAndHistoryTools(t *testing.T) {
 		t.Fatalf("expected 2 history tools when memory_opt_in=false, got %d tools", len(tools))
 	}
 	tools2, toolMap2 := registerBuiltInMemoryAndHistoryTools(nil, nil, true, true)
-	if len(tools2) != 4 || toolMap2[ToolMemorySave].ToolName != "remember" || toolMap2[ToolMemorySearch].ToolName != "search" {
-		t.Fatalf("expected 4 tools when memory_opt_in=true, got %d", len(tools2))
+	if len(tools2) != 5 || toolMap2[ToolMemorySave].ToolName != "remember" || toolMap2[ToolMemorySearch].ToolName != "search" || toolMap2[ToolMemoryForget].ToolName != "forget" {
+		t.Fatalf("expected 5 tools when memory_opt_in=true, got %d", len(tools2))
 	}
 }
 
@@ -43,5 +43,25 @@ func TestParseMemoryExtractorSetting(t *testing.T) {
 		if gotLoaded != tc.wantLoaded || gotFallback != tc.wantFallback {
 			t.Fatalf("parseMemoryExtractorSetting(%q) = (%v, %q), want (%v, %q)", tc.raw, gotLoaded, gotFallback, tc.wantLoaded, tc.wantFallback)
 		}
+	}
+}
+
+func TestMCPCandidateDedupeRanking(t *testing.T) {
+	offlineOwned := mcpServerCandidate{online: false, isOwned: true, isActive: true}
+	onlineShared := mcpServerCandidate{online: true, isOwned: false, isActive: false}
+	if !mcpCandidateBetter(onlineShared, offlineOwned) {
+		t.Fatal("expected online candidate to beat offline candidate")
+	}
+
+	onlineActive := mcpServerCandidate{online: true, isActive: true, isOwned: false}
+	onlineOwnedIdle := mcpServerCandidate{online: true, isActive: false, isOwned: true}
+	if !mcpCandidateBetter(onlineActive, onlineOwnedIdle) {
+		t.Fatal("expected active chat connector to beat inactive connector")
+	}
+
+	ownedBusy := mcpServerCandidate{online: true, isOwned: true, activeCount: 3}
+	ownedIdle := mcpServerCandidate{online: true, isOwned: true, activeCount: 0}
+	if !mcpCandidateBetter(ownedIdle, ownedBusy) {
+		t.Fatal("expected lower active_count to win tie-break")
 	}
 }

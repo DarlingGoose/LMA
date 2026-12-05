@@ -157,6 +157,30 @@ export interface MCPToolRecord {
   }
 }
 
+export interface MCPAuthMetadata {
+  type: 'none' | 'oauth2'
+  credential_scope?: 'owner' | 'caller'
+  provider?: string
+  inject?: 'bearer_header' | 'env'
+  auth_url?: string
+  token_url?: string
+  resource_url?: string
+  client_id?: string
+  scopes?: string[]
+}
+
+export interface OAuthCredentialSummary {
+  integration_key: string
+  provider: string
+  scopes?: string[]
+  expires_at?: string | null
+  has_refresh_token: boolean
+  account_label?: string
+  trusted_connectors?: string[]
+  version: number
+  updated_at: string
+}
+
 export interface MCPServerRecord {
   id?: string
   connector_id: string
@@ -167,6 +191,7 @@ export interface MCPServerRecord {
   healthy?: boolean
   enabled?: boolean
   shared?: boolean
+  auth?: MCPAuthMetadata
   tools?: MCPToolRecord[]
 }
 
@@ -387,6 +412,7 @@ export interface MemoryRecord {
   id: string
   project_id: string
   status: 'candidate' | 'confirmed' | 'rejected'
+  category?: 'general' | 'preference' | 'fact' | 'project' | 'workflow' | string
   content: string
   source_conversation_id?: string
   source_message_id?: string
@@ -401,6 +427,7 @@ export interface RetentionPolicy {
   memory_opt_in: boolean
   memory_auto_confirm?: boolean
   memory_extractor_model?: string
+  memory_embedding_model?: string
   next_chat_expiry?: string
   next_memory_expiry?: string
 }

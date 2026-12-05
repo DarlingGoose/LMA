@@ -141,6 +141,9 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_auto_confirm TINYINT(1) NOT NULL DEFAULT 0`,
 		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_extractor_model VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_embedding_model VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS category VARCHAR(32) NOT NULL DEFAULT 'general'`,
+		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS embedding_json LONGTEXT NULL`,
 		`CREATE TABLE IF NOT EXISTS lma_user_oauth_credentials (
 			user_id VARCHAR(36) NOT NULL,
 			integration_key VARCHAR(128) NOT NULL,
@@ -590,6 +593,9 @@ func (s HostedStore) UpsertMemory(ctx context.Context, mem MemoryRecord) (Memory
 	if mem.Status == "" {
 		mem.Status = "candidate"
 	}
+	if strings.TrimSpace(mem.Category) == "" {
+		mem.Category = "general"
+	}
 	if mem.Status == "confirmed" && mem.ConfirmedAt == nil {
 		mem.ConfirmedAt = &now
 	}
@@ -598,11 +604,12 @@ func (s HostedStore) UpsertMemory(ctx context.Context, mem MemoryRecord) (Memory
 	}
 	mem.UpdatedAt = now
 	tagsJSON := marshalNullable(mem.Tags)
+	embJSON := marshalNullable(mem.Embedding)
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT INTO lma_memories (id, project_id, owner_user_id, status, content, tags_json, source_conversation_id, source_message_id, retain_on_chat_delete, confirmed_at, created_at, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-		 ON DUPLICATE KEY UPDATE status=VALUES(status), content=VALUES(content), tags_json=VALUES(tags_json), retain_on_chat_delete=VALUES(retain_on_chat_delete), confirmed_at=VALUES(confirmed_at), updated_at=VALUES(updated_at)`,
-		mem.ID, mem.ProjectID, mem.OwnerUserID, mem.Status, mem.Content, tagsJSON,
+		`INSERT INTO lma_memories (id, project_id, owner_user_id, status, category, content, tags_json, embedding_json, source_conversation_id, source_message_id, retain_on_chat_delete, confirmed_at, created_at, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 ON DUPLICATE KEY UPDATE status=VALUES(status), category=VALUES(category), content=VALUES(content), tags_json=VALUES(tags_json), embedding_json=COALESCE(VALUES(embedding_json), embedding_json), retain_on_chat_delete=VALUES(retain_on_chat_delete), confirmed_at=VALUES(confirmed_at), updated_at=VALUES(updated_at)`,
+		mem.ID, mem.ProjectID, mem.OwnerUserID, mem.Status, mem.Category, mem.Content, tagsJSON, embJSON,
 		mem.SourceConversationID, mem.SourceMessageID, boolToInt(mem.RetainOnChatDelete),
 		mem.ConfirmedAt, mem.CreatedAt, mem.UpdatedAt,
 	)
@@ -613,7 +620,7 @@ func (s HostedStore) UpsertMemory(ctx context.Context, mem MemoryRecord) (Memory
 }
 
 func (s HostedStore) ListMemories(ctx context.Context, projectID string, status string) ([]MemoryRecord, error) {
-	q := `SELECT id, project_id, owner_user_id, status, content, tags_json, source_conversation_id, source_message_id, retain_on_chat_delete, confirmed_at, created_at, updated_at
+	q := `SELECT id, project_id, owner_user_id, status, category, content, tags_json, embedding_json, source_conversation_id, source_message_id, retain_on_chat_delete, confirmed_at, created_at, updated_at
 	      FROM lma_memories WHERE project_id=? AND status <> 'forgotten'`
 	args := []any{projectID}
 	if status != "" {
@@ -682,10 +689,10 @@ func (s HostedStore) GetRetentionPolicy(ctx context.Context, userID string) (Ret
 	var chatDays, memDays sql.NullInt64
 	var optIn, autoConfirm int
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, updated_at
+		`SELECT user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, memory_embedding_model, updated_at
 		 FROM lma_retention_policies WHERE user_id=?`,
 		userID,
-	).Scan(&pol.UserID, &chatDays, &memDays, &optIn, &autoConfirm, &pol.MemoryExtractorModel, &pol.UpdatedAt)
+	).Scan(&pol.UserID, &chatDays, &memDays, &optIn, &autoConfirm, &pol.MemoryExtractorModel, &pol.MemoryEmbeddingModel, &pol.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RetentionPolicy{UserID: userID}, nil
 	}
@@ -708,16 +715,17 @@ func (s HostedStore) GetRetentionPolicy(ctx context.Context, userID string) (Ret
 func (s HostedStore) SaveRetentionPolicy(ctx context.Context, pol RetentionPolicy) (RetentionPolicy, error) {
 	pol.UpdatedAt = time.Now().UTC()
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT INTO lma_retention_policies (user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, updated_at)
-		 VALUES (?,?,?,?,?,?,?)
+		`INSERT INTO lma_retention_policies (user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, memory_embedding_model, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?)
 		 ON DUPLICATE KEY UPDATE
 		   chat_retention_days=VALUES(chat_retention_days),
 		   memory_retention_days=VALUES(memory_retention_days),
 		   memory_opt_in=VALUES(memory_opt_in),
 		   memory_auto_confirm=VALUES(memory_auto_confirm),
 		   memory_extractor_model=VALUES(memory_extractor_model),
+		   memory_embedding_model=VALUES(memory_embedding_model),
 		   updated_at=VALUES(updated_at)`,
-		pol.UserID, pol.ChatRetentionDays, pol.MemoryRetentionDays, boolToInt(pol.MemoryOptIn), boolToInt(pol.MemoryAutoConfirm), pol.MemoryExtractorModel, pol.UpdatedAt,
+		pol.UserID, pol.ChatRetentionDays, pol.MemoryRetentionDays, boolToInt(pol.MemoryOptIn), boolToInt(pol.MemoryAutoConfirm), pol.MemoryExtractorModel, pol.MemoryEmbeddingModel, pol.UpdatedAt,
 	)
 	if err != nil {
 		return RetentionPolicy{}, err
@@ -1100,11 +1108,11 @@ func scanHostedCheckpoint(r scanner) (CompactionCheckpoint, error) {
 
 func scanHostedMemory(r scanner) (MemoryRecord, error) {
 	var m MemoryRecord
-	var tagsJSON sql.NullString
+	var tagsJSON, embJSON sql.NullString
 	var retain int
 	var confirmed sql.NullTime
 	err := r.Scan(
-		&m.ID, &m.ProjectID, &m.OwnerUserID, &m.Status, &m.Content, &tagsJSON,
+		&m.ID, &m.ProjectID, &m.OwnerUserID, &m.Status, &m.Category, &m.Content, &tagsJSON, &embJSON,
 		&m.SourceConversationID, &m.SourceMessageID, &retain, &confirmed, &m.CreatedAt, &m.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1113,9 +1121,15 @@ func scanHostedMemory(r scanner) (MemoryRecord, error) {
 	if err != nil {
 		return MemoryRecord{}, err
 	}
+	if m.Category == "" {
+		m.Category = "general"
+	}
 	m.RetainOnChatDelete = retain != 0
 	if tagsJSON.Valid && tagsJSON.String != "" {
 		_ = json.Unmarshal([]byte(tagsJSON.String), &m.Tags)
+	}
+	if embJSON.Valid && embJSON.String != "" {
+		_ = json.Unmarshal([]byte(embJSON.String), &m.Embedding)
 	}
 	if confirmed.Valid {
 		t := confirmed.Time

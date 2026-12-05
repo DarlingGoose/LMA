@@ -13,7 +13,7 @@ Download the archive for your OS/architecture from GitHub Releases and verify `S
 ## 3. Connect Local Services
 
 - **Ollama models**: `lma connect --ollama` (or `lma ollama connect`)
-- **MCP servers & local gateway**: `lma mcp add ...`, `lma connect --mcp`, and `lma mcp serve` for local IDE/agent consumption.
+- **MCP servers & local gateway**: `lma mcp add ...`, `lma connect --mcp`, `lma mcp serve` for local IDE/agent consumption, and `lma plugin auth login <id>` / `lma mcp auth login <id>` for per-user OAuth 2.1 + PKCE logins stored in encrypted hosted or local `lma data` storage (see [`docs/PLUGIN_OAUTH.md`](PLUGIN_OAUTH.md)).
 - **Sandboxed local files**: `lma files setup` -> `lma files connect` -> inspect local tamper-evident audit with `lma files audit --verify`.
 - **Private local data store**: `lma data setup --encrypt` -> `lma data connect` (or `lma connect --data`). Back up with `lma data backup` and restore with `lma data restore`. Note that backups created before a retention expiry or manual deletion may still contain older data until you rotate or delete those backup files.
 
