@@ -204,7 +204,9 @@ func (s Service) HandleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Create a default "General" hosted project so the new shared workspace is immediately selectable in Chat.
-	_, _ = s.Store.CreateProject(r.Context(), ws.ID, userID, CreateProjectInput{
+	_, _ = s.Store.CreateProject(r.Context(), CreateProjectInput{
+		WorkspaceID: ws.ID,
+		ActorUserID: userID,
 		Name:        "General",
 		StorageMode: StorageHosted,
 	})
