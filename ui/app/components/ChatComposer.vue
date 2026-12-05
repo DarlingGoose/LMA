@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import type { AttachmentRef, ConnectorFileEntry, PendingFollowUp } from '~/types/api'
 
+export interface SlashCommandItem {
+  command: string
+  usage: string
+  description: string
+  category: 'Help & Docs' | 'Tools' | 'Actions' | 'MCP Plugins'
+  icon: string
+  immediate?: boolean
+}
+
 const props = defineProps<{
   streaming: boolean
   disabled?: boolean
@@ -9,10 +18,12 @@ const props = defineProps<{
   draftAttachments: AttachmentRef[]
   effectiveInstructionsPreview?: string
   prefillPrompt?: string
+  slashCommands?: SlashCommandItem[]
 }>()
 
 const emit = defineEmits<{
   send: [content: string]
+  slashCommand: [command: string, args: string]
   queueFollowUp: [content: string]
   updateFollowUp: [id: string, content: string]
   removeFollowUp: [id: string]
@@ -97,11 +108,82 @@ onBeforeUnmount(() => {
   if (mentionTimer) clearTimeout(mentionTimer)
 })
 
+// Slash command autocomplete (triggers when draft starts with '/')
+const slashActiveIndex = ref(0)
+const slashDismissed = ref(false)
+
+const slashQuery = computed<string | null>(() => {
+  if (slashDismissed.value) return null
+  const val = draft.value
+  if (!val.startsWith('/')) return null
+  // Show menu only while typing the command token (before the first space/newline).
+  if (/[\s\n]/.test(val)) return null
+  return val.slice(1).toLowerCase()
+})
+
+const filteredSlashCommands = computed<SlashCommandItem[]>(() => {
+  if (slashQuery.value === null) return []
+  const list = props.slashCommands ?? []
+  const q = slashQuery.value
+  if (!q) return list
+  return list.filter(item =>
+    item.command.toLowerCase().includes(q)
+    || item.description.toLowerCase().includes(q)
+    || item.category.toLowerCase().includes(q),
+  )
+})
+
+const slashOpen = computed(() => slashQuery.value !== null && filteredSlashCommands.value.length > 0)
+
+watch(slashQuery, () => {
+  slashActiveIndex.value = 0
+})
+
+watch(draft, (val) => {
+  if (!val.startsWith('/')) {
+    slashDismissed.value = false
+  }
+})
+
+function selectSlashCommand(item: SlashCommandItem) {
+  if (item.immediate) {
+    draft.value = ''
+    slashDismissed.value = false
+    emit('slashCommand', item.command, '')
+    nextTick(() => textareaRef.value?.focus())
+    return
+  }
+  draft.value = `/${item.command} `
+  slashDismissed.value = false
+  nextTick(() => {
+    textareaRef.value?.focus()
+    const pos = draft.value.length
+    textareaRef.value?.setSelectionRange(pos, pos)
+  })
+}
+
 function handleSubmit() {
   const text = draft.value.trim()
   if (!text) return
   mentionOpen.value = false
   mentionResults.value = []
+  slashDismissed.value = false
+
+  if (text.startsWith('/')) {
+    const match = text.match(/^\/([a-zA-Z0-9._-]+)(?:\s+([\s\S]*))?$/)
+    if (match && match[1]) {
+      const cmdName = match[1].toLowerCase()
+      const cmdArgs = (match[2] ?? '').trim()
+      const known = (props.slashCommands ?? []).some(c => c.command.toLowerCase() === cmdName)
+      if (known || cmdName === 'help' || cmdName === 'about') {
+        draft.value = ''
+        emit('slashCommand', cmdName, cmdArgs)
+        nextTick(() => textareaRef.value?.focus())
+        return
+      }
+    }
+  }
+
   if (props.streaming) {
     emit('queueFollowUp', text)
   } else {
@@ -112,6 +194,31 @@ function handleSubmit() {
 }
 
 function handleKeydown(ev: KeyboardEvent) {
+  if (slashOpen.value && filteredSlashCommands.value.length > 0) {
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault()
+      slashActiveIndex.value = (slashActiveIndex.value + 1) % filteredSlashCommands.value.length
+      return
+    }
+    if (ev.key === 'ArrowUp') {
+      ev.preventDefault()
+      slashActiveIndex.value = (slashActiveIndex.value - 1 + filteredSlashCommands.value.length) % filteredSlashCommands.value.length
+      return
+    }
+    if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.shiftKey)) {
+      const picked = filteredSlashCommands.value[slashActiveIndex.value]
+      if (picked) {
+        ev.preventDefault()
+        selectSlashCommand(picked)
+        return
+      }
+    }
+    if (ev.key === 'Escape') {
+      ev.preventDefault()
+      slashDismissed.value = true
+      return
+    }
+  }
   if (mentionOpen.value && mentionResults.value.length > 0) {
     if (ev.key === 'ArrowDown') {
       ev.preventDefault()
@@ -408,6 +515,46 @@ defineExpose({
       class="relative rounded-xl border border-default bg-elevated p-2.5 focus-within:border-primary transition-colors"
       @submit.prevent="handleSubmit"
     >
+      <!-- Slash command autocomplete popup (above composer) -->
+      <div
+        v-if="slashOpen"
+        class="absolute left-0 right-0 bottom-full mb-2 z-50 rounded-xl border border-default bg-elevated shadow-xl overflow-hidden text-xs"
+        role="listbox"
+        aria-label="Slash commands"
+      >
+        <div class="px-3 py-1.5 border-b border-muted bg-muted/40 flex items-center justify-between text-[11px] text-muted">
+          <span class="font-semibold text-highlighted">Slash commands &amp; tools</span>
+          <span>↑/↓ navigate · Enter/Tab select · Esc close</span>
+        </div>
+        <div class="max-h-64 overflow-y-auto divide-y divide-muted/50">
+          <button
+            v-for="(item, idx) in filteredSlashCommands"
+            :key="item.command"
+            type="button"
+            role="option"
+            :aria-selected="idx === slashActiveIndex"
+            class="w-full px-3 py-2 text-left flex items-center justify-between gap-3 transition-colors"
+            :class="idx === slashActiveIndex ? 'bg-accented/70 text-highlighted' : 'hover:bg-muted/50 text-default'"
+            @mousedown.prevent="selectSlashCommand(item)"
+          >
+            <div class="flex items-start gap-2.5 min-w-0">
+              <UIcon :name="item.icon" class="size-4 text-primary shrink-0 mt-0.5" />
+              <div class="min-w-0">
+                <p class="font-mono font-semibold text-highlighted truncate">
+                  /{{ item.usage }}
+                </p>
+                <p class="text-[11px] text-muted truncate">
+                  {{ item.description }}
+                </p>
+              </div>
+            </div>
+            <UBadge color="neutral" variant="subtle" size="xs" class="shrink-0">
+              {{ item.category }}
+            </UBadge>
+          </button>
+        </div>
+      </div>
+
       <!-- Slide-up inline attachment tray above the chat bar -->
       <Transition
         enter-active-class="transition duration-150 ease-out"

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { DOC_GUIDES } from '~/data/docs'
+import type { SlashCommandItem } from '~/components/ChatComposer.vue'
 import type {
   ActivityEventItem,
   AttachmentRef,
@@ -577,6 +579,220 @@ const allAvailableTools = computed(() => [
   ...builtinTools,
   ...mcpAvailableTools.value,
 ])
+
+const slashCommands = computed<SlashCommandItem[]>(() => {
+  const base: SlashCommandItem[] = [
+    {
+      command: 'help',
+      usage: 'help [topic]',
+      description: 'Show available slash commands or search LMA docs (e.g. /help mcp, /help files)',
+      category: 'Help & Docs',
+      icon: 'i-lucide-help-circle',
+    },
+    {
+      command: 'docs',
+      usage: 'docs <question>',
+      description: 'Search built-in LMA documentation and guides with the assistant',
+      category: 'Help & Docs',
+      icon: 'i-lucide-book-open',
+    },
+    {
+      command: 'web',
+      usage: 'web <query>',
+      description: 'Search the live web using the web_search tool',
+      category: 'Tools',
+      icon: 'i-lucide-globe',
+    },
+    {
+      command: 'fetch',
+      usage: 'fetch <url>',
+      description: 'Fetch and summarize a public web page using web_fetch',
+      category: 'Tools',
+      icon: 'i-lucide-link',
+    },
+    {
+      command: 'memory',
+      usage: 'memory <query>',
+      description: 'Search your opt-in project memories',
+      category: 'Tools',
+      icon: 'i-lucide-brain',
+    },
+    {
+      command: 'time',
+      usage: 'time',
+      description: 'Ask the model for the current date and time via current_time',
+      category: 'Tools',
+      icon: 'i-lucide-clock',
+      immediate: true,
+    },
+    {
+      command: 'files',
+      usage: 'files [question]',
+      description: 'Open Attach/Upload files modal, or ask about your sandboxed files',
+      category: 'Actions',
+      icon: 'i-lucide-folder-open',
+    },
+    {
+      command: 'new',
+      usage: 'new',
+      description: 'Start a fresh chat conversation',
+      category: 'Actions',
+      icon: 'i-lucide-plus',
+      immediate: true,
+    },
+    {
+      command: 'compact',
+      usage: 'compact',
+      description: 'Preview and compact older turns in this conversation',
+      category: 'Actions',
+      icon: 'i-lucide-layers',
+      immediate: true,
+    },
+    {
+      command: 'divided',
+      usage: 'divided',
+      description: 'Open Divided Work multi-model mode',
+      category: 'Actions',
+      icon: 'i-lucide-git-branch',
+      immediate: true,
+    },
+  ]
+
+  const mcpCmds: SlashCommandItem[] = mcpAvailableTools.value.map(t => ({
+    command: t.toolName,
+    usage: `${t.toolName} [prompt]`,
+    description: t.description || `Run MCP tool ${t.label}`,
+    category: 'MCP Plugins',
+    icon: 'i-lucide-plug',
+  }))
+
+  return [...base, ...mcpCmds]
+})
+
+function handleSlashCommand(command: string, args: string) {
+  const cmd = command.toLowerCase().trim()
+  const q = args.trim()
+
+  if (cmd === 'help' || cmd === 'about') {
+    const matches = q
+      ? DOC_GUIDES.filter(g =>
+          g.title.toLowerCase().includes(q.toLowerCase())
+          || g.summary.toLowerCase().includes(q.toLowerCase())
+          || g.slug.toLowerCase().includes(q.toLowerCase())
+          || g.markdown.toLowerCase().includes(q.toLowerCase()),
+        )
+      : DOC_GUIDES
+
+    const lines: string[] = []
+    if (q) {
+      lines.push(`### LMA Help — Results for \`${q}\``)
+      if (matches.length === 0) {
+        lines.push(`No documentation guides matched \`${q}\`. Try \`/docs ${q}\` to ask the assistant, or browse [About & Guides](/doc).`)
+      } else {
+        for (const g of matches.slice(0, 5)) {
+          lines.push(`- **[${g.title}](/doc/${g.slug})** — ${g.summary}`)
+        }
+        lines.push('', `Tip: Run \`/docs ${q}\` to have your local model read and summarize these docs for you.`)
+      }
+    } else {
+      lines.push('### Local Model Anywhere — Slash Commands & Docs')
+      lines.push('Type `/` in the chat bar to browse commands and connected MCP tools:')
+      lines.push('')
+      lines.push('- `/help [topic]` — Show this guide or search LMA docs instantly')
+      lines.push('- `/docs <question>` — Ask the model to search LMA guides & docs')
+      lines.push('- `/web <query>` — Search the live web (`web_search`)')
+      lines.push('- `/fetch <url>` — Fetch and summarize a web page (`web_fetch`)')
+      lines.push('- `/files [question]` — Attach/upload files or ask about your sandboxed directory')
+      lines.push('- `/memory <query>` — Search opt-in project memories')
+      lines.push('- `/compact`, `/divided`, `/new` — Compact chat, open Divided Work, or start a new chat')
+      if (mcpAvailableTools.value.length > 0) {
+        lines.push(`- **Connected MCP tools**: ${mcpAvailableTools.value.map(t => `\`/${t.toolName}\``).join(', ')}`)
+      }
+      lines.push('', '**Documentation Guides:**')
+      for (const g of DOC_GUIDES) {
+        lines.push(`- [${g.title}](/doc/${g.slug}) — ${g.summary}`)
+      }
+    }
+
+    messages.value.push({
+      id: `local-help-${Date.now()}`,
+      role: 'assistant',
+      content: lines.join('\n'),
+      created_at: new Date().toISOString(),
+    })
+    scrollToBottom(true)
+    return
+  }
+
+  if (cmd === 'new') {
+    startNewChat()
+    return
+  }
+  if (cmd === 'compact') {
+    if (!activeConversationId.value || unsavedSession.value) {
+      toast.add({ title: 'Nothing to compact yet', description: 'Send a few messages in a saved chat first.', color: 'info' })
+      return
+    }
+    openCompactPreview()
+    return
+  }
+  if (cmd === 'divided') {
+    dividedModalOpen.value = true
+    return
+  }
+  if (cmd === 'files') {
+    if (!q) {
+      openAttachModal()
+      return
+    }
+    sendMessage(`Using my connected sandboxed files: ${q}`)
+    return
+  }
+
+  const ensureBuiltinEnabled = (key: string) => {
+    if ((builtinToolPolicies.value[key] ?? 'off') === 'off') {
+      setBuiltinToolPolicy(key, 'ask')
+    }
+  }
+
+  if (cmd === 'web') {
+    ensureBuiltinEnabled('builtin::lma_builtin::web_search')
+    sendMessage(q ? `Use web_search to look up: ${q}` : 'Search the web for the latest news.')
+    return
+  }
+  if (cmd === 'fetch') {
+    ensureBuiltinEnabled('builtin::lma_builtin::web_fetch')
+    sendMessage(q ? `Use web_fetch to read and summarize: ${q}` : 'Which URL would you like me to fetch?')
+    return
+  }
+  if (cmd === 'docs') {
+    ensureBuiltinEnabled('builtin::lma_builtin::docs_search')
+    sendMessage(q ? `Use docs_search to answer this about Local Model Anywhere: ${q}` : 'Use docs_search to summarize Local Model Anywhere features.')
+    return
+  }
+  if (cmd === 'memory') {
+    ensureBuiltinEnabled('builtin::lma_builtin::memory_search')
+    sendMessage(q ? `Use memory_search to check my saved memories about: ${q}` : 'Search my saved memories.')
+    return
+  }
+  if (cmd === 'time') {
+    ensureBuiltinEnabled('builtin::lma_builtin::current_time')
+    sendMessage('Use current_time to tell me the current date and time.')
+    return
+  }
+
+  // Dynamic MCP tool slash command
+  const mcpTool = mcpAvailableTools.value.find(t => t.toolName.toLowerCase() === cmd)
+  if (mcpTool) {
+    if (!selectedToolKeys.value.includes(mcpTool.key)) {
+      selectedToolKeys.value = [...selectedToolKeys.value, mcpTool.key]
+    }
+    sendMessage(q ? `Use the ${mcpTool.toolName} tool: ${q}` : `Run the ${mcpTool.toolName} tool and summarize the result.`)
+    return
+  }
+
+  sendMessage(`/${cmd}${q ? ` ${q}` : ''}`)
+}
 
 const effectiveInstructionsPreview = computed(() => {
   if (chatInstructionsDisabled.value) return 'Disabled for this chat'
@@ -2558,7 +2774,9 @@ onMounted(async () => {
             :draft-attachments="draftAttachments"
             :effective-instructions-preview="effectiveInstructionsPreview"
             :prefill-prompt="prefillPrompt"
+            :slash-commands="slashCommands"
             @send="sendMessage"
+            @slash-command="handleSlashCommand"
             @queue-follow-up="queueFollowUp"
             @update-follow-up="updateFollowUp"
             @remove-follow-up="removeFollowUp"
