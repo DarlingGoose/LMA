@@ -20,9 +20,10 @@ import (
 )
 
 type RPCRequest struct {
-	Op          string   `json:"op"` // create_session | get_session | propose_edit | apply_edit | request_cmd | respond_cmd | close_session
+	Op          string   `json:"op"` // list_sessions | create_session | get_session | propose_edit | apply_edit | request_cmd | respond_cmd | close_session
 	ActorUserID string   `json:"actor_user_id"`
 	ConnectorID string   `json:"connector_id"`
+	RepoLabel   string   `json:"repo_label,omitempty"`
 	SessionID   string   `json:"session_id,omitempty"`
 	EditID      string   `json:"edit_id,omitempty"`
 	CmdID       string   `json:"cmd_id,omitempty"`
@@ -36,6 +37,8 @@ type RPCRequest struct {
 type RPCResponse struct {
 	OK       bool             `json:"ok"`
 	Error    string           `json:"error,omitempty"`
+	Repos    []string         `json:"repos,omitempty"`
+	Sessions []*Session       `json:"sessions,omitempty"`
 	Session  *Session         `json:"session,omitempty"`
 	Edit     *ProposedEdit    `json:"edit,omitempty"`
 	Command  *CommandApproval `json:"command,omitempty"`
@@ -77,13 +80,20 @@ func (m *WorkspaceManager) HandleTunnelStream(ctx context.Context, w io.Writer, 
 	}
 
 	switch req.Op {
+	case "list_sessions":
+		writeResp(RPCResponse{
+			OK:       true,
+			Repos:    m.RepoLabels(),
+			Sessions: m.ListSessions(req.ActorUserID),
+		})
+
 	case "create_session":
-		sess, err := m.CreateSession(req.ActorUserID, req.ConnectorID)
+		sess, err := m.CreateSession(req.ActorUserID, req.ConnectorID, req.RepoLabel)
 		if err != nil {
 			writeResp(RPCResponse{OK: false, Error: err.Error()})
 			return
 		}
-		writeResp(RPCResponse{OK: true, Session: sess})
+		writeResp(RPCResponse{OK: true, Repos: m.RepoLabels(), Session: sess})
 
 	case "get_session":
 		sess, err := m.GetSession(req.ActorUserID, req.SessionID)
@@ -230,12 +240,26 @@ func (s WorkspaceHTTPService) invoke(w http.ResponseWriter, r *http.Request, act
 	_ = json.NewEncoder(w).Encode(rpcResp)
 }
 
+func (s WorkspaceHTTPService) HandleListSessions(w http.ResponseWriter, r *http.Request) {
+	actor, connID, ok := s.requireOwner(w, r)
+	if !ok {
+		return
+	}
+	s.invoke(w, r, actor, connID, RPCRequest{Op: "list_sessions"})
+}
+
 func (s WorkspaceHTTPService) HandleCreateSession(w http.ResponseWriter, r *http.Request) {
 	actor, connID, ok := s.requireOwner(w, r)
 	if !ok {
 		return
 	}
-	s.invoke(w, r, actor, connID, RPCRequest{Op: "create_session"})
+	var body struct {
+		RepoLabel string `json:"repo_label"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	s.invoke(w, r, actor, connID, RPCRequest{Op: "create_session", RepoLabel: strings.TrimSpace(body.RepoLabel)})
 }
 
 func (s WorkspaceHTTPService) HandleGetSession(w http.ResponseWriter, r *http.Request) {

@@ -825,6 +825,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/ext/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleExternalConnectors},
 		&mserve.Endpoint{Path: "/v1/ext/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleExternalInferenceStream},
 		&mserve.Endpoint{Path: "/v1/openai/v1/chat/completions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openAISvc.HandleChatCompletions},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleListSessions},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleCreateSession},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleGetSession},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}/edits", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleProposeEdit},

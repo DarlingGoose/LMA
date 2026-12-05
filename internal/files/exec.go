@@ -201,10 +201,16 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 
 	inputDir := filepath.Join(stageBase, "inputs")
 	scratchDir := filepath.Join(stageBase, "scratch")
-	if err := os.MkdirAll(inputDir, 0o700); err != nil {
+	if err := os.MkdirAll(inputDir, 0o755); err != nil {
+		return ExecuteResult{}, err
+	}
+	if err := os.Chmod(inputDir, 0o755); err != nil {
 		return ExecuteResult{}, err
 	}
 	if err := os.MkdirAll(scratchDir, 0o777); err != nil {
+		return ExecuteResult{}, err
+	}
+	if err := os.Chmod(scratchDir, 0o777); err != nil {
 		return ExecuteResult{}, err
 	}
 

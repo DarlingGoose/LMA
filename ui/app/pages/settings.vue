@@ -134,7 +134,7 @@ async function saveEditedMemory(id: string) {
   if (!editingMemoryContent.value.trim()) return
   try {
     await api.request(`/v1/chat/memories/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
+      method: 'PUT',
       body: {
         project_id: activeProjectId.value || undefined,
         content: editingMemoryContent.value.trim(),

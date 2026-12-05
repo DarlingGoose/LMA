@@ -31,24 +31,90 @@ const toast = useToast()
 const { connectors, refresh: refreshConnectors } = useConnectors()
 
 const selectedConnectorId = ref('')
+const selectedRepoLabel = ref('')
+const availableRepos = ref<string[]>([])
+const activeSessions = ref<OpenCodeSession[]>([])
 const session = ref<OpenCodeSession | null>(null)
 const starting = ref(false)
+const loadingSessions = ref(false)
 
 // Command request form (for testing / manual run requests)
 const cmdInput = ref('go test ./...')
 const requestingCmd = ref(false)
 
-const onlineConnectors = computed(() => connectors.value.filter(c => c.connected && !c.shared))
+const onlineConnectors = computed(() =>
+  connectors.value.filter(
+    c => c.connected && !c.shared && (c.capabilities?.opencode?.enabled || c.capabilities?.services?.includes('opencode')),
+  ),
+)
+
+const selectedConnector = computed(() =>
+  onlineConnectors.value.find(c => c.id === selectedConnectorId.value) ?? null,
+)
+
+async function loadConnectorSessions() {
+  if (!selectedConnectorId.value) {
+    availableRepos.value = []
+    activeSessions.value = []
+    session.value = null
+    return
+  }
+  loadingSessions.value = true
+  try {
+    const res = await api.request<{ repos?: string[]; sessions?: OpenCodeSession[] }>(
+      `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/opencode/sessions`,
+    )
+    availableRepos.value = res.repos ?? selectedConnector.value?.capabilities?.opencode?.repos ?? []
+    activeSessions.value = res.sessions ?? []
+    if (!selectedRepoLabel.value || !availableRepos.value.includes(selectedRepoLabel.value)) {
+      selectedRepoLabel.value = availableRepos.value[0] ?? ''
+    }
+    if (session.value) {
+      const updated = activeSessions.value.find(s => s.id === session.value?.id)
+      session.value = updated ?? activeSessions.value[0] ?? null
+    } else if (activeSessions.value.length > 0) {
+      session.value = activeSessions.value[0] ?? null
+    }
+  } catch {
+    availableRepos.value = selectedConnector.value?.capabilities?.opencode?.repos ?? []
+    if (!selectedRepoLabel.value && availableRepos.value.length > 0) {
+      selectedRepoLabel.value = availableRepos.value[0] ?? ''
+    }
+  } finally {
+    loadingSessions.value = false
+  }
+}
+
+watch(selectedConnectorId, () => {
+  session.value = null
+  selectedRepoLabel.value = ''
+  void loadConnectorSessions()
+})
+
+watch(onlineConnectors, (list) => {
+  if (!selectedConnectorId.value && list.length > 0) {
+    selectedConnectorId.value = list[0]!.id
+  }
+}, { immediate: true })
 
 async function startSession() {
   if (!selectedConnectorId.value) return
   starting.value = true
   try {
-    const res = await api.request<{ session: OpenCodeSession }>(
+    const res = await api.request<{ session: OpenCodeSession; repos?: string[] }>(
       `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/opencode/sessions`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        body: selectedRepoLabel.value ? { repo_label: selectedRepoLabel.value } : {},
+      },
     )
     session.value = res.session
+    if (res.repos && res.repos.length > 0) {
+      availableRepos.value = res.repos
+    }
+    if (!activeSessions.value.some(s => s.id === res.session.id)) {
+      activeSessions.value = [res.session, ...activeSessions.value]
+    }
     toast.add({ title: `Started OpenCode session on ${res.session.repo_label}`, color: 'success' })
   } catch (e) {
     toast.add({ title: 'Could not start session', description: String(e), color: 'error' })
@@ -138,41 +204,75 @@ onMounted(async () => {
         </p>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <select
           v-model="selectedConnectorId"
-          aria-label="Select OpenCode connector"
+          aria-label="Select OpenCode client"
           class="rounded-md border border-default bg-elevated px-2.5 py-1.5 text-xs text-default"
         >
-          <option value="" disabled>Select connector…</option>
+          <option value="" disabled>Select client…</option>
           <option v-for="c in onlineConnectors" :key="c.id" :value="c.id">
             {{ c.device_name || c.id }}
+            <template v-if="c.capabilities?.opencode?.repos?.length">
+              ({{ c.capabilities.opencode.repos.length }} areas)
+            </template>
           </option>
         </select>
+
+        <select
+          v-if="availableRepos.length > 0"
+          v-model="selectedRepoLabel"
+          aria-label="Select repository or area"
+          class="rounded-md border border-default bg-elevated px-2.5 py-1.5 text-xs text-default"
+        >
+          <option v-for="repo in availableRepos" :key="repo" :value="repo">
+            Area: {{ repo }}
+          </option>
+        </select>
+
         <UButton
           color="primary"
           size="sm"
           icon="i-lucide-terminal"
           :loading="starting"
           :disabled="!selectedConnectorId"
-          label="Start session"
+          label="New session"
           @click="startSession"
         />
       </div>
     </div>
 
+    <!-- Active sessions switcher across areas on the selected client -->
+    <div v-if="activeSessions.length > 0" class="flex flex-wrap items-center gap-2 text-xs">
+      <span class="text-muted font-medium">Active sessions:</span>
+      <UButton
+        v-for="s in activeSessions"
+        :key="s.id"
+        size="xs"
+        :color="session?.id === s.id ? 'primary' : 'neutral'"
+        :variant="session?.id === s.id ? 'soft' : 'outline'"
+        icon="i-lucide-folder-git-2"
+        :label="`${s.repo_label} (${s.id.slice(0, 6)})`"
+        @click="session = s; refreshSession()"
+      />
+    </div>
+
     <UCard class="lma-panel">
       <template #header>
-        <h2 class="text-sm font-semibold text-highlighted">Connect a local repository</h2>
+        <h2 class="text-sm font-semibold text-highlighted">Connect one or more OpenCode clients &amp; areas</h2>
       </template>
-      <div class="grid gap-3 md:grid-cols-2 text-xs">
+      <div class="grid gap-3 md:grid-cols-3 text-xs">
         <div class="rounded-lg border border-muted bg-muted/40 p-3 space-y-1">
-          <p class="font-semibold text-highlighted">1. Configure repository &amp; Docker isolation</p>
+          <p class="font-semibold text-highlighted">1. Configure primary repository</p>
           <pre class="font-mono text-[11px] overflow-x-auto text-default">lma opencode setup --repo /abs/path/to/repo --execute docker</pre>
         </div>
         <div class="rounded-lg border border-muted bg-muted/40 p-3 space-y-1">
-          <p class="font-semibold text-highlighted">2. Connect over outbound tunnel</p>
-          <pre class="font-mono text-[11px] overflow-x-auto text-default">lma opencode connect</pre>
+          <p class="font-semibold text-highlighted">2. Add extra areas / repos</p>
+          <pre class="font-mono text-[11px] overflow-x-auto text-default">lma opencode add ui=/abs/path/to/ui</pre>
+        </div>
+        <div class="rounded-lg border border-muted bg-muted/40 p-3 space-y-1">
+          <p class="font-semibold text-highlighted">3. Connect (or run multiple clients)</p>
+          <pre class="font-mono text-[11px] overflow-x-auto text-default">lma opencode connect --device-name desktop-api</pre>
         </div>
       </div>
     </UCard>

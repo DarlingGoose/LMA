@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { renderSafeMarkdown } from '~/utils/markdown'
+import { parseContentSegments, renderSafeMarkdown, type ParsedContentSegment } from '~/utils/markdown'
 import { exportSlidesToPptx } from '~/utils/pptx'
 
 const props = withDefaults(defineProps<{
@@ -114,11 +114,13 @@ watch(
   },
 )
 
-const renderedSlideHtml = computed(() =>
-  activeSlide.value
-    ? renderSafeMarkdown(activeSlide.value.markdown, { resolveLocalImage: resolveLocalFileImage })
-    : '',
+const activeSlideSegments = computed<ParsedContentSegment[]>(() =>
+  activeSlide.value ? parseContentSegments(activeSlide.value.markdown) : [],
 )
+
+function renderSlideMarkdown(md: string): string {
+  return renderSafeMarkdown(md, { resolveLocalImage: resolveLocalFileImage })
+}
 
 function prevSlide() {
   if (currentIndex.value > 0) currentIndex.value--
@@ -363,8 +365,20 @@ onBeforeUnmount(() => {
         class="w-full max-w-3xl rounded-xl border border-muted bg-elevated shadow-md p-6 sm:p-10"
         :class="isFullscreen ? 'max-w-5xl p-10 sm:p-16 text-lg' : ''"
       >
-        <!-- eslint-disable-next-line vue/no-v-html -->
-        <div class="lma-markdown slide-content" v-html="renderedSlideHtml" />
+        <div class="slide-content space-y-3">
+          <template v-for="(seg, sIdx) in activeSlideSegments" :key="`${currentIndex}-${sIdx}`">
+            <MermaidDiagram
+              v-if="seg.kind === 'mermaid'"
+              :code="seg.content"
+            />
+            <!-- eslint-disable-next-line vue/no-v-html -->
+            <div
+              v-else
+              class="lma-markdown"
+              v-html="renderSlideMarkdown(seg.content)"
+            />
+          </template>
+        </div>
       </div>
     </div>
 

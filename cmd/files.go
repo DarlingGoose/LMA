@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -272,14 +273,113 @@ func newFilesSetupCommand() *cobra.Command {
 						},
 						{
 							Key:         "execute",
-							Title:       "Isolated command execution",
-							Description: "Keep disabled unless you explicitly need sandboxed container execution.",
+							Title:       "Sandboxed code execution (Go & Python)",
+							Description: "Allows Chat models to run Go/Python in ephemeral containers with per-run user approval.",
 							Default:     cfg.ExecuteMode,
 							Kind:        wizardFieldSelect,
 							Options: []wizardOption{
-								{Value: "none", Label: "None (Recommended)", Description: "File read/write only; no command execution"},
-								{Value: "docker", Label: "Docker", Description: "Run allowed commands in an isolated container"},
-								{Value: "kubernetes", Label: "Kubernetes", Description: "Run allowed commands as isolated Jobs"},
+								{Value: "none", Label: "None (File read/write only)", Description: "Disable code execution"},
+								{Value: "docker", Label: "Docker (Recommended for code running)", Description: "Run Go & Python (uv) in hardened ephemeral containers"},
+								{Value: "kubernetes", Label: "Kubernetes", Description: "Run allowed workloads as isolated Jobs"},
+							},
+						},
+						{
+							Key:         "exec_memory",
+							Title:       "Sandbox memory limit",
+							Description: "Max RAM per container run (e.g. 512MB, 1GB; 512MB+ recommended for Go).",
+							Placeholder: "512MB",
+							Default: func() string {
+								mb := cfg.ExecLimits.MemoryMB
+								if mb < 512 {
+									mb = 512
+								}
+								return FormatHumanBytes(int64(mb) * 1024 * 1024)
+							}(),
+							Kind: wizardFieldText,
+							SkipWhen: func(answers map[string]string) bool {
+								ex := strings.ToLower(strings.TrimSpace(answers["execute"]))
+								return ex == "" || ex == "none"
+							},
+							Validate: func(v string, _ map[string]string) error {
+								b, err := ParseHumanBytes(v)
+								if err != nil {
+									return err
+								}
+								mb := b / (1024 * 1024)
+								if mb < 64 || mb > 16384 {
+									return fmt.Errorf("must be between 64MB and 16GB")
+								}
+								return nil
+							},
+						},
+						{
+							Key:         "exec_cpu",
+							Title:       "Sandbox CPU limit (cores)",
+							Description: "Max CPU cores per container run (e.g. 0.5, 1.0, 2.0).",
+							Placeholder: "1.0",
+							Default: func() string {
+								mc := cfg.ExecLimits.CPUMillicores
+								if mc < 1000 {
+									mc = 1000
+								}
+								return fmt.Sprintf("%.1f", float64(mc)/1000.0)
+							}(),
+							Kind: wizardFieldText,
+							SkipWhen: func(answers map[string]string) bool {
+								ex := strings.ToLower(strings.TrimSpace(answers["execute"]))
+								return ex == "" || ex == "none"
+							},
+							Validate: func(v string, _ map[string]string) error {
+								f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+								if err != nil || f < 0.1 || f > 16 {
+									return fmt.Errorf("enter a number between 0.1 and 16")
+								}
+								return nil
+							},
+						},
+						{
+							Key:         "exec_timeout",
+							Title:       "Sandbox timeout (seconds)",
+							Description: "Max runtime per execution before the container is killed (5–300s).",
+							Placeholder: "60",
+							Default: func() string {
+								t := cfg.ExecLimits.TimeoutSeconds
+								if t < 60 {
+									t = 60
+								}
+								return strconv.Itoa(t)
+							}(),
+							Kind: wizardFieldText,
+							SkipWhen: func(answers map[string]string) bool {
+								ex := strings.ToLower(strings.TrimSpace(answers["execute"]))
+								return ex == "" || ex == "none"
+							},
+							Validate: func(v string, _ map[string]string) error {
+								n, err := strconv.Atoi(strings.TrimSpace(v))
+								if err != nil || n < 5 || n > 300 {
+									return fmt.Errorf("enter seconds between 5 and 300")
+								}
+								return nil
+							},
+						},
+						{
+							Key:         "exec_network",
+							Title:       "Allow container network access",
+							Description: "Offline by default. Enable only if you want `go get` or `uv --with` package installs.",
+							Default: func() string {
+								if cfg.ExecLimits.AllowNetwork {
+									return "yes"
+								}
+								return "no"
+							}(),
+							Kind: wizardFieldSelect,
+							SkipWhen: func(answers map[string]string) bool {
+								ex := strings.ToLower(strings.TrimSpace(answers["execute"]))
+								return ex == "" || ex == "none"
+							},
+							Options: []wizardOption{
+								{Value: "no", Label: "Offline only (Recommended)", Description: "Containers run with --network=none"},
+								{Value: "yes", Label: "Allow on per-run approval", Description: "Allow outbound network when explicitly requested"},
 							},
 						},
 					}
@@ -308,6 +408,18 @@ func newFilesSetupCommand() *cobra.Command {
 						cfg.MaxFileBytes = fileB
 					}
 					cfg.ExecuteMode = strings.ToLower(strings.TrimSpace(answers["execute"]))
+					if cfg.ExecuteMode != "" && cfg.ExecuteMode != "none" {
+						if memB, err := ParseHumanBytes(answers["exec_memory"]); err == nil && memB > 0 {
+							cfg.ExecLimits.MemoryMB = memB / (1024 * 1024)
+						}
+						if cpuF, err := strconv.ParseFloat(strings.TrimSpace(answers["exec_cpu"]), 64); err == nil && cpuF > 0 {
+							cfg.ExecLimits.CPUMillicores = int64(cpuF * 1000)
+						}
+						if sec, err := strconv.Atoi(strings.TrimSpace(answers["exec_timeout"])); err == nil && sec > 0 {
+							cfg.ExecLimits.TimeoutSeconds = sec
+						}
+						cfg.ExecLimits.AllowNetwork = strings.EqualFold(strings.TrimSpace(answers["exec_network"]), "yes")
+					}
 				} else {
 					reader := bufio.NewReader(cmd.InOrStdin())
 					fmt.Fprintln(cmd.OutOrStdout(), "Guided file connector setup (press Ctrl+C or enter 'q' to cancel).")
@@ -360,12 +472,20 @@ func newFilesSetupCommand() *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "  Directory      : [%s] %s\n", m.Label, m.Path)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "  Permissions    : read=%v write=%v delete=%v rename=%v execute=%s\n", cfg.AllowRead, cfg.AllowWrite, cfg.AllowDelete, cfg.AllowRename, cfg.ExecuteMode)
+			if cfg.ExecuteMode != "" && cfg.ExecuteMode != "none" {
+				fmt.Fprintf(cmd.OutOrStdout(), "  Sandbox limits : memory=%dMB cpu=%.1f timeout=%ds network=%v\n",
+					cfg.ExecLimits.MemoryMB, float64(cfg.ExecLimits.CPUMillicores)/1000.0, cfg.ExecLimits.TimeoutSeconds, cfg.ExecLimits.AllowNetwork)
+			}
 			fmt.Fprintf(cmd.OutOrStdout(), "  Quotas         : max_total=%s max_file=%s max_count=%d\n", FormatHumanBytes(cfg.MaxTotalBytes), FormatHumanBytes(cfg.MaxFileBytes), cfg.MaxFileCount)
 			fmt.Fprintf(cmd.OutOrStdout(), "  Allowed types  : %s\n", strings.Join(cfg.AllowedTypes, ", "))
 			fmt.Fprintf(cmd.OutOrStdout(), "  Audit log      : %s\n", cfg.AuditLogPath)
 
 			if err := files.SaveConfig(cfgPath, cfg); err != nil {
 				return err
+			}
+			if cfg.ExecuteMode == "docker" {
+				fmt.Fprintf(cmd.OutOrStdout(), "\nTip: pre-pull sandbox images so the first run is instant:\n  docker pull %s\n  docker pull %s\n",
+					files.DefaultGoSandboxImage, files.DefaultPythonUVImage)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Saved %s (mode 0600, no tokens stored).\n", cfgPath)
 			return nil

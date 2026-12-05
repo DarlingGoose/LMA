@@ -39,6 +39,12 @@ const {
 const canvasMode = ref<'preview' | 'edit'>('preview')
 const canvasFilePath = ref('')
 const savingCanvas = ref(false)
+const isWideScreen = ref(true)
+
+let wideScreenMql: MediaQueryList | null = null
+function onWideScreenChange(ev: MediaQueryListEvent) {
+  isWideScreen.value = ev.matches
+}
 
 function deriveCanvasFilePath(art: { kind: string; title: string; filePath?: string }): string {
   if (art.filePath) return art.filePath
@@ -204,7 +210,7 @@ const routePreview = ref<RoutePreviewResponse | null>(null)
 type ToolPolicyMode = 'allow' | 'ask' | 'off'
 const BUILTIN_POLICY_STORAGE_KEY = 'lma-builtin-tool-policies'
 const defaultBuiltinPolicies: Record<string, ToolPolicyMode> = {
-  'builtin::lma_builtin::docs_search': 'allow',
+  'builtin::lma_builtin::docs_search': 'ask',
   'builtin::lma_builtin::current_time': 'allow',
   'builtin::lma_builtin::chat_search': 'allow',
   'builtin::lma_builtin::memory_search': 'allow',
@@ -1607,7 +1613,7 @@ function pushActivity(kind: ActivityEventItem['kind'], label: string, detail?: s
   })
 }
 
-async function sendMessage(content: string) {
+async function sendMessage(content: string, opts?: { truncateFromMessageId?: string }) {
   if (!selectedConnectorId.value || !selectedModel.value) {
     toast.add({
       title: 'Select a connector and model first',
@@ -1716,6 +1722,7 @@ async function sendMessage(content: string) {
     instruction_override: chatInstructionOverride.value.trim() || undefined,
     instructions_disabled: chatInstructionsDisabled.value,
     timezone: effectiveTimezone.value,
+    truncate_from_message_id: opts?.truncateFromMessageId || undefined,
   }
 
   if (
@@ -1980,14 +1987,16 @@ async function sendMessage(content: string) {
 function retryFailedTurn(assistantMsgId: string) {
   const info = failedTurnPrompts[assistantMsgId]
   if (!info || streaming.value) return
+  let truncateFromId: string | undefined
   const idx = messages.value.findIndex(m => m.id === assistantMsgId)
   if (idx >= 0) {
     // Remove the failed assistant placeholder (and its preceding user message) before retrying cleanly.
     const removeStart = idx > 0 && messages.value[idx - 1]?.role === 'user' ? idx - 1 : idx
-    messages.value.splice(removeStart, idx - removeStart + 1)
+    truncateFromId = messages.value[removeStart]?.id
+    messages.value.splice(removeStart)
   }
   delete failedTurnPrompts[assistantMsgId]
-  void sendMessage(info.prompt)
+  void sendMessage(info.prompt, { truncateFromMessageId: truncateFromId })
 }
 
 async function stopGeneration() {
@@ -2069,7 +2078,7 @@ async function updateFollowUp(id: string, content: string) {
   if (item) item.content = content
   if (activeConversationId.value && !unsavedSession.value && !id.startsWith('fu-')) {
     await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
+      method: 'PUT',
       body: { content },
     }).catch(() => {})
   }
@@ -2113,7 +2122,16 @@ async function openCompactPreview() {
       },
     )
   } catch (e) {
-    toast.add({ title: 'Compaction preview failed', description: String(e), color: 'error' })
+    const parsed = extractApiError(e)
+    if (parsed.code === 'nothing_to_compact') {
+      toast.add({
+        title: 'Nothing to compact yet',
+        description: parsed.message,
+        color: 'warning',
+      })
+    } else {
+      toast.add({ title: 'Compaction preview failed', description: parsed.message, color: 'error' })
+    }
     compactModalOpen.value = false
   } finally {
     compactLoading.value = false
@@ -2145,7 +2163,8 @@ async function applyCompact() {
     compactModalOpen.value = false
     toast.add({ title: 'Compaction checkpoint saved', color: 'success' })
   } catch (e) {
-    toast.add({ title: 'Compaction apply failed', description: String(e), color: 'error' })
+    const parsed = extractApiError(e)
+    toast.add({ title: 'Compaction apply failed', description: parsed.message, color: 'error' })
   } finally {
     compactApplying.value = false
   }
@@ -2232,7 +2251,10 @@ function regenerateFromAssistant(msgIndex: number) {
   for (let i = msgIndex - 1; i >= 0; i--) {
     const prev = messages.value[i]
     if (prev && prev.role === 'user' && prev.content.trim()) {
-      sendMessage(prev.content)
+      const prompt = prev.content
+      const truncateFromId = prev.id
+      messages.value.splice(i)
+      void sendMessage(prompt, { truncateFromMessageId: truncateFromId })
       return
     }
   }
@@ -2247,12 +2269,20 @@ function startEditUserMessage(msg: ChatMessage) {
 }
 
 function resendEditedUserMessage() {
+  const targetId = editingUserMsgId.value
   const next = editingUserText.value.trim()
   editingUserMsgId.value = null
   editingUserText.value = ''
-  if (next && !streaming.value) {
-    sendMessage(next)
+  if (!next || streaming.value) return
+  let truncateFromId: string | undefined
+  if (targetId) {
+    const idx = messages.value.findIndex(m => m.id === targetId)
+    if (idx >= 0) {
+      truncateFromId = messages.value[idx]?.id
+      messages.value.splice(idx)
+    }
   }
+  void sendMessage(next, { truncateFromMessageId: truncateFromId })
 }
 
 watch(activeProjectId, (id) => {
@@ -2298,11 +2328,15 @@ onBeforeUnmount(() => {
   if (import.meta.client) {
     document.removeEventListener('visibilitychange', handleTabReturn)
     window.removeEventListener('focus', handleTabReturn)
+    wideScreenMql?.removeEventListener('change', onWideScreenChange)
   }
 })
 
 onMounted(async () => {
   if (import.meta.client) {
+    wideScreenMql = window.matchMedia('(min-width: 1280px)')
+    isWideScreen.value = wideScreenMql.matches
+    wideScreenMql.addEventListener('change', onWideScreenChange)
     try {
       const saved = localStorage.getItem(BUILTIN_POLICY_STORAGE_KEY)
       if (saved) {
@@ -3413,11 +3447,10 @@ onMounted(async () => {
 
     <!-- Slideover fallback for Live Canvas Panel on smaller screens (< xl) -->
     <USlideover
-      v-if="activeArtifact"
-      :open="artifactPanelOpen"
+      v-if="activeArtifact && !isWideScreen"
+      :open="artifactPanelOpen && !isWideScreen"
       side="right"
       :title="activeArtifact.title"
-      class="xl:hidden"
       @update:open="(v) => { if (!v) closeArtifactPanel() }"
     >
       <template #body>

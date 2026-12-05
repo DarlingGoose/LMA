@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/DarlingGoose/lma/internal/connector"
+	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/speech"
 	"github.com/DarlingGoose/lma/internal/webmcp"
@@ -209,26 +211,133 @@ func newOpenCodeCommand() *cobra.Command {
 		Use:   "status",
 		Short: "Show effective OpenCode workspace policy",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfgPath, err := opencode.DefaultConfigPath()
-			if err != nil {
-				return err
+			cfgPath, _ := cmd.Flags().GetString("config")
+			if strings.TrimSpace(cfgPath) == "" {
+				var err error
+				cfgPath, err = opencode.DefaultConfigPath()
+				if err != nil {
+					return err
+				}
 			}
 			cfg, err := opencode.LoadConfig(cfgPath)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Repo: %s | Execute: %s | Network: %v\n", cfg.RepoPath, cfg.ExecuteMode, cfg.AllowNetwork)
+			repos := cfg.EffectiveRepos()
+			labels := make([]string, 0, len(repos))
+			for _, r := range repos {
+				labels = append(labels, fmt.Sprintf("%s=%s", r.Label, r.Path))
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Repos (%d): %s | Execute: %s | Network: %v\n", len(repos), strings.Join(labels, ", "), cfg.ExecuteMode, cfg.AllowNetwork)
 			return nil
 		},
 	}
+	status.Flags().String("config", "", "path to opencode.yaml")
+
+	addRepo := &cobra.Command{
+		Use:   "add <label>=<path>",
+		Short: "Add a labeled repository/area to opencode.yaml",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfgPath, _ := cmd.Flags().GetString("config")
+			if strings.TrimSpace(cfgPath) == "" {
+				var err error
+				cfgPath, err = opencode.DefaultConfigPath()
+				if err != nil {
+					return err
+				}
+			}
+			cfg, err := opencode.LoadConfig(cfgPath)
+			if err != nil {
+				return fmt.Errorf("load opencode.yaml (run 'lma opencode setup' first): %w", err)
+			}
+			dm, err := files.ParseDirMountSpec(args[0])
+			if err != nil {
+				return err
+			}
+			abs, err := expandUserPath(dm.Path)
+			if err != nil {
+				return err
+			}
+			existing := cfg.EffectiveRepos()
+			updated := false
+			for i := range existing {
+				if strings.EqualFold(existing[i].Label, dm.Label) {
+					existing[i].Path = abs
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				existing = append(existing, opencode.RepoMount{Label: dm.Label, Path: abs})
+			}
+			cfg.Repos = existing
+			cfg.RepoPath = ""
+			if err := opencode.SaveConfig(cfgPath, cfg); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Saved OpenCode area %s=%s in %s (%d total)\n", dm.Label, abs, cfgPath, len(existing))
+			return nil
+		},
+	}
+	addRepo.Flags().String("config", "", "path to opencode.yaml")
+
+	removeRepo := &cobra.Command{
+		Use:   "remove <label>",
+		Short: "Remove a labeled repository/area from opencode.yaml",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfgPath, _ := cmd.Flags().GetString("config")
+			if strings.TrimSpace(cfgPath) == "" {
+				var err error
+				cfgPath, err = opencode.DefaultConfigPath()
+				if err != nil {
+					return err
+				}
+			}
+			cfg, err := opencode.LoadConfig(cfgPath)
+			if err != nil {
+				return err
+			}
+			target := strings.TrimSpace(args[0])
+			existing := cfg.EffectiveRepos()
+			var kept []opencode.RepoMount
+			removed := false
+			for _, r := range existing {
+				if strings.EqualFold(r.Label, target) {
+					removed = true
+					continue
+				}
+				kept = append(kept, r)
+			}
+			if !removed {
+				return fmt.Errorf("area %q not found in %s", target, cfgPath)
+			}
+			if len(kept) == 0 {
+				return errors.New("cannot remove the last remaining repo; keep at least one or delete opencode.yaml")
+			}
+			cfg.Repos = kept
+			cfg.RepoPath = ""
+			if err := opencode.SaveConfig(cfgPath, cfg); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Removed OpenCode area %q from %s (%d remaining)\n", target, cfgPath, len(kept))
+			return nil
+		},
+	}
+	removeRepo.Flags().String("config", "", "path to opencode.yaml")
 
 	connect := &cobra.Command{
 		Use:   "connect",
 		Short: "Connect the configured OpenCode coding workspace to LMA over an outbound tunnel",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfgPath, err := opencode.DefaultConfigPath()
-			if err != nil {
-				return err
+			cfgPath, _ := cmd.Flags().GetString("config")
+			if strings.TrimSpace(cfgPath) == "" {
+				var err error
+				cfgPath, err = opencode.DefaultConfigPath()
+				if err != nil {
+					return err
+				}
 			}
 			cfg, err := opencode.LoadConfig(cfgPath)
 			if err != nil {
@@ -240,6 +349,7 @@ func newOpenCodeCommand() *cobra.Command {
 					return err
 				}
 				cfg.RepoPath = abs
+				cfg.Repos = nil
 			}
 			if execFlag, _ := cmd.Flags().GetString("execute"); strings.TrimSpace(execFlag) != "" {
 				cfg.ExecuteMode = strings.ToLower(strings.TrimSpace(execFlag))
@@ -273,12 +383,16 @@ func newOpenCodeCommand() *cobra.Command {
 			}
 			defer mgr.Close()
 
-			host, _ := os.Hostname()
+			deviceName, _ := cmd.Flags().GetString("device-name")
+			if strings.TrimSpace(deviceName) == "" {
+				host, _ := os.Hostname()
+				deviceName = host + "-opencode"
+			}
 			agent, err := connector.NewAgent(connector.AgentConfig{
 				ServerURL:         serverURL,
 				ConnectorID:       cred.ConnectorID,
 				Token:             cred.AccessToken,
-				DeviceName:        host + "-opencode",
+				DeviceName:        deviceName,
 				ClientVersion:     Version,
 				OpenCodeWorkspace: mgr,
 				Logger:            slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil)),
@@ -288,16 +402,18 @@ func newOpenCodeCommand() *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			fmt.Fprintf(cmd.OutOrStdout(), "Connecting OpenCode workspace (%s, execute=%s) to %s (profile=%s)...\n", filepath.Base(cfg.RepoPath), cfg.ExecuteMode, serverURL, profile)
+			fmt.Fprintf(cmd.OutOrStdout(), "Connecting OpenCode workspace [%s] (execute=%s) to %s (profile=%s)...\n", strings.Join(mgr.RepoLabels(), ", "), cfg.ExecuteMode, serverURL, profile)
 			return agent.Run(ctx)
 		},
 	}
+	connect.Flags().String("config", "", "path to opencode.yaml (use separate files for multiple clients)")
+	connect.Flags().String("device-name", "", "custom device label for this OpenCode client")
 	connect.Flags().String("repo", "", "override absolute Git repository path")
 	connect.Flags().String("execute", "", "override sandbox execution mode (none|docker|kubernetes)")
 	connect.Flags().String("server", "", "LMA server URL override")
 	connect.Flags().String("profile", "", "named server profile")
 
-	cmd.AddCommand(setup, connect, status)
+	cmd.AddCommand(setup, addRepo, removeRepo, connect, status)
 	return cmd
 }
 

@@ -421,7 +421,7 @@ async function saveProjectPolicy(proj: typeof projects.value[number]) {
       body.allowed_mcp_servers = policyAllowedMCPServers.value
     }
     await api.request(`/v1/projects/${encodeURIComponent(proj.id)}`, {
-      method: 'PATCH',
+      method: 'PUT',
       body,
     })
     toast.add({ title: `Updated ${proj.name} model & MCP policy`, color: 'success' })
