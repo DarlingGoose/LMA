@@ -8,17 +8,19 @@ const props = withDefaults(defineProps<{
   streaming: false,
 })
 
+const { openArtifact } = useChatArtifact()
+
 interface ContentSegment {
-  kind: 'markdown' | 'slides' | 'artifact'
+  kind: 'markdown' | 'slides' | 'html'
   content: string
-  lang?: 'html' | 'svg'
+  lang?: string
 }
 
-// Split out ```slides / ```marp / ```presentation and ```html / ```svg fenced blocks
-// so slides render in SlideDeckViewer and HTML/SVG blocks get an opt-in sandboxed UI preview.
+// Split out ```slides / ```marp / ```presentation blocks (interactive deck) and
+// ```html / ```svg blocks (code + one-click sandboxed live preview in the right panel).
 const segments = computed<ContentSegment[]>(() => {
   const raw = props.content || ''
-  const fenceRe = /```(slides|marp|presentation|html|htm|svg)\s*\n([\s\S]*?)```/gi
+  const fenceRe = /```(slides|marp|presentation|html|svg)\s*\n([\s\S]*?)```/gi
   const out: ContentSegment[] = []
   let lastIndex = 0
   let match: RegExpExecArray | null
@@ -28,17 +30,13 @@ const segments = computed<ContentSegment[]>(() => {
       const before = raw.slice(lastIndex, match.index).trim()
       if (before) out.push({ kind: 'markdown', content: before })
     }
-    const tag = (match[1] ?? '').toLowerCase()
+    const lang = (match[1] ?? '').toLowerCase()
     const body = (match[2] ?? '').trim()
     if (body) {
-      if (tag === 'slides' || tag === 'marp' || tag === 'presentation') {
-        out.push({ kind: 'slides', content: body })
+      if (lang === 'slides' || lang === 'marp' || lang === 'presentation') {
+        out.push({ kind: 'slides', content: body, lang })
       } else {
-        out.push({
-          kind: 'artifact',
-          lang: tag === 'svg' ? 'svg' : 'html',
-          content: body,
-        })
+        out.push({ kind: 'html', content: body, lang })
       }
     }
     lastIndex = match.index + match[0].length
@@ -52,6 +50,18 @@ const segments = computed<ContentSegment[]>(() => {
   }
   return out
 })
+
+function previewHtmlInPanel(seg: ContentSegment) {
+  const htmlDoc = seg.lang === 'svg'
+    ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#fff;">${seg.content}</body></html>`
+    : seg.content
+  openArtifact({
+    id: `html-${Date.now()}`,
+    kind: 'html',
+    title: seg.lang === 'svg' ? 'SVG Preview' : 'HTML Preview',
+    content: htmlDoc,
+  })
+}
 
 async function handleClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null
@@ -79,11 +89,23 @@ async function handleClick(event: MouseEvent) {
         v-if="seg.kind === 'slides'"
         :source="seg.content"
       />
-      <HtmlArtifactPreview
-        v-else-if="seg.kind === 'artifact'"
-        :code="seg.content"
-        :language="seg.lang || 'html'"
-      />
+      <div v-else-if="seg.kind === 'html'" class="space-y-1.5">
+        <div class="flex items-center justify-end">
+          <UButton
+            size="xs"
+            color="primary"
+            variant="soft"
+            icon="i-lucide-panel-right"
+            :label="`Preview ${seg.lang?.toUpperCase() || 'HTML'} in side panel`"
+            @click="previewHtmlInPanel(seg)"
+          />
+        </div>
+        <!-- eslint-disable-next-line vue/no-v-html -->
+        <div
+          class="lma-markdown"
+          v-html="renderSafeMarkdown('```' + (seg.lang || 'html') + '\n' + seg.content + '\n```', { streaming: props.streaming })"
+        />
+      </div>
       <!-- Safe: renderSafeMarkdown escapes all raw HTML and restricts URL protocols -->
       <!-- eslint-disable-next-line vue/no-v-html -->
       <div

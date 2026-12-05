@@ -4,9 +4,22 @@ import { renderSafeMarkdown } from '~/utils/markdown'
 const props = withDefaults(defineProps<{
   source: string
   title?: string
+  inSidePanel?: boolean
 }>(), {
   title: 'Presentation',
+  inSidePanel: false,
 })
+
+const { openArtifact } = useChatArtifact()
+
+function openInSidePanel() {
+  openArtifact({
+    id: `slides-${Date.now()}`,
+    kind: 'slides',
+    title: slides.value[0]?.markdown.match(/^#\s+(.+)$/m)?.[1] || props.title || 'Presentation',
+    content: props.source,
+  })
+}
 
 interface ParsedSlide {
   markdown: string
@@ -250,6 +263,16 @@ onBeforeUnmount(() => {
           label=".md"
           title="Download Marp-compatible Markdown"
           @click="downloadMarkdown"
+        />
+        <UButton
+          v-if="!isFullscreen && !inSidePanel"
+          size="xs"
+          color="neutral"
+          variant="ghost"
+          icon="i-lucide-panel-right"
+          label="Side panel"
+          title="Open presentation in the collapsible right-hand panel"
+          @click="openInSidePanel"
         />
         <UButton
           size="xs"

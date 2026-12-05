@@ -24,6 +24,13 @@ const api = useApi()
 const toast = useToast()
 const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
 const { activeProjectId, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
+const {
+  artifact: activeArtifact,
+  panelOpen: artifactPanelOpen,
+  openArtifact,
+  togglePanel: toggleArtifactPanel,
+  closePanel: closeArtifactPanel,
+} = useChatArtifact()
 const { preferredConnectorId, defaultModels, refreshPreferences } = useModelPreferences()
 const { effectiveTimezone } = useUserTimezone()
 
@@ -645,6 +652,13 @@ const slashCommands = computed<SlashCommandItem[]>(() => {
       icon: 'i-lucide-folder-open',
     },
     {
+      command: 'preview',
+      usage: 'preview <https://url>',
+      description: 'Open a website in the collapsible right-hand preview panel',
+      category: 'Actions',
+      icon: 'i-lucide-panel-right',
+    },
+    {
       command: 'new',
       usage: 'new',
       description: 'Start a fresh chat conversation',
@@ -734,6 +748,20 @@ function handleSlashCommand(command: string, args: string) {
       created_at: new Date().toISOString(),
     })
     scrollToBottom(true)
+    return
+  }
+
+  if (cmd === 'preview') {
+    if (!q || !/^https?:\/\//i.test(q)) {
+      toast.add({ title: 'Enter a valid http(s) URL', description: 'Example: /preview https://example.com', color: 'warning' })
+      return
+    }
+    openArtifact({
+      id: `url-${Date.now()}`,
+      kind: 'url',
+      title: q.replace(/^https?:\/\//i, '').slice(0, 48),
+      content: q,
+    })
     return
   }
 
@@ -2455,6 +2483,15 @@ onMounted(async () => {
               @click="toggleWebPreviews"
             />
             <UButton
+              v-if="activeArtifact"
+              size="xs"
+              :color="artifactPanelOpen ? 'primary' : 'neutral'"
+              :variant="artifactPanelOpen ? 'soft' : 'outline'"
+              :icon="artifactPanelOpen ? 'i-lucide-panel-right-close' : 'i-lucide-panel-right-open'"
+              :label="artifactPanelOpen ? 'Hide panel' : 'Show panel'"
+              @click="toggleArtifactPanel"
+            />
+            <UButton
               size="xs"
               color="neutral"
               variant="outline"
@@ -2905,6 +2942,110 @@ onMounted(async () => {
         </div>
       </div>
     </section>
+
+    <!-- Collapsible Right-Hand Artifact / Preview Panel (wide screens: xl+) -->
+    <aside
+      v-if="activeArtifact && artifactPanelOpen"
+      class="hidden xl:flex w-[46%] min-w-[420px] max-w-[820px] shrink-0 flex-col min-h-0 overflow-hidden border-l border-muted bg-elevated/60"
+      aria-label="Preview panel"
+    >
+      <div class="px-4 py-2.5 border-b border-muted bg-elevated flex items-center justify-between gap-2 text-xs shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <UIcon
+            :name="activeArtifact.kind === 'slides' ? 'i-lucide-presentation' : activeArtifact.kind === 'html' ? 'i-lucide-code-2' : 'i-lucide-globe'"
+            class="size-4 text-primary shrink-0"
+          />
+          <span class="font-semibold text-highlighted truncate">{{ activeArtifact.title }}</span>
+          <UBadge color="primary" variant="soft" size="xs" class="capitalize shrink-0">
+            {{ activeArtifact.kind === 'html' ? 'Live HTML' : activeArtifact.kind === 'url' ? 'Website' : 'Slides' }}
+          </UBadge>
+        </div>
+        <div class="flex items-center gap-1 shrink-0">
+          <UButton
+            v-if="activeArtifact.kind === 'url'"
+            :to="activeArtifact.content"
+            target="_blank"
+            rel="noopener noreferrer"
+            size="xs"
+            color="neutral"
+            variant="ghost"
+            icon="i-lucide-external-link"
+            aria-label="Open in new tab"
+          />
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="ghost"
+            icon="i-lucide-panel-right-close"
+            aria-label="Collapse preview panel"
+            @click="closeArtifactPanel"
+          />
+        </div>
+      </div>
+
+      <div class="flex-1 min-h-0 overflow-y-auto p-3 flex flex-col">
+        <SlideDeckViewer
+          v-if="activeArtifact.kind === 'slides'"
+          :source="activeArtifact.content"
+          :title="activeArtifact.title"
+          in-side-panel
+          class="my-0"
+        />
+        <iframe
+          v-else-if="activeArtifact.kind === 'html'"
+          sandbox="allow-scripts"
+          :srcdoc="activeArtifact.content"
+          :title="activeArtifact.title"
+          class="w-full flex-1 min-h-[400px] rounded-lg border border-muted bg-white"
+        />
+        <div v-else-if="activeArtifact.kind === 'url'" class="flex-1 flex flex-col gap-2 min-h-0">
+          <iframe
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            :src="activeArtifact.content"
+            :title="activeArtifact.title"
+            class="w-full flex-1 min-h-[400px] rounded-lg border border-muted bg-white"
+          />
+          <p class="text-[11px] text-muted px-1">
+            Some websites block embedded frames via <code class="font-mono">X-Frame-Options</code>. Use the external link icon above to open directly.
+          </p>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Slideover fallback for Preview Panel on smaller screens (< xl) -->
+    <USlideover
+      v-if="activeArtifact"
+      :open="artifactPanelOpen"
+      side="right"
+      :title="activeArtifact.title"
+      class="xl:hidden"
+      @update:open="(v) => { if (!v) closeArtifactPanel() }"
+    >
+      <template #body>
+        <div class="h-full flex flex-col gap-3">
+          <SlideDeckViewer
+            v-if="activeArtifact.kind === 'slides'"
+            :source="activeArtifact.content"
+            :title="activeArtifact.title"
+            in-side-panel
+          />
+          <iframe
+            v-else-if="activeArtifact.kind === 'html'"
+            sandbox="allow-scripts"
+            :srcdoc="activeArtifact.content"
+            :title="activeArtifact.title"
+            class="w-full flex-1 min-h-[65vh] rounded-lg border border-muted bg-white"
+          />
+          <iframe
+            v-else-if="activeArtifact.kind === 'url'"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            :src="activeArtifact.content"
+            :title="activeArtifact.title"
+            class="w-full flex-1 min-h-[65vh] rounded-lg border border-muted bg-white"
+          />
+        </div>
+      </template>
+    </USlideover>
 
     <!-- Inline Attach & Upload File Modal -->
     <UModal v-model:open="attachModalOpen" title="Attach or Upload Files">
