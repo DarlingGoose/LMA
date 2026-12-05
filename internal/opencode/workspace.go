@@ -3,9 +3,11 @@ package opencode
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -161,6 +163,166 @@ func (m *WorkspaceManager) rootForSession(sess *Session) *os.Root {
 		return m.repoRoots[strings.ToLower(m.repoOrder[0].Label)]
 	}
 	return nil
+}
+
+func (m *WorkspaceManager) repoPathForSession(sess *Session) string {
+	if sess != nil {
+		for _, r := range m.repoOrder {
+			if strings.EqualFold(r.Label, sess.RepoLabel) {
+				return r.Path
+			}
+		}
+	}
+	if len(m.repoOrder) > 0 {
+		return m.repoOrder[0].Path
+	}
+	return ""
+}
+
+// ListFiles returns up to 250 non-ignored relative file paths inside the session's repository.
+func (m *WorkspaceManager) ListFiles(ownerUserID, sessionID, rawSubdir string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess := m.sessions[sessionID]
+	if sess == nil || sess.OwnerUserID != ownerUserID || sess.Status != "active" {
+		return nil, errors.New("session not found or forbidden")
+	}
+	root := m.rootForSession(sess)
+	if root == nil {
+		return nil, errors.New("session repository unavailable")
+	}
+	startDir := "."
+	if strings.TrimSpace(rawSubdir) != "" && strings.TrimSpace(rawSubdir) != "." && strings.TrimSpace(rawSubdir) != "/" {
+		clean, err := m.validateRepoRelPath(rawSubdir)
+		if err != nil {
+			return nil, err
+		}
+		startDir = clean
+	}
+	const maxEntries = 250
+	var out []string
+	rootFS := root.FS()
+	_ = fs.WalkDir(rootFS, startDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if p == "." {
+			return nil
+		}
+		norm := filepath.ToSlash(p)
+		if d.IsDir() {
+			base := strings.ToLower(d.Name())
+			if base == ".git" || base == "node_modules" || base == ".nuxt" || base == ".output" || base == "vendor" {
+				return fs.SkipDir
+			}
+			if _, verr := m.validateRepoRelPath(norm); verr != nil {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if _, verr := m.validateRepoRelPath(norm); verr != nil {
+			return nil
+		}
+		out = append(out, norm)
+		if len(out) >= maxEntries {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out, nil
+}
+
+// ReadFile reads a bounded non-ignored text file from the session's repository.
+func (m *WorkspaceManager) ReadFile(ownerUserID, sessionID, rawRel string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess := m.sessions[sessionID]
+	if sess == nil || sess.OwnerUserID != ownerUserID || sess.Status != "active" {
+		return "", errors.New("session not found or forbidden")
+	}
+	rel, err := m.validateRepoRelPath(rawRel)
+	if err != nil {
+		return "", err
+	}
+	root := m.rootForSession(sess)
+	if root == nil {
+		return "", errors.New("session repository unavailable")
+	}
+	raw, err := root.ReadFile(rel)
+	if err != nil {
+		return "", err
+	}
+	maxB := m.cfg.MaxFileBytes
+	if maxB <= 0 {
+		maxB = 512 << 10
+	}
+	if int64(len(raw)) > maxB {
+		return string(raw[:maxB]) + "\n...[truncated]", nil
+	}
+	return string(raw), nil
+}
+
+// SearchFiles performs a bounded case-insensitive substring search across non-ignored text files in the session's repo.
+func (m *WorkspaceManager) SearchFiles(ownerUserID, sessionID, query string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess := m.sessions[sessionID]
+	if sess == nil || sess.OwnerUserID != ownerUserID || sess.Status != "active" {
+		return nil, errors.New("session not found or forbidden")
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return nil, errors.New("search query is required")
+	}
+	root := m.rootForSession(sess)
+	if root == nil {
+		return nil, errors.New("session repository unavailable")
+	}
+	const maxMatches = 60
+	var matches []string
+	rootFS := root.FS()
+	_ = fs.WalkDir(rootFS, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == "." {
+			return nil
+		}
+		norm := filepath.ToSlash(p)
+		if d.IsDir() {
+			base := strings.ToLower(d.Name())
+			if base == ".git" || base == "node_modules" || base == ".nuxt" || base == ".output" || base == "vendor" {
+				return fs.SkipDir
+			}
+			if _, verr := m.validateRepoRelPath(norm); verr != nil {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if _, verr := m.validateRepoRelPath(norm); verr != nil {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil || info.Size() > 256<<10 {
+			return nil
+		}
+		raw, rerr := root.ReadFile(norm)
+		if rerr != nil || strings.ContainsRune(string(raw), 0) {
+			return nil
+		}
+		for idx, line := range strings.Split(string(raw), "\n") {
+			if strings.Contains(strings.ToLower(line), q) {
+				trimmed := strings.TrimSpace(line)
+				if len(trimmed) > 180 {
+					trimmed = trimmed[:180] + "…"
+				}
+				matches = append(matches, fmt.Sprintf("%s:%d: %s", norm, idx+1, trimmed))
+				if len(matches) >= maxMatches {
+					return fs.SkipAll
+				}
+			}
+		}
+		return nil
+	})
+	return matches, nil
 }
 
 func (m *WorkspaceManager) validateRepoRelPath(raw string) (string, error) {
@@ -378,12 +540,122 @@ func (m *WorkspaceManager) ResolveCommandApproval(ownerUserID, sessionID, cmdID 
 		return nil, nil, files.ErrAuditFailed
 	}
 	cmd.Status = "executed"
+	// Sync a fresh copy of non-ignored repo files into the isolated worktree so the sandbox container
+	// can build/test the real code without ever mounting the live repository or .git directory.
+	_ = os.Chmod(sess.WorktreeDir, 0o777)
+	if root := m.rootForSession(sess); root != nil {
+		m.syncRootToWorktree(root, sess.WorktreeDir)
+	}
 	// Build hardened Docker args isolated to the worktree copy (never host home or Docker socket).
 	fCfg := files.DefaultConfig()
 	fCfg.ExecLimits = m.cfg.ExecLimits
 	fCfg.ExecLimits.AllowNetwork = m.cfg.AllowNetwork
-	dockerArgs := files.BuildDockerArgs(fCfg, cmd.ID, sess.WorktreeDir, sess.WorktreeDir, "alpine:3.20", append([]string{cmd.Command}, cmd.Args...))
+	rtSpec := selectSandboxRuntime(cmd.Command, cmd.Args)
+	dockerArgs := files.BuildDockerArgsWithOptions(fCfg, cmd.ID, sess.WorktreeDir, sess.WorktreeDir, rtSpec, m.cfg.AllowNetwork)
 	return cmd, dockerArgs, nil
+}
+
+func selectSandboxRuntime(command string, args []string) files.RuntimeSpec {
+	fullCmd := append([]string{command}, args...)
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(command)))
+	switch base {
+	case "go", "gofmt":
+		return files.RuntimeSpec{
+			Image: files.DefaultGoSandboxImage,
+			Env: map[string]string{
+				"HOME":        "/tmp",
+				"GOTMPDIR":    "/tmp",
+				"GOCACHE":     "/tmp/go-build",
+				"GOPATH":      "/tmp/gopath",
+				"GOMODCACHE":  "/tmp/gopath/pkg/mod",
+				"CGO_ENABLED": "0",
+			},
+			Command:      fullCmd,
+			TmpfsOptions: "/tmp:rw,exec,nosuid,nodev,size=256m",
+		}
+	case "python", "python3", "pytest", "uv", "pip":
+		return files.RuntimeSpec{
+			Image: files.DefaultPythonUVImage,
+			Env: map[string]string{
+				"HOME":                 "/tmp",
+				"UV_CACHE_DIR":         "/tmp/uv-cache",
+				"UV_PYTHON_PREFERENCE": "only-system",
+			},
+			Command:      fullCmd,
+			TmpfsOptions: "/tmp:rw,exec,nosuid,nodev,size=256m",
+		}
+	case "node", "npm", "npx", "pnpm", "yarn":
+		return files.RuntimeSpec{
+			Image: "node:22-bookworm-slim",
+			Env: map[string]string{
+				"HOME":             "/tmp",
+				"npm_config_cache": "/tmp/npm-cache",
+			},
+			Command:      fullCmd,
+			TmpfsOptions: "/tmp:rw,exec,nosuid,nodev,size=256m",
+		}
+	case "cargo", "rustc":
+		return files.RuntimeSpec{
+			Image: "rust:1-slim-bookworm",
+			Env: map[string]string{
+				"HOME":       "/tmp",
+				"CARGO_HOME": "/tmp/cargo",
+			},
+			Command:      fullCmd,
+			TmpfsOptions: "/tmp:rw,exec,nosuid,nodev,size=256m",
+		}
+	default:
+		return files.RuntimeSpec{
+			Image:        "alpine:3.20",
+			Env:          map[string]string{"HOME": "/tmp"},
+			Command:      fullCmd,
+			TmpfsOptions: "/tmp:rw,exec,nosuid,nodev,size=64m",
+		}
+	}
+}
+
+func (m *WorkspaceManager) syncRootToWorktree(root *os.Root, wtDir string) {
+	if root == nil || strings.TrimSpace(wtDir) == "" {
+		return
+	}
+	const maxCopyBytes = 50 << 20 // 50 MiB total cap per isolated worktree sync
+	var copied int64
+	_ = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == "." {
+			return nil
+		}
+		norm := filepath.ToSlash(p)
+		if d.IsDir() {
+			base := strings.ToLower(d.Name())
+			if base == ".git" || base == "node_modules" || base == ".nuxt" || base == ".output" {
+				return fs.SkipDir
+			}
+			if _, verr := m.validateRepoRelPath(norm); verr != nil {
+				return fs.SkipDir
+			}
+			dstDir := filepath.Join(wtDir, filepath.FromSlash(norm))
+			_ = os.MkdirAll(dstDir, 0o777)
+			_ = os.Chmod(dstDir, 0o777)
+			return nil
+		}
+		if _, verr := m.validateRepoRelPath(norm); verr != nil {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil || info.Size() > 4<<20 || copied+info.Size() > maxCopyBytes {
+			return nil
+		}
+		data, rerr := root.ReadFile(norm)
+		if rerr != nil {
+			return nil
+		}
+		dst := filepath.Join(wtDir, filepath.FromSlash(norm))
+		_ = os.MkdirAll(filepath.Dir(dst), 0o777)
+		if werr := os.WriteFile(dst, data, 0o666); werr == nil {
+			copied += int64(len(data))
+		}
+		return nil
+	})
 }
 
 func (m *WorkspaceManager) CloseSession(ownerUserID, sessionID string) {

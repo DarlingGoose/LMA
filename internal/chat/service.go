@@ -19,6 +19,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/pluginoauth"
 	"github.com/DarlingGoose/lma/internal/routing"
 	"github.com/DarlingGoose/lma/internal/shares"
@@ -42,6 +43,7 @@ type Service struct {
 	MCPStore           mcp.Store
 	OAuthResolver      *pluginoauth.Resolver
 	Files              *files.Service
+	OpenCode           *opencode.WorkspaceHTTPService
 	Shares             *shares.Service
 	FollowUps          FollowUpQueueStore
 	Hub                *tunnel.Hub
@@ -457,6 +459,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			FilePath string `json:"file_path"`
 			Content  string `json:"content"`
 		} `json:"active_document"`
+		OpenCodeSession       *openCodeSessionRef `json:"opencode_session"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -874,6 +877,16 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 
 	if s.Files != nil && len(execFilesConnIDs) > 0 {
 		ollamaTools, toolMap = registerSandboxExecTools(ollamaTools, toolMap, execFilesConnIDs[0])
+	}
+	if s.OpenCode != nil && req.OpenCodeSession != nil && strings.TrimSpace(req.OpenCodeSession.SessionID) != "" {
+		ollamaTools, toolMap = registerOpenCodeTools(ollamaTools, toolMap, *req.OpenCodeSession)
+		ocPrompt := formatOpenCodeSystemPrompt(*req.OpenCodeSession)
+		if len(ollamaMessages) > 0 && ollamaMessages[0]["role"] == "system" {
+			cur, _ := ollamaMessages[0]["content"].(string)
+			ollamaMessages[0]["content"] = cur + "\n\n" + ocPrompt
+		} else {
+			ollamaMessages = append([]map[string]any{{"role": "system", "content": ocPrompt}}, ollamaMessages...)
+		}
 	}
 	if builtinDefs, builtinMap := s.resolveBuiltinTools(req.AllowedTools); len(builtinDefs) > 0 {
 		if toolMap == nil {
@@ -1421,6 +1434,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 						toolOut = formatFileToolContent(fileEntry, data, truncated)
 					}
 				}
+			} else if spec.ServerID == OpenCodeServerID {
+				toolOut, toolErr = s.invokeOpenCodeTool(turnCtx, actor, req.OpenCodeSession, spec, tc.Function.Arguments)
 			} else if prefetched[tcIdx].ok {
 				toolOut, toolErr = prefetched[tcIdx].out, prefetched[tcIdx].err
 			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments); handled {
