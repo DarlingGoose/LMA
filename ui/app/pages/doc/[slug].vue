@@ -148,8 +148,8 @@ usePageSeo({
         <MarkdownRenderer :content="guide.markdown" />
       </section>
 
-      <!-- Planned topics checklist -->
-      <section v-if="guide.plannedTopics.length" class="rounded-xl border border-muted bg-elevated p-5 space-y-3">
+      <!-- Planned topics checklist (shown only for unfinished stub guides) -->
+      <section v-if="guide.status === 'stub' && guide.plannedTopics.length" class="rounded-xl border border-muted bg-elevated p-5 space-y-3">
         <div class="flex items-center gap-2">
           <UIcon name="i-lucide-list-checks" class="size-4 text-primary" />
           <h2 class="text-sm font-semibold text-highlighted">

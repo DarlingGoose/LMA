@@ -14,7 +14,7 @@ LMA provides two complementary MCP commands with opposite directions of control:
 Sign in to your LMA server profile first (use a dedicated profile if you want separate revocation from a publishing connector):
 
 ```sh
-lma auth login --profile desktop --server https://lma.darlinggoose.com/api
+lma auth login --profile desktop
 ```
 
 Credentials are stored in a user-only (`0600`) file bound to the exact server origin. `lma mcp serve` refuses to send a profile's token to any other `--server` URL.

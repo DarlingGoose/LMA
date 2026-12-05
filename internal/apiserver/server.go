@@ -19,6 +19,7 @@ import (
 	"github.com/DarlingGoose/credentials/user"
 	"github.com/DarlingGoose/lma/internal/apps"
 	"github.com/DarlingGoose/lma/internal/authz"
+	"github.com/DarlingGoose/lma/internal/buildinfo"
 	"github.com/DarlingGoose/lma/internal/chat"
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/deviceauth"
@@ -886,6 +887,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/retention/purge", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleBulkPurge},
 		&mserve.Endpoint{Path: tunnel.PeerForwardPath, Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Internal: true, Handler: hub.HandlePeerForward},
 		&mserve.Endpoint{Path: "/v1/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: auditStore.ListHandler(policy, keys)},
+		&mserve.Endpoint{Path: "/v1/info/version", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: buildinfo.Handler},
 		&mserve.Endpoint{Path: "/metrics", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: metrics.Handler},
 	); err != nil {
 		_ = db.Close()

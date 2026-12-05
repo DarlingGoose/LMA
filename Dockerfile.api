@@ -1,12 +1,24 @@
 FROM golang:1.27.4-bookworm AS build
 
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_DATE=unknown
+
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -o /out/lma .
+RUN CGO_ENABLED=0 go build -trimpath \
+    -ldflags "-s -w -X github.com/DarlingGoose/lma/cmd.Version=${VERSION} -X github.com/DarlingGoose/lma/cmd.Commit=${COMMIT} -X github.com/DarlingGoose/lma/cmd.BuildDate=${BUILD_DATE} -X github.com/DarlingGoose/lma/internal/buildinfo.Version=${VERSION} -X github.com/DarlingGoose/lma/internal/buildinfo.Commit=${COMMIT} -X github.com/DarlingGoose/lma/internal/buildinfo.BuildDate=${BUILD_DATE}" \
+    -o /out/lma .
 
 FROM debian:bookworm-slim
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/lib/lma \

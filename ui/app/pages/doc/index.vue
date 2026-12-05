@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { DOC_CATEGORIES, GITHUB_REPO_URL, getGuidesByCategory } from '~/data/docs'
+import { DOC_CATEGORIES, DOC_GUIDES, GITHUB_REPO_URL, getGuidesByCategory } from '~/data/docs'
 
 definePageMeta({
   layout: 'docs',
@@ -227,7 +227,7 @@ const howItWorksSteps = [
           </p>
         </div>
         <UBadge color="primary" variant="soft" size="sm">
-          11 guides
+          {{ DOC_GUIDES.length }} guides
         </UBadge>
       </div>
 

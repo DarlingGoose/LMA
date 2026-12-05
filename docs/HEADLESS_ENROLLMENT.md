@@ -4,7 +4,7 @@ LMA supports RFC 8628 Device Authorization (`POST /v1/auth/device/authorize`, `G
 
 ## Enrolling a Headless Connector
 
-1. Run `lma auth login --device --server https://lma.darlinggoose.com --profile prod` (or apply the `lma-connector-enroll` Job in `deploy/k8s/headless-connector.yaml`).
+1. Run `lma auth login --device --profile prod` (or apply the `lma-connector-enroll` Job in `deploy/k8s/headless-connector.yaml`). Pass `--server <api-url>` only if self-hosting.
 2. Read the printed one-time `verification_uri` and `user_code` (e.g. `ABCD-EFGH`) from stdout / `kubectl logs`. **The final bearer credential is never logged.**
 3. Open the verification URL in a browser on any machine where you are signed in to LMA, verify the requested connector name, canonical server origin, and capabilities, and click **Approve**.
 4. The CLI receives an origin-bound `lma_dev_*` credential tied to one `connector_id` and saves it with `0600` permissions.

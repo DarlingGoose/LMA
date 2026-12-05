@@ -141,6 +141,8 @@ func newConnectCommand() *cobra.Command {
 				return err
 			}
 
+			go checkAndPrintCLIUpdate(cmd.Context(), cmd.ErrOrStderr(), serverURL, false)
+
 			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), &slog.HandlerOptions{Level: slog.LevelInfo}))
 			runCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -262,7 +264,7 @@ func newConnectCommand() *cobra.Command {
 				}
 			}
 			if len(mergedMCPCfg.Servers) > 0 {
-				mgr, err = mcp.NewManager(mergedMCPCfg, Version, logger)
+				mgr, err = mcp.NewManager(mergedMCPCfg, effectiveCLIVersion(), logger)
 				if err != nil {
 					logger.Warn("mcp manager initialization failed; continuing without mcp servers", "error", err)
 				} else {
@@ -297,7 +299,7 @@ func newConnectCommand() *cobra.Command {
 				ConnectorID:       cred.ConnectorID,
 				Token:             cred.AccessToken,
 				DeviceName:        v.GetString("device-name"),
-				ClientVersion:     Version,
+				ClientVersion:     effectiveCLIVersion(),
 				Capacity:          v.GetInt("capacity"),
 				HeartbeatInterval: v.GetDuration("heartbeat-interval"),
 				Logger:            logger,

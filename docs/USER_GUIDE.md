@@ -7,8 +7,8 @@ Download the archive for your OS/architecture from GitHub Releases and verify `S
 
 ## 2. Sign In (`lma auth login`)
 
-- **Desktop browser flow**: `lma auth login --server https://lma.darlinggoose.com --profile default`
-- **Headless server / Kubernetes (RFC 8628)**: `lma auth login --device --server https://lma.darlinggoose.com --profile prod` — open the printed URL on any signed-in device and approve the one-time user code.
+- **Desktop browser flow**: `lma auth login` (uses `https://lma-api.darlinggoose.com` by default; pass `--server <api-url>` if self-hosting)
+- **Headless server / Kubernetes (RFC 8628)**: `lma auth login --device --profile prod` — open the printed URL on any signed-in device and approve the one-time user code.
 
 ## 3. Connect Local Services
 
