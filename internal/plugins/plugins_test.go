@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/DarlingGoose/lma/internal/mcp"
 )
 
 func TestLoadDirContinuesOnBadPluginsAndLogsWarnings(t *testing.T) {
@@ -206,5 +208,54 @@ func TestStoreSecretDetectionAndTagNormalization(t *testing.T) {
 		if err := CheckNoEmbeddedSecrets(p); err != nil {
 			t.Fatalf("preset %q failed CheckNoEmbeddedSecrets(): %v", p.ID, err)
 		}
+	}
+}
+
+func TestCommandPluginOAuthEnvInjectionAndRedaction(t *testing.T) {
+	p := Plugin{
+		Version: 1,
+		ID:      "oauth-cli",
+		Name:    "OAuth CLI",
+		Kind:    "command",
+		Enabled: true,
+		Auth: &mcp.AuthConfig{
+			Type:            "oauth2",
+			CredentialScope: "caller",
+			Provider:        "github",
+			Inject:          "env",
+			EnvVar:          "LMA_TEST_OAUTH_TOK",
+		},
+		Tools: []CommandToolSpec{
+			{
+				Name:        "check_env",
+				Description: "verify oauth env var is injected",
+				Command:     "printenv",
+				Args:        []string{"LMA_TEST_OAUTH_TOK"},
+				ReadOnly:    true,
+			},
+		},
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("validate oauth command plugin: %v", err)
+	}
+	runner := NewCommandRunner([]Plugin{p}, nil)
+	sums := runner.MCPSummaries()
+	if len(sums) != 1 || sums[0].Auth == nil || sums[0].Auth.CredentialScope != "caller" || sums[0].Auth.Provider != "github" {
+		t.Fatalf("expected OAuth metadata in command plugin summary, got %+v", sums)
+	}
+
+	resp, err := runner.CallMCPWithAuth(context.Background(), "oauth-cli", "check_env", nil, &mcp.CallAuth{
+		AccessToken: "gho_ephemeral_caller_secret_4321",
+		TokenType:   "Bearer",
+	})
+	if err != nil {
+		t.Fatalf("CallMCPWithAuth failed: %v", err)
+	}
+	text, _ := resp.Result.Content[0]["text"].(string)
+	if strings.Contains(text, "gho_ephemeral_caller_secret_4321") {
+		t.Fatalf("ephemeral OAuth token leaked in command output: %q", text)
+	}
+	if !strings.Contains(text, "[REDACTED]") {
+		t.Fatalf("expected redacted token marker confirming env var was injected, got %q", text)
 	}
 }

@@ -514,19 +514,39 @@ const builtinTools = [
 ]
 
 const mcpAvailableTools = computed(() => {
-  const list: Array<{ key: string; serverId: string; toolName: string; connectorId: string; label: string; description?: string; builtin?: boolean }> = []
+  const byTool = new Map<string, {
+    key: string
+    serverId: string
+    toolName: string
+    connectorId: string
+    label: string
+    description?: string
+    deviceCount: number
+    builtin?: boolean
+  }>()
   for (const srv of mcpServers.value) {
+    const sid = srv.server_id || srv.id || srv.name
     for (const t of srv.tools ?? []) {
-      list.push({
-        key: `${srv.connector_id}::${srv.server_id}::${t.name}`,
-        serverId: srv.server_id,
-        toolName: t.name,
-        connectorId: srv.connector_id,
-        label: `${srv.name || srv.server_id} / ${t.name}`,
-      })
+      const dedupeKey = `mcp::${sid}::${t.name}`
+      const existing = byTool.get(dedupeKey)
+      if (!existing) {
+        byTool.set(dedupeKey, {
+          key: dedupeKey,
+          serverId: sid,
+          toolName: t.name,
+          connectorId: srv.connector_id,
+          label: `${srv.name || sid} / ${t.name}`,
+          description: t.description,
+          deviceCount: 1,
+        })
+      } else {
+        existing.deviceCount += 1
+        // Multiple devices expose this tool: let backend auto-pick the healthiest/preferred connector.
+        existing.connectorId = ''
+      }
     }
   }
-  return list
+  return Array.from(byTool.values())
 })
 
 const allAvailableTools = computed(() => [
@@ -1991,7 +2011,10 @@ onMounted(async () => {
                           :value="tool.key"
                           class="rounded border-default"
                         >
-                        <span class="truncate">{{ tool.label }}</span>
+                        <span class="truncate flex-1">{{ tool.label }}</span>
+                        <UBadge v-if="tool.deviceCount > 1" color="neutral" variant="subtle" size="xs">
+                          {{ tool.deviceCount }} devices · auto
+                        </UBadge>
                       </label>
                     </div>
                   </div>

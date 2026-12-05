@@ -16,6 +16,7 @@ func NewRootCommand() *cobra.Command {
 		SilenceErrors: true,
 	}
 	root.AddCommand(newServeCommand())
+	root.AddCommand(newSetupCommand())
 	root.AddCommand(newAuthCommand())
 	root.AddCommand(newOllamaCommand())
 	root.AddCommand(newMCPCommand())

@@ -19,6 +19,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/pluginoauth"
 	"github.com/DarlingGoose/lma/internal/routing"
 	"github.com/DarlingGoose/lma/internal/shares"
 	"github.com/DarlingGoose/lma/internal/tunnel"
@@ -39,6 +40,7 @@ type Service struct {
 	Workspaces         workspace.Store
 	Connectors         tunnel.Store
 	MCPStore           mcp.Store
+	OAuthResolver      *pluginoauth.Resolver
 	Files              *files.Service
 	Shares             *shares.Service
 	FollowUps          FollowUpQueueStore
@@ -546,6 +548,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		memoryOptIn          bool
 		memoryAutoConfirm    bool
 		memoryExtractorModel string
+		memoryEmbeddingModel string
 		instRevID            string
 	)
 
@@ -603,7 +606,16 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			memoryOptIn = true
 			memoryAutoConfirm = retPol.MemoryAutoConfirm
 			memoryExtractorModel = retPol.MemoryExtractorModel
-			recalledMemories = recallMemoriesForTurn(r.Context(), backend, projID, req.Content, 5)
+			memoryEmbeddingModel = retPol.MemoryEmbeddingModel
+			if strings.TrimSpace(memoryEmbeddingModel) != "" {
+				if allConfirmed, lerr := backend.ListMemories(r.Context(), projID, "confirmed"); lerr == nil && len(allConfirmed) > 0 {
+					qVec := s.computeOllamaEmbedding(r.Context(), actor, activeConnectorID, memoryEmbeddingModel, req.Content)
+					recalledMemories = RankMemoriesBySimilarity(allConfirmed, qVec, req.Content, 5)
+				}
+			}
+			if len(recalledMemories) == 0 {
+				recalledMemories = recallMemoriesForTurn(r.Context(), backend, projID, req.Content, 5)
+			}
 		}
 	}
 
@@ -732,7 +744,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	instRevID = usedRevID
 
 	// Build Ollama tool definitions for explicitly allowed MCP and built-in tools.
-	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, req.AllowedTools)
+	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, activeConnectorID, req.AllowedTools)
 	var lazyCatalog *LazyToolCatalog
 	if len(ollamaTools) > LazyToolThreshold {
 		lazyCatalog = NewLazyToolCatalog(ollamaTools, toolMap)
@@ -1561,22 +1573,78 @@ func (s *Service) streamOllamaRound(
 	return fullText.String(), toolCalls, usage, err
 }
 
-func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID string, requested []allowedToolSpec) ([]map[string]any, map[string]allowedToolSpec) {
+type mcpServerCandidate struct {
+	server      mcp.RegisteredServer
+	tool        mcp.RegisteredTool
+	isOwned     bool
+	online      bool
+	isActive    bool
+	activeCount int
+}
+
+// mcpCandidateBetter reports whether a should be preferred over b when multiple
+// connectors expose the same MCP server_id/tool_name.
+func mcpCandidateBetter(a, b mcpServerCandidate) bool {
+	if a.online != b.online {
+		return a.online
+	}
+	if a.isActive != b.isActive {
+		return a.isActive
+	}
+	if a.isOwned != b.isOwned {
+		return a.isOwned
+	}
+	if a.activeCount != b.activeCount {
+		return a.activeCount < b.activeCount
+	}
+	return a.server.ConnectorID < b.server.ConnectorID
+}
+
+func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConnectorID string, requested []allowedToolSpec) ([]map[string]any, map[string]allowedToolSpec) {
 	if len(requested) == 0 || s.MCPStore.DB == nil {
 		return nil, nil
 	}
-	var servers []mcp.RegisteredServer
+	type taggedServer struct {
+		srv     mcp.RegisteredServer
+		isOwned bool
+	}
+	var servers []taggedServer
 	if owned, err := s.MCPStore.ListOwnerServers(ctx, userID); err == nil {
-		servers = append(servers, owned...)
+		for _, srv := range owned {
+			servers = append(servers, taggedServer{srv: srv, isOwned: true})
+		}
 	}
 	if granted, err := s.MCPStore.ListGrantedServers(ctx, userID, []string{"user:" + userID}); err == nil {
-		servers = append(servers, granted...)
+		for _, srv := range granted {
+			servers = append(servers, taggedServer{srv: srv, isOwned: false})
+		}
+	}
+
+	now := time.Now().UTC()
+	connCache := make(map[string]tunnel.ConnectorRecord)
+	getConn := func(connID string) (tunnel.ConnectorRecord, bool) {
+		if rec, ok := connCache[connID]; ok {
+			return rec, true
+		}
+		rec, err := s.Connectors.GetConnector(ctx, connID)
+		if err != nil {
+			return tunnel.ConnectorRecord{}, false
+		}
+		connCache[connID] = rec
+		return rec, true
 	}
 
 	var defs []map[string]any
 	byName := make(map[string]allowedToolSpec)
+	emitted := make(map[string]bool)
+
 	for _, spec := range requested {
-		for _, srv := range servers {
+		if spec.ServerID == BuiltinServerID {
+			continue
+		}
+		var best *mcpServerCandidate
+		for _, entry := range servers {
+			srv := entry.srv
 			if srv.ServerID != spec.ServerID {
 				continue
 			}
@@ -1591,39 +1659,98 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID string, req
 				if t.Name != spec.ToolName {
 					continue
 				}
-				alias := srv.ServerID + "__" + t.Name
-				resolved := allowedToolSpec{
-					ServerID:    srv.ServerID,
-					ToolName:    t.Name,
-					ConnectorID: srv.ConnectorID,
+				online := srv.Enabled && srv.Healthy && now.Before(srv.LeaseExpiresAt)
+				activeCount := 0
+				if rec, ok := getConn(srv.ConnectorID); ok {
+					online = online && rec.IsRoutable(now)
+					activeCount = rec.ActiveCount
 				}
-				byName[alias] = resolved
-				var params any = map[string]any{"type": "object"}
-				if len(t.InputSchema) > 0 {
-					var parsed any
-					if err := json.Unmarshal(t.InputSchema, &parsed); err == nil {
-						params = parsed
-					}
+				cand := mcpServerCandidate{
+					server:      srv,
+					tool:        t,
+					isOwned:     entry.isOwned,
+					online:      online,
+					isActive:    activeConnectorID != "" && srv.ConnectorID == activeConnectorID,
+					activeCount: activeCount,
 				}
-				defs = append(defs, map[string]any{
-					"type": "function",
-					"function": map[string]any{
-						"name":        alias,
-						"description": "[Untrusted MCP tool description] " + t.Description,
-						"parameters":  params,
-					},
-				})
+				if best == nil || mcpCandidateBetter(cand, *best) {
+					cCopy := cand
+					best = &cCopy
+				}
 			}
 		}
+		if best == nil {
+			continue
+		}
+		alias := best.server.ServerID + "__" + best.tool.Name
+		if emitted[alias] {
+			continue
+		}
+		emitted[alias] = true
+		byName[alias] = allowedToolSpec{
+			ServerID:    best.server.ServerID,
+			ToolName:    best.tool.Name,
+			ConnectorID: best.server.ConnectorID,
+			Policy:      spec.Policy,
+		}
+		var params any = map[string]any{"type": "object"}
+		if len(best.tool.InputSchema) > 0 {
+			var parsed any
+			if err := json.Unmarshal(best.tool.InputSchema, &parsed); err == nil {
+				params = parsed
+			}
+		}
+		defs = append(defs, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        alias,
+				"description": "[Untrusted MCP tool description] " + best.tool.Description,
+				"parameters":  params,
+			},
+		})
 	}
 	return defs, byName
 }
 
 func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec allowedToolSpec, args map[string]any) (string, error) {
+	var callAuth *mcp.CallAuth
+	if s.MCPStore.DB != nil {
+		if srv, err := s.MCPStore.GetServer(ctx, spec.ConnectorID, spec.ServerID); err == nil && srv != nil && srv.Auth != nil && srv.Auth.Type == "oauth2" {
+			intKey := strings.TrimSpace(srv.Auth.Provider)
+			if intKey == "" {
+				intKey = srv.ServerID
+			}
+			switch srv.Auth.CredentialScope {
+			case "caller":
+				if s.OAuthResolver == nil {
+					return "", fmt.Errorf("OAuth2 login required for %q (connect in Settings → Integrations)", intKey)
+				}
+				cred, oerr := s.OAuthResolver.ResolveValidToken(ctx, actor.UserID, intKey)
+				if oerr != nil {
+					if errors.Is(oerr, datastore.ErrConnectorOffline) {
+						return "", errors.New("your local `lma data` connector is offline; start `lma data connect` to use your saved OAuth2 credentials")
+					}
+					return "", fmt.Errorf("OAuth2 login required for %q (connect in Settings → Integrations)", intKey)
+				}
+				if terr := pluginoauth.CheckConnectorTrust(cred, actor.UserID, srv.OwnerUserID, srv.ConnectorID); terr != nil {
+					return "", fmt.Errorf("explicit consent required before forwarding your %q OAuth2 token to shared connector %s (approve in Settings → Integrations)", intKey, srv.ConnectorID)
+				}
+				callAuth = &mcp.CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
+			default: // "owner"
+				if s.OAuthResolver != nil {
+					if cred, oerr := s.OAuthResolver.ResolveValidToken(ctx, srv.OwnerUserID, intKey); oerr == nil {
+						callAuth = &mcp.CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
+					}
+				}
+			}
+		}
+	}
+
 	wireBody, err := json.Marshal(mcp.CallRequest{
 		ServerID:  spec.ServerID,
 		ToolName:  spec.ToolName,
 		Arguments: args,
+		Auth:      callAuth,
 	})
 	if err != nil {
 		return "", err
@@ -2035,6 +2162,7 @@ func (s *Service) HandleCreateMemory(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProjectID            string   `json:"project_id"`
 		Status               string   `json:"status"`
+		Category             string   `json:"category"`
 		Content              string   `json:"content"`
 		Tags                 []string `json:"tags"`
 		SourceConversationID string   `json:"source_conversation_id"`
@@ -2064,6 +2192,7 @@ func (s *Service) HandleCreateMemory(w http.ResponseWriter, r *http.Request) {
 		ProjectID:            projID,
 		OwnerUserID:          userID,
 		Status:               req.Status,
+		Category:             normalizeMemoryCategory(req.Category),
 		Content:              req.Content,
 		Tags:                 req.Tags,
 		SourceConversationID: req.SourceConversationID,
@@ -2087,6 +2216,7 @@ func (s *Service) HandleUpdateMemory(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProjectID          string   `json:"project_id"`
 		Status             string   `json:"status"`
+		Category           string   `json:"category"`
 		Content            string   `json:"content"`
 		Tags               []string `json:"tags"`
 		RetainOnChatDelete *bool    `json:"retain_on_chat_delete"`
@@ -2124,6 +2254,9 @@ func (s *Service) HandleUpdateMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Status != "" {
 		target.Status = req.Status
+	}
+	if strings.TrimSpace(req.Category) != "" {
+		target.Category = normalizeMemoryCategory(req.Category)
 	}
 	if strings.TrimSpace(req.Content) != "" {
 		target.Content = req.Content
@@ -2235,6 +2368,7 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 		MemoryOptIn          bool   `json:"memory_opt_in"`
 		MemoryAutoConfirm    bool   `json:"memory_auto_confirm"`
 		MemoryExtractorModel string `json:"memory_extractor_model"`
+		MemoryEmbeddingModel string `json:"memory_embedding_model"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -2265,6 +2399,7 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 		MemoryOptIn:          req.MemoryOptIn,
 		MemoryAutoConfirm:    req.MemoryAutoConfirm,
 		MemoryExtractorModel: strings.TrimSpace(req.MemoryExtractorModel),
+		MemoryEmbeddingModel: strings.TrimSpace(req.MemoryEmbeddingModel),
 	})
 	if err != nil {
 		writeErrForStore(w, err)

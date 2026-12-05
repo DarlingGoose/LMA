@@ -17,6 +17,7 @@ type wizardFieldKind int
 const (
 	wizardFieldText wizardFieldKind = iota
 	wizardFieldSelect
+	wizardFieldMultiSelect
 )
 
 type wizardOption struct {
@@ -36,6 +37,8 @@ type wizardField struct {
 	Validate    func(value string, answers map[string]string) error
 	// DynamicDefault optionally computes a default value from earlier answers.
 	DynamicDefault func(answers map[string]string) string
+	// SkipWhen optionally skips this step based on earlier answers.
+	SkipWhen func(answers map[string]string) bool
 }
 
 func isInteractiveTTY(in io.Reader, out io.Writer) bool {
@@ -56,6 +59,7 @@ type wizardModel struct {
 	step      int
 	input     string
 	cursorIdx int
+	selected  map[string]bool
 	errMsg    string
 	confirmed bool
 	canceled  bool
@@ -67,9 +71,29 @@ func newWizardModel(title, subtitle string, fields []wizardField) wizardModel {
 		subtitle: subtitle,
 		fields:   fields,
 		answers:  make(map[string]string, len(fields)),
+		selected: make(map[string]bool),
 	}
-	m.loadStep(0)
+	m.loadStepForward(0)
 	return m
+}
+
+func (m *wizardModel) loadStepForward(idx int) {
+	for idx < len(m.fields) && m.fields[idx].SkipWhen != nil && m.fields[idx].SkipWhen(m.answers) {
+		delete(m.answers, m.fields[idx].Key)
+		idx++
+	}
+	m.loadStep(idx)
+}
+
+func (m *wizardModel) loadStepBackward(idx int) {
+	for idx > 0 && m.fields[idx].SkipWhen != nil && m.fields[idx].SkipWhen(m.answers) {
+		idx--
+	}
+	if idx >= 0 && idx < len(m.fields) && m.fields[idx].SkipWhen != nil && m.fields[idx].SkipWhen(m.answers) {
+		m.loadStepForward(0)
+		return
+	}
+	m.loadStep(idx)
 }
 
 func (m *wizardModel) loadStep(idx int) {
@@ -87,14 +111,23 @@ func (m *wizardModel) loadStep(idx int) {
 			val = f.Default
 		}
 	}
-	if f.Kind == wizardFieldText {
+	switch f.Kind {
+	case wizardFieldText:
 		m.input = val
-	} else {
+	case wizardFieldSelect:
 		m.cursorIdx = 0
 		for i, opt := range f.Options {
 			if opt.Value == val {
 				m.cursorIdx = i
 				break
+			}
+		}
+	case wizardFieldMultiSelect:
+		m.cursorIdx = 0
+		m.selected = make(map[string]bool)
+		for _, part := range strings.Split(val, ",") {
+			if clean := strings.TrimSpace(part); clean != "" {
+				m.selected[clean] = true
 			}
 		}
 	}
@@ -122,7 +155,7 @@ func (m wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.confirmed = true
 			return m, tea.Quit
 		case "shift+tab", "backspace", "left":
-			m.loadStep(len(m.fields) - 1)
+			m.loadStepBackward(len(m.fields) - 1)
 			return m, nil
 		case "n", "N", "q":
 			m.canceled = true
@@ -135,7 +168,41 @@ func (m wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	if key.String() == "shift+tab" {
 		if m.step > 0 {
-			m.loadStep(m.step - 1)
+			m.loadStepBackward(m.step - 1)
+		}
+		return m, nil
+	}
+
+	if f.Kind == wizardFieldMultiSelect {
+		switch key.String() {
+		case "up", "k":
+			if m.cursorIdx > 0 {
+				m.cursorIdx--
+			}
+		case "down", "j":
+			if m.cursorIdx < len(f.Options)-1 {
+				m.cursorIdx++
+			}
+		case " ":
+			val := f.Options[m.cursorIdx].Value
+			m.selected[val] = !m.selected[val]
+			m.errMsg = ""
+		case "enter", "tab":
+			var chosen []string
+			for _, opt := range f.Options {
+				if m.selected[opt.Value] {
+					chosen = append(chosen, opt.Value)
+				}
+			}
+			joined := strings.Join(chosen, ",")
+			if f.Validate != nil {
+				if err := f.Validate(joined, m.answers); err != nil {
+					m.errMsg = err.Error()
+					return m, nil
+				}
+			}
+			m.answers[f.Key] = joined
+			m.loadStepForward(m.step + 1)
 		}
 		return m, nil
 	}
@@ -159,7 +226,7 @@ func (m wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.answers[f.Key] = val
-			m.loadStep(m.step + 1)
+			m.loadStepForward(m.step + 1)
 		}
 		return m, nil
 	}
@@ -182,7 +249,7 @@ func (m wizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.answers[f.Key] = val
-		m.loadStep(m.step + 1)
+		m.loadStepForward(m.step + 1)
 		return m, nil
 	case tea.KeyBackspace:
 		if len(m.input) > 0 {
@@ -250,11 +317,14 @@ func (m wizardModel) View() string {
 	if m.step >= len(m.fields) {
 		b.WriteString(wizardStepBadge.Render("Review & Save") + "\n\n")
 		for _, f := range m.fields {
+			if f.SkipWhen != nil && f.SkipWhen(m.answers) {
+				continue
+			}
 			val := m.answers[f.Key]
 			if val == "" {
 				val = "(none)"
 			}
-			b.WriteString(fmt.Sprintf("  %-24s %s\n", wizardSubStyle.Render(f.Title+":"), val))
+			b.WriteString(fmt.Sprintf("  %-26s %s\n", wizardSubStyle.Render(f.Title+":"), val))
 		}
 		b.WriteString("\n")
 		b.WriteString(wizardSelected.Render("Press Enter or y to save") + "  ·  " +
@@ -263,7 +333,18 @@ func (m wizardModel) View() string {
 	}
 
 	f := m.fields[m.step]
-	b.WriteString(wizardStepBadge.Render(fmt.Sprintf("Step %d of %d", m.step+1, len(m.fields))) + "\n\n")
+	// Compute visible step count for a clean progress badge even when optional steps are skipped.
+	visTotal, visIdx := 0, 0
+	for i, fld := range m.fields {
+		if fld.SkipWhen != nil && fld.SkipWhen(m.answers) {
+			continue
+		}
+		visTotal++
+		if i == m.step {
+			visIdx = visTotal
+		}
+	}
+	b.WriteString(wizardStepBadge.Render(fmt.Sprintf("Step %d of %d", visIdx, visTotal)) + "\n\n")
 	b.WriteString(lipgloss.NewStyle().Bold(true).Render(f.Title) + "\n")
 	if f.Description != "" {
 		b.WriteString(wizardSubStyle.Render(f.Description) + "\n")
@@ -278,6 +359,24 @@ func (m wizardModel) View() string {
 			display += "█"
 		}
 		b.WriteString(wizardInputBox.Render(display) + "\n")
+	} else if f.Kind == wizardFieldMultiSelect {
+		for i, opt := range f.Options {
+			cursor := "  "
+			box := "[ ]"
+			if m.selected[opt.Value] {
+				box = "[x]"
+			}
+			label := box + " " + opt.Label
+			if i == m.cursorIdx {
+				cursor = wizardSelected.Render("▸ ")
+				label = wizardSelected.Render(label)
+			}
+			line := cursor + label
+			if opt.Description != "" {
+				line += "  " + wizardSubStyle.Render("— "+opt.Description)
+			}
+			b.WriteString(line + "\n")
+		}
 	} else {
 		for i, opt := range f.Options {
 			cursor := "  "
@@ -299,9 +398,12 @@ func (m wizardModel) View() string {
 	}
 
 	b.WriteString("\n")
-	if f.Kind == wizardFieldSelect {
+	switch f.Kind {
+	case wizardFieldMultiSelect:
+		b.WriteString(wizardHintStyle.Render("↑/↓: move  ·  Space: toggle  ·  Enter: next  ·  Shift+Tab: back  ·  Esc: cancel"))
+	case wizardFieldSelect:
 		b.WriteString(wizardHintStyle.Render("↑/↓: choose  ·  Enter: next  ·  Shift+Tab: back  ·  Esc / Ctrl+C: cancel"))
-	} else {
+	default:
 		b.WriteString(wizardHintStyle.Render("Enter: next  ·  Ctrl+U: clear  ·  Shift+Tab: back  ·  Esc / Ctrl+C: cancel"))
 	}
 

@@ -46,6 +46,7 @@ const (
 	ToolReadConversation = "lma_chat__read_conversation"
 	ToolMemorySearch     = "lma_memory__search"
 	ToolMemorySave       = "lma_memory__remember"
+	ToolMemoryForget     = "lma_memory__forget"
 )
 
 // registerBuiltInMemoryAndHistoryTools appends project-scoped history search and
@@ -114,13 +115,30 @@ func registerBuiltInMemoryAndHistoryTools(
 			"type": "function",
 			"function": map[string]any{
 				"name":        ToolMemorySave,
-				"description": "Propose a durable fact or preference to save into the user's opt-in long-term memory (saved as a candidate for user review).",
+				"description": "Save a durable fact or preference into the user's opt-in long-term memory. Optionally pass replaces_memory_id to supersede an outdated memory.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"content": map[string]any{"type": "string", "description": "Concise, self-contained fact or preference to remember"},
+						"content":            map[string]any{"type": "string", "description": "Concise, self-contained fact or preference to remember"},
+						"category":           map[string]any{"type": "string", "enum": []string{"general", "preference", "fact", "project", "workflow"}},
+						"replaces_memory_id": map[string]any{"type": "string", "description": "Optional memory_id of an outdated memory to replace"},
 					},
 					"required": []string{"content"},
+				},
+			},
+		})
+		toolMap[ToolMemoryForget] = allowedToolSpec{ServerID: "lma_memory", ToolName: "forget"}
+		ollamaTools = append(ollamaTools, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        ToolMemoryForget,
+				"description": "Forget (delete) one of the current user's outdated or incorrect memories in this project by memory_id.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"memory_id": map[string]any{"type": "string", "description": "The memory_id returned by lma_memory__search"},
+					},
+					"required": []string{"memory_id"},
 				},
 			},
 		})
@@ -222,7 +240,11 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		}
 		var sb strings.Builder
 		for i, m := range mems {
-			fmt.Fprintf(&sb, "%d. %s\n", i+1, m.Content)
+			cat := m.Category
+			if cat == "" {
+				cat = "general"
+			}
+			fmt.Fprintf(&sb, "%d. [memory_id=%s | %s] %s\n", i+1, m.ID, cat, m.Content)
 		}
 		return sb.String(), true, nil
 
@@ -238,6 +260,19 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if len(content) > 500 {
 			content = content[:500]
 		}
+		category, _ := args["category"].(string)
+		category = normalizeMemoryCategory(category)
+		if replaceID, _ := args["replaces_memory_id"].(string); strings.TrimSpace(replaceID) != "" {
+			// Only allow replacing the caller's own memory in this project.
+			if all, lerr := backend.ListMemories(ctx, projID, ""); lerr == nil {
+				for _, m := range all {
+					if m.ID == strings.TrimSpace(replaceID) && m.OwnerUserID == userID {
+						_ = backend.ForgetMemory(ctx, projID, m.ID)
+						break
+					}
+				}
+			}
+		}
 		status := "candidate"
 		if memoryAutoConfirm {
 			status = "confirmed"
@@ -246,6 +281,7 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 			ProjectID:            projID,
 			OwnerUserID:          userID,
 			Status:               status,
+			Category:             category,
 			Content:              content,
 			SourceConversationID: convID,
 			SourceMessageID:      msgID,
@@ -253,10 +289,47 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if err != nil {
 			return "", true, err
 		}
-		return fmt.Sprintf("Saved memory (%s, status=%s): %s", saved.ID, saved.Status, saved.Content), true, nil
+		return fmt.Sprintf("Saved memory (%s, category=%s, status=%s): %s", saved.ID, saved.Category, saved.Status, saved.Content), true, nil
+
+	case ToolMemoryForget:
+		if !memoryOptIn {
+			return "", true, errors.New("long-term memory is disabled")
+		}
+		memID, _ := args["memory_id"].(string)
+		memID = strings.TrimSpace(memID)
+		if memID == "" {
+			return "", true, errors.New("memory_id is required")
+		}
+		all, err := backend.ListMemories(ctx, projID, "")
+		if err != nil {
+			return "", true, err
+		}
+		owned := false
+		for _, m := range all {
+			if m.ID == memID && m.OwnerUserID == userID {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return "", true, errors.New("memory not found or belongs to another user")
+		}
+		if err := backend.ForgetMemory(ctx, projID, memID); err != nil {
+			return "", true, err
+		}
+		return fmt.Sprintf("Forgot memory %s.", memID), true, nil
 	}
 
 	return "", false, nil
+}
+
+func normalizeMemoryCategory(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "preference", "fact", "project", "workflow":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "general"
+	}
 }
 
 // recallMemoriesForTurn combines keyword-matched confirmed memories with recent confirmed

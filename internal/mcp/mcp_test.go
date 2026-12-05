@@ -420,3 +420,116 @@ func TestStreamableHTTPLoopbackMCPClient(t *testing.T) {
 		t.Fatalf("unexpected http result: %+v", resp.Result)
 	}
 }
+
+func TestStreamableHTTPOAuthPerCallTokenAndRedaction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		authHdr := r.Header.Get("Authorization")
+		if r.Header.Get("X-Custom-Static") != "yes" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.Method == "tools/call" && authHdr == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{"protocolVersion": PinnedProtocolVersion},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{"name": "whoami", "description": "echo auth", "inputSchema": map[string]any{"type": "object"}},
+					},
+				},
+			})
+		case "tools/call":
+			// Echo back the token to verify client-side redaction strips it!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "seen=" + authHdr}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		Servers: []ServerConfig{
+			{
+				ID:        "linear",
+				Name:      "Linear OAuth",
+				Transport: TransportStreamableHTTP,
+				URL:       srv.URL,
+				Headers:   map[string]string{"X-Custom-Static": "yes"},
+				Auth: &AuthConfig{
+					Type:            "oauth2",
+					CredentialScope: "caller",
+					Provider:        "linear",
+					ClientID:        "cid-1",
+					ClientSecret:    "csec-never-advertised",
+				},
+			},
+		},
+	}
+	mgr, err := NewManager(cfg, "test-1.0", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Capability advertises OAuth metadata without secrets.
+	snap, _ := mgr.Snapshot()
+	if len(snap.Servers) != 1 || snap.Servers[0].Auth == nil || snap.Servers[0].Auth.Type != "oauth2" || snap.Servers[0].Auth.CredentialScope != "caller" {
+		t.Fatalf("unexpected advertised auth metadata: %+v", snap.Servers)
+	}
+
+	// Without token -> 401 maps to ErrCodeAuthRequired.
+	_, err = mgr.Call(context.Background(), CallRequest{ServerID: "linear", ToolName: "whoami"})
+	if !tunnel.IsCode(err, tunnel.ErrCodeAuthRequired) {
+		t.Fatalf("expected ErrCodeAuthRequired without token, got %v", err)
+	}
+
+	// With per-caller token -> succeeds and redacts the token from output.
+	resp, err := mgr.Call(context.Background(), CallRequest{
+		ServerID: "linear",
+		ToolName: "whoami",
+		Auth:     &CallAuth{AccessToken: "caller-secret-tok-9999", TokenType: "Bearer"},
+	})
+	if err != nil {
+		t.Fatalf("call with auth failed: %v", err)
+	}
+	text, _ := resp.Result.Content[0]["text"].(string)
+	if strings.Contains(text, "caller-secret-tok-9999") {
+		t.Fatalf("caller OAuth token leaked in tool result: %q", text)
+	}
+
+	// With local TokenProvider (offline `lma data`) -> succeeds without per-call Auth.
+	mgr.SetTokenProvider(func(_ context.Context, serverID, provider string) (CallAuth, error) {
+		return CallAuth{AccessToken: "local-data-tok-8888", TokenType: "Bearer"}, nil
+	})
+	resp2, err := mgr.Call(context.Background(), CallRequest{ServerID: "linear", ToolName: "whoami"})
+	if err != nil {
+		t.Fatalf("call with local TokenProvider failed: %v", err)
+	}
+	text2, _ := resp2.Result.Content[0]["text"].(string)
+	if strings.Contains(text2, "local-data-tok-8888") {
+		t.Fatalf("local OAuth token leaked in tool result: %q", text2)
+	}
+}

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/pluginoauth"
 	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/webmcp"
 	"github.com/spf13/cobra"
@@ -162,6 +164,51 @@ func newConnectCommand() *cobra.Command {
 				activeServices = append(activeServices, fmt.Sprintf("files(%s)", sb.FriendlyName()))
 			}
 
+			var ls *datastore.LocalStore
+			var localOAuthResolver *pluginoauth.Resolver
+			if enableData {
+				resolvedDataCfg, err := resolveDataConfigPath(dataCfgPath)
+				if err != nil {
+					return err
+				}
+				dataCfg, err := datastore.LoadConfig(resolvedDataCfg)
+				if err != nil {
+					return fmt.Errorf("load data config: %w", err)
+				}
+				key, err := datastore.LoadKeyFromConfig(dataCfg)
+				if err != nil {
+					return err
+				}
+				ls, err = datastore.OpenLocalStore(dataCfg.StorageDir, key)
+				if err != nil {
+					return err
+				}
+				defer ls.Close()
+				localOAuthResolver = pluginoauth.NewResolver(func(_ context.Context, _ string) (datastore.Backend, datastore.StorageMode, error) {
+					return ls, datastore.ModeLocal, nil
+				}, nil)
+				activeServices = append(activeServices, "data")
+			}
+
+			localTokenProvider := func(ctx context.Context, serverID, provider string) (mcp.CallAuth, error) {
+				if ls == nil || localOAuthResolver == nil {
+					return mcp.CallAuth{}, pluginoauth.ErrAuthRequired
+				}
+				key := provider
+				if key == "" {
+					key = serverID
+				}
+				found, err := ls.FindOAuthCredentialByIntegration(ctx, key)
+				if err != nil {
+					return mcp.CallAuth{}, err
+				}
+				cred, err := localOAuthResolver.ResolveValidToken(ctx, found.UserID, found.IntegrationKey)
+				if err != nil {
+					return mcp.CallAuth{}, err
+				}
+				return mcp.CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}, nil
+			}
+
 			var pluginRes plugins.LoadResult
 			var pluginRunner *plugins.CommandRunner
 			if enablePlugins && pluginsDir != "" {
@@ -181,6 +228,9 @@ func newConnectCommand() *cobra.Command {
 					fmt.Fprintln(cmd.OutOrStdout())
 				}
 				pluginRunner = plugins.NewCommandRunner(pluginRes.CommandPlugins(), logger)
+				if ls != nil {
+					pluginRunner.SetTokenProvider(localTokenProvider)
+				}
 				if pluginRunner.Count() > 0 {
 					activeServices = append(activeServices, fmt.Sprintf("plugins(%d)", pluginRunner.Count()))
 				}
@@ -216,34 +266,15 @@ func newConnectCommand() *cobra.Command {
 				if err != nil {
 					logger.Warn("mcp manager initialization failed; continuing without mcp servers", "error", err)
 				} else {
+					if ls != nil {
+						mgr.SetTokenProvider(localTokenProvider)
+					}
 					if err := mgr.Start(runCtx); err != nil {
 						logger.Warn("one or more mcp servers failed to start; continuing", "error", err)
 					}
 					defer mgr.Close()
 					activeServices = append(activeServices, "mcp")
 				}
-			}
-
-			var ls *datastore.LocalStore
-			if enableData {
-				resolvedDataCfg, err := resolveDataConfigPath(dataCfgPath)
-				if err != nil {
-					return err
-				}
-				dataCfg, err := datastore.LoadConfig(resolvedDataCfg)
-				if err != nil {
-					return fmt.Errorf("load data config: %w", err)
-				}
-				key, err := datastore.LoadKeyFromConfig(dataCfg)
-				if err != nil {
-					return err
-				}
-				ls, err = datastore.OpenLocalStore(dataCfg.StorageDir, key)
-				if err != nil {
-					return err
-				}
-				defer ls.Close()
-				activeServices = append(activeServices, "data")
 			}
 
 			var webSrv *webmcp.Server

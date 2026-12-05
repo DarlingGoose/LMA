@@ -29,6 +29,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/models"
 	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/peerauth"
+	"github.com/DarlingGoose/lma/internal/pluginoauth"
 	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/presence"
 	"github.com/DarlingGoose/lma/internal/scheduler"
@@ -287,6 +288,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := pluginoauth.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	shareStore := shares.Store{DB: db}
 	if err := shareStore.EnsureSchema(ctx); err != nil {
 		_ = db.Close()
@@ -523,7 +528,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		},
 	}
 	dataSvc := datastore.Service{
-		Hosted:     datastore.HostedStore{DB: db},
+		Hosted:     datastore.HostedStore{DB: db, EncryptionKey: datastore.DeriveEncryptionKey(cfg.SessionSecret)},
 		Workspaces: workspaceSvc.Store,
 		Connectors: tunnel.Store{DB: db},
 		Hub:        hub,
@@ -541,6 +546,30 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 				Decision:   decision,
 				StatusCode: statusCode,
 			})
+		},
+	}
+	pluginOAuthResolver := pluginoauth.NewResolver(func(ctx context.Context, userID string) (datastore.Backend, datastore.StorageMode, error) {
+		backend, mode, _, err := dataSvc.ResolveBackend(ctx, userID, "")
+		return backend, mode, err
+	}, nil)
+	mcpSvc.OAuthResolver = pluginOAuthResolver
+	publicAPIURL := ""
+	if cfg.PublicURL != nil {
+		publicAPIURL = cfg.PublicURL.String()
+	}
+	pluginOAuthSvc := pluginoauth.Service{
+		Resolver:     pluginOAuthResolver,
+		States:       &pluginoauth.StateStore{DB: db},
+		PublicAPIURL: publicAPIURL,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		LookupAuth: func(ctx context.Context, connectorID, serverID string) (*tunnel.MCPAuthMetadata, error) {
+			srv, err := mcpSvc.Store.GetServer(ctx, connectorID, serverID)
+			if err != nil || srv == nil {
+				return nil, err
+			}
+			return srv.Auth, nil
 		},
 	}
 	filesSvc := files.Service{
@@ -591,8 +620,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		DataStore:  dataSvc,
 		Workspaces: workspaceSvc.Store,
 		Connectors: tunnel.Store{DB: db},
-		MCPStore:   mcpStore,
-		Files:      &filesSvc,
+		MCPStore:      mcpStore,
+		OAuthResolver: pluginOAuthResolver,
+		Files:         &filesSvc,
 		Shares:     &shareSvc,
 		FollowUps:  followUpStore,
 		Hub:        hub,
@@ -783,6 +813,11 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/mcp/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleListAudit},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/policy", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleSetToolPolicy},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/call", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleCallTool},
+		&mserve.Endpoint{Path: "/v1/integrations/oauth", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleList},
+		&mserve.Endpoint{Path: "/v1/integrations/oauth/start", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleStart},
+		&mserve.Endpoint{Path: "/v1/integrations/oauth/callback", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleCallback},
+		&mserve.Endpoint{Path: "/v1/integrations/oauth/{integrationKey}/trust", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleSetTrust},
+		&mserve.Endpoint{Path: "/v1/integrations/oauth/{integrationKey}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleDelete},
 		&mserve.Endpoint{Path: "/v1/workspaces", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListWorkspaces},
 		&mserve.Endpoint{Path: "/v1/workspaces", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateWorkspace},
 		&mserve.Endpoint{Path: "/v1/workspaces/join/preview", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandlePreviewInviteLink},

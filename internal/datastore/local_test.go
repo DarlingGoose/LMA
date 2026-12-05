@@ -1,7 +1,9 @@
 package datastore
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -170,5 +172,102 @@ func TestLocalStoreEncryptionLockingSearchRetentionAndBackup(t *testing.T) {
 	retRep, err := store2.ApplyRetention(ctx, "user-1", "proj-1", time.Now().UTC().Add(10*24*time.Hour))
 	if err != nil || retRep.DeletedConversations != 1 {
 		t.Fatalf("expected retention to delete 1 expired conversation, got rep=%+v err=%v", retRep, err)
+	}
+}
+
+func TestLocalStoreOAuthCredentialsEncryptedAndCAS(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(t.TempDir(), "data.key")
+	key, err := GenerateKeyFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenLocalStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	exp := time.Now().UTC().Add(time.Hour)
+	saved, err := store.UpsertOAuthCredential(ctx, OAuthCredential{
+		UserID:         "user-1",
+		IntegrationKey: "github",
+		Provider:       "github",
+		AccessToken:    "gho_super_secret_access_1234",
+		RefreshToken:   "ghr_super_secret_refresh_5678",
+		Scopes:         []string{"repo", "read:user"},
+		ExpiresAt:      &exp,
+	}, 0)
+	if err != nil {
+		t.Fatalf("upsert oauth cred: %v", err)
+	}
+	if saved.Version != 1 {
+		t.Fatalf("expected version 1, got %d", saved.Version)
+	}
+
+	// Verify raw DB file on disk does NOT contain plaintext access/refresh tokens.
+	rawDB, err := os.ReadFile(filepath.Join(dir, dbFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(rawDB, []byte("gho_super_secret_access_1234")) || bytes.Contains(rawDB, []byte("ghr_super_secret_refresh_5678")) {
+		t.Fatal("plaintext OAuth token found in encrypted local data store")
+	}
+
+	// CAS update with stale version fails with ErrVersionConflict.
+	if _, err := store.UpsertOAuthCredential(ctx, OAuthCredential{
+		UserID:         "user-1",
+		IntegrationKey: "github",
+		AccessToken:    "gho_stale",
+	}, 99); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict, got %v", err)
+	}
+
+	// CAS update with matching version succeeds and bumps version to 2.
+	updated, err := store.UpsertOAuthCredential(ctx, OAuthCredential{
+		UserID:            "user-1",
+		IntegrationKey:    "github",
+		Provider:          "github",
+		AccessToken:       "gho_rotated_access",
+		RefreshToken:      "ghr_rotated_refresh",
+		TrustedConnectors: []string{"conn-friend-1"},
+	}, 1)
+	if err != nil {
+		t.Fatalf("cas update: %v", err)
+	}
+	if updated.Version != 2 {
+		t.Fatalf("expected version 2, got %d", updated.Version)
+	}
+
+	// Reopen store and verify persistence via HandleLocalRPC.
+	_ = store.Close()
+	store2, err := OpenLocalStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store2.Close()
+
+	listReq, _ := json.Marshal(DataRPCRequest{
+		Op:      "list_oauth_credentials",
+		Payload: json.RawMessage(`{"user_id":"user-1"}`),
+	})
+	rawResp := HandleLocalRPC(ctx, store2, listReq)
+	var rpcResp DataRPCResponse
+	if err := json.Unmarshal(rawResp, &rpcResp); err != nil || !rpcResp.OK {
+		t.Fatalf("rpc list failed: %s", string(rawResp))
+	}
+	var listed []OAuthCredential
+	if err := json.Unmarshal(rpcResp.Payload, &listed); err != nil || len(listed) != 1 {
+		t.Fatalf("expected 1 listed cred, got %+v err=%v", listed, err)
+	}
+	if listed[0].AccessToken != "gho_rotated_access" || len(listed[0].TrustedConnectors) != 1 {
+		t.Fatalf("unexpected cred after reopen: %+v", listed[0])
+	}
+
+	if err := store2.DeleteOAuthCredential(ctx, "user-1", "github"); err != nil {
+		t.Fatalf("delete oauth cred: %v", err)
+	}
+	if _, err := store2.GetOAuthCredential(ctx, "user-1", "github"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }

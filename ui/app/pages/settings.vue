@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { MemoryRecord, RegistrationInvite, RetentionPolicy, UserInstructions } from '~/types/api'
+import type { MemoryRecord, OAuthCredentialSummary, RegistrationInvite, RetentionPolicy, UserInstructions } from '~/types/api'
 
 const route = useRoute()
 const api = useApi()
@@ -8,7 +8,7 @@ const { user, fetchUser } = useAuth()
 const { themes, activeTheme, setTheme, resetToSystemDefault } = useTheme()
 const { storageMode, activeProjectId, refreshStorageMode } = useWorkspaceContext()
 
-type SettingsTab = 'appearance' | 'instructions' | 'memory' | 'storage' | 'sharing' | 'invites'
+type SettingsTab = 'appearance' | 'instructions' | 'memory' | 'storage' | 'sharing' | 'integrations' | 'invites'
 const activeTab = ref<SettingsTab>('appearance')
 
 const tabItems = computed<Array<{ id: SettingsTab; label: string; icon: string }>>(() => {
@@ -18,6 +18,7 @@ const tabItems = computed<Array<{ id: SettingsTab; label: string; icon: string }
     { id: 'memory', label: 'Memory (Opt-in)', icon: 'i-lucide-brain' },
     { id: 'storage', label: 'Storage & Retention', icon: 'i-lucide-database' },
     { id: 'sharing', label: 'Sharing & Apps', icon: 'i-lucide-share-2' },
+    { id: 'integrations', label: 'Integrations & OAuth', icon: 'i-lucide-key-round' },
   ]
   if (user.value?.is_admin) {
     base.push({ id: 'invites', label: 'Admin & Invites', icon: 'i-lucide-ticket' })
@@ -76,6 +77,67 @@ const savingInstructions = ref(false)
 const memories = ref<MemoryRecord[]>([])
 const memorySearch = ref('')
 const memoryLoading = ref(false)
+const memoryCategoryFilter = ref('all')
+const memoryCategories = ['general', 'preference', 'fact', 'project', 'workflow'] as const
+const newMemoryContent = ref('')
+const newMemoryCategory = ref('preference')
+const addingMemory = ref(false)
+const editingMemoryId = ref<string | null>(null)
+const editingMemoryContent = ref('')
+const editingMemoryCategory = ref('general')
+
+const filteredMemories = computed(() => {
+  if (memoryCategoryFilter.value === 'all') return memories.value
+  return memories.value.filter(m => (m.category || 'general') === memoryCategoryFilter.value)
+})
+
+async function createManualMemory() {
+  if (!newMemoryContent.value.trim()) return
+  addingMemory.value = true
+  try {
+    await api.request('/v1/chat/memories', {
+      method: 'POST',
+      body: {
+        project_id: activeProjectId.value || undefined,
+        status: 'confirmed',
+        category: newMemoryCategory.value,
+        content: newMemoryContent.value.trim(),
+      },
+    })
+    newMemoryContent.value = ''
+    toast.add({ title: 'Memory saved', color: 'success' })
+    await loadMemories()
+  } catch (e) {
+    toast.add({ title: 'Could not save memory', description: String(e), color: 'error' })
+  } finally {
+    addingMemory.value = false
+  }
+}
+
+function startEditMemory(mem: MemoryRecord) {
+  editingMemoryId.value = mem.id
+  editingMemoryContent.value = mem.content
+  editingMemoryCategory.value = mem.category || 'general'
+}
+
+async function saveEditedMemory(id: string) {
+  if (!editingMemoryContent.value.trim()) return
+  try {
+    await api.request(`/v1/chat/memories/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: {
+        project_id: activeProjectId.value || undefined,
+        content: editingMemoryContent.value.trim(),
+        category: editingMemoryCategory.value,
+      },
+    })
+    editingMemoryId.value = null
+    toast.add({ title: 'Memory updated', color: 'success' })
+    await loadMemories()
+  } catch (e) {
+    toast.add({ title: 'Update failed', description: String(e), color: 'error' })
+  }
+}
 
 // Retention & storage state
 const retention = ref<RetentionPolicy>({
@@ -201,6 +263,7 @@ async function saveRetention() {
         memory_opt_in: retention.value.memory_opt_in,
         memory_auto_confirm: Boolean(retention.value.memory_auto_confirm),
         memory_extractor_model: retention.value.memory_extractor_model || '',
+        memory_embedding_model: retention.value.memory_embedding_model || '',
       },
     })
     toast.add({ title: 'Retention & memory preferences saved', color: 'success' })
@@ -756,7 +819,110 @@ async function copyInviteText(value: string, label: string) {
   }
 }
 
+// Plugin & MCP OAuth2 integrations state
+const oauthCredentials = ref<OAuthCredentialSummary[]>([])
+const oauthStorageMode = ref<string>('hosted')
+const oauthOffline = ref(false)
+const oauthOfflineNotice = ref('')
+const oauthLoading = ref(false)
+const oauthStarting = ref(false)
+
+const newOAuthKey = ref('')
+const newOAuthResourceURL = ref('')
+const newOAuthAuthURL = ref('')
+const newOAuthTokenURL = ref('')
+const newOAuthClientID = ref('')
+const newOAuthScopes = ref('')
+const trustConnectorInput = ref<Record<string, string>>({})
+
+async function loadOAuthIntegrations() {
+  oauthLoading.value = true
+  try {
+    const res = await api.request<{
+      credentials?: OAuthCredentialSummary[]
+      storage_mode?: string
+      connector_offline?: boolean
+      offline_notice?: string
+    }>('/v1/integrations/oauth')
+    oauthCredentials.value = res.credentials ?? []
+    oauthStorageMode.value = res.storage_mode || 'hosted'
+    oauthOffline.value = Boolean(res.connector_offline)
+    oauthOfflineNotice.value = res.offline_notice || ''
+  } catch {
+    oauthCredentials.value = []
+  } finally {
+    oauthLoading.value = false
+  }
+}
+
+async function startOAuthIntegration() {
+  if (!newOAuthKey.value.trim()) {
+    toast.add({ title: 'Integration key required', description: 'Enter a provider or server ID (e.g. github, linear).', color: 'warning' })
+    return
+  }
+  oauthStarting.value = true
+  try {
+    const scopes = newOAuthScopes.value
+      .split(/[\s,]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+    const res = await api.request<{ authorize_url: string }>('/v1/integrations/oauth/start', {
+      method: 'POST',
+      body: {
+        integration_key: newOAuthKey.value.trim(),
+        provider: newOAuthKey.value.trim(),
+        resource_url: newOAuthResourceURL.value.trim() || undefined,
+        auth_url: newOAuthAuthURL.value.trim() || undefined,
+        token_url: newOAuthTokenURL.value.trim() || undefined,
+        client_id: newOAuthClientID.value.trim() || undefined,
+        scopes: scopes.length > 0 ? scopes : undefined,
+      },
+    })
+    if (res.authorize_url) {
+      window.location.href = res.authorize_url
+    }
+  } catch (e) {
+    toast.add({ title: 'OAuth start failed', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  } finally {
+    oauthStarting.value = false
+  }
+}
+
+async function setOAuthConnectorTrust(integrationKey: string, connectorId: string, trusted: boolean) {
+  const cid = connectorId.trim()
+  if (!cid) return
+  try {
+    await api.request(`/v1/integrations/oauth/${encodeURIComponent(integrationKey)}/trust`, {
+      method: 'PUT',
+      body: { connector_id: cid, trusted },
+    })
+    trustConnectorInput.value[integrationKey] = ''
+    toast.add({
+      title: trusted ? 'Shared connector trusted' : 'Shared connector trust revoked',
+      description: `${integrationKey} ↔ ${cid}`,
+      color: 'success',
+    })
+    await loadOAuthIntegrations()
+  } catch (e) {
+    toast.add({ title: 'Trust update failed', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  }
+}
+
+async function disconnectOAuthIntegration(integrationKey: string) {
+  try {
+    await api.request(`/v1/integrations/oauth/${encodeURIComponent(integrationKey)}`, { method: 'DELETE' })
+    toast.add({ title: 'Disconnected OAuth integration', description: integrationKey, color: 'success' })
+    await loadOAuthIntegrations()
+  } catch (e) {
+    toast.add({ title: 'Disconnect failed', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  }
+}
+
 onMounted(async () => {
+  const qTab = String(route.query.tab || '')
+  if (qTab === 'integrations' || qTab === 'sharing' || qTab === 'storage' || qTab === 'memory' || qTab === 'instructions' || qTab === 'appearance') {
+    activeTab.value = qTab as SettingsTab
+  }
   await Promise.allSettled([
     loadInstructions(),
     loadRetention(),
@@ -766,6 +932,7 @@ onMounted(async () => {
     loadShares(),
     loadApps(),
     loadItemShares(),
+    loadOAuthIntegrations(),
     loadAdminInvites(),
     loadPurgePreview(),
   ])
@@ -1029,6 +1196,22 @@ onMounted(async () => {
                   </option>
                 </select>
               </UFormField>
+
+              <UFormField
+                label="Semantic embedding model"
+                hint="Optional Ollama embed model (e.g. nomic-embed-text) for cosine similarity recall."
+              >
+                <select
+                  v-model="retention.memory_embedding_model"
+                  aria-label="Memory embedding model"
+                  class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+                >
+                  <option value="">Keyword + recent recall (default)</option>
+                  <option v-for="m in extractorModelChoices" :key="m" :value="m">
+                    {{ m }}
+                  </option>
+                </select>
+              </UFormField>
             </div>
 
             <div class="flex flex-col justify-between gap-2">
@@ -1041,6 +1224,39 @@ onMounted(async () => {
                 <UButton size="xs" color="primary" variant="soft" :loading="savingRetention" label="Save memory settings" @click="saveRetention" />
               </div>
             </div>
+          </div>
+
+          <!-- Manual + Add memory form -->
+          <form v-if="retention.memory_opt_in" class="flex flex-wrap gap-2 items-center" @submit.prevent="createManualMemory">
+            <select
+              v-model="newMemoryCategory"
+              aria-label="New memory category"
+              class="rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default capitalize"
+            >
+              <option v-for="cat in memoryCategories" :key="cat" :value="cat">{{ cat }}</option>
+            </select>
+            <UInput
+              v-model="newMemoryContent"
+              size="sm"
+              placeholder="Add a memory manually (e.g. Prefer concise Go examples)…"
+              class="flex-1 min-w-48"
+              aria-label="New memory content"
+            />
+            <UButton type="submit" size="sm" color="primary" icon="i-lucide-plus" :loading="addingMemory" label="Add memory" />
+          </form>
+
+          <!-- Category filter chips -->
+          <div v-if="retention.memory_opt_in" class="flex flex-wrap items-center gap-1.5">
+            <UButton
+              v-for="cat in (['all', ...memoryCategories] as const)"
+              :key="cat"
+              size="xs"
+              :color="memoryCategoryFilter === cat ? 'primary' : 'neutral'"
+              :variant="memoryCategoryFilter === cat ? 'soft' : 'ghost'"
+              :label="cat === 'all' ? 'All categories' : cat"
+              class="capitalize"
+              @click="memoryCategoryFilter = cat"
+            />
           </div>
 
           <form class="flex gap-2" @submit.prevent="loadMemories">
@@ -1058,25 +1274,47 @@ onMounted(async () => {
             Memory is currently turned off. Toggle <strong>Enable memory</strong> and click <strong>Apply</strong> to allow memory candidates and recall.
           </div>
 
-          <div v-else-if="memories.length === 0" class="py-6 text-center text-xs text-muted">
-            No memories found for this project.
+          <div v-else-if="filteredMemories.length === 0" class="py-6 text-center text-xs text-muted">
+            No memories found for this project and category.
           </div>
 
           <ul v-else class="space-y-2.5">
             <li
-              v-for="mem in memories"
+              v-for="mem in filteredMemories"
               :key="mem.id"
               class="rounded-lg border border-muted bg-default p-3 text-xs space-y-2"
             >
-              <div class="flex items-start justify-between gap-2">
+              <div v-if="editingMemoryId === mem.id" class="space-y-2">
+                <div class="flex gap-2">
+                  <select
+                    v-model="editingMemoryCategory"
+                    aria-label="Edit memory category"
+                    class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default capitalize"
+                  >
+                    <option v-for="cat in memoryCategories" :key="cat" :value="cat">{{ cat }}</option>
+                  </select>
+                  <UInput v-model="editingMemoryContent" size="xs" class="flex-1" aria-label="Edit memory content" />
+                </div>
+                <div class="flex justify-end gap-1.5">
+                  <UButton size="xs" color="neutral" variant="ghost" label="Cancel" @click="editingMemoryId = null" />
+                  <UButton size="xs" color="primary" label="Save" @click="saveEditedMemory(mem.id)" />
+                </div>
+              </div>
+
+              <div v-else class="flex items-start justify-between gap-2">
                 <p class="text-default flex-1">{{ mem.content }}</p>
-                <UBadge
-                  :color="mem.status === 'confirmed' ? 'success' : mem.status === 'candidate' ? 'warning' : 'neutral'"
-                  variant="soft"
-                  size="xs"
-                >
-                  {{ mem.status }}
-                </UBadge>
+                <div class="flex items-center gap-1 shrink-0">
+                  <UBadge color="neutral" variant="subtle" size="xs" class="capitalize">
+                    {{ mem.category || 'general' }}
+                  </UBadge>
+                  <UBadge
+                    :color="mem.status === 'confirmed' ? 'success' : mem.status === 'candidate' ? 'warning' : 'neutral'"
+                    variant="soft"
+                    size="xs"
+                  >
+                    {{ mem.status }}
+                  </UBadge>
+                </div>
               </div>
               <div class="flex flex-wrap items-center justify-between gap-2 text-muted">
                 <span>
@@ -1085,6 +1323,15 @@ onMounted(async () => {
                   <template v-if="mem.expires_at"> · Expires {{ mem.expires_at }}</template>
                 </span>
                 <div class="flex items-center gap-1.5">
+                  <UButton
+                    v-if="editingMemoryId !== mem.id"
+                    size="xs"
+                    color="neutral"
+                    variant="ghost"
+                    icon="i-lucide-pencil"
+                    label="Edit"
+                    @click="startEditMemory(mem)"
+                  />
                   <UButton
                     v-if="mem.status === 'candidate'"
                     size="xs"
@@ -1523,6 +1770,170 @@ onMounted(async () => {
     </section>
 
     <!-- 6. Admin & Registration Invites -->
+    <!-- Integrations & OAuth -->
+    <section v-else-if="activeTab === 'integrations'" class="grid gap-6 lg:grid-cols-2">
+      <UCard class="lma-panel">
+        <template #header>
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold text-highlighted">Connected OAuth2 Integrations</h2>
+              <p class="text-xs text-muted">
+                Per-user OAuth2 tokens for plugins and MCP servers. Stored encrypted in
+                <strong>{{ oauthStorageMode === 'local' ? 'local lma data' : 'hosted storage' }}</strong>.
+              </p>
+            </div>
+            <UButton
+              icon="i-lucide-refresh-cw"
+              size="xs"
+              variant="ghost"
+              color="neutral"
+              :loading="oauthLoading"
+              @click="loadOAuthIntegrations"
+            />
+          </div>
+        </template>
+
+        <div class="space-y-4">
+          <UAlert
+            v-if="oauthOffline"
+            color="warning"
+            variant="soft"
+            icon="i-lucide-hard-drive-download"
+            title="Local lma data connector is offline"
+            :description="oauthOfflineNotice || 'Start `lma data connect` to view or use your locally stored OAuth2 credentials.'"
+          />
+
+          <div v-if="!oauthOffline && oauthCredentials.length === 0" class="text-sm text-muted py-4">
+            No OAuth2 integrations connected yet. Connect a remote MCP server or plugin on the right, or run
+            <code class="px-1.5 py-0.5 rounded bg-muted text-xs">lma plugin auth login &lt;id&gt;</code>
+            for offline local storage.
+          </div>
+
+          <div
+            v-for="cred in oauthCredentials"
+            :key="cred.integration_key"
+            class="rounded-lg border border-muted p-3.5 space-y-3"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2">
+                  <span class="font-medium text-sm text-highlighted">{{ cred.integration_key }}</span>
+                  <UBadge color="success" variant="soft" size="xs">Connected</UBadge>
+                  <UBadge v-if="cred.has_refresh_token" color="neutral" variant="subtle" size="xs">Auto-refresh</UBadge>
+                </div>
+                <p class="text-xs text-muted">
+                  Provider: {{ cred.provider }}
+                  <span v-if="cred.expires_at"> · Expires {{ new Date(cred.expires_at).toLocaleString() }}</span>
+                </p>
+                <div v-if="cred.scopes?.length" class="flex flex-wrap gap-1 pt-0.5">
+                  <UBadge v-for="sc in cred.scopes" :key="sc" color="neutral" variant="outline" size="xs">
+                    {{ sc }}
+                  </UBadge>
+                </div>
+              </div>
+              <UButton
+                size="xs"
+                color="error"
+                variant="soft"
+                icon="i-lucide-unlink"
+                label="Disconnect"
+                @click="disconnectOAuthIntegration(cred.integration_key)"
+              />
+            </div>
+
+            <div class="pt-2 border-t border-muted space-y-2">
+              <p class="text-xs font-medium text-default">
+                Trusted shared connectors (required before forwarding your token to another user's connector):
+              </p>
+              <div v-if="cred.trusted_connectors?.length" class="flex flex-wrap gap-1.5">
+                <span
+                  v-for="cid in cred.trusted_connectors"
+                  :key="cid"
+                  class="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-xs"
+                >
+                  <code>{{ cid }}</code>
+                  <button
+                    type="button"
+                    class="text-muted hover:text-error"
+                    title="Revoke connector trust"
+                    @click="setOAuthConnectorTrust(cred.integration_key, cid, false)"
+                  >
+                    ×
+                  </button>
+                </span>
+              </div>
+              <p v-else class="text-xs text-muted">
+                Only your own connectors are trusted.
+              </p>
+              <div class="flex items-center gap-2">
+                <UInput
+                  v-model="trustConnectorInput[cred.integration_key]"
+                  size="xs"
+                  placeholder="Shared connector ID to trust"
+                  class="flex-1"
+                />
+                <UButton
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  label="Trust connector"
+                  @click="setOAuthConnectorTrust(cred.integration_key, trustConnectorInput[cred.integration_key] || '', true)"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </UCard>
+
+      <UCard class="lma-panel">
+        <template #header>
+          <div>
+            <h2 class="text-base font-semibold text-highlighted">Connect a Plugin or MCP Server (OAuth 2.1 + PKCE)</h2>
+            <p class="text-xs text-muted">
+              Provide a remote MCP Resource URL for automatic RFC 9728 / 8414 discovery, or enter explicit OAuth2 endpoints.
+            </p>
+          </div>
+        </template>
+
+        <form class="space-y-3" @submit.prevent="startOAuthIntegration">
+          <UFormField label="Integration / Provider Key" required>
+            <UInput v-model="newOAuthKey" placeholder="e.g. linear, github, notion" />
+          </UFormField>
+          <UFormField label="MCP Resource URL (for auto-discovery)">
+            <UInput v-model="newOAuthResourceURL" placeholder="https://mcp.linear.app/mcp" />
+          </UFormField>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <UFormField label="Authorization URL (optional)">
+              <UInput v-model="newOAuthAuthURL" placeholder="https://.../oauth/authorize" />
+            </UFormField>
+            <UFormField label="Token URL (optional)">
+              <UInput v-model="newOAuthTokenURL" placeholder="https://.../oauth/token" />
+            </UFormField>
+          </div>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <UFormField label="Client ID">
+              <UInput v-model="newOAuthClientID" placeholder="OAuth2 client_id" />
+            </UFormField>
+            <UFormField label="Scopes (space or comma separated)">
+              <UInput v-model="newOAuthScopes" placeholder="read write" />
+            </UFormField>
+          </div>
+          <div class="flex items-center justify-between pt-2">
+            <NuxtLink to="/doc/plugin-oauth" class="text-xs text-primary hover:underline">
+              Read Plugin &amp; MCP OAuth2 guide →
+            </NuxtLink>
+            <UButton
+              type="submit"
+              color="primary"
+              icon="i-lucide-external-link"
+              label="Authorize via OAuth2"
+              :loading="oauthStarting"
+            />
+          </div>
+        </form>
+      </UCard>
+    </section>
+
     <section v-else-if="activeTab === 'invites' && user?.is_admin" class="grid gap-6 lg:grid-cols-12">
       <UCard class="lma-panel lg:col-span-5">
         <template #header>

@@ -18,6 +18,7 @@ type CallRequest struct {
 	ToolName           string         `json:"tool_name"`
 	Arguments          map[string]any `json:"arguments,omitempty"`
 	ExpectedSchemaHash string         `json:"expected_schema_hash,omitempty"`
+	Auth               *CallAuth      `json:"auth,omitempty"`
 }
 
 // CallResponse is the wire response returned on StreamMCPCall (0x04) from the CLI to the API.
@@ -46,6 +47,28 @@ type Manager struct {
 	mu               sync.RWMutex
 	servers          map[string]*managedServer
 	onCatalogUpdated func(*tunnel.MCPCapability)
+	tokenProvider    func(ctx context.Context, serverID, provider string) (CallAuth, error)
+}
+
+// SetTokenProvider registers a local OAuth2 token resolver (e.g. backed by the
+// user's offline `lma data` store) for managed MCP servers configured with
+// auth.type == "oauth2".
+func (m *Manager) SetTokenProvider(fn func(ctx context.Context, serverID, provider string) (CallAuth, error)) {
+	m.mu.Lock()
+	m.tokenProvider = fn
+	for _, ms := range m.servers {
+		if ms.cfg.Auth != nil && ms.cfg.Auth.Type == "oauth2" && fn != nil {
+			serverID := ms.cfg.ID
+			provider := ms.cfg.Auth.Provider
+			if provider == "" {
+				provider = serverID
+			}
+			ms.client.SetTokenProvider(func(ctx context.Context) (CallAuth, error) {
+				return fn(ctx, serverID, provider)
+			})
+		}
+	}
+	m.mu.Unlock()
 }
 
 func NewManager(cfg Config, clientVersion string, logger *slog.Logger) (*Manager, error) {
@@ -81,6 +104,19 @@ func (m *Manager) Start(ctx context.Context) error {
 		client := NewClient(sc, m.clientVersion, m.log, func(serverID string) {
 			_ = m.RefreshServer(context.Background(), serverID)
 		})
+		m.mu.RLock()
+		tp := m.tokenProvider
+		m.mu.RUnlock()
+		if sc.Auth != nil && sc.Auth.Type == "oauth2" && tp != nil {
+			serverID := sc.ID
+			provider := sc.Auth.Provider
+			if provider == "" {
+				provider = serverID
+			}
+			client.SetTokenProvider(func(ctx context.Context) (CallAuth, error) {
+				return tp(ctx, serverID, provider)
+			})
+		}
 		ms := &managedServer{
 			cfg:    sc,
 			client: client,
@@ -185,6 +221,7 @@ func (m *Manager) Snapshot() (*tunnel.MCPCapability, bool) {
 			ProtocolVersion: ms.client.ProtocolVersion(),
 			CatalogRevision: ms.revision,
 			Healthy:         healthy,
+			Auth:            ms.cfg.AuthMetadata(),
 			Tools:           toolsCopy,
 		})
 	}
@@ -233,7 +270,7 @@ func (m *Manager) Call(ctx context.Context, req CallRequest) (CallResponse, erro
 		}
 	}
 
-	res, err := client.CallTool(ctx, tool.Name, req.Arguments)
+	res, err := client.CallToolWithAuth(ctx, tool.Name, req.Arguments, req.Auth)
 	if err != nil {
 		return CallResponse{}, err
 	}

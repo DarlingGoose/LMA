@@ -31,6 +31,7 @@ type RegisteredServer struct {
 	LeaseExpiresAt  time.Time
 	DeletedAt       *time.Time
 	UpdatedAt       time.Time
+	Auth            *tunnel.MCPAuthMetadata
 	Tools           []RegisteredTool
 }
 
@@ -129,10 +130,12 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			lease_expires_at DATETIME(6) NOT NULL,
 			deleted_at DATETIME(6) NULL,
 			updated_at DATETIME(6) NOT NULL,
+			auth_meta_json TEXT NULL,
 			PRIMARY KEY (connector_id, server_id),
 			INDEX idx_mcp_servers_owner (owner_user_id, deleted_at),
 			INDEX idx_mcp_servers_lease (healthy, lease_expires_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`ALTER TABLE lma_mcp_servers ADD COLUMN IF NOT EXISTS auth_meta_json TEXT NULL`,
 		`CREATE TABLE IF NOT EXISTS lma_mcp_tools (
 			connector_id CHAR(36) NOT NULL,
 			server_id VARCHAR(128) NOT NULL,
@@ -260,12 +263,18 @@ func (s Store) SyncConnectorCatalog(ctx context.Context, connectorID, ownerUserI
 		}
 		transport := SanitizeText(srv.Transport, 32)
 		protoVer := SanitizeText(srv.ProtocolVersion, 32)
+		var authMeta sql.NullString
+		if srv.Auth != nil && srv.Auth.Type != "" && srv.Auth.Type != "none" {
+			if rawAuth, err := json.Marshal(srv.Auth); err == nil {
+				authMeta = sql.NullString{String: string(rawAuth), Valid: true}
+			}
+		}
 
 		// Preserve existing enabled flag and deleted_at if the server was explicitly deleted.
 		_, err := tx.ExecContext(ctx, `INSERT INTO lma_mcp_servers
 			(connector_id, server_id, owner_user_id, owner_scope, name, transport, protocol_version,
-			 catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?, 1, ?,?,?,?)
+			 catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, updated_at, auth_meta_json)
+			VALUES (?,?,?,?,?,?,?,?, 1, ?,?,?,?,?)
 			ON DUPLICATE KEY UPDATE
 				owner_scope=VALUES(owner_scope),
 				name=VALUES(name),
@@ -275,9 +284,10 @@ func (s Store) SyncConnectorCatalog(ctx context.Context, connectorID, ownerUserI
 				healthy=VALUES(healthy),
 				last_heartbeat_at=VALUES(last_heartbeat_at),
 				lease_expires_at=VALUES(lease_expires_at),
-				updated_at=VALUES(updated_at)`,
+				updated_at=VALUES(updated_at),
+				auth_meta_json=VALUES(auth_meta_json)`,
 			connectorID, sid, ownerUserID, scope, name, transport, protoVer,
-			srv.CatalogRevision, srv.Healthy, now, leaseExpiresAt.UTC(), now,
+			srv.CatalogRevision, srv.Healthy, now, leaseExpiresAt.UTC(), now, authMeta,
 		)
 		if err != nil {
 			return err
@@ -423,7 +433,7 @@ func (s Store) DeleteServer(ctx context.Context, connectorID, serverID, ownerUse
 
 func (s Store) ListOwnerServers(ctx context.Context, ownerUserID string) ([]RegisteredServer, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT connector_id, server_id, owner_user_id, owner_scope, name, transport,
-		protocol_version, catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, deleted_at, updated_at
+		protocol_version, catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, deleted_at, updated_at, auth_meta_json
 		FROM lma_mcp_servers
 		WHERE owner_user_id=? AND deleted_at IS NULL
 		ORDER BY server_id ASC`, ownerUserID)
@@ -521,7 +531,7 @@ func (s Store) ListGrantedServers(ctx context.Context, excludeOwnerID string, sc
 
 func (s Store) GetServer(ctx context.Context, connectorID, serverID string) (*RegisteredServer, error) {
 	row := s.DB.QueryRowContext(ctx, `SELECT connector_id, server_id, owner_user_id, owner_scope, name, transport,
-		protocol_version, catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, deleted_at, updated_at
+		protocol_version, catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, deleted_at, updated_at, auth_meta_json
 		FROM lma_mcp_servers
 		WHERE connector_id=? AND server_id=? AND deleted_at IS NULL`, connectorID, serverID)
 	srv, err := scanServer(row)
@@ -574,10 +584,11 @@ func scanServer(scanner interface{ Scan(...any) error }) (RegisteredServer, erro
 	var srv RegisteredServer
 	var enabled, healthy int8
 	var del sql.NullTime
+	var authMeta sql.NullString
 	err := scanner.Scan(
 		&srv.ConnectorID, &srv.ServerID, &srv.OwnerUserID, &srv.OwnerScope, &srv.Name, &srv.Transport,
 		&srv.ProtocolVersion, &srv.CatalogRevision, &enabled, &healthy, &srv.LastHeartbeatAt,
-		&srv.LeaseExpiresAt, &del, &srv.UpdatedAt,
+		&srv.LeaseExpiresAt, &del, &srv.UpdatedAt, &authMeta,
 	)
 	if err != nil {
 		return RegisteredServer{}, err
@@ -587,6 +598,12 @@ func scanServer(scanner interface{ Scan(...any) error }) (RegisteredServer, erro
 	if del.Valid {
 		t := del.Time.UTC()
 		srv.DeletedAt = &t
+	}
+	if authMeta.Valid && strings.TrimSpace(authMeta.String) != "" {
+		var meta tunnel.MCPAuthMetadata
+		if json.Unmarshal([]byte(authMeta.String), &meta) == nil && meta.Type != "" && meta.Type != "none" {
+			srv.Auth = &meta
+		}
 	}
 	return srv, nil
 }

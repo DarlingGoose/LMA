@@ -24,6 +24,7 @@ func newMCPCommand() *cobra.Command {
 	cmd.AddCommand(newMCPConnectCommand())
 	cmd.AddCommand(newMCPServeCommand())
 	cmd.AddCommand(newMCPStatusCommand())
+	cmd.AddCommand(newPluginAuthCommand())
 	return cmd
 }
 
