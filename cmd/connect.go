@@ -236,7 +236,11 @@ func newConnectCommand() *cobra.Command {
 				if pluginRunner.Count() > 0 {
 					activeServices = append(activeServices, fmt.Sprintf("plugins(%d)", pluginRunner.Count()))
 				}
-				if v.GetBool("allow-remote-plugin-install") {
+				allowRemotePluginInstall := profiles.AllowRemotePluginInstall
+				if cmd.Flags().Changed("allow-remote-plugin-install") || os.Getenv("LMA_ALLOW_REMOTE_PLUGIN_INSTALL") != "" {
+					allowRemotePluginInstall = v.GetBool("allow-remote-plugin-install")
+				}
+				if allowRemotePluginInstall {
 					activeServices = append(activeServices, "remote-plugin-install")
 				}
 			}
@@ -311,7 +315,12 @@ func newConnectCommand() *cobra.Command {
 				WebMCP:                   webSrv,
 				PluginRunner:             pluginRunner,
 				PluginsDir:               pluginsDir,
-				AllowRemotePluginInstall: v.GetBool("allow-remote-plugin-install"),
+				AllowRemotePluginInstall: func() bool {
+					if cmd.Flags().Changed("allow-remote-plugin-install") || os.Getenv("LMA_ALLOW_REMOTE_PLUGIN_INSTALL") != "" {
+						return v.GetBool("allow-remote-plugin-install")
+					}
+					return profiles.AllowRemotePluginInstall
+				}(),
 				DataStore:                ls,
 			})
 			if err != nil {

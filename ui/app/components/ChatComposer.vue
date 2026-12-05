@@ -8,6 +8,7 @@ const props = defineProps<{
   queuePaused?: boolean
   draftAttachments: AttachmentRef[]
   effectiveInstructionsPreview?: string
+  prefillPrompt?: string
 }>()
 
 const emit = defineEmits<{
@@ -26,10 +27,19 @@ const emit = defineEmits<{
 }>()
 
 const api = useApi()
-const draft = ref('')
+const draft = ref(props.prefillPrompt || '')
 const editingId = ref<string | null>(null)
 const editingText = ref('')
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
+
+watch(() => props.prefillPrompt, (next) => {
+  if (next && next.trim()) {
+    draft.value = next
+    nextTick(() => {
+      textareaRef.value?.focus()
+    })
+  }
+})
 
 // Slack-style @username mention autocomplete
 const mentionResults = ref<Array<{ username: string }>>([])

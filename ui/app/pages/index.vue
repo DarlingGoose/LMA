@@ -23,6 +23,7 @@ const toast = useToast()
 const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
 const { activeProjectId, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
 const { preferredConnectorId, defaultModels, refreshPreferences } = useModelPreferences()
+const { effectiveTimezone } = useUserTimezone()
 
 // Sidebar & mobile drawer
 const mobileHistoryOpen = ref(false)
@@ -238,6 +239,7 @@ interface ActiveConversationRun {
   streaming: boolean
 }
 const draftKey = ref(`draft-${Date.now()}`)
+const prefillPrompt = ref('')
 const activeViewKey = computed(() => activeConversationId.value || draftKey.value)
 const activeRuns = reactive<Record<string, ActiveConversationRun>>({})
 const failedTurnPrompts = reactive<Record<string, { prompt: string; error: string }>>({})
@@ -253,6 +255,19 @@ interface ContextUsageInfo {
   source?: string
 }
 const serverContextUsage = ref<ContextUsageInfo | null>(null)
+
+// Optional web link previews (opt-in, stored in localStorage)
+const webPreviewsEnabled = ref(false)
+function toggleWebPreviews() {
+  webPreviewsEnabled.value = !webPreviewsEnabled.value
+  if (import.meta.client) {
+    try {
+      localStorage.setItem('lma-web-previews', webPreviewsEnabled.value ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
 
 function formatCompactTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
@@ -1119,6 +1134,7 @@ async function sendMessage(content: string) {
     allowed_tools: allowedTools,
     instruction_override: chatInstructionOverride.value.trim() || undefined,
     instructions_disabled: chatInstructionsDisabled.value,
+    timezone: effectiveTimezone.value,
   }
 
   if (isLocalOffline.value || unsavedSession.value) {
@@ -1666,6 +1682,47 @@ onMounted(async () => {
   await loadModelsForConnector(selectedConnectorId.value)
   await loadModelsForConnector(selectedConnectorId.value)
 
+  if (import.meta.client) {
+    try {
+      webPreviewsEnabled.value = localStorage.getItem('lma-web-previews') === '1'
+    } catch {
+      // ignore
+    }
+  }
+
+  // Handle "Try in Chat" deep links from the Plugin Store (/?prompt=...&plugin=...&connector=...)
+  const route = useRoute()
+  const router = useRouter()
+  const qPrompt = typeof route.query.prompt === 'string' ? route.query.prompt.trim() : ''
+  const qPlugin = typeof route.query.plugin === 'string' ? route.query.plugin.trim() : ''
+  const qConnector = typeof route.query.connector === 'string' ? route.query.connector.trim() : ''
+  if (qPrompt || qPlugin) {
+    startNewChat()
+    if (qConnector && onlineConnectors.value.some(c => c.id === qConnector)) {
+      selectedConnectorId.value = qConnector
+      await loadModelsForConnector(qConnector)
+    }
+    if (qPlugin) {
+      const matchingKeys: string[] = []
+      for (const srv of mcpServers.value) {
+        const sid = srv.server_id || srv.id || srv.name
+        if (sid.toLowerCase() === qPlugin.toLowerCase()) {
+          for (const t of srv.tools ?? []) {
+            matchingKeys.push(`mcp::${sid}::${t.name}`)
+          }
+        }
+      }
+      if (matchingKeys.length > 0) {
+        const merged = new Set([...selectedToolKeys.value, ...matchingKeys])
+        selectedToolKeys.value = Array.from(merged)
+      }
+    }
+    if (qPrompt) {
+      prefillPrompt.value = qPrompt
+    }
+    void router.replace({ query: {} })
+  }
+
   // Pick up file attached from /files browser if present.
   const pendingAttach = useState<ConnectorFileEntry | null>('lma-pending-file-attach', () => null)
   if (pendingAttach.value) {
@@ -2059,6 +2116,15 @@ onMounted(async () => {
             </UBadge>
             <UButton
               size="xs"
+              :color="webPreviewsEnabled ? 'primary' : 'neutral'"
+              :variant="webPreviewsEnabled ? 'soft' : 'outline'"
+              icon="i-lucide-globe"
+              label="Previews"
+              :title="webPreviewsEnabled ? 'Web link previews are ON (click to disable)' : 'Web link previews are OFF (click to enable rich link cards in chat)'"
+              @click="toggleWebPreviews"
+            />
+            <UButton
+              size="xs"
               color="neutral"
               variant="outline"
               icon="i-lucide-git-branch"
@@ -2190,34 +2256,40 @@ onMounted(async () => {
         <div
           v-for="(msg, msgIdx) in messages"
           :key="msg.id"
-          class="max-w-3xl mx-auto flex"
-          :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
+          class="max-w-3xl mx-auto flex flex-col"
+          :class="msg.role === 'user' ? 'items-end' : 'items-start'"
         >
+          <!-- User label outside the bubble (iMessage-style) -->
+          <div
+            v-if="msg.role === 'user'"
+            class="flex items-center gap-1.5 px-1.5 mb-1 text-[11px] font-medium text-muted"
+          >
+            <span>{{ user?.username || 'You' }}</span>
+            <UserAvatar
+              :username="user?.username || 'You'"
+              :avatar-url="user?.avatar_url"
+              size="xs"
+            />
+          </div>
+
           <article
             class="border space-y-2.5 transition-all"
             :class="msg.role === 'user'
-              ? 'max-w-[88%] sm:max-w-[78%] rounded-2xl rounded-br-sm border-primary/30 bg-accented/40 px-4 py-3'
+              ? 'max-w-[88%] sm:max-w-[78%] rounded-2xl rounded-br-sm border-primary/30 bg-accented/40 px-4 py-2.5'
               : (streaming && msgIdx === messages.length - 1 && !msg.content)
                 ? 'w-fit max-w-full rounded-2xl rounded-bl-sm border-muted bg-elevated px-4 py-3'
                 : 'w-full rounded-2xl rounded-bl-sm border-muted bg-elevated p-4'"
           >
             <div
+              v-if="msg.role !== 'user'"
               class="flex items-center justify-between gap-3 text-xs"
-              :class="{ 'flex-row-reverse': msg.role === 'user' }"
             >
               <span class="font-semibold text-highlighted capitalize flex items-center gap-1.5">
-                <UserAvatar
-                  v-if="msg.role === 'user'"
-                  :username="user?.username || 'You'"
-                  :avatar-url="user?.avatar_url"
-                  size="xs"
-                />
                 <UIcon
-                  v-else
                   name="i-lucide-bot"
                   class="size-3.5 text-primary"
                 />
-                {{ msg.role === 'user' ? (user?.username || 'You') : 'Assistant' }}
+                Assistant
               </span>
 
               <div class="flex items-center gap-2 text-muted">
@@ -2248,6 +2320,12 @@ onMounted(async () => {
               v-if="msg.content"
               :content="msg.content"
               :streaming="streaming && msgIdx === messages.length - 1"
+            />
+
+            <!-- Optional rich web link previews (only on completed messages when opted in) -->
+            <WebPreviewCard
+              v-if="webPreviewsEnabled && msg.content && !(streaming && msgIdx === messages.length - 1)"
+              :content="msg.content"
             />
 
             <!-- Inline retry when a turn failed before any text arrived -->
@@ -2447,6 +2525,7 @@ onMounted(async () => {
             :queue-paused="queuePaused"
             :draft-attachments="draftAttachments"
             :effective-instructions-preview="effectiveInstructionsPreview"
+            :prefill-prompt="prefillPrompt"
             @send="sendMessage"
             @queue-follow-up="queueFollowUp"
             @update-follow-up="updateFollowUp"

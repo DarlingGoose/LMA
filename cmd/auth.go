@@ -29,9 +29,10 @@ import (
 const defaultServer = "https://lma-api.darlinggoose.com"
 
 type profileConfig struct {
-	Version       int    `yaml:"version"`
-	ActiveProfile string `yaml:"active_profile"`
-	Profiles      map[string]struct {
+	Version                  int    `yaml:"version"`
+	ActiveProfile            string `yaml:"active_profile"`
+	AllowRemotePluginInstall bool   `yaml:"allow_remote_plugin_install,omitempty"`
+	Profiles                 map[string]struct {
 		ServerURL string `yaml:"server_url"`
 	} `yaml:"profiles"`
 }

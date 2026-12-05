@@ -13,6 +13,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/webmcp"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 func hasFeatureSelected(answers map[string]string, feature string) bool {
@@ -385,15 +386,28 @@ func newSetupCommand() *cobra.Command {
 				fmt.Fprintf(out, "  ✓ Web MCP saved to %s (mode=%s)\n", webCfgPath, wcfg.Mode)
 			}
 
+			// Persist remote-plugin-install choice in ~/.config/lma/config.yaml so
+			// `lma connect` picks it up automatically without needing the flag each time.
+			if hasFeatureSelected(answers, "plugins") {
+				if cfgPath, _, cerr := configFiles(); cerr == nil {
+					if pcfg, lerr := loadProfiles(cfgPath); lerr == nil {
+						pcfg.AllowRemotePluginInstall = answers["plugins_remote_install"] == "yes"
+						if b, merr := yaml.Marshal(pcfg); merr == nil {
+							_ = atomicPrivateFile(cfgPath, b)
+							if pcfg.AllowRemotePluginInstall {
+								fmt.Fprintf(out, "  ✓ Saved allow_remote_plugin_install: true in %s\n", cfgPath)
+							}
+						}
+					}
+				}
+			}
+
 			// Build tailored next-step command.
 			connectArgs := []string{"lma connect"}
 			if !hasFeatureSelected(answers, "ollama") {
 				connectArgs = append(connectArgs, "--ollama=false")
 			} else if u := strings.TrimSpace(answers["ollama_url"]); u != "" && u != connector.DefaultOllamaURL {
 				connectArgs = append(connectArgs, "--ollama-url", u)
-			}
-			if answers["plugins_remote_install"] == "yes" {
-				connectArgs = append(connectArgs, "--allow-remote-plugin-install")
 			}
 
 			fmt.Fprintln(out, "\nNext steps:")

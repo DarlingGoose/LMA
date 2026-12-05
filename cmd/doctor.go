@@ -46,7 +46,7 @@ func newDoctorCommand() *cobra.Command {
 			if err != nil {
 				fail("Server profile", err.Error())
 			} else {
-				pass("Server profile", fmt.Sprintf("profile=%s server=%s", profile, serverURL))
+				pass("Server profile", fmt.Sprintf("profile=%s server=%s (allow_remote_plugin_install=%v)", profile, serverURL, profiles.AllowRemotePluginInstall))
 			}
 
 			if serverURL != "" {

@@ -85,6 +85,10 @@ type Plugin struct {
 	// For kind: command
 	Tools []CommandToolSpec `yaml:"tools,omitempty" json:"tools,omitempty"`
 
+	// Optional test prompts shown in the Plugin Store UI so users can click
+	// "Try in Chat" immediately after installing a plugin.
+	ExamplePrompts []string `yaml:"example_prompts,omitempty" json:"example_prompts,omitempty"`
+
 	SourcePath string `yaml:"-" json:"source_path,omitempty"`
 }
 
@@ -821,6 +825,10 @@ func BuiltinPresets() []Plugin {
 			Description: "Read-only GPU utilization, VRAM usage, temperature, and running GPU processes via nvidia-smi.",
 			Kind:        "command",
 			Enabled:     true,
+			ExamplePrompts: []string{
+				"Check my NVIDIA GPU utilization, VRAM usage, and temperature right now.",
+				"Show a compact summary of all GPUs and their free VRAM.",
+			},
 			Tools: []CommandToolSpec{
 				{
 					Name:           "gpu_status",
@@ -836,6 +844,111 @@ func BuiltinPresets() []Plugin {
 					Args:           []string{"--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader"},
 					TimeoutSeconds: 10,
 					ReadOnly:       true,
+				},
+			},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "amd-gpu-monitor",
+			Name:        "AMD ROCm GPU Monitor",
+			Description: "Read-only AMD GPU utilization, VRAM usage, temperature, and compute processes via rocm-smi.",
+			Kind:        "command",
+			Enabled:     true,
+			ExamplePrompts: []string{
+				"Check my AMD GPU utilization, VRAM usage, and temperature.",
+				"List running compute processes on my AMD GPU.",
+			},
+			Tools: []CommandToolSpec{
+				{
+					Name:           "amd_gpu_status",
+					Description:    "Show AMD ROCm GPU summary (temperature, power, clocks, utilization).",
+					Command:        "rocm-smi",
+					TimeoutSeconds: 10,
+					ReadOnly:       true,
+				},
+				{
+					Name:           "amd_gpu_vram",
+					Description:    "Show AMD GPU utilization, VRAM usage, and temperature.",
+					Command:        "rocm-smi",
+					Args:           []string{"--showuse", "--showmemuse", "--showtemp"},
+					TimeoutSeconds: 10,
+					ReadOnly:       true,
+				},
+				{
+					Name:           "amd_gpu_processes",
+					Description:    "Show running ROCm GPU processes and VRAM allocations.",
+					Command:        "rocm-smi",
+					Args:           []string{"--showpids"},
+					TimeoutSeconds: 10,
+					ReadOnly:       true,
+				},
+			},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "kubectl-readonly",
+			Name:        "Kubernetes Read-Only (kubectl)",
+			Description: "Strictly read-only Kubernetes cluster inspection (nodes, pods, deployments, events, and bounded pod logs — never secrets or mutations).",
+			Kind:        "command",
+			Enabled:     true,
+			ExamplePrompts: []string{
+				"Check the health of my Kubernetes nodes and list pods in the default namespace.",
+				"Show recent Kubernetes events in the default namespace and flag any warnings.",
+			},
+			Tools: []CommandToolSpec{
+				{
+					Name:           "k8s_nodes",
+					Description:    "List Kubernetes cluster nodes and their readiness status.",
+					Command:        "kubectl",
+					Args:           []string{"get", "nodes", "-o", "wide"},
+					TimeoutSeconds: 10,
+					ReadOnly:       true,
+				},
+				{
+					Name:           "k8s_pods",
+					Description:    "List pods in a Kubernetes namespace.",
+					Command:        "kubectl",
+					Args:           []string{"get", "pods", "-n", "{{namespace}}", "-o", "wide"},
+					TimeoutSeconds: 10,
+					ReadOnly:       true,
+					Parameters: map[string]ParamSpec{
+						"namespace": {Type: "string", Description: "Kubernetes namespace", Default: "default", MaxLength: 63},
+					},
+				},
+				{
+					Name:           "k8s_deployments",
+					Description:    "List deployments in a Kubernetes namespace.",
+					Command:        "kubectl",
+					Args:           []string{"get", "deployments", "-n", "{{namespace}}"},
+					TimeoutSeconds: 10,
+					ReadOnly:       true,
+					Parameters: map[string]ParamSpec{
+						"namespace": {Type: "string", Description: "Kubernetes namespace", Default: "default", MaxLength: 63},
+					},
+				},
+				{
+					Name:           "k8s_events",
+					Description:    "List recent Kubernetes events in a namespace sorted by timestamp.",
+					Command:        "kubectl",
+					Args:           []string{"get", "events", "-n", "{{namespace}}", "--sort-by=.lastTimestamp"},
+					TimeoutSeconds: 10,
+					ReadOnly:       true,
+					Parameters: map[string]ParamSpec{
+						"namespace": {Type: "string", Description: "Kubernetes namespace", Default: "default", MaxLength: 63},
+					},
+				},
+				{
+					Name:           "k8s_pod_logs",
+					Description:    "Fetch recent bounded logs from a pod in a Kubernetes namespace.",
+					Command:        "kubectl",
+					Args:           []string{"logs", "{{pod}}", "-n", "{{namespace}}", "--tail={{lines}}"},
+					TimeoutSeconds: 15,
+					ReadOnly:       true,
+					Parameters: map[string]ParamSpec{
+						"pod":       {Type: "string", Description: "Pod name", Required: true, MaxLength: 128},
+						"namespace": {Type: "string", Description: "Kubernetes namespace", Default: "default", MaxLength: 63},
+						"lines":     {Type: "integer", Description: "Number of tail log lines", Default: "50"},
+					},
 				},
 			},
 		},

@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	lmadocs "github.com/DarlingGoose/lma/docs"
@@ -38,9 +39,10 @@ const (
 )
 
 type builtinToolContext struct {
-	backend   datastore.Backend
-	projectID string
-	unsaved   bool
+	backend      datastore.Backend
+	projectID    string
+	unsaved      bool
+	userTimezone string
 }
 
 func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string]any, map[string]allowedToolSpec) {
@@ -265,7 +267,7 @@ func (s *Service) invokeBuiltinTool(ctx context.Context, bctx builtinToolContext
 	case BuiltinToolWebFetch:
 		return s.runBuiltinWebFetch(ctx, args)
 	case BuiltinToolCurrentTime:
-		return s.runBuiltinCurrentTime(args)
+		return s.runBuiltinCurrentTime(bctx, args)
 	case BuiltinToolChatSearch:
 		return s.runBuiltinChatSearch(ctx, bctx, args)
 	case BuiltinToolMemorySearch:
@@ -973,16 +975,24 @@ func (s *Service) runBuiltinWebFetch(ctx context.Context, args map[string]any) (
 	return b.String(), nil
 }
 
-func (s *Service) runBuiltinCurrentTime(args map[string]any) (string, error) {
+func (s *Service) runBuiltinCurrentTime(bctx builtinToolContext, args map[string]any) (string, error) {
 	tzName, _ := args["timezone"].(string)
 	tzName = strings.TrimSpace(tzName)
+	if tzName == "" {
+		tzName = strings.TrimSpace(bctx.userTimezone)
+	}
 	loc := time.UTC
 	if tzName != "" && !strings.EqualFold(tzName, "UTC") {
 		loaded, err := time.LoadLocation(tzName)
 		if err != nil {
-			return "", fmt.Errorf("invalid timezone %q: %w", tzName, err)
+			// If an explicit model-supplied timezone was invalid, surface the error;
+			// if the user's default timezone was invalid, fall back safely to UTC.
+			if rawArg, _ := args["timezone"].(string); strings.TrimSpace(rawArg) != "" {
+				return "", fmt.Errorf("invalid timezone %q: %w", tzName, err)
+			}
+		} else {
+			loc = loaded
 		}
-		loc = loaded
 	}
 	now := time.Now().In(loc)
 	return fmt.Sprintf(
@@ -1088,4 +1098,183 @@ func stripHTML(s string) string {
 	noTags := reHTMLTags.ReplaceAllString(s, " ")
 	unescaped := html.UnescapeString(noTags)
 	return strings.TrimSpace(reWhitespace.ReplaceAllString(unescaped, " "))
+}
+
+// --- Optional Web Link Previews (GET /v1/chat/link-preview?url=...) ---
+
+type LinkPreview struct {
+	URL         string `json:"url"`
+	Domain      string `json:"domain"`
+	SiteName    string `json:"site_name,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	Image       string `json:"image,omitempty"`
+}
+
+type cachedLinkPreview struct {
+	preview   LinkPreview
+	expiresAt time.Time
+}
+
+var (
+	linkPreviewCacheMu sync.Mutex
+	linkPreviewCache   = make(map[string]cachedLinkPreview)
+
+	reMetaTag  = regexp.MustCompile(`(?is)<meta\s+[^>]+>`)
+	reMetaAttr = regexp.MustCompile(`(?is)([a-zA-Z0-9:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+)
+
+func extractLinkPreviewMeta(finalURL *url.URL, body string) LinkPreview {
+	lp := LinkPreview{
+		URL:      finalURL.String(),
+		Domain:   finalURL.Hostname(),
+		SiteName: finalURL.Hostname(),
+	}
+	meta := make(map[string]string)
+	for _, tag := range reMetaTag.FindAllString(body, 64) {
+		attrs := make(map[string]string)
+		for _, m := range reMetaAttr.FindAllStringSubmatch(tag, -1) {
+			k := strings.ToLower(strings.TrimSpace(m[1]))
+			v := m[2]
+			if v == "" {
+				v = m[3]
+			}
+			attrs[k] = html.UnescapeString(strings.TrimSpace(v))
+		}
+		key := strings.ToLower(attrs["property"])
+		if key == "" {
+			key = strings.ToLower(attrs["name"])
+		}
+		if key != "" && attrs["content"] != "" {
+			if _, exists := meta[key]; !exists {
+				meta[key] = attrs["content"]
+			}
+		}
+	}
+
+	lp.Title = firstNonEmpty(meta["og:title"], meta["twitter:title"])
+	if lp.Title == "" {
+		if m := reFetchTitle.FindStringSubmatch(body); len(m) > 1 {
+			lp.Title = stripHTML(m[1])
+		}
+	}
+	lp.Description = firstNonEmpty(meta["og:description"], meta["twitter:description"], meta["description"])
+	if sn := meta["og:site_name"]; sn != "" {
+		lp.SiteName = sn
+	}
+	if rawImg := firstNonEmpty(meta["og:image"], meta["twitter:image"]); rawImg != "" {
+		if imgURL, err := finalURL.Parse(rawImg); err == nil && (imgURL.Scheme == "https" || imgURL.Scheme == "http") {
+			lp.Image = imgURL.String()
+		}
+	}
+	if len(lp.Title) > 180 {
+		lp.Title = lp.Title[:180] + "…"
+	}
+	if len(lp.Description) > 260 {
+		lp.Description = lp.Description[:260] + "…"
+	}
+	return lp
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// FetchLinkPreview safely fetches OpenGraph/HTML metadata for a public http(s) URL
+// with SSRF/private-IP blocking and a short in-memory cache.
+func (s *Service) FetchLinkPreview(ctx context.Context, rawURL string) (LinkPreview, error) {
+	u, err := s.validatePublicWebURL(rawURL)
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	cacheKey := u.String()
+
+	linkPreviewCacheMu.Lock()
+	if ent, ok := linkPreviewCache[cacheKey]; ok && time.Now().Before(ent.expiresAt) {
+		linkPreviewCacheMu.Unlock()
+		return ent.preview, nil
+	}
+	linkPreviewCacheMu.Unlock()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	var cli http.Client
+	if s.WebHTTPClient != nil {
+		cli = *s.WebHTTPClient
+	} else {
+		cli = http.Client{
+			Timeout:   6 * time.Second,
+			Transport: &http.Transport{Proxy: nil},
+		}
+	}
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		_, verr := s.validatePublicWebURL(req.URL.String())
+		return verr
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; LMA-LinkPreview/1.0)")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5")
+
+	resp, err := cli.Do(req)
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return LinkPreview{}, fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return LinkPreview{}, err
+	}
+	lp := extractLinkPreviewMeta(resp.Request.URL, string(raw))
+
+	linkPreviewCacheMu.Lock()
+	if len(linkPreviewCache) > 256 {
+		now := time.Now()
+		for k, v := range linkPreviewCache {
+			if now.After(v.expiresAt) {
+				delete(linkPreviewCache, k)
+			}
+		}
+	}
+	linkPreviewCache[cacheKey] = cachedLinkPreview{
+		preview:   lp,
+		expiresAt: time.Now().Add(15 * time.Minute),
+	}
+	linkPreviewCacheMu.Unlock()
+
+	return lp, nil
+}
+
+// HandleLinkPreview serves GET /v1/chat/link-preview?url=...
+func (s *Service) HandleLinkPreview(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireBrowserUser(w, r); !ok {
+		return
+	}
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if rawURL == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "url query parameter is required")
+		return
+	}
+	lp, err := s.FetchLinkPreview(r.Context(), rawURL)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "preview_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, lp)
 }

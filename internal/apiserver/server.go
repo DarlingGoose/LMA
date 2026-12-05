@@ -873,6 +873,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/routing/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleRoutePreview},
 		&mserve.Endpoint{Path: "/v1/chat/turns/{turnId}/cancel", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCancelTurn},
 		&mserve.Endpoint{Path: "/v1/chat/search", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSearch},
+		&mserve.Endpoint{Path: "/v1/chat/link-preview", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleLinkPreview},
 		&mserve.Endpoint{Path: "/v1/chat/search/reindex", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleReindex},
 		&mserve.Endpoint{Path: "/v1/chat/instructions", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetInstructions},
 		&mserve.Endpoint{Path: "/v1/chat/instructions", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveInstructions},

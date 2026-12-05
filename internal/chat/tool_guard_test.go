@@ -63,3 +63,30 @@ func TestLazyToolCatalogSearchAndActivate(t *testing.T) {
 		t.Fatalf("expected already-loaded tool not to be returned twice, got %d", len(loadedAgain))
 	}
 }
+
+func TestLazyToolCatalogPreservesAskApprovalPolicy(t *testing.T) {
+	defs := []map[string]any{
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "gpu-monitor__gpu_vram",
+				"description": "Check NVIDIA GPU VRAM usage",
+			},
+		},
+	}
+	tmap := map[string]allowedToolSpec{
+		"gpu-monitor__gpu_vram": {
+			ServerID: "gpu-monitor",
+			ToolName: "gpu_vram",
+			Policy:   "ask",
+		},
+	}
+	cat := NewLazyToolCatalog(defs, tmap)
+	_, loaded := cat.SearchAndActivate("gpu vram", 3)
+	if len(loaded) != 1 {
+		t.Fatalf("expected 1 loaded tool, got %d", len(loaded))
+	}
+	if loaded[0].Spec.Policy != "ask" {
+		t.Fatalf("expected Policy=ask on discovered tool, got %q", loaded[0].Spec.Policy)
+	}
+}

@@ -6,6 +6,7 @@ const api = useApi()
 const toast = useToast()
 const { user, fetchUser } = useAuth()
 const { themes, activeTheme, setTheme, resetToSystemDefault } = useTheme()
+const { manualTimezone, browserTimezone, effectiveTimezone, timezoneOptions, setTimezone } = useUserTimezone()
 const { storageMode, activeProjectId, refreshStorageMode } = useWorkspaceContext()
 
 type SettingsTab = 'appearance' | 'instructions' | 'memory' | 'storage' | 'sharing' | 'integrations' | 'invites'
@@ -1016,6 +1017,34 @@ onMounted(async () => {
           </div>
         </div>
       </UCard>
+
+      <UCard class="lma-panel">
+        <div class="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 class="text-sm font-semibold text-highlighted">Region &amp; Timezone</h2>
+            <p class="text-xs text-muted">
+              Used by chat tools like <code class="font-mono">current_time</code>. Defaults automatically to your browser timezone (<span class="font-mono text-default">{{ browserTimezone }}</span>).
+            </p>
+          </div>
+          <div class="flex items-center gap-2">
+            <select
+              :value="manualTimezone"
+              aria-label="Preferred timezone"
+              class="rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+              @change="setTimezone(($event.target as HTMLSelectElement).value)"
+            >
+              <option value="">Auto (Browser: {{ browserTimezone }})</option>
+              <option v-for="tz in timezoneOptions" :key="tz" :value="tz">
+                {{ tz }}
+              </option>
+            </select>
+            <UBadge color="neutral" variant="subtle" size="xs">
+              Active: {{ effectiveTimezone }}
+            </UBadge>
+          </div>
+        </div>
+      </UCard>
+
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 class="text-base font-semibold text-highlighted">Color Themes</h2>
