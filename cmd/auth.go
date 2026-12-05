@@ -32,6 +32,8 @@ type profileConfig struct {
 	Version                  int    `yaml:"version"`
 	ActiveProfile            string `yaml:"active_profile"`
 	AllowRemotePluginInstall bool   `yaml:"allow_remote_plugin_install,omitempty"`
+	MaxRAMPercent            int    `yaml:"max_ram_percent,omitempty"`
+	MaxVRAMPercent           int    `yaml:"max_vram_percent,omitempty"`
 	Profiles                 map[string]struct {
 		ServerURL string `yaml:"server_url"`
 	} `yaml:"profiles"`

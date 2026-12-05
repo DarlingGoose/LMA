@@ -95,22 +95,20 @@ Approve the prompt in your signed-in browser. Your device-scoped credential is s
 
 ## 4. Connect Ollama (and Optional Local Services)
 
-\`lma connect\` opens a single outbound TLS WebSocket tunnel (no inbound firewall ports required). Only Ollama is enabled by default; optional capabilities auto-enable once configured:
+Run the guided wizard \`lma setup\` (or configure individual services) and then start \`lma connect\`, which opens a single outbound TLS WebSocket tunnel (no inbound firewall ports required):
 
 \`\`\`sh
-# Required: connect your local Ollama instance (127.0.0.1:11434)
+# Guided interactive setup (configures Ollama RAM/VRAM ceilings, files, data, plugins, web)
+lma setup
+
+# Connect local Ollama (127.0.0.1:11434, 90% RAM/VRAM safety ceilings by default)
 lma connect
 
-# Optional: expose one sandboxed local folder to chat (text, PDF, images, audio)
-lma files setup --dir /absolute/path/to/your/folder
-lma connect
-
-# Optional: keep chats & memories encrypted on your own machine instead of hosted DB
-lma data setup --encrypt
-lma connect --data
+# Check local health, credentials, Ollama models, and configs anytime
+lma doctor
 \`\`\`
 
-When connected, \`lma connect\` prints the active services (for example, \`services=[ollama files]\`).
+When connected, \`lma connect\` prints the active services (for example, \`services=[ollama files]\`). Settings like \`max_ram_percent\`, \`max_vram_percent\`, and \`allow_remote_plugin_install\` are saved in \`~/.config/lma/config.yaml\` so you don't have to pass flags each time.
 
 ## 5. Set Your Preferred Device & Default Model
 
@@ -150,13 +148,14 @@ When connected, \`lma connect\` prints the active services (for example, \`servi
 Your local machine initiates a single outbound TLS WebSocket + yamux multiplexed tunnel to the LMA API — no inbound router port forwarding or public IP is required. Inference stays strictly on your own hardware.
 
 \`\`\`sh
-# Connect local Ollama (127.0.0.1:11434 by default) and any configured services
+# Connect local Ollama (127.0.0.1:11434) with default 90% RAM/VRAM ceilings
 lma connect
 
-# Or connect Ollama explicitly with custom concurrency capacity
-lma ollama connect --capacity 2 --ollama-url http://127.0.0.1:11434
+# Or override concurrency and memory ceilings explicitly (0 = unlimited)
+lma ollama connect --capacity 2 --max-ram-percent 85 --max-vram-percent 90
 \`\`\`
 
+- **RAM & GPU VRAM safety ceilings**: By default, new inference requests are rejected with \`connector_busy\` when host RAM or GPU VRAM reaches **90%** (configurable in \`lma setup\`, \`~/.config/lma/config.yaml\` via \`max_ram_percent\` / \`max_vram_percent\`, or \`LMA_MAX_RAM_PERCENT\` / \`LMA_MAX_VRAM_PERCENT\`). Auto-routing can then fail over to another eligible device, while \`/api/tags\`, \`/api/ps\`, and \`/api/delete\` remain available.
 - **Automatic reconnection**: If your network drops or an API pod restarts, the CLI reconnects with exponential backoff and increments its connector generation so stale pod leases expire cleanly.
 - **Heartbeat & residency**: Every heartbeat reports installed models (\`/api/tags\`), currently VRAM-resident models (\`/api/ps\`), and active slot count so the top-bar activity indicator stays live.
 
