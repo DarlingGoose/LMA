@@ -309,7 +309,56 @@ const { user } = useAuth()
 const isSharedProject = ref(false)
 const presenceMembers = ref<ProjectPresenceMember[]>([])
 const hideMyPresence = ref(false)
+const presenceDropdownOpen = ref(false)
+const lastUserActivityAt = ref(Date.now())
+const IDLE_THRESHOLD_MS = 2 * 60 * 1000
 let presenceTimer: ReturnType<typeof setInterval> | null = null
+
+function markUserActive() {
+  lastUserActivityAt.value = Date.now()
+}
+
+function currentMyActivity(): 'prompting' | 'viewing' | 'idle' {
+  if (streaming.value) return 'prompting'
+  if (import.meta.client && document.visibilityState !== 'visible') return 'idle'
+  if (Date.now() - lastUserActivityAt.value >= IDLE_THRESHOLD_MS) return 'idle'
+  return 'viewing'
+}
+
+function isMemberInactive(m: ProjectPresenceMember): boolean {
+  return m.activity === 'idle'
+}
+
+function presenceStatusLabel(m: ProjectPresenceMember): string {
+  if (m.activity === 'prompting') return 'Prompting model…'
+  if (m.activity === 'idle') return 'Inactive'
+  return 'Active'
+}
+
+function presenceConversationTitle(conversationId?: string): string {
+  if (!conversationId) return 'Lobby (no chat open)'
+  const found = conversations.value.find(c => c.id === conversationId)
+  return found?.title || 'Untitled chat'
+}
+
+const presenceByConversation = computed<Record<string, ProjectPresenceMember[]>>(() => {
+  const map: Record<string, ProjectPresenceMember[]> = {}
+  if (!isSharedProject.value) return map
+  for (const m of presenceMembers.value) {
+    if (!m.conversation_id) continue
+    // Show teammates on sidebar items (and include self only if others are not cluttering? Show others only so sidebar dots mean "someone else is here").
+    if (m.user_id === user.value?.id) continue
+    const list = map[m.conversation_id] ?? []
+    list.push(m)
+    map[m.conversation_id] = list
+  }
+  return map
+})
+
+const sortedPresenceMembers = computed(() => {
+  const rank = (a: string) => (a === 'prompting' ? 0 : a === 'viewing' ? 1 : 2)
+  return [...presenceMembers.value].sort((a, b) => rank(a.activity) - rank(b.activity))
+})
 
 async function syncPresence() {
   if (!activeProjectId.value) return
@@ -318,7 +367,7 @@ async function syncPresence() {
       method: 'PUT',
       body: {
         conversation_id: activeConversationId.value || '',
-        activity: streaming.value ? 'prompting' : 'viewing',
+        activity: currentMyActivity(),
         hidden: hideMyPresence.value,
       },
     })
@@ -2318,7 +2367,11 @@ watch([activeConversationId, streaming, hideMyPresence], () => {
 
 function handleTabReturn() {
   if (document.visibilityState === 'visible') {
+    markUserActive()
     refreshConversationsQuietly()
+    syncPresence()
+  } else {
+    // Immediately report idle when leaving the tab so shared workspace members see Inactive.
     syncPresence()
   }
 }
@@ -2328,6 +2381,8 @@ onBeforeUnmount(() => {
   if (import.meta.client) {
     document.removeEventListener('visibilitychange', handleTabReturn)
     window.removeEventListener('focus', handleTabReturn)
+    window.removeEventListener('pointerdown', markUserActive)
+    window.removeEventListener('keydown', markUserActive)
     wideScreenMql?.removeEventListener('change', onWideScreenChange)
   }
 })
@@ -2355,12 +2410,12 @@ onMounted(async () => {
   if (import.meta.client) {
     document.addEventListener('visibilitychange', handleTabReturn)
     window.addEventListener('focus', handleTabReturn)
+    window.addEventListener('pointerdown', markUserActive, { passive: true })
+    window.addEventListener('keydown', markUserActive, { passive: true })
     presenceTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        syncPresence()
-        if (!streaming.value) {
-          refreshConversationsQuietly()
-        }
+      syncPresence()
+      if (document.visibilityState === 'visible' && !streaming.value) {
+        refreshConversationsQuietly()
       }
     }, 15000)
   }
@@ -2525,17 +2580,52 @@ onMounted(async () => {
               />
               <span class="truncate">{{ conv.title || 'Untitled chat' }}</span>
             </p>
-            <div class="flex items-center gap-1.5 text-[11px] text-muted">
-              <span :title="formatChatFullTimestamp(conv)" class="shrink-0">
-                {{ formatChatTimestamp(conv) || 'Saved' }}
-              </span>
-              <span
-                v-if="conv.model"
-                class="rounded-full bg-muted/80 px-1.5 py-0.2 font-mono text-[10px] truncate max-w-28"
-                :title="conv.model"
+            <div class="flex items-center justify-between gap-1.5 text-[11px] text-muted">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span :title="formatChatFullTimestamp(conv)" class="shrink-0">
+                  {{ formatChatTimestamp(conv) || 'Saved' }}
+                </span>
+                <span
+                  v-if="conv.model"
+                  class="rounded-full bg-muted/80 px-1.5 py-0.2 font-mono text-[10px] truncate max-w-28"
+                  :title="conv.model"
+                >
+                  {{ conv.model }}
+                </span>
+              </div>
+              <!-- Online teammates currently in this shared chat -->
+              <div
+                v-if="presenceByConversation[conv.id]?.length"
+                class="flex items-center -space-x-1 shrink-0"
+                :title="presenceByConversation[conv.id]!.map(m => `${m.username} (${presenceStatusLabel(m)})`).join(', ')"
               >
-                {{ conv.model }}
-              </span>
+                <div
+                  v-for="m in presenceByConversation[conv.id]!.slice(0, 3)"
+                  :key="m.user_id"
+                  class="relative"
+                >
+                  <UserAvatar
+                    :username="m.username"
+                    :avatar-url="m.avatar_url"
+                    size="xs"
+                    class="ring-1 ring-default"
+                  />
+                  <span
+                    class="absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full ring-1 ring-default"
+                    :class="m.activity === 'prompting'
+                      ? 'bg-primary animate-pulse'
+                      : isMemberInactive(m)
+                        ? 'bg-warning'
+                        : 'bg-success'"
+                  />
+                </div>
+                <span
+                  v-if="presenceByConversation[conv.id]!.length > 3"
+                  class="pl-1.5 text-[10px] font-medium text-muted"
+                >
+                  +{{ presenceByConversation[conv.id]!.length - 3 }}
+                </span>
+              </div>
             </div>
           </button>
           <UButton
@@ -2588,14 +2678,42 @@ onMounted(async () => {
                 >
                   {{ conv.title || 'Untitled chat' }}
                 </p>
-                <div class="flex items-center gap-1.5 text-[11px] text-muted">
-                  <span>{{ formatChatTimestamp(conv) || 'Saved' }}</span>
-                  <span
-                    v-if="conv.model"
-                    class="rounded-full bg-muted/80 px-1.5 py-0.2 font-mono text-[10px] truncate max-w-32"
+                <div class="flex items-center justify-between gap-1.5 text-[11px] text-muted">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span>{{ formatChatTimestamp(conv) || 'Saved' }}</span>
+                    <span
+                      v-if="conv.model"
+                      class="rounded-full bg-muted/80 px-1.5 py-0.2 font-mono text-[10px] truncate max-w-32"
+                    >
+                      {{ conv.model }}
+                    </span>
+                  </div>
+                  <div
+                    v-if="presenceByConversation[conv.id]?.length"
+                    class="flex items-center -space-x-1 shrink-0"
+                    :title="presenceByConversation[conv.id]!.map(m => `${m.username} (${presenceStatusLabel(m)})`).join(', ')"
                   >
-                    {{ conv.model }}
-                  </span>
+                    <div
+                      v-for="m in presenceByConversation[conv.id]!.slice(0, 3)"
+                      :key="m.user_id"
+                      class="relative"
+                    >
+                      <UserAvatar
+                        :username="m.username"
+                        :avatar-url="m.avatar_url"
+                        size="xs"
+                        class="ring-1 ring-default"
+                      />
+                      <span
+                        class="absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full ring-1 ring-default"
+                        :class="m.activity === 'prompting'
+                          ? 'bg-primary animate-pulse'
+                          : isMemberInactive(m)
+                            ? 'bg-warning'
+                            : 'bg-success'"
+                      />
+                    </div>
+                  </div>
                 </div>
               </button>
               <UButton
@@ -2925,29 +3043,151 @@ onMounted(async () => {
         class="border-b border-muted bg-elevated/30 px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs"
       >
         <div class="flex flex-wrap items-center gap-2">
-          <span class="font-medium text-highlighted flex items-center gap-1.5">
-            <span class="size-2 rounded-full bg-success" aria-hidden="true" />
-            Active in shared project:
-          </span>
-          <span v-if="presenceMembers.length === 0" class="text-muted">Only you right now</span>
-          <div
-            v-for="m in presenceMembers"
-            :key="m.user_id"
-            class="inline-flex items-center gap-1.5 rounded-full border border-muted bg-default px-2 py-0.5"
-          >
-            <UserAvatar :username="m.username" :avatar-url="m.avatar_url" size="xs" />
-            <span class="font-medium text-default">{{ m.username }}</span>
-            <span class="text-muted">
-              {{ m.activity === 'prompting' ? 'asking model…' : 'viewing' }}
-            </span>
-            <UButton
-              v-if="m.user_id !== user?.id && m.conversation_id"
-              size="xs"
-              color="primary"
-              variant="link"
-              :label="m.activity === 'prompting' ? 'Watch live' : 'Open'"
-              @click="watchSharedConversation(m.conversation_id)"
-            />
+          <UPopover v-model:open="presenceDropdownOpen" :content="{ align: 'start', sideOffset: 6 }">
+            <button
+              type="button"
+              class="inline-flex items-center gap-2 rounded-full border border-muted bg-default hover:border-primary/50 px-2.5 py-1 text-xs transition-colors"
+              aria-label="View online members in this shared workspace"
+            >
+              <span
+                class="size-2 rounded-full"
+                :class="presenceMembers.some(m => !isMemberInactive(m)) ? 'bg-success' : 'bg-warning'"
+                aria-hidden="true"
+              />
+              <span class="font-medium text-highlighted">
+                {{ presenceMembers.length }} online
+              </span>
+              <span v-if="sortedPresenceMembers.length > 0" class="flex -space-x-1.5">
+                <UserAvatar
+                  v-for="m in sortedPresenceMembers.slice(0, 4)"
+                  :key="m.user_id"
+                  :username="m.username"
+                  :avatar-url="m.avatar_url"
+                  size="xs"
+                  class="ring-1 ring-default"
+                />
+              </span>
+              <UIcon name="i-lucide-chevron-down" class="size-3.5 text-muted" />
+            </button>
+
+            <template #content>
+              <div class="w-80 max-w-[90vw] p-3 space-y-2.5">
+                <div class="flex items-center justify-between gap-2 border-b border-muted pb-2">
+                  <div>
+                    <p class="text-xs font-semibold text-highlighted">Online in Shared Project</p>
+                    <p class="text-[11px] text-muted">
+                      {{ presenceMembers.filter(m => !isMemberInactive(m)).length }} active ·
+                      {{ presenceMembers.filter(m => isMemberInactive(m)).length }} inactive
+                    </p>
+                  </div>
+                  <UButton
+                    size="xs"
+                    color="neutral"
+                    variant="ghost"
+                    icon="i-lucide-refresh-cw"
+                    aria-label="Refresh presence"
+                    @click="syncPresence"
+                  />
+                </div>
+
+                <p v-if="sortedPresenceMembers.length === 0" class="text-xs text-muted py-2">
+                  No visible members online right now.
+                </p>
+
+                <ul v-else class="space-y-2 max-h-72 overflow-y-auto">
+                  <li
+                    v-for="m in sortedPresenceMembers"
+                    :key="m.user_id"
+                    class="rounded-lg border border-muted bg-default p-2 flex items-start justify-between gap-2 text-xs"
+                  >
+                    <div class="flex items-start gap-2 min-w-0">
+                      <div class="relative shrink-0 mt-0.5">
+                        <UserAvatar :username="m.username" :avatar-url="m.avatar_url" size="xs" />
+                        <span
+                          class="absolute -bottom-0.5 -right-0.5 size-2 rounded-full ring-2 ring-default"
+                          :class="m.activity === 'prompting'
+                            ? 'bg-primary animate-pulse'
+                            : isMemberInactive(m)
+                              ? 'bg-warning'
+                              : 'bg-success'"
+                          :title="presenceStatusLabel(m)"
+                        />
+                      </div>
+                      <div class="min-w-0">
+                        <p class="font-medium text-highlighted truncate">
+                          {{ m.username }}
+                          <span v-if="m.user_id === user?.id" class="text-[10px] font-normal text-muted">(you)</span>
+                        </p>
+                        <p
+                          class="text-[11px]"
+                          :class="m.activity === 'prompting'
+                            ? 'text-primary font-medium'
+                            : isMemberInactive(m)
+                              ? 'text-warning'
+                              : 'text-success'"
+                        >
+                          {{ presenceStatusLabel(m) }}
+                        </p>
+                        <p class="text-[11px] text-muted truncate flex items-center gap-1 mt-0.5">
+                          <UIcon name="i-lucide-message-square" class="size-3 shrink-0" />
+                          <span class="truncate">{{ presenceConversationTitle(m.conversation_id) }}</span>
+                        </p>
+                      </div>
+                    </div>
+
+                    <UButton
+                      v-if="m.conversation_id && m.conversation_id !== activeConversationId"
+                      size="xs"
+                      color="primary"
+                      variant="soft"
+                      :label="m.activity === 'prompting' ? 'Watch' : 'Open'"
+                      class="shrink-0"
+                      @click="presenceDropdownOpen = false; watchSharedConversation(m.conversation_id)"
+                    />
+                    <UBadge
+                      v-else-if="m.conversation_id && m.conversation_id === activeConversationId"
+                      color="neutral"
+                      variant="subtle"
+                      size="xs"
+                      class="shrink-0"
+                    >
+                      Here
+                    </UBadge>
+                  </li>
+                </ul>
+              </div>
+            </template>
+          </UPopover>
+
+          <!-- Compact inline pills on larger screens for quick glance -->
+          <div class="hidden md:flex flex-wrap items-center gap-1.5">
+            <div
+              v-for="m in sortedPresenceMembers.slice(0, 4)"
+              :key="m.user_id"
+              class="inline-flex items-center gap-1.5 rounded-full border border-muted bg-default px-2 py-0.5"
+              :title="`${m.username} · ${presenceStatusLabel(m)} · ${presenceConversationTitle(m.conversation_id)}`"
+            >
+              <span
+                class="size-1.5 rounded-full shrink-0"
+                :class="m.activity === 'prompting'
+                  ? 'bg-primary animate-pulse'
+                  : isMemberInactive(m)
+                    ? 'bg-warning'
+                    : 'bg-success'"
+              />
+              <span class="font-medium text-default">{{ m.username }}</span>
+              <span class="text-muted">
+                {{ m.activity === 'prompting' ? 'prompting' : isMemberInactive(m) ? 'inactive' : 'active' }}
+              </span>
+              <UButton
+                v-if="m.user_id !== user?.id && m.conversation_id"
+                size="xs"
+                color="primary"
+                variant="link"
+                :label="m.activity === 'prompting' ? 'Watch' : 'Join'"
+                @click="watchSharedConversation(m.conversation_id)"
+              />
+            </div>
           </div>
         </div>
 

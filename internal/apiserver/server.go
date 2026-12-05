@@ -647,6 +647,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		MCPStore:      mcpStore,
 		OAuthResolver: pluginOAuthResolver,
 		Files:         &filesSvc,
+		OpenCode:      &openCodeWS,
 		Shares:     &shareSvc,
 		FollowUps:  followUpStore,
 		Hub:        hub,

@@ -20,7 +20,7 @@ import (
 )
 
 type RPCRequest struct {
-	Op          string   `json:"op"` // list_sessions | create_session | get_session | propose_edit | apply_edit | request_cmd | respond_cmd | close_session
+	Op          string   `json:"op"` // list_sessions | create_session | get_session | list_files | read_file | search_files | propose_edit | apply_edit | request_cmd | respond_cmd | close_session
 	ActorUserID string   `json:"actor_user_id"`
 	ConnectorID string   `json:"connector_id"`
 	RepoLabel   string   `json:"repo_label,omitempty"`
@@ -29,6 +29,7 @@ type RPCRequest struct {
 	CmdID       string   `json:"cmd_id,omitempty"`
 	RelPath     string   `json:"rel_path,omitempty"`
 	NewContent  string   `json:"new_content,omitempty"`
+	Query       string   `json:"query,omitempty"`
 	Command     string   `json:"command,omitempty"`
 	Args        []string `json:"args,omitempty"`
 	AllowOnce   bool     `json:"allow_once,omitempty"`
@@ -42,6 +43,9 @@ type RPCResponse struct {
 	Session  *Session         `json:"session,omitempty"`
 	Edit     *ProposedEdit    `json:"edit,omitempty"`
 	Command  *CommandApproval `json:"command,omitempty"`
+	Files    []string         `json:"files,omitempty"`
+	Content  string           `json:"content,omitempty"`
+	Matches  []string         `json:"matches,omitempty"`
 }
 
 func (m *WorkspaceManager) GetSession(ownerUserID, sessionID string) (*Session, error) {
@@ -102,6 +106,30 @@ func (m *WorkspaceManager) HandleTunnelStream(ctx context.Context, w io.Writer, 
 			return
 		}
 		writeResp(RPCResponse{OK: true, Session: sess})
+
+	case "list_files":
+		list, err := m.ListFiles(req.ActorUserID, req.SessionID, req.RelPath)
+		if err != nil {
+			writeResp(RPCResponse{OK: false, Error: err.Error()})
+			return
+		}
+		writeResp(RPCResponse{OK: true, Files: list})
+
+	case "read_file":
+		content, err := m.ReadFile(req.ActorUserID, req.SessionID, req.RelPath)
+		if err != nil {
+			writeResp(RPCResponse{OK: false, Error: err.Error()})
+			return
+		}
+		writeResp(RPCResponse{OK: true, Content: content})
+
+	case "search_files":
+		matches, err := m.SearchFiles(req.ActorUserID, req.SessionID, req.Query)
+		if err != nil {
+			writeResp(RPCResponse{OK: false, Error: err.Error()})
+			return
+		}
+		writeResp(RPCResponse{OK: true, Matches: matches})
 
 	case "propose_edit":
 		ed, err := m.ProposeEdit(req.ActorUserID, req.SessionID, req.RelPath, req.NewContent)
@@ -199,6 +227,52 @@ func (s WorkspaceHTTPService) requireOwner(w http.ResponseWriter, r *http.Reques
 		return authz.Principal{}, "", false
 	}
 	return actor, connID, true
+}
+
+// InvokeRPC enforces owner-only coding.workspace authorization and executes an
+// OpenCode RPC over the connector tunnel, returning the decoded response.
+func (s WorkspaceHTTPService) InvokeRPC(ctx context.Context, actor authz.Principal, connID string, req RPCRequest) (RPCResponse, error) {
+	rec, err := s.Connectors.GetConnector(ctx, connID)
+	if err != nil {
+		return RPCResponse{}, errors.New("connector not found")
+	}
+	if err := s.Policy.Check(ctx, actor, authz.Resource{
+		ScopeKind:   authz.UserScope,
+		ScopeID:     rec.OwnerUserID,
+		ConnectorID: rec.ID,
+	}, authz.CodingWorkspace); err != nil {
+		return RPCResponse{}, errors.New("forbidden: coding.workspace is owner-only")
+	}
+	req.ActorUserID = actor.UserID
+	req.ConnectorID = connID
+	body, _ := json.Marshal(req)
+	var respBuf bytes.Buffer
+	if err := s.Hub.RouteStream(ctx, tunnel.RouteRequest{
+		ConnectorID: connID,
+		StreamType:  tunnel.StreamExecute,
+		Actor:       actor,
+		Action:      authz.CodingWorkspace,
+		Envelope: tunnel.StreamEnvelope{
+			Service: "opencode",
+		},
+		Body: body,
+	}, nil, func(chunk []byte) error {
+		respBuf.Write(chunk)
+		return nil
+	}); err != nil {
+		return RPCResponse{}, err
+	}
+	var rpcResp RPCResponse
+	if err := json.Unmarshal(respBuf.Bytes(), &rpcResp); err != nil {
+		return RPCResponse{}, err
+	}
+	if !rpcResp.OK {
+		if rpcResp.Error == "" {
+			return rpcResp, errors.New("opencode request failed")
+		}
+		return rpcResp, errors.New(rpcResp.Error)
+	}
+	return rpcResp, nil
 }
 
 func (s WorkspaceHTTPService) invoke(w http.ResponseWriter, r *http.Request, actor authz.Principal, connID string, req RPCRequest) {
