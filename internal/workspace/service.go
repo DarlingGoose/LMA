@@ -449,6 +449,9 @@ func (s Service) HandleCreateProject(w http.ResponseWriter, r *http.Request) {
 		StoragePolicy      *StoragePolicy `json:"storage_policy"`
 		Instructions       string         `json:"instructions"`
 		RetentionDays      *int           `json:"retention_days"`
+		DefaultModel       string         `json:"default_model"`
+		AllowedModels      []string       `json:"allowed_models"`
+		AllowedMCPServers  []string       `json:"allowed_mcp_servers"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -471,6 +474,9 @@ func (s Service) HandleCreateProject(w http.ResponseWriter, r *http.Request) {
 		StoragePolicy:      req.StoragePolicy,
 		Instructions:       req.Instructions,
 		RetentionDays:      req.RetentionDays,
+		DefaultModel:       req.DefaultModel,
+		AllowedModels:      req.AllowedModels,
+		AllowedMCPServers:  req.AllowedMCPServers,
 	})
 	if err != nil {
 		s.audit(r.Context(), userID, "project.create", "workspace", wsID, "", "deny", statusForErr(err))
@@ -510,24 +516,30 @@ func (s Service) HandleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	}
 	projID := pathVar(r, "projectId")
 	var req struct {
-		Name          *string `json:"name"`
-		Description   *string `json:"description"`
-		Instructions  *string `json:"instructions"`
-		RetentionDays *int    `json:"retention_days"`
-		Archived      *bool   `json:"archived"`
+		Name              *string   `json:"name"`
+		Description       *string   `json:"description"`
+		Instructions      *string   `json:"instructions"`
+		RetentionDays     *int      `json:"retention_days"`
+		DefaultModel      *string   `json:"default_model"`
+		AllowedModels     *[]string `json:"allowed_models"`
+		AllowedMCPServers *[]string `json:"allowed_mcp_servers"`
+		Archived          *bool     `json:"archived"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
 		return
 	}
 	proj, err := s.Store.UpdateProject(r.Context(), UpdateProjectInput{
-		ProjectID:     projID,
-		ActorUserID:   userID,
-		Name:          req.Name,
-		Description:   req.Description,
-		Instructions:  req.Instructions,
-		RetentionDays: req.RetentionDays,
-		Archive:       req.Archived,
+		ProjectID:         projID,
+		ActorUserID:       userID,
+		Name:              req.Name,
+		Description:       req.Description,
+		Instructions:      req.Instructions,
+		RetentionDays:     req.RetentionDays,
+		DefaultModel:      req.DefaultModel,
+		AllowedModels:     req.AllowedModels,
+		AllowedMCPServers: req.AllowedMCPServers,
+		Archive:           req.Archived,
 	})
 	if err != nil {
 		s.audit(r.Context(), userID, "project.update", "project", projID, projID, "deny", statusForErr(err))

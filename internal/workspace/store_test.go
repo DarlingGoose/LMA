@@ -78,3 +78,35 @@ func TestStoragePolicyCompletenessAndInstructionsValidation(t *testing.T) {
 		t.Fatalf("valid instructions rejected: %v", err)
 	}
 }
+
+func TestProjectModelAndMCPAllowlists(t *testing.T) {
+	open := Project{Name: "Open"}
+	if !open.IsModelAllowed("llama3.2:latest") || !open.IsMCPServerAllowed("github") {
+		t.Fatal("empty allowlists should permit all models and MCP servers")
+	}
+
+	restricted := Project{
+		Name:              "Work",
+		DefaultModel:      "qwen2.5-coder:14b",
+		AllowedModels:     normalizeStringList([]string{" qwen2.5-coder:14b ", "llama3.2:latest", "QWEN2.5-CODER:14B", ""}),
+		AllowedMCPServers: normalizeStringList([]string{"github", "kubectl-readonly", "GITHUB"}),
+	}
+	if len(restricted.AllowedModels) != 2 {
+		t.Fatalf("expected deduplicated 2 allowed models, got %v", restricted.AllowedModels)
+	}
+	if len(restricted.AllowedMCPServers) != 2 {
+		t.Fatalf("expected deduplicated 2 allowed MCP servers, got %v", restricted.AllowedMCPServers)
+	}
+	if !restricted.IsModelAllowed("QWEN2.5-CODER:14B") {
+		t.Fatal("expected case-insensitive allowed model match")
+	}
+	if restricted.IsModelAllowed("mistral:latest") {
+		t.Fatal("expected unlisted model to be rejected")
+	}
+	if !restricted.IsMCPServerAllowed("kubectl-readonly") {
+		t.Fatal("expected allowed MCP server to pass")
+	}
+	if restricted.IsMCPServerAllowed("playwright") {
+		t.Fatal("expected unlisted MCP server to be rejected")
+	}
+}

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { renderSafeMarkdown } from '~/utils/markdown'
+import { exportSlidesToPptx } from '~/utils/pptx'
 
 const props = withDefaults(defineProps<{
   source: string
@@ -29,12 +30,15 @@ interface ParsedSlide {
 const api = useApi()
 const toast = useToast()
 const { connectors } = useConnectors()
+const { resolveLocalFileImage } = useLocalFileImage()
 
 const stageRef = ref<HTMLElement | null>(null)
 const currentIndex = ref(0)
 const isFullscreen = ref(false)
 const showNotes = ref(false)
+const collapsed = ref(false)
 const savingToFiles = ref(false)
+const exportingPptx = ref(false)
 
 const onlineFileConnector = computed(() =>
   connectors.value.find(c => c.connected && c.healthy && c.capabilities?.files?.enabled)
@@ -99,8 +103,21 @@ watch(() => slides.value.length, (len) => {
 
 const activeSlide = computed<ParsedSlide | null>(() => slides.value[currentIndex.value] ?? null)
 
+watch(
+  () => slides.value.length,
+  (len) => {
+    if (len === 0) {
+      currentIndex.value = 0
+    } else if (currentIndex.value >= len) {
+      currentIndex.value = len - 1
+    }
+  },
+)
+
 const renderedSlideHtml = computed(() =>
-  activeSlide.value ? renderSafeMarkdown(activeSlide.value.markdown) : '',
+  activeSlide.value
+    ? renderSafeMarkdown(activeSlide.value.markdown, { resolveLocalImage: resolveLocalFileImage })
+    : '',
 )
 
 function prevSlide() {
@@ -168,6 +185,30 @@ function downloadMarkdown() {
   URL.revokeObjectURL(url)
 }
 
+async function downloadPptx() {
+  if (!import.meta.client || slides.value.length === 0 || exportingPptx.value) return
+  exportingPptx.value = true
+  try {
+    const deckTitle = slides.value[0]?.markdown.match(/^#\s+(.+)$/m)?.[1] || props.title || 'Presentation'
+    await exportSlidesToPptx(slides.value, deckTitle, deriveFilename().replace(/\.md$/i, '.pptx'), {
+      resolveLocalImage: resolveLocalFileImage,
+    })
+    toast.add({
+      title: 'Exported PowerPoint (.pptx)',
+      description: `Downloaded ${deriveFilename().replace(/\.md$/i, '.pptx')} (${slides.value.length} slides).`,
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({
+      title: 'Could not export PowerPoint',
+      description: e instanceof Error ? e.message : String(e),
+      color: 'error',
+    })
+  } finally {
+    exportingPptx.value = false
+  }
+}
+
 async function saveToSandboxedFiles() {
   const conn = onlineFileConnector.value
   if (!conn) return
@@ -227,8 +268,24 @@ onBeforeUnmount(() => {
     <!-- Header bar -->
     <div class="px-3 py-2 border-b border-muted bg-elevated flex flex-wrap items-center justify-between gap-2 text-xs">
       <div class="flex items-center gap-2 min-w-0">
-        <UIcon name="i-lucide-presentation" class="size-4 text-primary shrink-0" />
-        <span class="font-semibold text-highlighted truncate">{{ title }}</span>
+        <button
+          v-if="!isFullscreen && !inSidePanel"
+          type="button"
+          class="flex items-center gap-1.5 min-w-0 hover:text-primary transition-colors"
+          :title="collapsed ? 'Expand presentation' : 'Collapse presentation'"
+          @click="collapsed = !collapsed"
+        >
+          <UIcon
+            :name="collapsed ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'"
+            class="size-3.5 text-muted shrink-0"
+          />
+          <UIcon name="i-lucide-presentation" class="size-4 text-primary shrink-0" />
+          <span class="font-semibold text-highlighted truncate">{{ title }}</span>
+        </button>
+        <template v-else>
+          <UIcon name="i-lucide-presentation" class="size-4 text-primary shrink-0" />
+          <span class="font-semibold text-highlighted truncate">{{ title }}</span>
+        </template>
         <UBadge color="primary" variant="soft" size="xs">
           Slide {{ slides.length ? currentIndex + 1 : 0 }} / {{ slides.length }}
         </UBadge>
@@ -253,6 +310,17 @@ onBeforeUnmount(() => {
           :loading="savingToFiles"
           label="Save to Files"
           @click="saveToSandboxedFiles"
+        />
+        <UButton
+          v-if="!isFullscreen"
+          size="xs"
+          color="neutral"
+          variant="ghost"
+          icon="i-lucide-file-spreadsheet"
+          :loading="exportingPptx"
+          label=".pptx"
+          title="Export as PowerPoint (.pptx)"
+          @click="downloadPptx"
         />
         <UButton
           v-if="!isFullscreen"
@@ -287,6 +355,7 @@ onBeforeUnmount(() => {
 
     <!-- 16:9 Slide Stage -->
     <div
+      v-if="!collapsed || isFullscreen || inSidePanel"
       class="flex-1 flex items-center justify-center bg-muted/30 p-4 sm:p-8 overflow-y-auto"
       :class="isFullscreen ? 'min-h-0' : 'aspect-[16/9] min-h-[240px]'"
     >
@@ -301,7 +370,7 @@ onBeforeUnmount(() => {
 
     <!-- Optional speaker notes -->
     <div
-      v-if="showNotes && activeSlide?.notes"
+      v-if="(!collapsed || isFullscreen || inSidePanel) && showNotes && activeSlide?.notes"
       class="px-4 py-2.5 border-t border-muted bg-muted/40 text-xs text-muted"
     >
       <span class="font-semibold text-highlighted mr-1.5">Speaker notes:</span>
@@ -309,7 +378,10 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Footer controls -->
-    <div class="px-3 py-2 border-t border-muted bg-elevated flex items-center justify-between gap-2 text-xs">
+    <div
+      v-if="!collapsed || isFullscreen || inSidePanel"
+      class="px-3 py-2 border-t border-muted bg-elevated flex items-center justify-between gap-2 text-xs"
+    >
       <UButton
         size="xs"
         color="neutral"

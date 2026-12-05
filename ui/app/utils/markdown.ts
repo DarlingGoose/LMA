@@ -1,6 +1,7 @@
 import { Marked, type Tokens } from 'marked'
 
 const SAFE_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
+const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i
 
 export function escapeHtml(raw: string): string {
   return raw
@@ -30,6 +31,29 @@ export function sanitizeHref(href: string | null | undefined): string | null {
 }
 
 /**
+ * Extracts a safe relative file path for local sandboxed raster images.
+ * Accepts `lma-file://path/to/img.png` or relative `path/to/img.png` (no `..`, no external URLs).
+ */
+export function extractLocalImagePath(href: string | null | undefined): string | null {
+  if (!href) return null
+  let raw = href.trim()
+  if (!raw) return null
+  if (raw.toLowerCase().startsWith('lma-file://')) {
+    raw = raw.slice('lma-file://'.length)
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('//') || raw.startsWith('/')) {
+    return null
+  }
+  raw = raw.replace(/^\.\//, '').replace(/^\/+/, '')
+  if (!raw || raw.includes('\\') || raw.split('/').some(seg => seg === '..' || seg === '.')) {
+    return null
+  }
+  if (!LOCAL_IMAGE_EXT_RE.test(raw)) {
+    return null
+  }
+  return raw
+}
+
+/**
  * Normalizes incomplete streaming Markdown (such as an unclosed fenced code block)
  * so incremental streaming renders cleanly and matches the final persisted render.
  */
@@ -42,7 +66,12 @@ export function normalizeStreamingMarkdown(source: string, isStreaming: boolean)
   return source
 }
 
-function createSafeMarked(): Marked {
+export interface RenderMarkdownOptions {
+  streaming?: boolean
+  resolveLocalImage?: (relPath: string) => string | null
+}
+
+function createSafeMarked(resolveLocalImage?: (relPath: string) => string | null): Marked {
   const instance = new Marked({
     gfm: true,
     breaks: true,
@@ -66,9 +95,20 @@ function createSafeMarked(): Marked {
         return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer nofollow"${titleAttr}>${text}</a>`
       },
 
-      // Do not load arbitrary remote/model-injected images directly; render as safe text/link.
+      // Render authenticated local sandboxed images inline when a resolver is provided,
+      // while keeping arbitrary remote/model-injected third-party images blocked as links.
       image(token: Tokens.Image) {
         const alt = escapeHtml(token.text || 'image')
+        if (resolveLocalImage) {
+          const localPath = extractLocalImagePath(token.href)
+          if (localPath) {
+            const resolved = resolveLocalImage(localPath)
+            if (resolved) {
+              const titleAttr = token.title ? ` title="${escapeHtml(token.title)}"` : ''
+              return `<img src="${escapeHtml(resolved)}" alt="${alt}"${titleAttr} loading="lazy" class="lma-local-image max-h-80 max-w-full rounded-lg border border-muted my-2 object-contain" />`
+            }
+          }
+        }
         const safeUrl = sanitizeHref(token.href)
         if (!safeUrl) {
           return `[Image: ${alt}]`
@@ -102,10 +142,133 @@ function createSafeMarked(): Marked {
   return instance
 }
 
-const safeMarked = createSafeMarked()
+const defaultSafeMarked = createSafeMarked()
 
-export function renderSafeMarkdown(source: string, options?: { streaming?: boolean }): string {
+export function renderSafeMarkdown(source: string, options?: RenderMarkdownOptions): string {
   const input = normalizeStreamingMarkdown(source || '', Boolean(options?.streaming))
-  const rendered = safeMarked.parse(input)
+  const engine = options?.resolveLocalImage ? createSafeMarked(options.resolveLocalImage) : defaultSafeMarked
+  const rendered = engine.parse(input)
   return typeof rendered === 'string' ? rendered : ''
+}
+
+export interface ParsedContentSegment {
+  kind: 'markdown' | 'slides' | 'html' | 'mermaid' | 'doc'
+  content: string
+  lang?: string
+}
+
+const SPECIAL_FENCE_LANGS = new Set(['slides', 'marp', 'presentation', 'mermaid', 'markdown', 'md', 'html', 'htm', 'svg'])
+
+/**
+ * Nesting-aware line-by-line parser that splits out special fenced blocks
+ * (slides/marp/presentation, mermaid, markdown/md, html/htm/svg) without breaking
+ * when those blocks contain nested code fences (e.g. ```text ASCII art or ```go inside slides).
+ */
+export function parseContentSegments(raw: string): ParsedContentSegment[] {
+  const text = (raw || '').replace(/\r\n/g, '\n')
+  if (!text) return [{ kind: 'markdown', content: '' }]
+
+  const lines = text.split('\n')
+  const out: ParsedContentSegment[] = []
+  let mdBuf: string[] = []
+
+  let activeKind: ParsedContentSegment['kind'] | null = null
+  let activeLang = ''
+  let activeFenceLen = 3
+  let activeBuf: string[] = []
+  let inNestedFence = false
+  let nestedFenceLen = 3
+
+  const flushMarkdown = () => {
+    const joined = mdBuf.join('\n')
+    if (joined.trim()) {
+      out.push({ kind: 'markdown', content: joined })
+    }
+    mdBuf = []
+  }
+
+  const flushActive = () => {
+    if (!activeKind) return
+    const body = activeBuf.join('\n').trim()
+    if (body) {
+      out.push({ kind: activeKind, content: body, lang: activeLang })
+    }
+    activeKind = null
+    activeLang = ''
+    activeBuf = []
+    inNestedFence = false
+  }
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^ {0,3}(`{3,})\s*([a-zA-Z0-9_-]*)\s*$/)
+
+    if (!activeKind) {
+      if (fenceMatch) {
+        const ticks = fenceMatch[1]!.length
+        const lang = (fenceMatch[2] || '').toLowerCase()
+        if (SPECIAL_FENCE_LANGS.has(lang)) {
+          flushMarkdown()
+          activeLang = lang
+          activeFenceLen = ticks
+          activeBuf = []
+          inNestedFence = false
+          if (lang === 'slides' || lang === 'marp' || lang === 'presentation') {
+            activeKind = 'slides'
+          } else if (lang === 'mermaid') {
+            activeKind = 'mermaid'
+          } else if (lang === 'markdown' || lang === 'md') {
+            activeKind = 'doc'
+          } else {
+            activeKind = 'html'
+          }
+          continue
+        }
+      }
+      mdBuf.push(line)
+      continue
+    }
+
+    // Inside a special outer block:
+    const canNestFences = activeKind === 'slides' || activeKind === 'doc'
+    if (fenceMatch) {
+      const ticks = fenceMatch[1]!.length
+      const innerLang = (fenceMatch[2] || '').trim()
+
+      if (canNestFences) {
+        if (!inNestedFence && innerLang !== '') {
+          // Opening a nested fenced code block (e.g. ```text, ```go, ```mermaid) inside slides/doc.
+          inNestedFence = true
+          nestedFenceLen = ticks
+          activeBuf.push(line)
+          continue
+        }
+        if (inNestedFence && innerLang === '' && ticks >= nestedFenceLen && ticks <= activeFenceLen) {
+          // Closing the nested fenced code block.
+          inNestedFence = false
+          activeBuf.push(line)
+          continue
+        }
+      }
+
+      if (!inNestedFence && innerLang === '' && ticks >= activeFenceLen) {
+        // Closing the outer special fence.
+        flushActive()
+        continue
+      }
+    }
+
+    activeBuf.push(line)
+  }
+
+  if (activeKind) {
+    // Still open (e.g. while streaming or missing final closing fence)
+    flushActive()
+  }
+  if (mdBuf.length > 0) {
+    const rest = mdBuf.join('\n')
+    if (rest.trim() || out.length === 0) {
+      out.push({ kind: 'markdown', content: rest })
+    }
+  }
+  return out
 }

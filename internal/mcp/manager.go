@@ -30,11 +30,26 @@ type CallResponse struct {
 	Result          CallToolResult `json:"result"`
 }
 
+// PromptGetRequest is the wire payload sent on StreamMCPCall (method "prompts/get") from API to CLI.
+type PromptGetRequest struct {
+	ServerID   string            `json:"server_id"`
+	PromptName string            `json:"prompt_name"`
+	Arguments  map[string]string `json:"arguments,omitempty"`
+}
+
+// PromptGetResponse is the wire response returned for prompts/get.
+type PromptGetResponse struct {
+	ServerID   string          `json:"server_id"`
+	PromptName string          `json:"prompt_name"`
+	Result     GetPromptResult `json:"result"`
+}
+
 type managedServer struct {
 	cfg      ServerConfig
 	client   *Client
 	revision int64
 	tools    []tunnel.MCPToolSummary
+	prompts  []tunnel.MCPPromptSummary
 	byName   map[string]tunnel.MCPToolSummary
 }
 
@@ -135,6 +150,9 @@ func (m *Manager) Start(ctx context.Context) error {
 					ms.byName[t.Name] = t
 				}
 			}
+			if prompts, perr := client.ListPrompts(ctx); perr == nil && len(prompts) > 0 {
+				ms.prompts = prompts
+			}
 		}
 		m.mu.Lock()
 		m.servers[sc.ID] = ms
@@ -177,9 +195,12 @@ func (m *Manager) RefreshServer(ctx context.Context, serverID string) error {
 		byName[t.Name] = t
 	}
 
+	prompts, _ := ms.client.ListPrompts(ctx)
+
 	m.mu.Lock()
 	ms.revision++
 	ms.tools = tools
+	ms.prompts = prompts
 	ms.byName = byName
 	cb := m.onCatalogUpdated
 	m.mu.Unlock()
@@ -213,6 +234,8 @@ func (m *Manager) Snapshot() (*tunnel.MCPCapability, bool) {
 		}
 		toolsCopy := make([]tunnel.MCPToolSummary, len(ms.tools))
 		copy(toolsCopy, ms.tools)
+		promptsCopy := make([]tunnel.MCPPromptSummary, len(ms.prompts))
+		copy(promptsCopy, ms.prompts)
 		servers = append(servers, tunnel.MCPServerSummary{
 			ID:              ms.cfg.ID,
 			Name:            ms.cfg.Name,
@@ -223,6 +246,7 @@ func (m *Manager) Snapshot() (*tunnel.MCPCapability, bool) {
 			Healthy:         healthy,
 			Auth:            ms.cfg.AuthMetadata(),
 			Tools:           toolsCopy,
+			Prompts:         promptsCopy,
 		})
 	}
 	return &tunnel.MCPCapability{Servers: servers}, anyHealthy || len(servers) == 0
@@ -280,5 +304,37 @@ func (m *Manager) Call(ctx context.Context, req CallRequest) (CallResponse, erro
 		CatalogRevision: rev,
 		SchemaHash:      tool.SchemaHash,
 		Result:          res,
+	}, nil
+}
+
+// GetPrompt resolves an MCP prompt on a configured local MCP server.
+func (m *Manager) GetPrompt(ctx context.Context, req PromptGetRequest) (PromptGetResponse, error) {
+	m.mu.RLock()
+	ms := m.servers[req.ServerID]
+	if ms == nil {
+		m.mu.RUnlock()
+		return PromptGetResponse{}, &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeToolUnavailable,
+			Message: fmt.Sprintf("mcp server %q is not configured or enabled on this connector", SanitizeText(req.ServerID, 64)),
+		}
+	}
+	client := ms.client
+	serverID := ms.cfg.ID
+	m.mu.RUnlock()
+
+	if !client.Healthy() {
+		return PromptGetResponse{}, &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeConnectionLost,
+			Message: fmt.Sprintf("mcp server %q is not healthy", serverID),
+		}
+	}
+	res, err := client.GetPrompt(ctx, req.PromptName, req.Arguments)
+	if err != nil {
+		return PromptGetResponse{}, err
+	}
+	return PromptGetResponse{
+		ServerID:   serverID,
+		PromptName: req.PromptName,
+		Result:     res,
 	}, nil
 }

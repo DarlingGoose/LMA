@@ -302,7 +302,141 @@ async function sendInvite() {
   }
 }
 
-onMounted(refreshAll)
+// Per-project model & MCP server policy editor
+interface PolicyMCPServerItem {
+  server_id: string
+  name: string
+  enabled?: boolean
+}
+
+const knownModels = ref<string[]>([])
+const knownMCPServers = ref<PolicyMCPServerItem[]>([])
+const editingPolicyProjectId = ref<string | null>(null)
+const policyDefaultModel = ref('')
+const policyAllowedModels = ref<string[]>([])
+const policyAllowedMCPServers = ref<string[]>([])
+const savingPolicy = ref(false)
+
+async function loadPolicyCatalog() {
+  const [connRes, mcpRes] = await Promise.allSettled([
+    api.request<{ connectors?: Array<{ capabilities?: { ollama?: { models?: Array<string | { name?: string }> } } }>; items?: Array<{ capabilities?: { ollama?: { models?: Array<string | { name?: string }> } } }> } | Array<{ capabilities?: { ollama?: { models?: Array<string | { name?: string }> } } }>>('/v1/connectors'),
+    api.request<{ items?: Array<{ server_id?: string; id?: string; name?: string; enabled?: boolean }>; servers?: Array<{ server_id?: string; id?: string; name?: string; enabled?: boolean }> } | Array<{ server_id?: string; id?: string; name?: string; enabled?: boolean }>>('/v1/mcp/servers'),
+  ])
+
+  const modelSet = new Set<string>()
+  if (connRes.status === 'fulfilled') {
+    const rawConns = Array.isArray(connRes.value)
+      ? connRes.value
+      : (connRes.value.connectors ?? connRes.value.items ?? [])
+    for (const c of rawConns) {
+      for (const m of c.capabilities?.ollama?.models ?? []) {
+        const name = typeof m === 'string' ? m.trim() : (m?.name || '').trim()
+        if (name) modelSet.add(name)
+      }
+    }
+  }
+  knownModels.value = Array.from(modelSet).sort((a, b) => a.localeCompare(b))
+
+  const mcpMap = new Map<string, PolicyMCPServerItem>()
+  if (mcpRes.status === 'fulfilled') {
+    const rawMCP = Array.isArray(mcpRes.value)
+      ? mcpRes.value
+      : (mcpRes.value.items ?? mcpRes.value.servers ?? [])
+    for (const s of rawMCP) {
+      const sid = (s.server_id || s.id || s.name || '').trim()
+      if (!sid || mcpMap.has(sid.toLowerCase())) continue
+      mcpMap.set(sid.toLowerCase(), {
+        server_id: sid,
+        name: (s.name || sid).trim(),
+        enabled: s.enabled,
+      })
+    }
+  }
+  knownMCPServers.value = Array.from(mcpMap.values()).sort((a, b) => a.server_id.localeCompare(b.server_id))
+}
+
+function openPolicyEditor(proj: typeof projects.value[number]) {
+  if (editingPolicyProjectId.value === proj.id) {
+    editingPolicyProjectId.value = null
+    return
+  }
+  editingPolicyProjectId.value = proj.id
+  policyDefaultModel.value = proj.default_model || ''
+  policyAllowedModels.value = [...(proj.allowed_models ?? [])]
+  policyAllowedMCPServers.value = [...(proj.allowed_mcp_servers ?? [])]
+}
+
+function toggleAllowedModel(modelName: string) {
+  const idx = policyAllowedModels.value.findIndex(m => m.toLowerCase() === modelName.toLowerCase())
+  if (idx >= 0) {
+    policyAllowedModels.value.splice(idx, 1)
+  } else {
+    policyAllowedModels.value.push(modelName)
+  }
+  if (
+    policyAllowedModels.value.length > 0
+    && policyDefaultModel.value
+    && !policyAllowedModels.value.some(m => m.toLowerCase() === policyDefaultModel.value.toLowerCase())
+  ) {
+    policyDefaultModel.value = ''
+  }
+}
+
+function toggleAllowedMCP(serverId: string) {
+  const idx = policyAllowedMCPServers.value.findIndex(s => s.toLowerCase() === serverId.toLowerCase())
+  if (idx >= 0) {
+    policyAllowedMCPServers.value.splice(idx, 1)
+  } else {
+    policyAllowedMCPServers.value.push(serverId)
+  }
+}
+
+function allSelectableModelsForEditor(proj: typeof projects.value[number]): string[] {
+  const set = new Set<string>(knownModels.value)
+  if (proj.default_model) set.add(proj.default_model)
+  for (const m of proj.allowed_models ?? []) set.add(m)
+  for (const m of policyAllowedModels.value) set.add(m)
+  return Array.from(set).sort((a, b) => a.localeCompare(b))
+}
+
+function allSelectableMCPForEditor(proj: typeof projects.value[number]): PolicyMCPServerItem[] {
+  const map = new Map<string, PolicyMCPServerItem>()
+  for (const s of knownMCPServers.value) map.set(s.server_id.toLowerCase(), s)
+  for (const sid of [...(proj.allowed_mcp_servers ?? []), ...policyAllowedMCPServers.value]) {
+    const key = sid.toLowerCase()
+    if (!map.has(key)) map.set(key, { server_id: sid, name: sid })
+  }
+  return Array.from(map.values()).sort((a, b) => a.server_id.localeCompare(b.server_id))
+}
+
+async function saveProjectPolicy(proj: typeof projects.value[number]) {
+  savingPolicy.value = true
+  try {
+    const isOwner = (proj.my_role || 'owner') === 'owner'
+    const body: Record<string, unknown> = {
+      default_model: policyDefaultModel.value.trim(),
+    }
+    if (isOwner) {
+      body.allowed_models = policyAllowedModels.value
+      body.allowed_mcp_servers = policyAllowedMCPServers.value
+    }
+    await api.request(`/v1/projects/${encodeURIComponent(proj.id)}`, {
+      method: 'PATCH',
+      body,
+    })
+    toast.add({ title: `Updated ${proj.name} model & MCP policy`, color: 'success' })
+    editingPolicyProjectId.value = null
+    await refreshAll()
+  } catch (e) {
+    toast.add({ title: 'Save policy failed', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  } finally {
+    savingPolicy.value = false
+  }
+}
+
+onMounted(async () => {
+  await Promise.allSettled([refreshAll(), loadPolicyCatalog()])
+})
 </script>
 
 <template>
@@ -419,13 +553,168 @@ onMounted(refreshAll)
                   · Storage: <span class="text-default font-medium">{{ proj.storage_mode === 'local' ? 'Local data store' : 'Hosted storage' }}</span>
                 </p>
               </div>
-              <UButton
+              <div class="flex items-center gap-1.5 shrink-0">
+                <UButton
+                  v-if="(proj.my_role || 'owner') !== 'viewer'"
+                  size="xs"
+                  color="neutral"
+                  :variant="editingPolicyProjectId === proj.id ? 'soft' : 'ghost'"
+                  icon="i-lucide-sliders-horizontal"
+                  label="Models & MCP"
+                  @click="openPolicyEditor(proj)"
+                />
+                <UButton
+                  size="xs"
+                  :color="activeProject?.id === proj.id ? 'primary' : 'neutral'"
+                  :variant="activeProject?.id === proj.id ? 'soft' : 'outline'"
+                  :label="activeProject?.id === proj.id ? 'Active' : 'Open'"
+                  @click="selectProject(proj.id)"
+                />
+              </div>
+            </div>
+
+            <!-- Active project model / MCP policy summary badges -->
+            <div class="flex flex-wrap items-center gap-1.5">
+              <UBadge
+                v-if="proj.default_model"
+                color="primary"
+                variant="subtle"
                 size="xs"
-                :color="activeProject?.id === proj.id ? 'primary' : 'neutral'"
-                :variant="activeProject?.id === proj.id ? 'soft' : 'outline'"
-                :label="activeProject?.id === proj.id ? 'Active' : 'Open'"
-                @click="selectProject(proj.id)"
-              />
+                icon="i-lucide-cpu"
+              >
+                Default: {{ proj.default_model }}
+              </UBadge>
+              <UBadge
+                :color="(proj.allowed_models?.length ?? 0) > 0 ? 'warning' : 'neutral'"
+                variant="subtle"
+                size="xs"
+              >
+                {{ (proj.allowed_models?.length ?? 0) > 0 ? `${proj.allowed_models?.length} allowed model(s)` : 'All models allowed' }}
+              </UBadge>
+              <UBadge
+                :color="(proj.allowed_mcp_servers?.length ?? 0) > 0 ? 'info' : 'neutral'"
+                variant="subtle"
+                size="xs"
+              >
+                {{ (proj.allowed_mcp_servers?.length ?? 0) > 0 ? `${proj.allowed_mcp_servers?.length} allowed MCP server(s)` : 'All MCP servers allowed' }}
+              </UBadge>
+            </div>
+
+            <!-- Collapsible per-project Model & MCP policy editor -->
+            <div
+              v-if="editingPolicyProjectId === proj.id"
+              class="rounded-lg border border-muted bg-elevated/60 p-3 space-y-3"
+            >
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-highlighted">
+                  Default model for this project
+                </label>
+                <select
+                  v-model="policyDefaultModel"
+                  class="w-full rounded-md border border-default bg-default px-2 py-1.5 text-xs text-default"
+                >
+                  <option value="">Use connector default</option>
+                  <option
+                    v-for="m in (policyAllowedModels.length > 0 ? policyAllowedModels : allSelectableModelsForEditor(proj))"
+                    :key="m"
+                    :value="m"
+                  >
+                    {{ m }}
+                  </option>
+                </select>
+                <p class="text-[11px] text-muted">
+                  Auto-selected in Chat whenever you open this project.
+                </p>
+              </div>
+
+              <template v-if="(proj.my_role || 'owner') === 'owner'">
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] font-medium text-highlighted">
+                      Allowed models <span class="font-normal text-muted">(leave unchecked to allow all)</span>
+                    </span>
+                    <button
+                      v-if="policyAllowedModels.length > 0"
+                      type="button"
+                      class="text-[11px] text-primary hover:underline"
+                      @click="policyAllowedModels = []"
+                    >
+                      Allow all
+                    </button>
+                  </div>
+                  <p v-if="allSelectableModelsForEditor(proj).length === 0" class="text-[11px] text-muted">
+                    No models discovered yet — connect an Ollama device to populate this list.
+                  </p>
+                  <div v-else class="flex flex-wrap gap-1.5">
+                    <label
+                      v-for="m in allSelectableModelsForEditor(proj)"
+                      :key="m"
+                      class="inline-flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] cursor-pointer transition-colors"
+                      :class="policyAllowedModels.some(x => x.toLowerCase() === m.toLowerCase())
+                        ? 'border-primary bg-primary/10 text-highlighted'
+                        : 'border-muted bg-default text-muted hover:text-default'"
+                    >
+                      <input
+                        type="checkbox"
+                        class="accent-primary"
+                        :checked="policyAllowedModels.some(x => x.toLowerCase() === m.toLowerCase())"
+                        @change="toggleAllowedModel(m)"
+                      >
+                      <span class="font-mono">{{ m }}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] font-medium text-highlighted">
+                      Allowed MCP servers <span class="font-normal text-muted">(leave unchecked to allow all)</span>
+                    </span>
+                    <button
+                      v-if="policyAllowedMCPServers.length > 0"
+                      type="button"
+                      class="text-[11px] text-primary hover:underline"
+                      @click="policyAllowedMCPServers = []"
+                    >
+                      Allow all
+                    </button>
+                  </div>
+                  <p v-if="allSelectableMCPForEditor(proj).length === 0" class="text-[11px] text-muted">
+                    No MCP servers registered yet.
+                  </p>
+                  <div v-else class="flex flex-wrap gap-1.5">
+                    <label
+                      v-for="srv in allSelectableMCPForEditor(proj)"
+                      :key="srv.server_id"
+                      class="inline-flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] cursor-pointer transition-colors"
+                      :class="policyAllowedMCPServers.some(x => x.toLowerCase() === srv.server_id.toLowerCase())
+                        ? 'border-primary bg-primary/10 text-highlighted'
+                        : 'border-muted bg-default text-muted hover:text-default'"
+                    >
+                      <input
+                        type="checkbox"
+                        class="accent-primary"
+                        :checked="policyAllowedMCPServers.some(x => x.toLowerCase() === srv.server_id.toLowerCase())"
+                        @change="toggleAllowedMCP(srv.server_id)"
+                      >
+                      <span>{{ srv.name }}</span>
+                      <code v-if="srv.name !== srv.server_id" class="text-[10px] text-muted">({{ srv.server_id }})</code>
+                    </label>
+                  </div>
+                </div>
+              </template>
+
+              <div class="flex justify-end gap-2 pt-1">
+                <UButton size="xs" color="neutral" variant="ghost" label="Cancel" @click="editingPolicyProjectId = null" />
+                <UButton
+                  size="xs"
+                  color="primary"
+                  icon="i-lucide-save"
+                  label="Save policy"
+                  :loading="savingPolicy"
+                  @click="saveProjectPolicy(proj)"
+                />
+              </div>
             </div>
 
             <UAlert

@@ -33,6 +33,7 @@ type RegisteredServer struct {
 	UpdatedAt       time.Time
 	Auth            *tunnel.MCPAuthMetadata
 	Tools           []RegisteredTool
+	Prompts         []tunnel.MCPPromptSummary
 }
 
 type RegisteredTool struct {
@@ -225,6 +226,8 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("migrate mcp tables: %w", err)
 		}
 	}
+	// Backfill prompts_json on existing installations (ignore duplicate-column error).
+	_, _ = db.ExecContext(ctx, `ALTER TABLE lma_mcp_servers ADD COLUMN prompts_json MEDIUMTEXT NULL`)
 	return nil
 }
 
@@ -269,12 +272,18 @@ func (s Store) SyncConnectorCatalog(ctx context.Context, connectorID, ownerUserI
 				authMeta = sql.NullString{String: string(rawAuth), Valid: true}
 			}
 		}
+		var promptsMeta sql.NullString
+		if len(srv.Prompts) > 0 {
+			if rawPrompts, err := json.Marshal(srv.Prompts); err == nil {
+				promptsMeta = sql.NullString{String: string(rawPrompts), Valid: true}
+			}
+		}
 
 		// Preserve existing enabled flag and deleted_at if the server was explicitly deleted.
 		_, err := tx.ExecContext(ctx, `INSERT INTO lma_mcp_servers
 			(connector_id, server_id, owner_user_id, owner_scope, name, transport, protocol_version,
-			 catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, updated_at, auth_meta_json)
-			VALUES (?,?,?,?,?,?,?,?, 1, ?,?,?,?,?)
+			 catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, updated_at, auth_meta_json, prompts_json)
+			VALUES (?,?,?,?,?,?,?,?, 1, ?,?,?,?,?,?)
 			ON DUPLICATE KEY UPDATE
 				owner_scope=VALUES(owner_scope),
 				name=VALUES(name),
@@ -285,9 +294,10 @@ func (s Store) SyncConnectorCatalog(ctx context.Context, connectorID, ownerUserI
 				last_heartbeat_at=VALUES(last_heartbeat_at),
 				lease_expires_at=VALUES(lease_expires_at),
 				updated_at=VALUES(updated_at),
-				auth_meta_json=VALUES(auth_meta_json)`,
+				auth_meta_json=VALUES(auth_meta_json),
+				prompts_json=VALUES(prompts_json)`,
 			connectorID, sid, ownerUserID, scope, name, transport, protoVer,
-			srv.CatalogRevision, srv.Healthy, now, leaseExpiresAt.UTC(), now, authMeta,
+			srv.CatalogRevision, srv.Healthy, now, leaseExpiresAt.UTC(), now, authMeta, promptsMeta,
 		)
 		if err != nil {
 			return err
@@ -433,7 +443,7 @@ func (s Store) DeleteServer(ctx context.Context, connectorID, serverID, ownerUse
 
 func (s Store) ListOwnerServers(ctx context.Context, ownerUserID string) ([]RegisteredServer, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT connector_id, server_id, owner_user_id, owner_scope, name, transport,
-		protocol_version, catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, deleted_at, updated_at, auth_meta_json
+		protocol_version, catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, deleted_at, updated_at, auth_meta_json, prompts_json
 		FROM lma_mcp_servers
 		WHERE owner_user_id=? AND deleted_at IS NULL
 		ORDER BY server_id ASC`, ownerUserID)
@@ -531,7 +541,7 @@ func (s Store) ListGrantedServers(ctx context.Context, excludeOwnerID string, sc
 
 func (s Store) GetServer(ctx context.Context, connectorID, serverID string) (*RegisteredServer, error) {
 	row := s.DB.QueryRowContext(ctx, `SELECT connector_id, server_id, owner_user_id, owner_scope, name, transport,
-		protocol_version, catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, deleted_at, updated_at, auth_meta_json
+		protocol_version, catalog_revision, enabled, healthy, last_heartbeat_at, lease_expires_at, deleted_at, updated_at, auth_meta_json, prompts_json
 		FROM lma_mcp_servers
 		WHERE connector_id=? AND server_id=? AND deleted_at IS NULL`, connectorID, serverID)
 	srv, err := scanServer(row)
@@ -585,10 +595,11 @@ func scanServer(scanner interface{ Scan(...any) error }) (RegisteredServer, erro
 	var enabled, healthy int8
 	var del sql.NullTime
 	var authMeta sql.NullString
+	var promptsMeta sql.NullString
 	err := scanner.Scan(
 		&srv.ConnectorID, &srv.ServerID, &srv.OwnerUserID, &srv.OwnerScope, &srv.Name, &srv.Transport,
 		&srv.ProtocolVersion, &srv.CatalogRevision, &enabled, &healthy, &srv.LastHeartbeatAt,
-		&srv.LeaseExpiresAt, &del, &srv.UpdatedAt, &authMeta,
+		&srv.LeaseExpiresAt, &del, &srv.UpdatedAt, &authMeta, &promptsMeta,
 	)
 	if err != nil {
 		return RegisteredServer{}, err
@@ -603,6 +614,12 @@ func scanServer(scanner interface{ Scan(...any) error }) (RegisteredServer, erro
 		var meta tunnel.MCPAuthMetadata
 		if json.Unmarshal([]byte(authMeta.String), &meta) == nil && meta.Type != "" && meta.Type != "none" {
 			srv.Auth = &meta
+		}
+	}
+	if promptsMeta.Valid && strings.TrimSpace(promptsMeta.String) != "" {
+		var prompts []tunnel.MCPPromptSummary
+		if json.Unmarshal([]byte(promptsMeta.String), &prompts) == nil && len(prompts) > 0 {
+			srv.Prompts = prompts
 		}
 	}
 	return srv, nil

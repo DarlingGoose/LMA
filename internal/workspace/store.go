@@ -120,10 +120,93 @@ type Project struct {
 	Instructions         string         `json:"instructions,omitempty"`
 	InstructionsRevision int64          `json:"instructions_revision"`
 	RetentionDays        *int           `json:"retention_days,omitempty"`
+	DefaultModel         string         `json:"default_model,omitempty"`
+	AllowedModels        []string       `json:"allowed_models,omitempty"`
+	AllowedMCPServers    []string       `json:"allowed_mcp_servers,omitempty"`
 	MyRole               Role           `json:"my_role,omitempty"`
 	ArchivedAt           *time.Time     `json:"archived_at,omitempty"`
 	CreatedAt            time.Time      `json:"created_at"`
 	UpdatedAt            time.Time      `json:"updated_at"`
+}
+
+// IsModelAllowed returns true when the project has no model allowlist or model matches an entry.
+func (p Project) IsModelAllowed(model string) bool {
+	if len(p.AllowedModels) == 0 {
+		return true
+	}
+	target := strings.ToLower(strings.TrimSpace(model))
+	if target == "" {
+		return false
+	}
+	for _, m := range p.AllowedModels {
+		if strings.ToLower(strings.TrimSpace(m)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// IsMCPServerAllowed returns true when the project has no MCP server allowlist or serverID matches an entry.
+func (p Project) IsMCPServerAllowed(serverID string) bool {
+	if len(p.AllowedMCPServers) == 0 {
+		return true
+	}
+	target := strings.ToLower(strings.TrimSpace(serverID))
+	if target == "" {
+		return false
+	}
+	for _, s := range p.AllowedMCPServers {
+		if strings.ToLower(strings.TrimSpace(s)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeStringList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		clean := strings.TrimSpace(raw)
+		if clean == "" || len(clean) > 255 || strings.ContainsRune(clean, 0) {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, clean)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func marshalStringListJSON(list []string) sql.NullString {
+	if len(list) == 0 {
+		return sql.NullString{}
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: string(b), Valid: true}
+}
+
+func unmarshalStringListJSON(raw sql.NullString) []string {
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw.String), &out); err != nil {
+		return nil
+	}
+	return normalizeStringList(out)
 }
 
 type ProjectMember struct {
@@ -226,11 +309,17 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			instructions MEDIUMTEXT NOT NULL,
 			instructions_revision BIGINT NOT NULL DEFAULT 0,
 			retention_days INT NULL,
+			default_model VARCHAR(255) NOT NULL DEFAULT '',
+			allowed_models_json MEDIUMTEXT NULL,
+			allowed_mcp_servers_json MEDIUMTEXT NULL,
 			archived_at DATETIME(6) NULL,
 			created_at DATETIME(6) NOT NULL,
 			updated_at DATETIME(6) NOT NULL,
 			INDEX (workspace_id, created_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`ALTER TABLE lma_projects ADD COLUMN IF NOT EXISTS default_model VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE lma_projects ADD COLUMN IF NOT EXISTS allowed_models_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_projects ADD COLUMN IF NOT EXISTS allowed_mcp_servers_json MEDIUMTEXT NULL`,
 		`CREATE TABLE IF NOT EXISTS lma_project_members (
 			project_id CHAR(36) NOT NULL,
 			user_id VARCHAR(36) NOT NULL,
@@ -332,6 +421,7 @@ func (s Store) getDefaultProject(ctx context.Context, workspaceID string) (Proje
 	row := s.DB.QueryRowContext(ctx,
 		`SELECT p.id, p.workspace_id, w.kind, p.name, p.description, p.is_default, p.storage_mode, p.storage_owner_user_id,
 		        p.storage_connector_id, p.storage_policy_json, p.instructions, p.instructions_revision, p.retention_days,
+		        p.default_model, p.allowed_models_json, p.allowed_mcp_servers_json,
 		        p.archived_at, p.created_at, p.updated_at
 		 FROM lma_projects p
 		 JOIN lma_workspaces w ON w.id = p.workspace_id
@@ -354,6 +444,7 @@ func (s Store) GetProject(ctx context.Context, projectID string) (Project, error
 	row := s.DB.QueryRowContext(ctx,
 		`SELECT p.id, p.workspace_id, w.kind, p.name, p.description, p.is_default, p.storage_mode, p.storage_owner_user_id,
 		        p.storage_connector_id, p.storage_policy_json, p.instructions, p.instructions_revision, p.retention_days,
+		        p.default_model, p.allowed_models_json, p.allowed_mcp_servers_json,
 		        p.archived_at, p.created_at, p.updated_at
 		 FROM lma_projects p
 		 JOIN lma_workspaces w ON w.id = p.workspace_id
@@ -770,6 +861,9 @@ type CreateProjectInput struct {
 	StoragePolicy      *StoragePolicy
 	Instructions       string
 	RetentionDays      *int
+	DefaultModel       string
+	AllowedModels      []string
+	AllowedMCPServers  []string
 }
 
 func (s Store) CreateProject(ctx context.Context, in CreateProjectInput) (Project, error) {
@@ -833,6 +927,12 @@ func (s Store) CreateProject(ctx context.Context, in CreateProjectInput) (Projec
 	if strings.TrimSpace(in.Instructions) != "" {
 		instrRev = 1
 	}
+	defModel := strings.TrimSpace(in.DefaultModel)
+	if len(defModel) > 255 || strings.ContainsRune(defModel, 0) {
+		return Project{}, ErrInvalidInput
+	}
+	allowedModels := normalizeStringList(in.AllowedModels)
+	allowedMCP := normalizeStringList(in.AllowedMCPServers)
 	proj := Project{
 		ID:                   uuid.NewString(),
 		WorkspaceID:          in.WorkspaceID,
@@ -847,16 +947,24 @@ func (s Store) CreateProject(ctx context.Context, in CreateProjectInput) (Projec
 		Instructions:         in.Instructions,
 		InstructionsRevision: instrRev,
 		RetentionDays:        in.RetentionDays,
+		DefaultModel:         defModel,
+		AllowedModels:        allowedModels,
+		AllowedMCPServers:    allowedMCP,
 		MyRole:               RoleOwner,
 		CreatedAt:            now,
 		UpdatedAt:            now,
 	}
+	if defModel != "" && !proj.IsModelAllowed(defModel) {
+		return Project{}, fmt.Errorf("%w: default_model must be in allowed_models", ErrInvalidInput)
+	}
 	_, err = s.DB.ExecContext(ctx,
-		`INSERT INTO lma_projects (id, workspace_id, name, description, is_default, default_workspace_key, storage_mode, storage_owner_user_id, storage_connector_id, storage_policy_json, instructions, instructions_revision, retention_days, created_at, updated_at)
-		 VALUES (?,?,?,?,0,NULL,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO lma_projects (id, workspace_id, name, description, is_default, default_workspace_key, storage_mode, storage_owner_user_id, storage_connector_id, storage_policy_json, instructions, instructions_revision, retention_days, default_model, allowed_models_json, allowed_mcp_servers_json, created_at, updated_at)
+		 VALUES (?,?,?,?,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		proj.ID, proj.WorkspaceID, proj.Name, proj.Description, string(proj.StorageMode),
 		proj.StorageOwnerUserID, proj.StorageConnectorID, policyJSON,
-		proj.Instructions, proj.InstructionsRevision, proj.RetentionDays, now, now,
+		proj.Instructions, proj.InstructionsRevision, proj.RetentionDays,
+		proj.DefaultModel, marshalStringListJSON(proj.AllowedModels), marshalStringListJSON(proj.AllowedMCPServers),
+		now, now,
 	)
 	if err != nil {
 		return Project{}, err
@@ -958,6 +1066,7 @@ func (s Store) ListProjectsForWorkspace(ctx context.Context, workspaceID, userID
 		rows, err = s.DB.QueryContext(ctx,
 			`SELECT p.id, p.workspace_id, w.kind, p.name, p.description, p.is_default, p.storage_mode, p.storage_owner_user_id,
 			        p.storage_connector_id, p.storage_policy_json, p.instructions, p.instructions_revision, p.retention_days,
+			        p.default_model, p.allowed_models_json, p.allowed_mcp_servers_json,
 			        p.archived_at, p.created_at, p.updated_at, COALESCE(pm.role, ?) AS eff_role
 			 FROM lma_projects p
 			 JOIN lma_workspaces w ON w.id = p.workspace_id
@@ -970,6 +1079,7 @@ func (s Store) ListProjectsForWorkspace(ctx context.Context, workspaceID, userID
 		rows, err = s.DB.QueryContext(ctx,
 			`SELECT p.id, p.workspace_id, w.kind, p.name, p.description, p.is_default, p.storage_mode, p.storage_owner_user_id,
 			        p.storage_connector_id, p.storage_policy_json, p.instructions, p.instructions_revision, p.retention_days,
+			        p.default_model, p.allowed_models_json, p.allowed_mcp_servers_json,
 			        p.archived_at, p.created_at, p.updated_at, pm.role AS eff_role
 			 FROM lma_projects p
 			 JOIN lma_workspaces w ON w.id = p.workspace_id
@@ -1014,13 +1124,16 @@ func (s Store) ListAllProjectsForUser(ctx context.Context, userID string) ([]Pro
 }
 
 type UpdateProjectInput struct {
-	ProjectID     string
-	ActorUserID   string
-	Name          *string
-	Description   *string
-	Instructions  *string
-	RetentionDays *int
-	Archive       *bool
+	ProjectID         string
+	ActorUserID       string
+	Name              *string
+	Description       *string
+	Instructions      *string
+	RetentionDays     *int
+	DefaultModel      *string
+	AllowedModels     *[]string
+	AllowedMCPServers *[]string
+	Archive           *bool
 }
 
 func (s Store) UpdateProject(ctx context.Context, in UpdateProjectInput) (Project, error) {
@@ -1068,6 +1181,31 @@ func (s Store) UpdateProject(ctx context.Context, in UpdateProjectInput) (Projec
 		}
 		p.RetentionDays = in.RetentionDays
 	}
+	if in.AllowedModels != nil {
+		if !acc.CanManage {
+			return Project{}, ErrForbidden
+		}
+		p.AllowedModels = normalizeStringList(*in.AllowedModels)
+		if in.DefaultModel == nil && p.DefaultModel != "" && !p.IsModelAllowed(p.DefaultModel) {
+			p.DefaultModel = ""
+		}
+	}
+	if in.AllowedMCPServers != nil {
+		if !acc.CanManage {
+			return Project{}, ErrForbidden
+		}
+		p.AllowedMCPServers = normalizeStringList(*in.AllowedMCPServers)
+	}
+	if in.DefaultModel != nil {
+		dm := strings.TrimSpace(*in.DefaultModel)
+		if len(dm) > 255 || strings.ContainsRune(dm, 0) {
+			return Project{}, ErrInvalidInput
+		}
+		if dm != "" && !p.IsModelAllowed(dm) {
+			return Project{}, fmt.Errorf("%w: default_model must be in allowed_models", ErrInvalidInput)
+		}
+		p.DefaultModel = dm
+	}
 	if in.Archive != nil {
 		if !acc.CanManage {
 			return Project{}, ErrForbidden
@@ -1084,8 +1222,10 @@ func (s Store) UpdateProject(ctx context.Context, in UpdateProjectInput) (Projec
 	}
 	p.UpdatedAt = time.Now().UTC()
 	_, err = s.DB.ExecContext(ctx,
-		`UPDATE lma_projects SET name=?, description=?, instructions=?, instructions_revision=?, retention_days=?, archived_at=?, updated_at=? WHERE id=?`,
-		p.Name, p.Description, p.Instructions, p.InstructionsRevision, p.RetentionDays, p.ArchivedAt, p.UpdatedAt, p.ID,
+		`UPDATE lma_projects SET name=?, description=?, instructions=?, instructions_revision=?, retention_days=?, default_model=?, allowed_models_json=?, allowed_mcp_servers_json=?, archived_at=?, updated_at=? WHERE id=?`,
+		p.Name, p.Description, p.Instructions, p.InstructionsRevision, p.RetentionDays,
+		p.DefaultModel, marshalStringListJSON(p.AllowedModels), marshalStringListJSON(p.AllowedMCPServers),
+		p.ArchivedAt, p.UpdatedAt, p.ID,
 	)
 	if err != nil {
 		return Project{}, err
@@ -1364,10 +1504,12 @@ func scanProject(r rowScanner) (Project, error) {
 	var isDef int
 	var policyJSON sql.NullString
 	var retention sql.NullInt64
+	var allowedModelsJSON, allowedMCPJSON sql.NullString
 	var archived sql.NullTime
 	err := r.Scan(
 		&p.ID, &p.WorkspaceID, &wsKindStr, &p.Name, &p.Description, &isDef, &modeStr, &p.StorageOwnerUserID,
 		&p.StorageConnectorID, &policyJSON, &p.Instructions, &p.InstructionsRevision, &retention,
+		&p.DefaultModel, &allowedModelsJSON, &allowedMCPJSON,
 		&archived, &p.CreatedAt, &p.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1379,6 +1521,8 @@ func scanProject(r rowScanner) (Project, error) {
 	p.WorkspaceKind = WorkspaceKind(wsKindStr)
 	p.IsDefault = isDef != 0
 	p.StorageMode = StorageMode(modeStr)
+	p.AllowedModels = unmarshalStringListJSON(allowedModelsJSON)
+	p.AllowedMCPServers = unmarshalStringListJSON(allowedMCPJSON)
 	if policyJSON.Valid && strings.TrimSpace(policyJSON.String) != "" {
 		var sp StoragePolicy
 		if err := json.Unmarshal([]byte(policyJSON.String), &sp); err == nil {
@@ -1402,10 +1546,12 @@ func scanProjectWithRole(r rowScanner) (Project, error) {
 	var isDef int
 	var policyJSON sql.NullString
 	var retention sql.NullInt64
+	var allowedModelsJSON, allowedMCPJSON sql.NullString
 	var archived sql.NullTime
 	err := r.Scan(
 		&p.ID, &p.WorkspaceID, &wsKindStr, &p.Name, &p.Description, &isDef, &modeStr, &p.StorageOwnerUserID,
 		&p.StorageConnectorID, &policyJSON, &p.Instructions, &p.InstructionsRevision, &retention,
+		&p.DefaultModel, &allowedModelsJSON, &allowedMCPJSON,
 		&archived, &p.CreatedAt, &p.UpdatedAt, &roleStr,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1418,6 +1564,8 @@ func scanProjectWithRole(r rowScanner) (Project, error) {
 	p.IsDefault = isDef != 0
 	p.StorageMode = StorageMode(modeStr)
 	p.MyRole = Role(roleStr)
+	p.AllowedModels = unmarshalStringListJSON(allowedModelsJSON)
+	p.AllowedMCPServers = unmarshalStringListJSON(allowedMCPJSON)
 	if policyJSON.Valid && strings.TrimSpace(policyJSON.String) != "" {
 		var sp StoragePolicy
 		if err := json.Unmarshal([]byte(policyJSON.String), &sp); err == nil {

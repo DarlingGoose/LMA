@@ -32,15 +32,39 @@ const (
 	BuiltinToolCurrentTime  = "current_time"
 	BuiltinToolChatSearch   = "chat_search"
 	BuiltinToolMemorySearch = "memory_search"
+	BuiltinToolLoadSkill    = "load_skill"
 
 	defaultWebSearchURL = "https://html.duckduckgo.com/html/"
 	maxWebResponseBytes = 512 << 10
 	maxDocReadBytes     = 8 << 10
 )
 
+// SkillSummary is the lightweight metadata injected into the system prompt
+// for progressive disclosure (~20 tokens per enabled skill).
+type SkillSummary struct {
+	Slug        string
+	Name        string
+	Description string
+}
+
+// SkillDetail contains the full Markdown instructions returned by load_skill.
+type SkillDetail struct {
+	Slug         string
+	Name         string
+	Description  string
+	Instructions string
+}
+
+// SkillProvider supplies per-user enabled skills to the chat service.
+type SkillProvider interface {
+	ListUserSkills(ctx context.Context, userID string) ([]SkillSummary, error)
+	GetUserSkill(ctx context.Context, userID, slug string) (SkillDetail, error)
+}
+
 type builtinToolContext struct {
 	backend      datastore.Backend
 	projectID    string
+	userID       string
 	unsaved      bool
 	userTimezone string
 }
@@ -272,9 +296,75 @@ func (s *Service) invokeBuiltinTool(ctx context.Context, bctx builtinToolContext
 		return s.runBuiltinChatSearch(ctx, bctx, args)
 	case BuiltinToolMemorySearch:
 		return s.runBuiltinMemorySearch(ctx, bctx, args)
+	case BuiltinToolLoadSkill:
+		return s.runBuiltinLoadSkill(ctx, bctx, args)
 	default:
 		return "", fmt.Errorf("unknown built-in tool %q", spec.ToolName)
 	}
+}
+
+func loadSkillToolDef() map[string]any {
+	return map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name":        BuiltinServerID + "__" + BuiltinToolLoadSkill,
+			"description": "Load the full specialized instructions for one of the user's enabled skills listed in <available_skills>. Call this when a task matches an available skill's description.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id": map[string]any{
+						"type":        "string",
+						"description": "The skill slug/id from <available_skills> (leave empty to list all enabled skills).",
+					},
+				},
+			},
+		},
+	}
+}
+
+func (s *Service) runBuiltinLoadSkill(ctx context.Context, bctx builtinToolContext, args map[string]any) (string, error) {
+	if s.Skills == nil || strings.TrimSpace(bctx.userID) == "" {
+		return "No skills are currently enabled.", nil
+	}
+	id, _ := args["id"].(string)
+	id = strings.TrimSpace(id)
+	if id == "" {
+		list, err := s.Skills.ListUserSkills(ctx, bctx.userID)
+		if err != nil {
+			return "", err
+		}
+		if len(list) == 0 {
+			return "No skills are currently enabled.", nil
+		}
+		var sb strings.Builder
+		sb.WriteString("Available enabled skills:\n")
+		for _, sk := range list {
+			fmt.Fprintf(&sb, "- %s (%s): %s\n", sk.Slug, sk.Name, sk.Description)
+		}
+		return sb.String(), nil
+	}
+	detail, err := s.Skills.GetUserSkill(ctx, bctx.userID, id)
+	if err != nil {
+		return "", fmt.Errorf("skill %q not found or disabled", id)
+	}
+	return fmt.Sprintf("<skill id=%q name=%q>\n%s\n</skill>", detail.Slug, detail.Name, detail.Instructions), nil
+}
+
+func formatAvailableSkillsBlock(skills []SkillSummary) string {
+	if len(skills) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("You have access to the following user-enabled skills. When a request matches a skill's description, call `lma_builtin__load_skill` with its `id` to load the full instructions before answering:\n<available_skills>\n")
+	for _, sk := range skills {
+		desc := strings.TrimSpace(sk.Description)
+		if len(desc) > 200 {
+			desc = desc[:197] + "..."
+		}
+		fmt.Fprintf(&sb, "  <skill id=%q name=%q>%s</skill>\n", sk.Slug, sk.Name, desc)
+	}
+	sb.WriteString("</available_skills>")
+	return sb.String()
 }
 
 type indexedDoc struct {
@@ -788,14 +878,15 @@ func connectorHasService(rec tunnel.ConnectorRecord, name string) bool {
 
 // resolveUserFilesConnectors returns online connector IDs (and human-readable labels)
 // owned by userID that advertise the "files" service, preferring activeConn first,
-// plus the subset of connector IDs that allow writes.
-func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string, activeConn *tunnel.ConnectorRecord) ([]string, []string, map[string]bool) {
+// plus the subset of connector IDs that allow writes and the ordered list of connector IDs
+// that have sandboxed code execution (execute_mode: docker|kubernetes) enabled.
+func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string, activeConn *tunnel.ConnectorRecord) ([]string, []string, map[string]bool, []string) {
 	if s.Files == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	seen := make(map[string]bool)
 	writable := make(map[string]bool)
-	var ids, labels []string
+	var ids, labels, execConnIDs []string
 
 	addConn := func(rec tunnel.ConnectorRecord) {
 		if rec.ID == "" || seen[rec.ID] {
@@ -811,6 +902,9 @@ func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string,
 		ids = append(ids, rec.ID)
 		if rec.Capabilities.Files != nil && rec.Capabilities.Files.AllowWrite {
 			writable[rec.ID] = true
+		}
+		if rec.Capabilities.Files != nil && rec.Capabilities.Files.AllowExecute {
+			execConnIDs = append(execConnIDs, rec.ID)
 		}
 		label := rec.DeviceName
 		if label == "" {
@@ -831,7 +925,7 @@ func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string,
 			}
 		}
 	}
-	return ids, labels, writable
+	return ids, labels, writable, execConnIDs
 }
 
 var (

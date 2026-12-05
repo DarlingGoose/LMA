@@ -391,8 +391,12 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = hub.RevokeConnector(ctx, connectorID)
 		_ = tunnel.Store{DB: db}.DeleteConnector(ctx, connectorID, ownerUserID)
 	}
+	skillStore := plugins.SkillStore{DB: db}
 	hub.OnCapabilitiesSync = func(ctx context.Context, connectorID, ownerUserID string, caps tunnel.Capabilities, leaseExpiresAt time.Time) {
 		_ = mcpStore.SyncConnectorCatalog(ctx, connectorID, ownerUserID, caps, leaseExpiresAt)
+		if caps.Plugins != nil {
+			_ = skillStore.SyncConnectorSkills(ctx, ownerUserID, connectorID, caps.Plugins.Skills)
+		}
 	}
 	hub.OnConnectorOffline = func(ctx context.Context, connectorID string) {
 		_ = mcpStore.MarkConnectorOffline(ctx, connectorID)
@@ -559,6 +563,16 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	}, nil)
 	pluginOAuthResolver.Providers = pluginOAuthProviders
 	mcpSvc.OAuthResolver = pluginOAuthResolver
+	mcpSvc.CheckProjectMCPServer = func(ctx context.Context, userID, projectID, serverID string) error {
+		acc, err := workspaceSvc.Store.CheckProjectAccess(ctx, userID, projectID)
+		if err != nil {
+			return fmt.Errorf("project access denied: %w", err)
+		}
+		if !acc.Project.IsMCPServerAllowed(serverID) {
+			return fmt.Errorf("MCP server %q is not allowed in project %q", serverID, acc.Project.Name)
+		}
+		return nil
+	}
 	publicAPIURL := ""
 	if cfg.PublicURL != nil {
 		publicAPIURL = cfg.PublicURL.String()
@@ -641,6 +655,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
 		},
 		Speed: chat.NewSpeedTracker(),
+		Skills: chatSkillAdapter{store: skillStore},
 		OnItemDeleted: func(ctx context.Context, ownerID, itemKind, itemID string) {
 			_ = itemShareStore.CloseForDeletedItem(ctx, ownerID, itemKind, itemID)
 		},
@@ -681,6 +696,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 	pluginStoreSvc := plugins.StoreService{
 		Store:      plugins.Store{DB: db},
+		Skills:     skillStore,
 		Connectors: tunnel.Store{DB: db},
 		Hub:        hub,
 		Users:      store,
@@ -703,6 +719,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/plugins/store/{slug}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleDelete},
 		&mserve.Endpoint{Path: "/v1/plugins/store/{slug}/install", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleInstall},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/plugins/manage", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginStoreSvc.HandleRemoteManage},
+		&mserve.Endpoint{Path: "/v1/skills", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleListSkills},
+		&mserve.Endpoint{Path: "/v1/skills", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleCreateSkill},
+		&mserve.Endpoint{Path: "/v1/skills/{slug}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleUpdateSkill},
+		&mserve.Endpoint{Path: "/v1/skills/{slug}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleDeleteSkill},
 		&mserve.Endpoint{Path: "/user/registration-policy", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandlePolicy},
 		&mserve.Endpoint{Path: "/user/register", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandleRegister},
 		&mserve.Endpoint{Path: "/v1/user/privacy", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: privacySvc.HandleUpdatePrivacy},
@@ -823,6 +843,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/mcp/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleListAudit},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/policy", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleSetToolPolicy},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/call", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleCallTool},
+		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/prompts/{promptName}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleGetPrompt},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleList},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/providers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleListPublicProviders},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/start", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleStart},
@@ -987,6 +1008,42 @@ func isNativeBearerPath(r *http.Request) bool {
 func isWebSocketUpgrade(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") ||
 		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
+type chatSkillAdapter struct {
+	store plugins.SkillStore
+}
+
+func (a chatSkillAdapter) ListUserSkills(ctx context.Context, userID string) ([]chat.SkillSummary, error) {
+	items, err := a.store.ListByUser(ctx, userID, true)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]chat.SkillSummary, 0, len(items))
+	for _, sk := range items {
+		out = append(out, chat.SkillSummary{
+			Slug:        sk.Slug,
+			Name:        sk.Name,
+			Description: sk.Description,
+		})
+	}
+	return out, nil
+}
+
+func (a chatSkillAdapter) GetUserSkill(ctx context.Context, userID, slug string) (chat.SkillDetail, error) {
+	sk, err := a.store.GetBySlug(ctx, userID, slug)
+	if err != nil {
+		return chat.SkillDetail{}, err
+	}
+	if !sk.Enabled {
+		return chat.SkillDetail{}, plugins.ErrSkillNotFound
+	}
+	return chat.SkillDetail{
+		Slug:         sk.Slug,
+		Name:         sk.Name,
+		Description:  sk.Description,
+		Instructions: sk.Instructions,
+	}, nil
 }
 
 // isAllowedOrigin accepts either the configured browser UI origin (PublicURL)
