@@ -337,6 +337,13 @@ func newPluginInstallCommand() *cobra.Command {
 					}
 				}
 
+				skipDepCheck, _ := cmd.Flags().GetBool("skip-dep-check")
+				if !skipDepCheck {
+					if missing := plugins.CheckDependencies(p); len(missing) > 0 {
+						return plugins.FormatMissingDependenciesError(missing)
+					}
+				}
+
 				destPath := filepath.Join(dir, p.ID+".yaml")
 				if err := plugins.SaveFile(destPath, p); err != nil {
 					return err
@@ -378,6 +385,12 @@ func newPluginInstallCommand() *cobra.Command {
 			if err := p.Validate(); err != nil {
 				return fmt.Errorf("invalid plugin: %w", err)
 			}
+			skipDepCheck, _ := cmd.Flags().GetBool("skip-dep-check")
+			if !skipDepCheck {
+				if missing := plugins.CheckDependencies(p); len(missing) > 0 {
+					return plugins.FormatMissingDependenciesError(missing)
+				}
+			}
 			destPath := filepath.Join(dir, p.ID+".yaml")
 			if err := plugins.SaveFile(destPath, p); err != nil {
 				return err
@@ -392,6 +405,7 @@ func newPluginInstallCommand() *cobra.Command {
 	}
 	cmd.Flags().String("dir", "", "override plugins directory")
 	cmd.Flags().Bool("yes", false, "skip interactive review confirmation prompt")
+	cmd.Flags().Bool("skip-dep-check", false, "bypass local system dependency checks when staging a plugin")
 	cmd.Flags().String("server", "", "LMA server URL override")
 	cmd.Flags().String("profile", "", "named server profile")
 	return cmd

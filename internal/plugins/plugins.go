@@ -64,6 +64,18 @@ type CommandToolSpec struct {
 	Parameters          map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
 }
 
+type DependencySpec struct {
+	Name        string `yaml:"name" json:"name"`
+	Description string `yaml:"description,omitempty" json:"description,omitempty"`
+	InstallHint string `yaml:"install_hint,omitempty" json:"install_hint,omitempty"`
+}
+
+type MissingDependency struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	InstallHint string `json:"install_hint,omitempty"`
+}
+
 type Plugin struct {
 	Version     int    `yaml:"version" json:"version"`
 	ID          string `yaml:"id" json:"id"`
@@ -71,6 +83,9 @@ type Plugin struct {
 	Description string `yaml:"description,omitempty" json:"description,omitempty"`
 	Kind        string `yaml:"kind" json:"kind"` // mcp | command
 	Enabled     bool   `yaml:"enabled" json:"enabled"`
+
+	// Required system binaries checked before installing the plugin.
+	Dependencies []DependencySpec `yaml:"dependencies,omitempty" json:"dependencies,omitempty"`
 
 	// For kind: mcp
 	Transport string            `yaml:"transport,omitempty" json:"transport,omitempty"` // stdio | streamable_http
@@ -90,6 +105,68 @@ type Plugin struct {
 	ExamplePrompts []string `yaml:"example_prompts,omitempty" json:"example_prompts,omitempty"`
 
 	SourcePath string `yaml:"-" json:"source_path,omitempty"`
+}
+
+// CheckDependencies verifies that all explicitly declared plugin dependencies
+// (plus any binaries referenced by stdio MCP or command tools) are installed on
+// the current machine via PATH lookup.
+func CheckDependencies(p Plugin) []MissingDependency {
+	seen := make(map[string]bool)
+	required := make([]DependencySpec, 0, len(p.Dependencies)+len(p.Tools)+1)
+
+	addDep := func(d DependencySpec) {
+		name := strings.TrimSpace(d.Name)
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		d.Name = name
+		required = append(required, d)
+	}
+
+	for _, dep := range p.Dependencies {
+		addDep(dep)
+	}
+	if p.Kind == "mcp" && strings.TrimSpace(p.Command) != "" && (p.Transport == "" || p.Transport == "stdio") {
+		addDep(DependencySpec{Name: p.Command})
+	}
+	if p.Kind == "command" {
+		for _, t := range p.Tools {
+			if strings.TrimSpace(t.Command) != "" {
+				addDep(DependencySpec{Name: t.Command})
+			}
+		}
+	}
+
+	missing := make([]MissingDependency, 0)
+	for _, dep := range required {
+		if _, err := exec.LookPath(dep.Name); err != nil {
+			missing = append(missing, MissingDependency{
+				Name:        dep.Name,
+				Description: dep.Description,
+				InstallHint: dep.InstallHint,
+			})
+		}
+	}
+	return missing
+}
+
+// FormatMissingDependenciesError formats a clear, actionable install-blocking error.
+func FormatMissingDependenciesError(missing []MissingDependency) error {
+	if len(missing) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, len(missing))
+	for _, m := range missing {
+		entry := m.Name
+		if m.InstallHint != "" {
+			entry += " (install: " + m.InstallHint + ")"
+		} else if m.Description != "" {
+			entry += " (" + m.Description + ")"
+		}
+		parts = append(parts, entry)
+	}
+	return fmt.Errorf("missing required system dependencies: %s", strings.Join(parts, "; "))
 }
 
 // DefaultPluginsDir returns ${XDG_CONFIG_HOME:-~/.config}/lma/plugins on Linux
@@ -825,6 +902,9 @@ func BuiltinPresets() []Plugin {
 			Description: "Read-only GPU utilization, VRAM usage, temperature, and running GPU processes via nvidia-smi.",
 			Kind:        "command",
 			Enabled:     true,
+			Dependencies: []DependencySpec{
+				{Name: "nvidia-smi", Description: "NVIDIA System Management Interface (GPU driver)"},
+			},
 			ExamplePrompts: []string{
 				"Check my NVIDIA GPU utilization, VRAM usage, and temperature right now.",
 				"Show a compact summary of all GPUs and their free VRAM.",
@@ -929,6 +1009,9 @@ func BuiltinPresets() []Plugin {
 			Description: "Strictly read-only Kubernetes cluster inspection (nodes, pods, deployments, events, and bounded pod logs — never secrets or mutations).",
 			Kind:        "command",
 			Enabled:     true,
+			Dependencies: []DependencySpec{
+				{Name: "kubectl", Description: "Kubernetes CLI", InstallHint: "https://kubernetes.io/docs/tasks/tools/"},
+			},
 			ExamplePrompts: []string{
 				"Check the health of my Kubernetes nodes and list pods in the default namespace.",
 				"Show recent Kubernetes events in the default namespace and flag any warnings.",
@@ -997,6 +1080,9 @@ func BuiltinPresets() []Plugin {
 			Description: "Inspect running Docker containers, resource stats, and recent container logs.",
 			Kind:        "command",
 			Enabled:     true,
+			Dependencies: []DependencySpec{
+				{Name: "docker", Description: "Docker CLI", InstallHint: "https://docs.docker.com/engine/install/"},
+			},
 			Tools: []CommandToolSpec{
 				{
 					Name:           "list_containers",

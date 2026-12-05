@@ -84,6 +84,11 @@ function setBuiltinToolPolicy(key: string, mode: ToolPolicyMode) {
   }
 }
 
+const expandedToolPreviewKey = ref<string | null>(null)
+function toggleToolPreview(key: string) {
+  expandedToolPreviewKey.value = expandedToolPreviewKey.value === key ? null : key
+}
+
 const activeToolCount = computed(() => {
   const builtinEnabled = builtinTools.filter(t => (builtinToolPolicies.value[t.key] ?? 'off') !== 'off').length
   return builtinEnabled + selectedToolKeys.value.length
@@ -597,6 +602,13 @@ const slashCommands = computed<SlashCommandItem[]>(() => {
       icon: 'i-lucide-book-open',
     },
     {
+      command: 'slides',
+      usage: 'slides <topic>',
+      description: 'Generate an interactive Markdown presentation deck right in chat',
+      category: 'Tools',
+      icon: 'i-lucide-presentation',
+    },
+    {
       command: 'web',
       usage: 'web <query>',
       description: 'Search the live web using the web_search tool',
@@ -702,6 +714,7 @@ function handleSlashCommand(command: string, args: string) {
       lines.push('- `/docs <question>` — Ask the model to search LMA guides & docs')
       lines.push('- `/web <query>` — Search the live web (`web_search`)')
       lines.push('- `/fetch <url>` — Fetch and summarize a web page (`web_fetch`)')
+      lines.push('- `/slides <topic>` — Generate an interactive Markdown slide presentation in chat')
       lines.push('- `/files [question]` — Attach/upload files or ask about your sandboxed directory')
       lines.push('- `/memory <query>` — Search opt-in project memories')
       lines.push('- `/compact`, `/divided`, `/new` — Compact chat, open Divided Work, or start a new chat')
@@ -753,6 +766,16 @@ function handleSlashCommand(command: string, args: string) {
     if ((builtinToolPolicies.value[key] ?? 'off') === 'off') {
       setBuiltinToolPolicy(key, 'ask')
     }
+  }
+
+  if (cmd === 'slides') {
+    const topic = q || 'Local Model Anywhere overview'
+    sendMessage(
+      `Create a concise, well-structured Markdown presentation about: ${topic}.\n`
+      + 'Wrap the entire deck inside a single fenced ```slides code block, separating each slide with a line containing only `---`. '
+      + 'Include 5 to 7 slides with clear headings, crisp bullet points, and optional speaker notes using `<!-- notes: ... -->`.',
+    )
+    return
   }
 
   if (cmd === 'web') {
@@ -842,6 +865,46 @@ function formatChatFullTimestamp(conv: ConversationSummary): string {
   if (!raw) return ''
   const d = new Date(raw)
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleString()
+}
+
+const lastSyncedConvUpdatedAt = ref('')
+
+async function refreshConversationsQuietly() {
+  if (isLocalOffline.value) return
+  try {
+    const res = await api.request<{ conversations?: ConversationSummary[] } | ConversationSummary[]>(
+      '/v1/chat/conversations',
+      {
+        query: {
+          project_id: activeProjectId.value || undefined,
+          limit: Math.max(CONVERSATION_PAGE_SIZE, conversations.value.length),
+          offset: 0,
+        },
+      },
+    )
+    const list = Array.isArray(res) ? res : (res.conversations ?? [])
+    conversations.value = list
+    hasMoreConversations.value = list.length >= CONVERSATION_PAGE_SIZE
+
+    // If the currently open conversation was updated from another device (e.g. phone),
+    // quietly sync its messages without clobbering the user's composer draft.
+    if (activeConversationId.value && !streaming.value && !unsavedSession.value) {
+      const currentMeta = list.find(c => c.id === activeConversationId.value)
+      if (currentMeta?.updated_at && currentMeta.updated_at !== lastSyncedConvUpdatedAt.value) {
+        const detail = await api.request<ConversationDetail>(
+          `/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}`,
+          { query: activeProjectId.value ? { project_id: activeProjectId.value } : undefined },
+        )
+        if (!streaming.value && activeConversationId.value === currentMeta.id) {
+          messages.value = detail.messages ?? []
+          checkpoints.value = detail.checkpoints ?? []
+          lastSyncedConvUpdatedAt.value = currentMeta.updated_at
+        }
+      }
+    }
+  } catch {
+    // Keep existing list on transient network errors.
+  }
 }
 
 async function loadConversations() {
@@ -1892,8 +1955,19 @@ watch([activeConversationId, streaming, hideMyPresence], () => {
   syncPresence()
 })
 
+function handleTabReturn() {
+  if (document.visibilityState === 'visible') {
+    refreshConversationsQuietly()
+    syncPresence()
+  }
+}
+
 onBeforeUnmount(() => {
   if (presenceTimer) clearInterval(presenceTimer)
+  if (import.meta.client) {
+    document.removeEventListener('visibilitychange', handleTabReturn)
+    window.removeEventListener('focus', handleTabReturn)
+  }
 })
 
 onMounted(async () => {
@@ -1914,7 +1988,16 @@ onMounted(async () => {
   await loadConversations()
   await syncPresence()
   if (import.meta.client) {
-    presenceTimer = setInterval(() => { syncPresence() }, 15000)
+    document.addEventListener('visibilitychange', handleTabReturn)
+    window.addEventListener('focus', handleTabReturn)
+    presenceTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        syncPresence()
+        if (!streaming.value) {
+          refreshConversationsQuietly()
+        }
+      }
+    }, 15000)
   }
 
   if (preferredConnectorId.value && onlineConnectors.value.some(c => c.id === preferredConnectorId.value)) {
@@ -2608,15 +2691,23 @@ onMounted(async () => {
               class="flex flex-wrap items-center gap-1.5 pt-1"
             >
               <template v-if="msg.tool_calls && msg.tool_calls.length > 0 && !(streaming && msgIdx === messages.length - 1)">
-                <UBadge
+                <button
                   v-for="(tc, idx) in msg.tool_calls"
                   :key="idx"
-                  :color="tc.status === 'failed' ? 'error' : tc.status === 'finished' ? 'success' : 'primary'"
-                  variant="soft"
-                  size="xs"
+                  type="button"
+                  class="inline-flex focus-visible:outline-2 focus-visible:outline-primary rounded"
+                  :class="tc.summary ? 'cursor-pointer' : 'cursor-default'"
+                  :title="tc.summary ? 'Click to preview tool output' : undefined"
+                  @click="tc.summary && toggleToolPreview(`${msg.id}:${idx}`)"
                 >
-                  {{ tc.server_id }}/{{ tc.tool_name }} ({{ tc.status }})
-                </UBadge>
+                  <UBadge
+                    :color="tc.status === 'failed' ? 'error' : tc.status === 'finished' ? 'success' : 'primary'"
+                    variant="soft"
+                    size="xs"
+                  >
+                    {{ tc.server_id }}/{{ tc.tool_name }} ({{ tc.status }}){{ tc.summary ? ' ▾' : '' }}
+                  </UBadge>
+                </button>
               </template>
               <NuxtLink
                 v-if="turnMemorySummary[msg.id]?.recalledCount"
@@ -2647,6 +2738,14 @@ onMounted(async () => {
               </NuxtLink>
             </div>
 
+            <!-- Expanded inline tool output preview -->
+            <div
+              v-if="msg.tool_calls && expandedToolPreviewKey?.startsWith(`${msg.id}:`)"
+              class="rounded-lg border border-muted bg-muted/40 px-3 py-2 text-[11px] font-mono text-muted whitespace-pre-wrap break-words"
+            >
+              {{ msg.tool_calls[Number(expandedToolPreviewKey.split(':')[1])]?.summary }}
+            </div>
+
             <!-- Inline edit box for user messages -->
             <div v-if="editingUserMsgId === msg.id" class="pt-2 space-y-2">
               <UTextarea v-model="editingUserText" :rows="2" size="xs" class="w-full" />
@@ -2668,11 +2767,10 @@ onMounted(async () => {
               />
             </div>
 
-            <!-- Compact message actions (Copy, Regenerate, Edit & Resend) -->
+            <!-- Compact assistant message actions (Copy, Regenerate) -->
             <div
-              v-if="msg.content && editingUserMsgId !== msg.id"
-              class="flex items-center gap-1 pt-1 opacity-75 hover:opacity-100 focus-within:opacity-100 transition-opacity"
-              :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
+              v-if="msg.role !== 'user' && msg.content"
+              class="flex items-center justify-start gap-1 pt-1 opacity-75 hover:opacity-100 focus-within:opacity-100 transition-opacity"
             >
               <UButton
                 size="xs"
@@ -2691,17 +2789,32 @@ onMounted(async () => {
                 label="Regenerate"
                 @click="regenerateFromAssistant(msgIdx)"
               />
-              <UButton
-                v-if="msg.role === 'user' && !streaming"
-                size="xs"
-                color="neutral"
-                variant="ghost"
-                icon="i-lucide-pencil"
-                label="Edit & resend"
-                @click="startEditUserMessage(msg)"
-              />
             </div>
           </article>
+
+          <!-- Compact user message actions outside the pill box -->
+          <div
+            v-if="msg.role === 'user' && msg.content && editingUserMsgId !== msg.id"
+            class="flex items-center justify-end gap-1 mt-1 px-1 opacity-70 hover:opacity-100 focus-within:opacity-100 transition-opacity"
+          >
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted hover:text-highlighted hover:bg-muted/60 transition-colors"
+              @click="copyMessageContent(msg.content)"
+            >
+              <UIcon name="i-lucide-copy" class="size-3" />
+              <span>Copy</span>
+            </button>
+            <button
+              v-if="!streaming"
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted hover:text-highlighted hover:bg-muted/60 transition-colors"
+              @click="startEditUserMessage(msg)"
+            >
+              <UIcon name="i-lucide-pencil" class="size-3" />
+              <span>Edit &amp; resend</span>
+            </button>
+          </div>
         </div>
 
         <!-- Compaction checkpoints visible in timeline -->
@@ -2715,7 +2828,7 @@ onMounted(async () => {
       </div>
 
       <!-- Composer (pinned to bottom of dynamic viewport on mobile & desktop) -->
-      <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-3 sm:px-5 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+      <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-2 sm:px-5 pt-1.5 sm:pt-2.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
         <div class="max-w-3xl mx-auto space-y-2">
           <!-- Inline tool permission prompt when a tool is set to "Ask" -->
           <div

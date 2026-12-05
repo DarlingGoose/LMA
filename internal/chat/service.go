@@ -782,6 +782,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	if !unsaved && backend != nil {
 		ollamaTools, toolMap = registerBuiltInMemoryAndHistoryTools(ollamaTools, toolMap, true, memoryOptIn)
 	}
+	if s.Files != nil && connRec != nil && connRec.Capabilities.Files != nil && connRec.Capabilities.Files.AllowExecute {
+		ollamaTools, toolMap = registerSandboxExecTools(ollamaTools, toolMap, connRec.ID)
+	}
 	if builtinDefs, builtinMap := s.resolveBuiltinTools(req.AllowedTools); len(builtinDefs) > 0 {
 		if toolMap == nil {
 			toolMap = make(map[string]allowedToolSpec, len(builtinMap))
@@ -957,8 +960,23 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	for round := 0; round <= MaxToolRounds; round++ {
 		sendEvent("status", map[string]any{"state": "waiting_for_model"})
 
-		roundText, roundToolCalls, roundUsage, streamErr := s.streamOllamaRound(
-			turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, ollamaTools,
+		// On the final round after hitting MaxToolRounds, withhold tool definitions
+		// and instruct the model to synthesize a final answer from gathered tool results
+		// instead of exiting with an empty assistant bubble.
+		toolsForRound := ollamaTools
+		if round == MaxToolRounds && len(toolRecords) > 0 {
+			toolsForRound = nil
+			ollamaMessages = append(ollamaMessages, map[string]any{
+				"role":    "system",
+				"content": "You have reached the tool-call limit for this turn. Using the tool results already gathered above, write your clear, helpful response to the user now without requesting more tools.",
+			})
+		}
+
+		notifyThinking := func() {
+			sendEvent("status", map[string]any{"state": "thinking"})
+		}
+		roundText, roundThinking, roundToolCalls, roundUsage, streamErr := s.streamOllamaRound(
+			turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, toolsForRound,
 			func(delta string) {
 				if !emittedOutput {
 					emittedOutput = true
@@ -967,13 +985,14 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				assistantText.WriteString(delta)
 				sendEvent("text_delta", map[string]any{"delta": delta})
 			},
+			notifyThinking,
 		)
 		// If the selected model does not support tool calling and no output was emitted yet,
 		// retry once without tool definitions so non-tool models continue working smoothly.
 		if streamErr != nil && len(ollamaTools) > 0 && !emittedOutput && !errors.Is(turnCtx.Err(), context.Canceled) &&
 			strings.Contains(strings.ToLower(streamErr.Error()), "does not support tools") {
 			ollamaTools = nil
-			roundText, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
+			roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
 				turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, nil,
 				func(delta string) {
 					if !emittedOutput {
@@ -983,6 +1002,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					assistantText.WriteString(delta)
 					sendEvent("text_delta", map[string]any{"delta": delta})
 				},
+				notifyThinking,
 			)
 		}
 		// Recoverable pre-output fallback only when connector is Auto AND no output or tool side effect occurred.
@@ -1002,8 +1022,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					"reason":       fbDec.Reason,
 					"unsaved":      unsaved,
 				})
-				roundText, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
-					turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, ollamaTools,
+				roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
+					turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, toolsForRound,
 					func(delta string) {
 						if !emittedOutput {
 							emittedOutput = true
@@ -1012,9 +1032,11 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 						assistantText.WriteString(delta)
 						sendEvent("text_delta", map[string]any{"delta": delta})
 					},
+					notifyThinking,
 				)
 			}
 		}
+		_ = roundThinking
 		if roundUsage != nil {
 			finalUsage = roundUsage
 		}
@@ -1044,7 +1066,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				"content": "You have reached the tool call limit for this turn. Summarize what you found so far clearly for the user and let them know they can reply 'continue' if more tool calls are needed.",
 			})
 			sendEvent("status", map[string]any{"state": "finalizing"})
-			_, _, wrapUsage, _ := s.streamOllamaRound(
+			_, _, _, wrapUsage, _ := s.streamOllamaRound(
 				turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, nil,
 				func(delta string) {
 					if !emittedOutput {
@@ -1054,6 +1076,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					assistantText.WriteString(delta)
 					sendEvent("text_delta", map[string]any{"delta": delta})
 				},
+				nil,
 			)
 			if wrapUsage != nil {
 				finalUsage = wrapUsage
@@ -1292,6 +1315,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				}
 			} else if prefetched[tcIdx].ok {
 				toolOut, toolErr = prefetched[tcIdx].out, prefetched[tcIdx].err
+			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments); handled {
+				toolOut, toolErr = out, serr
 			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments); handled {
 				toolOut, toolErr = out, berr
 			} else {
@@ -1322,12 +1347,17 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, "error: "+toolErr.Error()),
 				})
 			} else {
+				summaryPreview := strings.TrimSpace(toolOut)
+				if len(summaryPreview) > 280 {
+					summaryPreview = summaryPreview[:280] + "…"
+				}
 				rec := datastore.ToolCallRecord{
 					CallID:      callID,
 					ServerID:    spec.ServerID,
 					ToolName:    spec.ToolName,
 					ConnectorID: spec.ConnectorID,
 					Status:      "finished",
+					Summary:     summaryPreview,
 					DurationMS:  durMS,
 				}
 				toolRecords = append(toolRecords, rec)
@@ -1337,12 +1367,44 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					"tool_name":    spec.ToolName,
 					"connector_id": spec.ConnectorID,
 					"duration_ms":  durMS,
+					"summary":      summaryPreview,
 				})
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
 					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, toolBudget.ClampOutput(toolOut)),
 				})
 			}
+		}
+	}
+
+	// Safety net: if tools ran and the model stopped without emitting any visible
+	// text (e.g. a thinking model emitted only thinking tokens), run one final
+	// no-tools synthesis pass so the user never gets a blank assistant bubble.
+	if !interrupted && strings.TrimSpace(assistantText.String()) == "" && len(toolRecords) > 0 {
+		sendEvent("status", map[string]any{"state": "synthesizing_response"})
+		synthMessages := append(ollamaMessages, map[string]any{
+			"role":    "system",
+			"content": "Provide a clear, concise final answer to the user based on the tool results above. Output your final response directly.",
+		})
+		_, synthThinking, _, synthUsage, synthErr := s.streamOllamaRound(
+			turnCtx, actor, activeConnectorID, req.Model, synthMessages, nil,
+			func(delta string) {
+				if !emittedOutput {
+					emittedOutput = true
+					sendEvent("status", map[string]any{"state": "generating"})
+				}
+				assistantText.WriteString(delta)
+				sendEvent("text_delta", map[string]any{"delta": delta})
+			},
+			nil,
+		)
+		if synthUsage != nil {
+			finalUsage = synthUsage
+		}
+		if synthErr == nil && strings.TrimSpace(assistantText.String()) == "" && strings.TrimSpace(synthThinking) != "" {
+			fallback := strings.TrimSpace(synthThinking)
+			assistantText.WriteString(fallback)
+			sendEvent("text_delta", map[string]any{"delta": fallback})
 		}
 	}
 
@@ -1500,7 +1562,8 @@ func (s *Service) streamOllamaRound(
 	messages []map[string]any,
 	tools []map[string]any,
 	onDelta func(string),
-) (string, []ollamaToolCall, *datastore.TurnUsage, error) {
+	onThinkingStart func(),
+) (string, string, []ollamaToolCall, *datastore.TurnUsage, error) {
 	reqBody := map[string]any{
 		"model":    model,
 		"messages": messages,
@@ -1511,14 +1574,16 @@ func (s *Service) streamOllamaRound(
 	}
 	wireBody, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", nil, nil, err
+		return "", "", nil, nil, err
 	}
 
 	var (
-		fullText  strings.Builder
-		toolCalls []ollamaToolCall
-		usage     *datastore.TurnUsage
-		partial   bytes.Buffer
+		fullText        strings.Builder
+		fullThinking    strings.Builder
+		notifiedThink   bool
+		toolCalls       []ollamaToolCall
+		usage           *datastore.TurnUsage
+		partial         bytes.Buffer
 	)
 
 	processLine := func(line []byte) {
@@ -1529,6 +1594,7 @@ func (s *Service) streamOllamaRound(
 		var chunk struct {
 			Message struct {
 				Content   string           `json:"content"`
+				Thinking  string           `json:"thinking"`
 				ToolCalls []ollamaToolCall `json:"tool_calls"`
 			} `json:"message"`
 			Done            bool  `json:"done"`
@@ -1540,6 +1606,13 @@ func (s *Service) streamOllamaRound(
 		}
 		if err := json.Unmarshal(line, &chunk); err != nil {
 			return
+		}
+		if chunk.Message.Thinking != "" {
+			fullThinking.WriteString(chunk.Message.Thinking)
+			if !notifiedThink && onThinkingStart != nil {
+				notifiedThink = true
+				onThinkingStart()
+			}
 		}
 		if chunk.Message.Content != "" {
 			fullText.WriteString(chunk.Message.Content)
@@ -1597,7 +1670,7 @@ func (s *Service) streamOllamaRound(
 	if partial.Len() > 0 {
 		processLine(partial.Bytes())
 	}
-	return fullText.String(), toolCalls, usage, err
+	return fullText.String(), fullThinking.String(), toolCalls, usage, err
 }
 
 type mcpServerCandidate struct {

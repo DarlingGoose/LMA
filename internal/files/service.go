@@ -408,6 +408,38 @@ func (s Service) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// ExecuteForTool runs an approved ephemeral sandbox workload over StreamExecute (0x06).
+func (s Service) ExecuteForTool(ctx context.Context, actor authz.Principal, connID string, req ExecuteRequest) (ExecuteResult, error) {
+	bodyBytes, _ := json.Marshal(req)
+	var respBuf bytes.Buffer
+	err := s.Hub.RouteStream(
+		ctx,
+		tunnel.RouteRequest{
+			ConnectorID: connID,
+			StreamType:  tunnel.StreamExecute,
+			Actor:       actor,
+			Action:      authz.FilesExecute,
+			Body:        bodyBytes,
+		},
+		func(_ tunnel.StreamEnvelope) error { return nil },
+		func(chunk []byte) error {
+			respBuf.Write(chunk)
+			return nil
+		},
+	)
+	if err != nil {
+		return ExecuteResult{}, err
+	}
+	var resp FileStreamResponse
+	if _, decErr := DecodeFramedPayload(respBuf.Bytes(), &resp); decErr != nil {
+		return ExecuteResult{}, decErr
+	}
+	if !resp.OK || resp.Exec == nil {
+		return ExecuteResult{}, errors.New(resp.Error)
+	}
+	return *resp.Exec, nil
+}
+
 // HandleExecute serves POST /v1/connectors/{connectorId}/files/execute.
 func (s Service) HandleExecute(w http.ResponseWriter, r *http.Request) {
 	actor, connID, ok := s.requireActor(w, r, authz.FilesExecute)

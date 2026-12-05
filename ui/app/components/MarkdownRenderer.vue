@@ -8,9 +8,40 @@ const props = withDefaults(defineProps<{
   streaming: false,
 })
 
-const renderedHtml = computed(() =>
-  renderSafeMarkdown(props.content, { streaming: props.streaming }),
-)
+interface ContentSegment {
+  kind: 'markdown' | 'slides'
+  content: string
+}
+
+// Split out ```slides / ```marp / ```presentation fenced blocks so they render
+// in the interactive SlideDeckViewer while normal Markdown renders safely.
+const segments = computed<ContentSegment[]>(() => {
+  const raw = props.content || ''
+  const fenceRe = /```(?:slides|marp|presentation)\s*\n([\s\S]*?)```/gi
+  const out: ContentSegment[] = []
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+
+  while ((match = fenceRe.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      const before = raw.slice(lastIndex, match.index).trim()
+      if (before) out.push({ kind: 'markdown', content: before })
+    }
+    const deck = (match[1] ?? '').trim()
+    if (deck) {
+      out.push({ kind: 'slides', content: deck })
+    }
+    lastIndex = match.index + match[0].length
+  }
+
+  if (lastIndex < raw.length) {
+    const rest = raw.slice(lastIndex)
+    if (rest.trim() || out.length === 0) {
+      out.push({ kind: 'markdown', content: rest })
+    }
+  }
+  return out
+})
 
 async function handleClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null
@@ -32,7 +63,19 @@ async function handleClick(event: MouseEvent) {
 </script>
 
 <template>
-  <!-- Safe: renderSafeMarkdown escapes all raw HTML and restricts URL protocols -->
-  <!-- eslint-disable-next-line vue/no-v-html -->
-  <div class="lma-markdown" @click="handleClick" v-html="renderedHtml" />
+  <div class="space-y-3" @click="handleClick">
+    <template v-for="(seg, idx) in segments" :key="idx">
+      <SlideDeckViewer
+        v-if="seg.kind === 'slides'"
+        :source="seg.content"
+      />
+      <!-- Safe: renderSafeMarkdown escapes all raw HTML and restricts URL protocols -->
+      <!-- eslint-disable-next-line vue/no-v-html -->
+      <div
+        v-else
+        class="lma-markdown"
+        v-html="renderSafeMarkdown(seg.content, { streaming: props.streaming })"
+      />
+    </template>
+  </div>
 </template>

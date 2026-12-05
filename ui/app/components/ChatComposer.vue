@@ -43,10 +43,22 @@ const editingId = ref<string | null>(null)
 const editingText = ref('')
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
 
+function autoResizeTextarea() {
+  const el = textareaRef.value
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(el.scrollHeight, 132)}px`
+}
+
+watch(draft, () => {
+  nextTick(autoResizeTextarea)
+})
+
 watch(() => props.prefillPrompt, (next) => {
   if (next && next.trim()) {
     draft.value = next
     nextTick(() => {
+      autoResizeTextarea()
       textareaRef.value?.focus()
     })
   }
@@ -512,7 +524,7 @@ defineExpose({
 
     <!-- Composer box (stays enabled during streaming for queued follow-ups) -->
     <form
-      class="relative rounded-xl border border-default bg-elevated p-2.5 focus-within:border-primary transition-colors"
+      class="relative rounded-2xl sm:rounded-xl border border-default bg-elevated px-2 py-1.5 sm:p-2.5 focus-within:border-primary transition-colors"
       @submit.prevent="handleSubmit"
     >
       <!-- Slash command autocomplete popup (above composer) -->
@@ -703,22 +715,64 @@ defineExpose({
         </button>
       </div>
 
-      <textarea
-        ref="textareaRef"
-        v-model="draft"
-        rows="2"
-        :disabled="disabled"
-        :placeholder="streaming
-          ? 'Type a follow-up to queue while the model finishes… (Enter to queue)'
-          : 'Message your local model… (Enter to send, Shift+Enter for newline)'"
-        aria-label="Chat message composer"
-        class="w-full resize-none bg-transparent text-base sm:text-sm text-default placeholder:text-dimmed focus:outline-none"
-        @input="updateMentionTrigger"
-        @click="updateMentionTrigger"
-        @keydown="handleKeydown"
-      />
+      <!-- Single-row compact pill on mobile; spacious 2-row composer on sm+ -->
+      <div class="flex items-end gap-1.5 sm:block">
+        <!-- Mobile inline attach icon button -->
+        <UButton
+          type="button"
+          :color="attachTrayOpen ? 'primary' : 'neutral'"
+          :variant="attachTrayOpen ? 'soft' : 'ghost'"
+          size="xs"
+          icon="i-lucide-paperclip"
+          aria-label="Attach file"
+          :aria-expanded="attachTrayOpen"
+          class="sm:hidden shrink-0 mb-0.5"
+          @click="toggleAttachTray"
+        />
 
-      <div class="mt-2 flex items-center justify-between gap-2">
+        <textarea
+          ref="textareaRef"
+          v-model="draft"
+          rows="1"
+          enterkeyhint="send"
+          :disabled="disabled"
+          :placeholder="streaming
+            ? 'Queue follow-up…'
+            : 'Message your local model…'"
+          aria-label="Chat message composer"
+          class="flex-1 w-full resize-none bg-transparent py-1 sm:py-0 text-base sm:text-sm leading-snug text-default placeholder:text-dimmed focus:outline-none max-h-32 overflow-y-auto sm:min-h-[2.75rem]"
+          @input="updateMentionTrigger(); autoResizeTextarea()"
+          @click="updateMentionTrigger"
+          @keydown="handleKeydown"
+        />
+
+        <!-- Mobile inline Stop / Send icon buttons -->
+        <div class="flex sm:hidden items-center gap-1 shrink-0 mb-0.5">
+          <UButton
+            v-if="streaming"
+            type="button"
+            color="error"
+            variant="soft"
+            size="xs"
+            icon="i-lucide-square"
+            aria-label="Stop generating response"
+            class="rounded-full"
+            @click="emit('stop')"
+          />
+          <UButton
+            type="submit"
+            color="primary"
+            size="xs"
+            :disabled="!draft.trim() || disabled"
+            :icon="streaming ? 'i-lucide-list-plus' : 'i-lucide-arrow-up'"
+            :aria-label="streaming ? 'Queue follow-up' : 'Send message'"
+            class="rounded-full"
+          />
+        </div>
+      </div>
+
+      <!-- Desktop toolbar row (hidden on mobile to keep the 1-row pill compact) -->
+      <div class="hidden sm:flex mt-2 items-center justify-between gap-2">
         <div class="flex items-center gap-1.5">
           <UButton
             type="button"

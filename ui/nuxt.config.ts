@@ -67,7 +67,7 @@ export default defineNuxtConfig({
         lang: 'en',
       },
       meta: [
-        { name: 'viewport', content: 'width=device-width, initial-scale=1' },
+        { name: 'viewport', content: 'width=device-width, initial-scale=1, interactive-widget=resizes-content' },
         {
           name: 'description',
           content: 'Connect your local Ollama models, MCP tools, and private data stores anywhere.',
