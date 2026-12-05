@@ -41,17 +41,19 @@ type localSnapshot struct {
 	Instructions     map[string]UserInstructions       `json:"instructions"`
 	Memories         map[string]MemoryRecord           `json:"memories"`
 	Retention        map[string]RetentionPolicy        `json:"retention"`
+	OAuthCredentials map[string]OAuthCredential        `json:"oauth_credentials,omitempty"`
 }
 
 func newEmptySnapshot() localSnapshot {
 	return localSnapshot{
-		SchemaVersion: CurrentSchemaVersion,
-		Conversations: make(map[string]Conversation),
-		Messages:      make(map[string][]Message),
-		Checkpoints:   make(map[string][]CompactionCheckpoint),
-		Instructions:  make(map[string]UserInstructions),
-		Memories:      make(map[string]MemoryRecord),
-		Retention:     make(map[string]RetentionPolicy),
+		SchemaVersion:    CurrentSchemaVersion,
+		Conversations:    make(map[string]Conversation),
+		Messages:         make(map[string][]Message),
+		Checkpoints:      make(map[string][]CompactionCheckpoint),
+		Instructions:     make(map[string]UserInstructions),
+		Memories:         make(map[string]MemoryRecord),
+		Retention:        make(map[string]RetentionPolicy),
+		OAuthCredentials: make(map[string]OAuthCredential),
 	}
 }
 
@@ -193,6 +195,9 @@ func (ls *LocalStore) loadLocked() error {
 	}
 	if snap.Retention == nil {
 		snap.Retention = make(map[string]RetentionPolicy)
+	}
+	if snap.OAuthCredentials == nil {
+		snap.OAuthCredentials = make(map[string]OAuthCredential)
 	}
 	ls.data = snap
 	return nil
@@ -1059,4 +1064,115 @@ func (ls *LocalStore) ImportBundle(_ context.Context, userID string, bundle Expo
 	}
 	ls.rebuildIndexLocked()
 	return nil
+}
+
+func oauthCredMapKey(userID, integrationKey string) string {
+	return strings.TrimSpace(userID) + "|" + strings.TrimSpace(integrationKey)
+}
+
+func (ls *LocalStore) GetOAuthCredential(_ context.Context, userID, integrationKey string) (OAuthCredential, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(integrationKey) == "" {
+		return OAuthCredential{}, ErrInvalidInput
+	}
+	ls.mu.RLock()
+	defer ls.mu.RUnlock()
+	c, ok := ls.data.OAuthCredentials[oauthCredMapKey(userID, integrationKey)]
+	if !ok {
+		return OAuthCredential{}, ErrNotFound
+	}
+	return c, nil
+}
+
+// FindOAuthCredentialByIntegration looks up a credential in this single-owner
+// LocalStore by integrationKey (matching either the CLI "local" user or a
+// browser-synced LMA user ID).
+func (ls *LocalStore) FindOAuthCredentialByIntegration(_ context.Context, integrationKey string) (OAuthCredential, error) {
+	key := strings.TrimSpace(integrationKey)
+	if key == "" {
+		return OAuthCredential{}, ErrInvalidInput
+	}
+	ls.mu.RLock()
+	defer ls.mu.RUnlock()
+	if c, ok := ls.data.OAuthCredentials[oauthCredMapKey("local", key)]; ok {
+		return c, nil
+	}
+	for _, c := range ls.data.OAuthCredentials {
+		if c.IntegrationKey == key || c.Provider == key {
+			return c, nil
+		}
+	}
+	return OAuthCredential{}, ErrNotFound
+}
+
+func (ls *LocalStore) ListOAuthCredentials(_ context.Context, userID string) ([]OAuthCredential, error) {
+	if strings.TrimSpace(userID) == "" {
+		return nil, ErrInvalidInput
+	}
+	ls.mu.RLock()
+	defer ls.mu.RUnlock()
+	var out []OAuthCredential
+	for _, c := range ls.data.OAuthCredentials {
+		if c.UserID == userID {
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].IntegrationKey < out[j].IntegrationKey
+	})
+	return out, nil
+}
+
+func (ls *LocalStore) UpsertOAuthCredential(_ context.Context, cred OAuthCredential, expectedVersion int64) (OAuthCredential, error) {
+	cred.UserID = strings.TrimSpace(cred.UserID)
+	cred.IntegrationKey = strings.TrimSpace(cred.IntegrationKey)
+	if cred.UserID == "" || cred.IntegrationKey == "" || strings.TrimSpace(cred.AccessToken) == "" {
+		return OAuthCredential{}, ErrInvalidInput
+	}
+	if strings.TrimSpace(cred.Provider) == "" {
+		cred.Provider = cred.IntegrationKey
+	}
+	if strings.TrimSpace(cred.TokenType) == "" {
+		cred.TokenType = "Bearer"
+	}
+
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	k := oauthCredMapKey(cred.UserID, cred.IntegrationKey)
+	existing, exists := ls.data.OAuthCredentials[k]
+	if expectedVersion > 0 {
+		if !exists || existing.Version != expectedVersion {
+			return OAuthCredential{}, ErrVersionConflict
+		}
+	}
+	now := time.Now().UTC()
+	if exists {
+		cred.CreatedAt = existing.CreatedAt
+		cred.Version = existing.Version + 1
+	} else {
+		cred.CreatedAt = now
+		cred.Version = 1
+	}
+	cred.UpdatedAt = now
+	if ls.data.OAuthCredentials == nil {
+		ls.data.OAuthCredentials = make(map[string]OAuthCredential)
+	}
+	ls.data.OAuthCredentials[k] = cred
+	if err := ls.saveLocked(); err != nil {
+		return OAuthCredential{}, err
+	}
+	return cred, nil
+}
+
+func (ls *LocalStore) DeleteOAuthCredential(_ context.Context, userID, integrationKey string) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(integrationKey) == "" {
+		return ErrInvalidInput
+	}
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	k := oauthCredMapKey(userID, integrationKey)
+	if _, ok := ls.data.OAuthCredentials[k]; !ok {
+		return ErrNotFound
+	}
+	delete(ls.data.OAuthCredentials, k)
+	return ls.saveLocked()
 }

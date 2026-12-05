@@ -43,6 +43,8 @@ const (
 	ErrCodeToolUnavailable     = "tool_unavailable"
 	ErrCodeSchemaChanged       = "schema_changed"
 	ErrCodeApprovalRequired    = "approval_required"
+	ErrCodeAuthRequired        = "auth_required"
+	ErrCodeTrustRequired       = "trust_required"
 	ErrCodeDeadlineExceeded    = "deadline_exceeded"
 	ErrCodeConnectionLost      = "connection_lost"
 	ErrCodeCancelled           = "cancelled"
@@ -195,6 +197,21 @@ type MCPToolSummary struct {
 	DestructiveHint     bool            `json:"destructive_hint,omitempty"`
 }
 
+// MCPAuthMetadata advertises non-secret OAuth2 requirements for an MCP server or
+// plugin so LMA API pods can broker per-user or owner OAuth2 flows.
+// Secrets such as client_secret or tokens must NEVER appear here.
+type MCPAuthMetadata struct {
+	Type            string   `json:"type"`                       // "none" | "oauth2"
+	CredentialScope string   `json:"credential_scope,omitempty"` // "owner" | "caller"
+	Provider        string   `json:"provider,omitempty"`
+	Inject          string   `json:"inject,omitempty"` // "bearer_header" | "env"
+	AuthURL         string   `json:"auth_url,omitempty"`
+	TokenURL        string   `json:"token_url,omitempty"`
+	ResourceURL     string   `json:"resource_url,omitempty"`
+	ClientID        string   `json:"client_id,omitempty"`
+	Scopes          []string `json:"scopes,omitempty"`
+}
+
 type MCPServerSummary struct {
 	ID              string           `json:"id"`
 	Name            string           `json:"name"`
@@ -203,6 +220,7 @@ type MCPServerSummary struct {
 	ProtocolVersion string           `json:"protocol_version,omitempty"`
 	CatalogRevision int64            `json:"catalog_revision"`
 	Healthy         bool             `json:"healthy"`
+	Auth            *MCPAuthMetadata `json:"auth,omitempty"`
 	Tools           []MCPToolSummary `json:"tools,omitempty"`
 }
 

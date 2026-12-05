@@ -213,6 +213,37 @@ func HandleLocalRPC(ctx context.Context, store *LocalStore, raw []byte) []byte {
 		if err = json.Unmarshal(req.Payload, &in); err == nil {
 			err = store.ImportBundle(ctx, in.UserID, in.Bundle)
 		}
+	case "get_oauth_credential":
+		var in struct {
+			UserID         string `json:"user_id"`
+			IntegrationKey string `json:"integration_key"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.GetOAuthCredential(ctx, in.UserID, in.IntegrationKey)
+		}
+	case "list_oauth_credentials":
+		var in struct {
+			UserID string `json:"user_id"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.ListOAuthCredentials(ctx, in.UserID)
+		}
+	case "upsert_oauth_credential":
+		var in struct {
+			Credential      OAuthCredential `json:"credential"`
+			ExpectedVersion int64           `json:"expected_version,omitempty"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.UpsertOAuthCredential(ctx, in.Credential, in.ExpectedVersion)
+		}
+	case "delete_oauth_credential":
+		var in struct {
+			UserID         string `json:"user_id"`
+			IntegrationKey string `json:"integration_key"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			err = store.DeleteOAuthCredential(ctx, in.UserID, in.IntegrationKey)
+		}
 	default:
 		return encodeRPCError("unsupported_op", "unknown data operation")
 	}
@@ -228,6 +259,8 @@ func HandleLocalRPC(ctx context.Context, store *LocalStore, raw []byte) []byte {
 			code = "invalid_request"
 		case errors.Is(err, ErrStaleGeneration):
 			code = "stale_generation"
+		case errors.Is(err, ErrVersionConflict):
+			code = "version_conflict"
 		}
 		return encodeRPCError(code, err.Error())
 	}
@@ -326,6 +359,8 @@ func (r RemoteStore) call(ctx context.Context, op string, action authz.Action, i
 			return ErrInvalidInput
 		case "stale_generation":
 			return ErrStaleGeneration
+		case "version_conflict":
+			return ErrVersionConflict
 		default:
 			return errors.New(resp.ErrorMessage)
 		}
@@ -474,4 +509,37 @@ func (r RemoteStore) ExportAll(ctx context.Context, userID, projectID string) (E
 
 func (r RemoteStore) ImportBundle(ctx context.Context, userID string, bundle ExportBundle) error {
 	return r.call(ctx, "import_bundle", authz.ChatWrite, map[string]any{"user_id": userID, "bundle": bundle}, nil)
+}
+
+func (r RemoteStore) GetOAuthCredential(ctx context.Context, userID, integrationKey string) (OAuthCredential, error) {
+	var out OAuthCredential
+	err := r.call(ctx, "get_oauth_credential", authz.ChatRead, map[string]string{
+		"user_id":         userID,
+		"integration_key": integrationKey,
+	}, &out)
+	return out, err
+}
+
+func (r RemoteStore) ListOAuthCredentials(ctx context.Context, userID string) ([]OAuthCredential, error) {
+	var out []OAuthCredential
+	err := r.call(ctx, "list_oauth_credentials", authz.ChatRead, map[string]string{
+		"user_id": userID,
+	}, &out)
+	return out, err
+}
+
+func (r RemoteStore) UpsertOAuthCredential(ctx context.Context, cred OAuthCredential, expectedVersion int64) (OAuthCredential, error) {
+	var out OAuthCredential
+	err := r.call(ctx, "upsert_oauth_credential", authz.ChatWrite, map[string]any{
+		"credential":       cred,
+		"expected_version": expectedVersion,
+	}, &out)
+	return out, err
+}
+
+func (r RemoteStore) DeleteOAuthCredential(ctx context.Context, userID, integrationKey string) error {
+	return r.call(ctx, "delete_oauth_credential", authz.ChatWrite, map[string]string{
+		"user_id":         userID,
+		"integration_key": integrationKey,
+	}, nil)
 }

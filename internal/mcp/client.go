@@ -76,6 +76,31 @@ type listToolsResult struct {
 	NextCursor string       `json:"nextCursor,omitempty"`
 }
 
+// CallAuth carries an ephemeral per-call OAuth2 bearer token resolved by the
+// LMA API (for caller-scoped or hosted-owner OAuth) or by the local `lma data`
+// store (for offline/local owner OAuth). It is never logged or persisted on
+// the connector host.
+type CallAuth struct {
+	AccessToken string `json:"access_token,omitempty"`
+	TokenType   string `json:"token_type,omitempty"` // default "Bearer"
+}
+
+type callAuthCtxKey struct{}
+
+func withCallAuth(ctx context.Context, auth *CallAuth) context.Context {
+	if auth == nil || strings.TrimSpace(auth.AccessToken) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callAuthCtxKey{}, auth)
+}
+
+func callAuthFromContext(ctx context.Context) *CallAuth {
+	if v, ok := ctx.Value(callAuthCtxKey{}).(*CallAuth); ok && v != nil && strings.TrimSpace(v.AccessToken) != "" {
+		return v
+	}
+	return nil
+}
+
 // CallToolResult is the structured result returned by an MCP tool invocation.
 type CallToolResult struct {
 	Content           []map[string]any `json:"content,omitempty"`
@@ -107,8 +132,18 @@ type Client struct {
 	doneCh    chan struct{}
 
 	// streamable_http transport state
-	httpClient *http.Client
-	sessionID  string
+	httpClient    *http.Client
+	sessionID     string
+	tokenProvider func(ctx context.Context) (CallAuth, error)
+}
+
+// SetTokenProvider registers a local OAuth2 token resolver (for example backed
+// by the user's offline `lma data` store) used when no per-call CallAuth is
+// supplied in the request.
+func (c *Client) SetTokenProvider(fn func(ctx context.Context) (CallAuth, error)) {
+	c.mu.Lock()
+	c.tokenProvider = fn
+	c.mu.Unlock()
 }
 
 // NewClient constructs a Client for a validated ServerConfig.
@@ -407,6 +442,12 @@ func (c *Client) ListTools(ctx context.Context) ([]tunnel.MCPToolSummary, error)
 // CallTool invokes a specific tool with bounded timeout, bounded output,
 // cancellation propagation, and secret redaction.
 func (c *Client) CallTool(ctx context.Context, toolName string, args map[string]any) (CallToolResult, error) {
+	return c.CallToolWithAuth(ctx, toolName, args, nil)
+}
+
+// CallToolWithAuth invokes a specific tool with optional ephemeral per-call
+// OAuth2 credentials, redacting the token from any error or tool output.
+func (c *Client) CallToolWithAuth(ctx context.Context, toolName string, args map[string]any, auth *CallAuth) (CallToolResult, error) {
 	if !c.Healthy() {
 		return CallToolResult{}, &tunnel.TunnelError{
 			Code:    tunnel.ErrCodeConnectionLost,
@@ -424,7 +465,7 @@ func (c *Client) CallTool(ctx context.Context, toolName string, args map[string]
 	}
 
 	timeout := c.cfg.EffectiveTimeout()
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	callCtx, cancel := context.WithTimeout(withCallAuth(ctx, auth), timeout)
 	defer cancel()
 
 	var rawResult json.RawMessage
@@ -450,7 +491,11 @@ func (c *Client) CallTool(ctx context.Context, toolName string, args map[string]
 			Message: "mcp server returned invalid tool result JSON",
 		}
 	}
-	redacted := RedactValue(decoded, c.secrets)
+	secrets := c.secrets
+	if auth != nil && len(auth.AccessToken) >= 4 {
+		secrets = append(append([]string(nil), c.secrets...), auth.AccessToken)
+	}
+	redacted := RedactValue(decoded, secrets)
 	redactedBytes, err := json.Marshal(redacted)
 	if err != nil {
 		return CallToolResult{}, &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "failed to encode tool result"}
@@ -576,6 +621,7 @@ func (c *Client) callHTTP(ctx context.Context, req jsonRPCRequest, out any) erro
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
+	extraSecrets := c.applyHTTPHeaders(ctx, httpReq)
 	c.mu.RLock()
 	sid := c.sessionID
 	c.mu.RUnlock()
@@ -608,6 +654,12 @@ func (c *Client) callHTTP(ctx context.Context, req jsonRPCRequest, out any) erro
 	}
 	if int64(len(raw)) > maxBytes {
 		return &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "mcp http response exceeded output limit"}
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeAuthRequired,
+			Message: fmt.Sprintf("mcp http server %q requires OAuth2 authentication (HTTP 401)", c.cfg.ID),
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &tunnel.TunnelError{
@@ -644,7 +696,42 @@ func (c *Client) callHTTP(ctx context.Context, req jsonRPCRequest, out any) erro
 			return &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "invalid JSON-RPC response from local mcp server"}
 		}
 	}
-	return decodeRPCResult(msg, out, c.secrets)
+	secrets := c.secrets
+	if len(extraSecrets) > 0 {
+		secrets = append(append([]string(nil), c.secrets...), extraSecrets...)
+	}
+	return decodeRPCResult(msg, out, secrets)
+}
+
+func (c *Client) applyHTTPHeaders(ctx context.Context, httpReq *http.Request) []string {
+	for k, v := range c.cfg.Headers {
+		if strings.TrimSpace(k) != "" {
+			httpReq.Header.Set(k, v)
+		}
+	}
+	var extraSecrets []string
+	auth := callAuthFromContext(ctx)
+	if auth == nil {
+		c.mu.RLock()
+		tp := c.tokenProvider
+		c.mu.RUnlock()
+		if tp != nil {
+			if resolved, err := tp(ctx); err == nil && strings.TrimSpace(resolved.AccessToken) != "" {
+				auth = &resolved
+			}
+		}
+	}
+	if auth != nil && strings.TrimSpace(auth.AccessToken) != "" {
+		tt := strings.TrimSpace(auth.TokenType)
+		if tt == "" {
+			tt = "Bearer"
+		}
+		httpReq.Header.Set("Authorization", tt+" "+strings.TrimSpace(auth.AccessToken))
+		if len(auth.AccessToken) >= 4 {
+			extraSecrets = append(extraSecrets, auth.AccessToken)
+		}
+	}
+	return extraSecrets
 }
 
 func (c *Client) notifyHTTP(ctx context.Context, req jsonRPCRequest) error {
@@ -657,6 +744,7 @@ func (c *Client) notifyHTTP(ctx context.Context, req jsonRPCRequest) error {
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	c.applyHTTPHeaders(ctx, httpReq)
 	c.mu.RLock()
 	sid := c.sessionID
 	c.mu.RUnlock()

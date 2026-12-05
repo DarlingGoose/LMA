@@ -2,6 +2,7 @@ package datastore
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -26,11 +27,19 @@ type UserStoragePreference struct {
 	UpdatedAt   time.Time   `json:"updated_at"`
 }
 
+// DeriveEncryptionKey derives a 32-byte AES-256-GCM key for encrypting hosted
+// OAuth credentials at rest from a server secret.
+func DeriveEncryptionKey(secret string) []byte {
+	sum := sha256.Sum256([]byte("lma-hosted-oauth-cred-v1:" + secret))
+	return sum[:]
+}
+
 // HostedStore implements Backend in shared MySQL/MariaDB for users/projects
 // configured for hosted persistence, and stores only opaque storage-mode
 // routing metadata for local-mode users (never their private content).
 type HostedStore struct {
-	DB *sql.DB
+	DB            *sql.DB
+	EncryptionKey []byte // 32-byte AES-256-GCM key for encrypting OAuth credentials at rest
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
@@ -132,6 +141,17 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_auto_confirm TINYINT(1) NOT NULL DEFAULT 0`,
 		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_extractor_model VARCHAR(255) NOT NULL DEFAULT ''`,
+		`CREATE TABLE IF NOT EXISTS lma_user_oauth_credentials (
+			user_id VARCHAR(36) NOT NULL,
+			integration_key VARCHAR(128) NOT NULL,
+			provider VARCHAR(128) NOT NULL DEFAULT '',
+			payload_enc MEDIUMBLOB NOT NULL,
+			version BIGINT NOT NULL DEFAULT 1,
+			created_at DATETIME(6) NOT NULL,
+			updated_at DATETIME(6) NOT NULL,
+			PRIMARY KEY (user_id, integration_key),
+			INDEX idx_oauth_cred_user (user_id, updated_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -817,6 +837,169 @@ func (s HostedStore) ImportBundle(ctx context.Context, userID string, bundle Exp
 			pol.UserID = userID
 		}
 		_, _ = s.SaveRetentionPolicy(ctx, pol)
+	}
+	return nil
+}
+
+func (s HostedStore) encryptOAuthPayload(cred OAuthCredential) ([]byte, error) {
+	if len(s.EncryptionKey) != 32 {
+		return nil, errors.New("hosted OAuth credential encryption key not configured")
+	}
+	raw, err := json.Marshal(cred)
+	if err != nil {
+		return nil, err
+	}
+	return encryptIfNeeded(raw, s.EncryptionKey)
+}
+
+func (s HostedStore) decryptOAuthPayload(enc []byte) (OAuthCredential, error) {
+	if len(s.EncryptionKey) != 32 {
+		return OAuthCredential{}, errors.New("hosted OAuth credential encryption key not configured")
+	}
+	plain, err := decryptIfNeeded(enc, s.EncryptionKey)
+	if err != nil {
+		return OAuthCredential{}, err
+	}
+	var cred OAuthCredential
+	if err := json.Unmarshal(plain, &cred); err != nil {
+		return OAuthCredential{}, err
+	}
+	return cred, nil
+}
+
+func (s HostedStore) GetOAuthCredential(ctx context.Context, userID, integrationKey string) (OAuthCredential, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(integrationKey) == "" {
+		return OAuthCredential{}, ErrInvalidInput
+	}
+	var enc []byte
+	var ver int64
+	var createdAt, updatedAt time.Time
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT payload_enc, version, created_at, updated_at
+		 FROM lma_user_oauth_credentials WHERE user_id=? AND integration_key=?`,
+		strings.TrimSpace(userID), strings.TrimSpace(integrationKey),
+	).Scan(&enc, &ver, &createdAt, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OAuthCredential{}, ErrNotFound
+	}
+	if err != nil {
+		return OAuthCredential{}, err
+	}
+	cred, err := s.decryptOAuthPayload(enc)
+	if err != nil {
+		return OAuthCredential{}, err
+	}
+	cred.Version = ver
+	cred.CreatedAt = createdAt
+	cred.UpdatedAt = updatedAt
+	return cred, nil
+}
+
+func (s HostedStore) ListOAuthCredentials(ctx context.Context, userID string) ([]OAuthCredential, error) {
+	if strings.TrimSpace(userID) == "" {
+		return nil, ErrInvalidInput
+	}
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT payload_enc, version, created_at, updated_at
+		 FROM lma_user_oauth_credentials WHERE user_id=? ORDER BY integration_key ASC`,
+		strings.TrimSpace(userID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OAuthCredential
+	for rows.Next() {
+		var enc []byte
+		var ver int64
+		var createdAt, updatedAt time.Time
+		if err := rows.Scan(&enc, &ver, &createdAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		cred, err := s.decryptOAuthPayload(enc)
+		if err != nil {
+			return nil, err
+		}
+		cred.Version = ver
+		cred.CreatedAt = createdAt
+		cred.UpdatedAt = updatedAt
+		out = append(out, cred)
+	}
+	return out, rows.Err()
+}
+
+func (s HostedStore) UpsertOAuthCredential(ctx context.Context, cred OAuthCredential, expectedVersion int64) (OAuthCredential, error) {
+	cred.UserID = strings.TrimSpace(cred.UserID)
+	cred.IntegrationKey = strings.TrimSpace(cred.IntegrationKey)
+	if cred.UserID == "" || cred.IntegrationKey == "" || strings.TrimSpace(cred.AccessToken) == "" {
+		return OAuthCredential{}, ErrInvalidInput
+	}
+	if strings.TrimSpace(cred.Provider) == "" {
+		cred.Provider = cred.IntegrationKey
+	}
+	if strings.TrimSpace(cred.TokenType) == "" {
+		cred.TokenType = "Bearer"
+	}
+	now := time.Now().UTC()
+
+	if expectedVersion > 0 {
+		cred.Version = expectedVersion + 1
+		cred.UpdatedAt = now
+		enc, err := s.encryptOAuthPayload(cred)
+		if err != nil {
+			return OAuthCredential{}, err
+		}
+		res, err := s.DB.ExecContext(ctx,
+			`UPDATE lma_user_oauth_credentials
+			 SET provider=?, payload_enc=?, version=?, updated_at=?
+			 WHERE user_id=? AND integration_key=? AND version=?`,
+			cred.Provider, enc, cred.Version, now, cred.UserID, cred.IntegrationKey, expectedVersion,
+		)
+		if err != nil {
+			return OAuthCredential{}, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return OAuthCredential{}, ErrVersionConflict
+		}
+		return cred, nil
+	}
+
+	cred.CreatedAt = now
+	cred.UpdatedAt = now
+	cred.Version = 1
+	enc, err := s.encryptOAuthPayload(cred)
+	if err != nil {
+		return OAuthCredential{}, err
+	}
+	_, err = s.DB.ExecContext(ctx,
+		`INSERT INTO lma_user_oauth_credentials (user_id, integration_key, provider, payload_enc, version, created_at, updated_at)
+		 VALUES (?,?,?,?,1,?,?)
+		 ON DUPLICATE KEY UPDATE
+		   provider=VALUES(provider),
+		   payload_enc=VALUES(payload_enc),
+		   version=version+1,
+		   updated_at=VALUES(updated_at)`,
+		cred.UserID, cred.IntegrationKey, cred.Provider, enc, now, now,
+	)
+	if err != nil {
+		return OAuthCredential{}, err
+	}
+	return s.GetOAuthCredential(ctx, cred.UserID, cred.IntegrationKey)
+}
+
+func (s HostedStore) DeleteOAuthCredential(ctx context.Context, userID, integrationKey string) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(integrationKey) == "" {
+		return ErrInvalidInput
+	}
+	res, err := s.DB.ExecContext(ctx,
+		`DELETE FROM lma_user_oauth_credentials WHERE user_id=? AND integration_key=?`,
+		strings.TrimSpace(userID), strings.TrimSpace(integrationKey),
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }

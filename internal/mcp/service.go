@@ -13,6 +13,8 @@ import (
 
 	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/lma/internal/authz"
+	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/pluginoauth"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
@@ -21,14 +23,15 @@ import (
 // Service exposes the /v1/mcp/* browser/gateway endpoints backed by the
 // shared MySQL MCP registry and replicated tunnel.Hub.
 type Service struct {
-	Store       Store
-	Connectors  tunnel.Store
-	Hub         *tunnel.Hub
-	Policy      authz.Policy
-	SessionUser func(r *http.Request) (*session.UserSessionData, error)
-	TokenAuth   func(ctx context.Context, rawToken string) (deviceID, userID string, err error)
-	RateLimiter *RateLimiter
-	OnAudit     func(ctx context.Context, actorUserID, action, scopeKind, scopeID, outcome string, detail map[string]any)
+	Store         Store
+	Connectors    tunnel.Store
+	Hub           *tunnel.Hub
+	Policy        authz.Policy
+	SessionUser   func(r *http.Request) (*session.UserSessionData, error)
+	TokenAuth     func(ctx context.Context, rawToken string) (deviceID, userID string, err error)
+	RateLimiter   *RateLimiter
+	OAuthResolver *pluginoauth.Resolver
+	OnAudit       func(ctx context.Context, actorUserID, action, scopeKind, scopeID, outcome string, detail map[string]any)
 }
 
 type apiError struct {
@@ -110,16 +113,17 @@ type APIToolView struct {
 }
 
 type APIServerView struct {
-	ID              string        `json:"id"`
-	ConnectorID     string        `json:"connector_id"`
-	Name            string        `json:"name"`
-	Transport       string        `json:"transport"`
-	OwnerScope      string        `json:"owner_scope,omitempty"`
-	ProtocolVersion string        `json:"protocol_version,omitempty"`
-	Enabled         bool          `json:"enabled"`
-	Healthy         bool          `json:"healthy"`
-	Revision        string        `json:"revision"`
-	Tools           []APIToolView `json:"tools"`
+	ID              string                  `json:"id"`
+	ConnectorID     string                  `json:"connector_id"`
+	Name            string                  `json:"name"`
+	Transport       string                  `json:"transport"`
+	OwnerScope      string                  `json:"owner_scope,omitempty"`
+	ProtocolVersion string                  `json:"protocol_version,omitempty"`
+	Enabled         bool                    `json:"enabled"`
+	Healthy         bool                    `json:"healthy"`
+	Revision        string                  `json:"revision"`
+	Auth            *tunnel.MCPAuthMetadata `json:"auth,omitempty"`
+	Tools           []APIToolView           `json:"tools"`
 }
 
 func (s Service) buildServerView(ctx context.Context, srv RegisteredServer, now time.Time) APIServerView {
@@ -170,6 +174,7 @@ func (s Service) buildServerView(ctx context.Context, srv RegisteredServer, now 
 		Enabled:         srv.Enabled,
 		Healthy:         srv.Enabled && connHealthy,
 		Revision:        fmt.Sprintf("%d", srv.CatalogRevision),
+		Auth:            srv.Auth,
 		Tools:           tools,
 	}
 }
@@ -769,6 +774,69 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		maxOutput = pol.MaxOutputBytes
 	}
 
+	// Resolve per-caller or owner OAuth2 credentials if advertised by the server.
+	var callAuth *CallAuth
+	if srv.Auth != nil && srv.Auth.Type == "oauth2" {
+		intKey := strings.TrimSpace(srv.Auth.Provider)
+		if intKey == "" {
+			intKey = srv.ServerID
+		}
+		switch srv.Auth.CredentialScope {
+		case "caller":
+			if s.OAuthResolver == nil {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeAuthRequired)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"code":            tunnel.ErrCodeAuthRequired,
+					"message":         fmt.Sprintf("OAuth2 login required for %q", intKey),
+					"integration_key": intKey,
+					"provider":        srv.Auth.Provider,
+					"connector_id":    srv.ConnectorID,
+					"server_id":       srv.ServerID,
+					"request_id":      reqID,
+				})
+				return
+			}
+			cred, oerr := s.OAuthResolver.ResolveValidToken(r.Context(), principal.UserID, intKey)
+			if oerr != nil {
+				if errors.Is(oerr, datastore.ErrConnectorOffline) {
+					recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeConnectorOffline)
+					writeErrReq(w, http.StatusServiceUnavailable, tunnel.ErrCodeConnectorOffline, "your local `lma data` connector is offline; start `lma data connect` to use your saved OAuth2 credentials", reqID)
+					return
+				}
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeAuthRequired)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"code":            tunnel.ErrCodeAuthRequired,
+					"message":         fmt.Sprintf("OAuth2 login required for %q", intKey),
+					"integration_key": intKey,
+					"provider":        srv.Auth.Provider,
+					"connector_id":    srv.ConnectorID,
+					"server_id":       srv.ServerID,
+					"request_id":      reqID,
+				})
+				return
+			}
+			if terr := pluginoauth.CheckConnectorTrust(cred, principal.UserID, srv.OwnerUserID, srv.ConnectorID); terr != nil {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeTrustRequired)
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"code":            tunnel.ErrCodeTrustRequired,
+					"message":         fmt.Sprintf("explicit consent required before forwarding your %q OAuth2 token to shared connector %s", intKey, srv.ConnectorID),
+					"integration_key": intKey,
+					"connector_id":    srv.ConnectorID,
+					"server_id":       srv.ServerID,
+					"request_id":      reqID,
+				})
+				return
+			}
+			callAuth = &CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
+		default: // "owner"
+			if s.OAuthResolver != nil {
+				if cred, oerr := s.OAuthResolver.ResolveValidToken(r.Context(), srv.OwnerUserID, intKey); oerr == nil {
+					callAuth = &CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
+				}
+			}
+		}
+	}
+
 	callCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
@@ -777,6 +845,7 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		ToolName:           tool.Name,
 		Arguments:          req.Arguments,
 		ExpectedSchemaHash: tool.SchemaHash,
+		Auth:               callAuth,
 	})
 	if err != nil {
 		writeErrReq(w, http.StatusInternalServerError, tunnel.ErrCodeUpstreamError, "failed to encode MCP call", reqID)
@@ -932,9 +1001,9 @@ func writeResolvedError(w http.ResponseWriter, err error, reqID string) {
 	var te *tunnel.TunnelError
 	if errors.As(err, &te) {
 		switch te.Code {
-		case tunnel.ErrCodeUnauthenticated:
+		case tunnel.ErrCodeUnauthenticated, tunnel.ErrCodeAuthRequired:
 			writeErrReq(w, http.StatusUnauthorized, te.Code, te.Message, reqID)
-		case tunnel.ErrCodeForbidden:
+		case tunnel.ErrCodeForbidden, tunnel.ErrCodeTrustRequired:
 			writeErrReq(w, http.StatusForbidden, te.Code, te.Message, reqID)
 		case tunnel.ErrCodeNotFound, tunnel.ErrCodeToolUnavailable:
 			writeErrReq(w, http.StatusNotFound, te.Code, te.Message, reqID)

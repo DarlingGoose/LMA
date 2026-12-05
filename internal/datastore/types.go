@@ -17,6 +17,7 @@ var (
 	ErrStaleGeneration  = errors.New("stale writer generation")
 	ErrDecryptFailed    = errors.New("failed to decrypt local data store (wrong key or corrupted file)")
 	ErrReviewRequired   = errors.New("storage mode change requires explicit user confirmation")
+	ErrVersionConflict  = errors.New("credential version conflict; reload and retry")
 )
 
 type AttachmentRef struct {
@@ -180,6 +181,58 @@ type DeleteReport struct {
 	CompletedAt          time.Time `json:"completed_at"`
 }
 
+// OAuthCredential stores a user's OAuth2 token bundle for a plugin or MCP
+// server integration. Stored encrypted at rest in HostedStore (AES-256-GCM)
+// or inside the user's local `lma data` store (LocalStore) when in local mode.
+type OAuthCredential struct {
+	UserID            string     `json:"user_id"`
+	IntegrationKey    string     `json:"integration_key"` // logical key (e.g. provider or server_id)
+	Provider          string     `json:"provider"`
+	AccessToken       string     `json:"access_token"`
+	RefreshToken      string     `json:"refresh_token,omitempty"`
+	TokenType         string     `json:"token_type,omitempty"` // default "Bearer"
+	Scopes            []string   `json:"scopes,omitempty"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	AuthURL           string     `json:"auth_url,omitempty"`
+	TokenURL          string     `json:"token_url,omitempty"`
+	ClientID          string     `json:"client_id,omitempty"`
+	ClientSecret      string     `json:"client_secret,omitempty"`
+	ResourceURL       string     `json:"resource_url,omitempty"`
+	AccountLabel      string     `json:"account_label,omitempty"`
+	TrustedConnectors []string   `json:"trusted_connectors,omitempty"`
+	Version           int64      `json:"version"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+// OAuthCredentialSummary is a safe, redacted view of OAuthCredential that never
+// exposes access_token, refresh_token, or client_secret.
+type OAuthCredentialSummary struct {
+	IntegrationKey    string     `json:"integration_key"`
+	Provider          string     `json:"provider"`
+	Scopes            []string   `json:"scopes,omitempty"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	HasRefreshToken   bool       `json:"has_refresh_token"`
+	AccountLabel      string     `json:"account_label,omitempty"`
+	TrustedConnectors []string   `json:"trusted_connectors,omitempty"`
+	Version           int64      `json:"version"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+func (c OAuthCredential) Summary() OAuthCredentialSummary {
+	return OAuthCredentialSummary{
+		IntegrationKey:    c.IntegrationKey,
+		Provider:          c.Provider,
+		Scopes:            append([]string(nil), c.Scopes...),
+		ExpiresAt:         c.ExpiresAt,
+		HasRefreshToken:   c.RefreshToken != "",
+		AccountLabel:      c.AccountLabel,
+		TrustedConnectors: append([]string(nil), c.TrustedConnectors...),
+		Version:           c.Version,
+		UpdatedAt:         c.UpdatedAt,
+	}
+}
+
 type ExportBundle struct {
 	SchemaVersion int                    `json:"schema_version"`
 	ExportedAt    time.Time              `json:"exported_at"`
@@ -225,4 +278,9 @@ type Backend interface {
 
 	ExportAll(ctx context.Context, userID, projectID string) (ExportBundle, error)
 	ImportBundle(ctx context.Context, userID string, bundle ExportBundle) error
+
+	GetOAuthCredential(ctx context.Context, userID, integrationKey string) (OAuthCredential, error)
+	ListOAuthCredentials(ctx context.Context, userID string) ([]OAuthCredential, error)
+	UpsertOAuthCredential(ctx context.Context, cred OAuthCredential, expectedVersion int64) (OAuthCredential, error)
+	DeleteOAuthCredential(ctx context.Context, userID, integrationKey string) error
 }

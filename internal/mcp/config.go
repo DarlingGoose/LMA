@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/tunnel"
 	"gopkg.in/yaml.v3"
 )
 
@@ -31,6 +32,87 @@ type Config struct {
 	Servers []ServerConfig `yaml:"servers"`
 }
 
+// AuthConfig configures OAuth2 authentication for an MCP server or plugin.
+type AuthConfig struct {
+	Type            string   `yaml:"type" json:"type"`                                     // "none" | "oauth2"
+	CredentialScope string   `yaml:"credential_scope,omitempty" json:"credential_scope,omitempty"` // "owner" | "caller"
+	Provider        string   `yaml:"provider,omitempty" json:"provider,omitempty"`
+	Inject          string   `yaml:"inject,omitempty" json:"inject,omitempty"` // "bearer_header" | "env"
+	EnvVar          string   `yaml:"env_var,omitempty" json:"env_var,omitempty"`
+	ClientID        string   `yaml:"client_id,omitempty" json:"client_id,omitempty"`
+	ClientSecret    string   `yaml:"client_secret,omitempty" json:"client_secret,omitempty"`
+	AuthURL         string   `yaml:"auth_url,omitempty" json:"auth_url,omitempty"`
+	TokenURL        string   `yaml:"token_url,omitempty" json:"token_url,omitempty"`
+	ResourceURL     string   `yaml:"resource_url,omitempty" json:"resource_url,omitempty"`
+	Scopes          []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
+}
+
+func (a *AuthConfig) Validate(transport string) error {
+	if a == nil {
+		return nil
+	}
+	t := strings.ToLower(strings.TrimSpace(a.Type))
+	if t == "" || t == "none" {
+		a.Type = "none"
+		return nil
+	}
+	if t != "oauth2" {
+		return fmt.Errorf("unsupported auth type %q (supported: none, oauth2)", a.Type)
+	}
+	a.Type = "oauth2"
+	cs := strings.ToLower(strings.TrimSpace(a.CredentialScope))
+	if cs == "" {
+		cs = "owner"
+	}
+	if cs != "owner" && cs != "caller" {
+		return fmt.Errorf("invalid auth credential_scope %q (must be owner or caller)", a.CredentialScope)
+	}
+	a.CredentialScope = cs
+
+	inj := strings.ToLower(strings.TrimSpace(a.Inject))
+	if inj == "" {
+		if transport == TransportStreamableHTTP {
+			inj = "bearer_header"
+		} else {
+			inj = "env"
+		}
+	}
+	if inj != "bearer_header" && inj != "env" {
+		return fmt.Errorf("invalid auth inject %q (must be bearer_header or env)", a.Inject)
+	}
+	if inj == "env" && strings.TrimSpace(a.EnvVar) == "" {
+		return errors.New("auth.env_var is required when auth.inject is env")
+	}
+	a.Inject = inj
+	return nil
+}
+
+// ToMetadata returns the safe, non-secret wire representation of AuthConfig.
+func (a *AuthConfig) ToMetadata(defaultProvider, defaultResourceURL string) *tunnel.MCPAuthMetadata {
+	if a == nil || strings.ToLower(strings.TrimSpace(a.Type)) != "oauth2" {
+		return nil
+	}
+	prov := strings.TrimSpace(a.Provider)
+	if prov == "" {
+		prov = defaultProvider
+	}
+	resURL := strings.TrimSpace(a.ResourceURL)
+	if resURL == "" {
+		resURL = defaultResourceURL
+	}
+	return &tunnel.MCPAuthMetadata{
+		Type:            "oauth2",
+		CredentialScope: a.CredentialScope,
+		Provider:        prov,
+		Inject:          a.Inject,
+		AuthURL:         strings.TrimSpace(a.AuthURL),
+		TokenURL:        strings.TrimSpace(a.TokenURL),
+		ResourceURL:     resURL,
+		ClientID:        strings.TrimSpace(a.ClientID),
+		Scopes:          append([]string(nil), a.Scopes...),
+	}
+}
+
 // ServerConfig defines one locally approved MCP server.
 type ServerConfig struct {
 	ID                  string            `yaml:"id"`
@@ -39,6 +121,8 @@ type ServerConfig struct {
 	Command             string            `yaml:"command,omitempty"`
 	Args                []string          `yaml:"args,omitempty"`
 	Env                 map[string]string `yaml:"env,omitempty"`
+	Headers             map[string]string `yaml:"headers,omitempty"`
+	Auth                *AuthConfig       `yaml:"auth,omitempty"`
 	URL                 string            `yaml:"url,omitempty"`
 	AllowRemoteHTTP     bool              `yaml:"allow_remote_http,omitempty"`
 	OwnerScope          string            `yaml:"owner_scope,omitempty"` // default: "user"
@@ -81,19 +165,33 @@ func (s ServerConfig) EffectiveMaxOutputBytes() int {
 	return s.MaxOutputBytes
 }
 
-// SecretValues returns non-empty configured environment values so the redactor
-// guarantees local server secrets never leak in logs, errors, or tool traces.
+// SecretValues returns non-empty configured environment, header, and OAuth
+// secret values so the redactor guarantees local server secrets never leak in
+// logs, errors, or tool traces.
 func (s ServerConfig) SecretValues() []string {
-	if len(s.Env) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(s.Env))
+	var out []string
 	for _, v := range s.Env {
 		if len(v) >= 4 {
 			out = append(out, v)
 		}
 	}
+	for _, v := range s.Headers {
+		if len(v) >= 4 {
+			out = append(out, v)
+		}
+	}
+	if s.Auth != nil && len(s.Auth.ClientSecret) >= 4 {
+		out = append(out, s.Auth.ClientSecret)
+	}
 	return out
+}
+
+// AuthMetadata returns non-secret OAuth2 metadata for capability advertising.
+func (s ServerConfig) AuthMetadata() *tunnel.MCPAuthMetadata {
+	if s.Auth == nil {
+		return nil
+	}
+	return s.Auth.ToMetadata(s.ID, s.URL)
 }
 
 // ToolAllowed reports whether toolName is permitted by this server's local
@@ -200,6 +298,9 @@ func (c *Config) Validate() error {
 			}
 		default:
 			return fmt.Errorf("mcp server %q has unsupported transport %q (supported: stdio, streamable_http)", s.ID, s.Transport)
+		}
+		if err := s.Auth.Validate(s.Transport); err != nil {
+			return fmt.Errorf("mcp server %q: %w", s.ID, err)
 		}
 	}
 	return nil

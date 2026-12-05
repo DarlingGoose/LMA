@@ -43,6 +43,7 @@ func newPluginCommand() *cobra.Command {
 		newPluginToggleCommand("disable", false),
 		newPluginRemoveCommand(),
 		newPluginValidateCommand(),
+		newPluginAuthCommand(),
 	)
 	return cmd
 }

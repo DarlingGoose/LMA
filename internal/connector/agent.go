@@ -733,7 +733,7 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 	if callReq.ServerID == webmcp.MCPServerID && a.cfg.WebMCP != nil {
 		callResp, err = a.cfg.WebMCP.CallMCP(reqCtx, a.cfg.ConnectorID, callReq.ToolName, callReq.Arguments)
 	} else if a.cfg.PluginRunner != nil && a.cfg.PluginRunner.Handles(callReq.ServerID) {
-		callResp, err = a.cfg.PluginRunner.CallMCP(reqCtx, callReq.ServerID, callReq.ToolName, callReq.Arguments)
+		callResp, err = a.cfg.PluginRunner.CallMCPWithAuth(reqCtx, callReq.ServerID, callReq.ToolName, callReq.Arguments, callReq.Auth)
 	} else if a.cfg.MCPManager != nil {
 		callResp, err = a.cfg.MCPManager.Call(reqCtx, callReq)
 	} else {
