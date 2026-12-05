@@ -1,13 +1,17 @@
 package cmd
 
 import (
+	"bufio"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/DarlingGoose/lma/internal/connector"
 	"github.com/DarlingGoose/lma/internal/opencode"
@@ -24,34 +28,95 @@ func newOpenCodeCommand() *cobra.Command {
 
 	setup := &cobra.Command{
 		Use:   "setup",
-		Short: "Write user-only opencode.yaml for an explicit Git repository",
+		Short: "Guided or flag-driven setup for ~/.config/lma/opencode.yaml",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			repo, _ := cmd.Flags().GetString("repo")
-			execMode, _ := cmd.Flags().GetString("execute")
 			cfgPath, err := opencode.DefaultConfigPath()
 			if err != nil {
 				return err
 			}
 			cfg := opencode.DefaultConfig()
-			if strings.TrimSpace(repo) != "" {
-				abs, err := filepath.Abs(repo)
+			if existing, lerr := opencode.LoadConfig(cfgPath); lerr == nil {
+				cfg = existing
+			}
+
+			nonInteractive, _ := cmd.Flags().GetBool("non-interactive")
+			repo, _ := cmd.Flags().GetString("repo")
+			execMode, _ := cmd.Flags().GetString("execute")
+			allowNet, _ := cmd.Flags().GetBool("allow-network")
+
+			expandPath := func(raw string) (string, error) {
+				p := strings.TrimSpace(raw)
+				if strings.HasPrefix(p, "~/") || p == "~" {
+					if home, herr := os.UserHomeDir(); herr == nil {
+						p = filepath.Join(home, strings.TrimPrefix(p, "~"))
+					}
+				}
+				return filepath.Abs(p)
+			}
+
+			if cmd.Flags().Changed("repo") && strings.TrimSpace(repo) != "" {
+				abs, err := expandPath(repo)
 				if err != nil {
 					return err
 				}
 				cfg.RepoPath = abs
 			}
-			if strings.TrimSpace(execMode) != "" {
+			if cmd.Flags().Changed("execute") && strings.TrimSpace(execMode) != "" {
 				cfg.ExecuteMode = strings.ToLower(strings.TrimSpace(execMode))
 			}
+			if cmd.Flags().Changed("allow-network") {
+				cfg.AllowNetwork = allowNet
+			}
+
+			if !nonInteractive && !cmd.Flags().Changed("repo") {
+				reader := bufio.NewReader(cmd.InOrStdin())
+				prompt := func(label, def string) string {
+					if def != "" {
+						fmt.Fprintf(cmd.OutOrStdout(), "%s [%s]: ", label, def)
+					} else {
+						fmt.Fprintf(cmd.OutOrStdout(), "%s: ", label)
+					}
+					line, _ := reader.ReadString('\n')
+					line = strings.TrimSpace(line)
+					if line == "" {
+						return def
+					}
+					return line
+				}
+
+				fmt.Fprintln(cmd.OutOrStdout(), "=== LMA OpenCode Workspace Setup ===")
+				repoInput := prompt("Absolute Git repository path to expose (never inferred from CWD)", cfg.RepoPath)
+				if repoInput != "" {
+					abs, err := expandPath(repoInput)
+					if err != nil {
+						return err
+					}
+					cfg.RepoPath = abs
+				}
+				cfg.ExecuteMode = strings.ToLower(prompt("Sandbox execution mode (none | docker | kubernetes)", cfg.ExecuteMode))
+				if cfg.ExecuteMode != "none" {
+					netAns := strings.ToLower(prompt("Allow outbound network inside sandbox? (y/N)", "n"))
+					cfg.AllowNetwork = netAns == "y" || netAns == "yes"
+				} else {
+					cfg.AllowNetwork = false
+				}
+			}
+
 			if err := opencode.SaveConfig(cfgPath, cfg); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Saved OpenCode workspace policy to %s (repo=%s execute=%s)\n", cfgPath, cfg.RepoPath, cfg.ExecuteMode)
+			fmt.Fprintln(cmd.OutOrStdout(), "\nEffective OpenCode workspace policy:")
+			fmt.Fprintf(cmd.OutOrStdout(), "  Repository     : %s\n", cfg.RepoPath)
+			fmt.Fprintf(cmd.OutOrStdout(), "  Execution mode : %s (network=%v)\n", cfg.ExecuteMode, cfg.AllowNetwork)
+			fmt.Fprintf(cmd.OutOrStdout(), "  Ignored paths  : %v\n", cfg.IgnoredPaths)
+			fmt.Fprintf(cmd.OutOrStdout(), "Saved %s (mode 0600). Run 'lma opencode connect' to start.\n", cfgPath)
 			return nil
 		},
 	}
 	setup.Flags().String("repo", "", "absolute path to Git repository (required)")
 	setup.Flags().String("execute", "none", "sandbox execution mode: none|docker|kubernetes")
+	setup.Flags().Bool("allow-network", false, "allow outbound network inside the execution sandbox")
+	setup.Flags().Bool("non-interactive", false, "skip interactive prompts")
 
 	status := &cobra.Command{
 		Use:   "status",
@@ -157,33 +222,131 @@ func newWebCommand() *cobra.Command {
 
 	setup := &cobra.Command{
 		Use:   "setup",
-		Short: "Configure direct or local FlareSolverr retrieval and allowed domains",
+		Short: "Guided or flag-driven setup for direct or local FlareSolverr web MCP",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfgPath, err := webmcp.DefaultConfigPath()
 			if err != nil {
 				return err
 			}
 			cfg := webmcp.DefaultConfig()
+			if existing, lerr := webmcp.LoadConfig(cfgPath); lerr == nil {
+				cfg = existing
+			}
 			cfg.Enabled = true
+
+			nonInteractive, _ := cmd.Flags().GetBool("non-interactive")
+			modeFlag, _ := cmd.Flags().GetString("mode")
 			fsURL, _ := cmd.Flags().GetString("flaresolverr-url")
 			searchURL, _ := cmd.Flags().GetString("search-url")
 			domains, _ := cmd.Flags().GetStringSlice("allow-domain")
-			if strings.TrimSpace(fsURL) != "" {
+			maxRPM, _ := cmd.Flags().GetInt("max-rpm")
+
+			anyFlagSet := cmd.Flags().Changed("mode") ||
+				cmd.Flags().Changed("flaresolverr-url") ||
+				cmd.Flags().Changed("search-url") ||
+				cmd.Flags().Changed("allow-domain") ||
+				cmd.Flags().Changed("max-rpm")
+
+			if cmd.Flags().Changed("mode") && strings.TrimSpace(modeFlag) != "" {
+				cfg.Mode = strings.ToLower(strings.TrimSpace(modeFlag))
+			}
+			if cmd.Flags().Changed("flaresolverr-url") && strings.TrimSpace(fsURL) != "" {
 				cfg.Mode = "flaresolverr"
 				cfg.FlareSolverrURL = strings.TrimSpace(fsURL)
 			}
-			cfg.SearchEndpoint = strings.TrimSpace(searchURL)
-			cfg.AllowedDomains = domains
+			if cmd.Flags().Changed("search-url") {
+				cfg.SearchEndpoint = strings.TrimSpace(searchURL)
+			}
+			if cmd.Flags().Changed("allow-domain") {
+				cfg.AllowedDomains = domains
+			}
+			if cmd.Flags().Changed("max-rpm") && maxRPM > 0 {
+				cfg.MaxRequestsPerMin = maxRPM
+			}
+
+			if !nonInteractive && !anyFlagSet {
+				reader := bufio.NewReader(cmd.InOrStdin())
+				prompt := func(label, def string) string {
+					if def != "" {
+						fmt.Fprintf(cmd.OutOrStdout(), "%s [%s]: ", label, def)
+					} else {
+						fmt.Fprintf(cmd.OutOrStdout(), "%s: ", label)
+					}
+					line, _ := reader.ReadString('\n')
+					line = strings.TrimSpace(line)
+					if line == "" {
+						return def
+					}
+					return line
+				}
+
+				fmt.Fprintln(cmd.OutOrStdout(), "=== LMA Web MCP Setup ===")
+				cfg.Mode = strings.ToLower(prompt("Retrieval mode (direct | flaresolverr)", cfg.Mode))
+				if cfg.Mode == "flaresolverr" {
+					defFS := cfg.FlareSolverrURL
+					if defFS == "" {
+						defFS = "http://127.0.0.1:8191/v1"
+					}
+					cfg.FlareSolverrURL = prompt("Local FlareSolverr URL", defFS)
+					// Best-effort connectivity check (non-fatal if FlareSolverr isn't started yet).
+					cli := &http.Client{Timeout: 3 * time.Second}
+					if resp, perr := cli.Get(strings.TrimSuffix(cfg.FlareSolverrURL, "/v1") + "/health"); perr == nil {
+						_ = resp.Body.Close()
+						fmt.Fprintf(cmd.OutOrStdout(), "  ✓ FlareSolverr reachable (%d)\n", resp.StatusCode)
+					} else {
+						fmt.Fprintf(cmd.OutOrStdout(), "  ! Could not reach FlareSolverr right now (%v) — make sure it is running before using web.fetch\n", perr)
+					}
+				} else {
+					cfg.Mode = "direct"
+				}
+
+				defDomains := strings.Join(cfg.AllowedDomains, ",")
+				domLine := prompt("Allowed target domains (comma-separated, e.g. example.com,docs.golang.org)", defDomains)
+				var parsedDomains []string
+				for _, part := range strings.Split(domLine, ",") {
+					if d := strings.TrimSpace(part); d != "" {
+						parsedDomains = append(parsedDomains, d)
+					}
+				}
+				cfg.AllowedDomains = parsedDomains
+
+				cfg.SearchEndpoint = prompt("Optional search provider JSON endpoint (blank to disable web.search)", cfg.SearchEndpoint)
+				rpmStr := prompt("Max requests per minute", strconv.Itoa(cfg.MaxRequestsPerMin))
+				if n, nerr := strconv.Atoi(rpmStr); nerr == nil && n > 0 {
+					cfg.MaxRequestsPerMin = n
+				}
+			}
+
+			if err := cfg.Validate(); err != nil {
+				return err
+			}
+
+			fmt.Fprintln(cmd.OutOrStdout(), "\nEffective Web MCP policy:")
+			fmt.Fprintf(cmd.OutOrStdout(), "  Mode           : %s\n", cfg.Mode)
+			if cfg.Mode == "flaresolverr" {
+				fmt.Fprintf(cmd.OutOrStdout(), "  FlareSolverr   : %s\n", cfg.FlareSolverrURL)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "  Allowed domains: %v\n", cfg.AllowedDomains)
+			if cfg.SearchEndpoint != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "  Search endpoint: %s\n", cfg.SearchEndpoint)
+			} else {
+				fmt.Fprintln(cmd.OutOrStdout(), "  Search endpoint: (disabled — web.fetch only)")
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "  Rate limit     : %d req/min\n", cfg.MaxRequestsPerMin)
+
 			if err := webmcp.SaveConfig(cfgPath, cfg); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Saved web MCP config to %s (mode=%s domains=%v)\n", cfgPath, cfg.Mode, cfg.AllowedDomains)
+			fmt.Fprintf(cmd.OutOrStdout(), "Saved %s (mode 0600). Run 'lma connect' or 'lma web connect' to activate.\n", cfgPath)
 			return nil
 		},
 	}
+	setup.Flags().String("mode", "direct", "retrieval mode: direct or flaresolverr")
 	setup.Flags().String("flaresolverr-url", "", "optional local FlareSolverr endpoint (e.g. http://127.0.0.1:8191/v1)")
 	setup.Flags().String("search-url", "", "optional configured search provider endpoint")
 	setup.Flags().StringSlice("allow-domain", nil, "explicitly permitted target domains")
+	setup.Flags().Int("max-rpm", 20, "maximum requests per minute")
+	setup.Flags().Bool("non-interactive", false, "skip interactive prompts")
 
 	disable := &cobra.Command{
 		Use:   "disable",
@@ -299,25 +462,56 @@ func newSpeechCommand() *cobra.Command {
 
 	setup := &cobra.Command{
 		Use:   "setup",
-		Short: "Configure local OpenAI-compatible STT and/or Voicevox TTS endpoints",
+		Short: "Guided or flag-driven setup for local STT and/or Voicevox TTS endpoints",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfgPath, err := speech.DefaultConfigPath()
 			if err != nil {
 				return err
 			}
 			cfg := speech.DefaultConfig()
+			if existing, lerr := speech.LoadConfig(cfgPath); lerr == nil {
+				cfg = existing
+			}
 			cfg.Enabled = true
-			cfg.STTEndpoint, _ = cmd.Flags().GetString("stt-url")
-			cfg.TTSEndpoint, _ = cmd.Flags().GetString("tts-url")
+
+			nonInteractive, _ := cmd.Flags().GetBool("non-interactive")
+			if cmd.Flags().Changed("stt-url") {
+				cfg.STTEndpoint, _ = cmd.Flags().GetString("stt-url")
+			}
+			if cmd.Flags().Changed("tts-url") {
+				cfg.TTSEndpoint, _ = cmd.Flags().GetString("tts-url")
+			}
+
+			if !nonInteractive && !cmd.Flags().Changed("stt-url") && !cmd.Flags().Changed("tts-url") {
+				reader := bufio.NewReader(cmd.InOrStdin())
+				prompt := func(label, def string) string {
+					if def != "" {
+						fmt.Fprintf(cmd.OutOrStdout(), "%s [%s]: ", label, def)
+					} else {
+						fmt.Fprintf(cmd.OutOrStdout(), "%s: ", label)
+					}
+					line, _ := reader.ReadString('\n')
+					line = strings.TrimSpace(line)
+					if line == "" {
+						return def
+					}
+					return line
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), "=== LMA Local Speech Provider Setup ===")
+				cfg.STTEndpoint = prompt("OpenAI-compatible STT endpoint (blank to skip, e.g. http://127.0.0.1:8000/v1/audio/transcriptions)", cfg.STTEndpoint)
+				cfg.TTSEndpoint = prompt("Voicevox-compatible TTS base URL (blank to skip, e.g. http://127.0.0.1:50021)", cfg.TTSEndpoint)
+			}
+
 			if err := speech.SaveConfig(cfgPath, cfg); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Saved speech provider config to %s (enabled=%v)\n", cfgPath, cfg.Enabled)
+			fmt.Fprintf(cmd.OutOrStdout(), "Saved speech provider config to %s (stt=%q tts=%q enabled=%v)\n", cfgPath, cfg.STTEndpoint, cfg.TTSEndpoint, cfg.Enabled)
 			return nil
 		},
 	}
 	setup.Flags().String("stt-url", "", "local OpenAI-compatible STT endpoint")
 	setup.Flags().String("tts-url", "", "local Voicevox-compatible TTS base URL")
+	setup.Flags().Bool("non-interactive", false, "skip interactive prompts")
 
 	disable := &cobra.Command{
 		Use:   "disable",

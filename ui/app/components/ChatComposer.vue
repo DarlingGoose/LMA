@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AttachmentRef, PendingFollowUp } from '~/types/api'
+import type { AttachmentRef, ConnectorFileEntry, PendingFollowUp } from '~/types/api'
 
 const props = defineProps<{
   streaming: boolean
@@ -20,6 +20,7 @@ const emit = defineEmits<{
   resumeQueue: []
   clearQueue: []
   stop: []
+  addAttachment: [att: AttachmentRef]
   removeAttachment: [fileId: string]
   openAttach: []
 }>()
@@ -144,6 +145,109 @@ function commitEdit(id: string) {
   }
   editingId.value = null
   editingText.value = ''
+}
+
+// Slide-up inline attachment tray state
+const toast = useToast()
+const { connectors } = useConnectors()
+const attachTrayOpen = ref(false)
+const attachConnectorId = ref('')
+const attachPath = ref('')
+const attachSearch = ref('')
+const attachEntries = ref<ConnectorFileEntry[]>([])
+const attachLoading = ref(false)
+const attachUploading = ref(false)
+const attachError = ref('')
+
+const onlineFileConnectors = computed(() =>
+  connectors.value.filter(c => c.connected && (c.capabilities?.files?.enabled || !c.shared)),
+)
+
+async function loadAttachFiles(path = attachPath.value) {
+  if (!attachConnectorId.value) return
+  attachLoading.value = true
+  attachError.value = ''
+  attachPath.value = path
+  try {
+    const res = await api.request<{ entries?: ConnectorFileEntry[] }>(
+      `/v1/connectors/${encodeURIComponent(attachConnectorId.value)}/files`,
+      { query: { path: path || undefined, search: attachSearch.value.trim() || undefined, limit: 30 } },
+    )
+    attachEntries.value = (res.entries ?? []).map(e => ({ ...e, connector_id: attachConnectorId.value }))
+  } catch (e) {
+    attachEntries.value = []
+    attachError.value = e instanceof Error ? e.message : 'File connector unavailable. Run `lma files setup` and `lma connect`.'
+  } finally {
+    attachLoading.value = false
+  }
+}
+
+async function toggleAttachTray() {
+  attachTrayOpen.value = !attachTrayOpen.value
+  if (attachTrayOpen.value) {
+    if (!attachConnectorId.value && onlineFileConnectors.value.length > 0) {
+      attachConnectorId.value = onlineFileConnectors.value[0]?.id ?? ''
+    }
+    if (attachConnectorId.value) {
+      await loadAttachFiles('')
+    }
+  }
+}
+
+function pickEntry(entry: ConnectorFileEntry) {
+  if (entry.is_dir) {
+    loadAttachFiles(entry.path)
+    return
+  }
+  emit('addAttachment', {
+    file_id: entry.id,
+    connector_id: entry.connector_id || attachConnectorId.value,
+    name: entry.path || entry.name,
+    content_type: entry.content_type || 'application/octet-stream',
+    size_bytes: entry.size_bytes,
+    path: entry.path,
+    auth_state: 'permitted',
+  })
+  attachTrayOpen.value = false
+}
+
+async function handleTrayUpload(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file || !attachConnectorId.value) return
+  attachUploading.value = true
+  const targetPath = attachPath.value ? `${attachPath.value}/${file.name}` : file.name
+  try {
+    const resp = await fetch(
+      api.resolveUrl(`/v1/connectors/${encodeURIComponent(attachConnectorId.value)}/files/upload?path=${encodeURIComponent(targetPath)}`),
+      {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        body: file,
+      },
+    )
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `Upload failed (${resp.status})`)
+    }
+    const created = await resp.json() as ConnectorFileEntry
+    emit('addAttachment', {
+      file_id: created.id || targetPath,
+      connector_id: attachConnectorId.value,
+      name: created.path || targetPath,
+      content_type: created.content_type || file.type || 'application/octet-stream',
+      size_bytes: created.size_bytes || file.size,
+      path: created.path || targetPath,
+      auth_state: 'permitted',
+    })
+    toast.add({ title: `Attached ${file.name}`, color: 'success' })
+    attachTrayOpen.value = false
+  } catch (e) {
+    toast.add({ title: 'Upload failed', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  } finally {
+    attachUploading.value = false
+    input.value = ''
+  }
 }
 
 defineExpose({
@@ -294,6 +398,129 @@ defineExpose({
       class="relative rounded-xl border border-default bg-elevated p-2.5 focus-within:border-primary transition-colors"
       @submit.prevent="handleSubmit"
     >
+      <!-- Slide-up inline attachment tray above the chat bar -->
+      <Transition
+        enter-active-class="transition duration-150 ease-out"
+        enter-from-class="opacity-0 translate-y-2"
+        enter-to-class="opacity-100 translate-y-0"
+        leave-active-class="transition duration-100 ease-in"
+        leave-from-class="opacity-100 translate-y-0"
+        leave-to-class="opacity-0 translate-y-2"
+      >
+        <div
+          v-if="attachTrayOpen"
+          class="absolute left-0 right-0 bottom-full mb-2 z-50 rounded-xl border border-default bg-elevated shadow-xl p-3 space-y-2.5 text-xs"
+          role="region"
+          aria-label="Attach file"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="font-semibold text-highlighted">Attach file</span>
+              <select
+                v-if="onlineFileConnectors.length > 0"
+                v-model="attachConnectorId"
+                aria-label="File connector"
+                class="rounded border border-default bg-default px-2 py-0.5 text-xs text-default max-w-40"
+                @change="loadAttachFiles('')"
+              >
+                <option v-for="c in onlineFileConnectors" :key="c.id" :value="c.id">
+                  {{ c.device_name || c.id }}
+                </option>
+              </select>
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              <label v-if="attachConnectorId" class="inline-flex">
+                <input
+                  type="file"
+                  class="sr-only"
+                  :disabled="attachUploading"
+                  @change="handleTrayUpload"
+                >
+                <UButton
+                  as="span"
+                  size="xs"
+                  color="primary"
+                  variant="soft"
+                  icon="i-lucide-upload"
+                  :loading="attachUploading"
+                  label="Upload"
+                  class="cursor-pointer"
+                />
+              </label>
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                icon="i-lucide-external-link"
+                aria-label="Open full file browser"
+                @click="attachTrayOpen = false; emit('openAttach')"
+              />
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                icon="i-lucide-x"
+                aria-label="Close attachment tray"
+                @click="attachTrayOpen = false"
+              />
+            </div>
+          </div>
+
+          <div v-if="onlineFileConnectors.length === 0" class="py-3 text-center text-muted">
+            No online file connector. Run <code class="font-mono">lma files setup</code> and <code class="font-mono">lma connect</code>.
+          </div>
+
+          <template v-else>
+            <div class="flex items-center gap-1.5">
+              <UButton
+                v-if="attachPath"
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                icon="i-lucide-arrow-left"
+                aria-label="Parent folder"
+                @click="loadAttachFiles(attachPath.split('/').slice(0, -1).join('/'))"
+              />
+              <UInput
+                v-model="attachSearch"
+                size="xs"
+                icon="i-lucide-search"
+                placeholder="Filter files…"
+                class="flex-1"
+                @keydown.enter.prevent="loadAttachFiles(attachPath)"
+              />
+              <UButton size="xs" color="neutral" variant="outline" label="Go" @click="loadAttachFiles(attachPath)" />
+            </div>
+
+            <p v-if="attachError" class="text-warning">{{ attachError }}</p>
+            <p v-else-if="attachLoading" class="text-muted py-2 text-center">Loading files…</p>
+            <p v-else-if="attachEntries.length === 0" class="text-muted py-2 text-center">No permitted files here. Upload one above.</p>
+            <ul v-else class="max-h-44 overflow-y-auto divide-y divide-muted/60">
+              <li v-for="entry in attachEntries" :key="entry.path">
+                <button
+                  type="button"
+                  class="w-full py-1.5 px-2 flex items-center justify-between gap-2 text-left hover:bg-muted/60 rounded transition-colors"
+                  @click="pickEntry(entry)"
+                >
+                  <span class="flex items-center gap-2 min-w-0">
+                    <UIcon
+                      :name="entry.is_dir ? 'i-lucide-folder' : 'i-lucide-file'"
+                      class="size-3.5 shrink-0"
+                      :class="entry.is_dir ? 'text-primary' : 'text-muted'"
+                    />
+                    <span class="truncate text-default font-medium">{{ entry.name }}</span>
+                  </span>
+                  <span class="text-[11px] text-muted shrink-0">
+                    {{ entry.is_dir ? 'Open' : `${entry.size_bytes} B` }}
+                  </span>
+                </button>
+              </li>
+            </ul>
+          </template>
+        </div>
+      </Transition>
+
       <!-- Slack-style @mention autocomplete popover -->
       <div
         v-if="mentionOpen && mentionResults.length > 0"
@@ -338,12 +565,13 @@ defineExpose({
         <div class="flex items-center gap-1.5">
           <UButton
             type="button"
-            color="neutral"
-            variant="ghost"
+            :color="attachTrayOpen ? 'primary' : 'neutral'"
+            :variant="attachTrayOpen ? 'soft' : 'ghost'"
             size="xs"
             icon="i-lucide-paperclip"
             label="Attach file"
-            @click="emit('openAttach')"
+            :aria-expanded="attachTrayOpen"
+            @click="toggleAttachTray"
           />
         </div>
 

@@ -1,0 +1,37 @@
+# Example local command plugin for LMA.
+# Copy to ~/.config/lma/plugins/sysinfo.yaml or run: lma plugin install sysinfo
+# Parameters substitute directly into argv slots (never executed through a shell).
+version: 1
+id: sysinfo
+name: Local System Info
+description: Read-only disk usage, uptime, and memory checks on this machine
+kind: command
+enabled: true
+tools:
+  - name: disk_usage
+    description: Show filesystem disk usage (df -h)
+    command: df
+    args: ["-h"]
+    timeout_seconds: 10
+    read_only: true
+  - name: uptime
+    description: Show machine uptime and load average
+    command: uptime
+    timeout_seconds: 5
+    read_only: true
+  - name: service_logs
+    description: Read recent logs for an allowlisted systemd service
+    command: journalctl
+    args: ["-u", "{{unit}}", "-n", "{{lines}}", "--no-pager"]
+    timeout_seconds: 10
+    read_only: true
+    parameters:
+      unit:
+        type: string
+        description: Service name to inspect
+        required: true
+        enum: ["ollama", "docker"]
+      lines:
+        type: integer
+        description: Number of log lines to return
+        default: "30"

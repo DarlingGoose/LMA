@@ -20,8 +20,9 @@ const (
 	StreamMCPCatalog byte = 0x03
 	StreamMCPCall    byte = 0x04
 	StreamFile       byte = 0x05
-	StreamExecute    byte = 0x06
-	StreamData       byte = 0x07
+	StreamExecute      byte = 0x06
+	StreamData         byte = 0x07
+	StreamPluginManage byte = 0x09
 
 	MaxEnvelopeBytes uint32 = 1 << 20 // 1 MiB
 	MaxChunkBytes    uint32 = 4 << 20 // 4 MiB
@@ -109,12 +110,26 @@ func NegotiateVersion(req RegisterRequest, serverSupported []int) (int, bool) {
 }
 
 type Capabilities struct {
-	Services []string          `json:"services,omitempty"`
-	Ollama   *OllamaCapability `json:"ollama,omitempty"`
-	MCP      *MCPCapability    `json:"mcp,omitempty"`
-	Files    *FilesCapability  `json:"files,omitempty"`
-	Data     *DataCapability   `json:"data,omitempty"`
-	Hardware *HardwareSummary  `json:"hardware,omitempty"`
+	Services []string           `json:"services,omitempty"`
+	Ollama   *OllamaCapability  `json:"ollama,omitempty"`
+	MCP      *MCPCapability     `json:"mcp,omitempty"`
+	Files    *FilesCapability   `json:"files,omitempty"`
+	Data     *DataCapability    `json:"data,omitempty"`
+	Plugins  *PluginsCapability `json:"plugins,omitempty"`
+	Hardware *HardwareSummary   `json:"hardware,omitempty"`
+}
+
+type InstalledPluginSummary struct {
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	Kind    string `json:"kind"`
+	Enabled bool   `json:"enabled"`
+}
+
+type PluginsCapability struct {
+	Enabled            bool                     `json:"enabled"`
+	AllowRemoteInstall bool                     `json:"allow_remote_install"`
+	Installed          []InstalledPluginSummary `json:"installed,omitempty"`
 }
 
 // DataCapability advertises a user-owned local private data connector without
@@ -150,13 +165,15 @@ type ModelInfo struct {
 	Family        string    `json:"family,omitempty"`
 	ParameterSize string    `json:"parameter_size,omitempty"`
 	Quantization  string    `json:"quantization,omitempty"`
+	ContextLength int       `json:"context_length,omitempty"`
 }
 
 type RunningModel struct {
-	Name      string    `json:"name"`
-	Size      int64     `json:"size,omitempty"`
-	SizeVRAM  int64     `json:"size_vram,omitempty"`
-	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	Name          string    `json:"name"`
+	Size          int64     `json:"size,omitempty"`
+	SizeVRAM      int64     `json:"size_vram,omitempty"`
+	ContextLength int       `json:"context_length,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at,omitempty"`
 }
 
 type OllamaCapability struct {

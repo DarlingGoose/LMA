@@ -56,9 +56,10 @@ type Service struct {
 	WebHTTPClient      *http.Client
 	WebLookupIP        func(string) ([]net.IP, error)
 
-	mu            sync.Mutex
-	activeTurns   map[string]activeTurnEntry
-	activeStreams map[string]*ActiveTurnStream
+	mu               sync.Mutex
+	activeTurns      map[string]activeTurnEntry
+	activeStreams    map[string]*ActiveTurnStream
+	pendingApprovals map[string]*toolApprovalWaiter
 }
 
 type activeTurnEntry struct {
@@ -407,6 +408,7 @@ type allowedToolSpec struct {
 	ServerID    string `json:"server_id"`
 	ToolName    string `json:"tool_name"`
 	ConnectorID string `json:"connector_id,omitempty"`
+	Policy      string `json:"policy,omitempty"` // "allow" (default) | "ask"
 }
 
 type ephemeralMsg struct {
@@ -478,8 +480,35 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	activeDeviceName := connRec.DeviceName
 	req.ConnectorID = activeConnectorID
 
+	// Resolve storage backend; if local data connector is offline, run in explicit unsaved browser-session-only mode!
+	backend, storageMode, _, resolveErr := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	unsaved := false
+	storageLabel := string(storageMode)
+	if errors.Is(resolveErr, datastore.ErrConnectorOffline) {
+		unsaved = true
+		storageLabel = "local_offline"
+		backend = nil
+	} else if resolveErr != nil {
+		writeErrForStore(w, resolveErr)
+		return
+	}
+
+	// Persisted turns run detached from r.Context() so switching chats, navigating away,
+	// or reloading the tab does not cancel upstream generation; explicit Stop/Cancel
+	// (POST /v1/chat/turns/{turnId}/cancel) and share budget limits still cancel immediately.
+	// Unsaved offline browser-session turns remain strictly bound to r.Context().
+	var (
+		baseExecCtx context.Context
+		cancelBase  context.CancelFunc = func() {}
+	)
+	if !unsaved && backend != nil {
+		baseExecCtx, cancelBase = context.WithTimeout(context.Background(), 15*time.Minute)
+	} else {
+		baseExecCtx = r.Context()
+	}
+	defer cancelBase()
+
 	// Enforce owner-granted share limits (model allowlist, schedule window, daily runtime, concurrency) for non-owners.
-	baseExecCtx := r.Context()
 	finishShare := func() {}
 	if connRec.OwnerUserID != userID {
 		if s.Shares == nil {
@@ -495,19 +524,6 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		finishShare = sFinish
 	}
 	defer finishShare()
-
-	// Resolve storage backend; if local data connector is offline, run in explicit unsaved browser-session-only mode!
-	backend, storageMode, _, resolveErr := s.DataStore.ResolveBackend(r.Context(), userID, projID)
-	unsaved := false
-	storageLabel := string(storageMode)
-	if errors.Is(resolveErr, datastore.ErrConnectorOffline) {
-		unsaved = true
-		storageLabel = "local_offline"
-		backend = nil
-	} else if resolveErr != nil {
-		writeErrForStore(w, resolveErr)
-		return
-	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -604,6 +620,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		seq++
 		payload["seq"] = seq
 		payload["turn_id"] = turnID
+		if r.Context().Err() != nil {
+			return
+		}
 		b, _ := json.Marshal(payload)
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b)
 		flusher.Flush()
@@ -617,13 +636,43 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		"storage_mode":    storageLabel,
 		"unsaved":         unsaved,
 	})
+	if len(recalledMemories) > 0 {
+		sendEvent("memory", map[string]any{
+			"action": "recalled",
+			"count":  len(recalledMemories),
+		})
+	}
+
+	// Determine model's effective context window (in tokens) from Ollama capabilities when available.
+	modelCtxTokens := 0
+	if connRec != nil && connRec.Capabilities.Ollama != nil {
+		for _, rm := range connRec.Capabilities.Ollama.RunningModels {
+			if rm.Name == req.Model && rm.ContextLength > 0 {
+				modelCtxTokens = rm.ContextLength
+				break
+			}
+		}
+		if modelCtxTokens == 0 {
+			for _, m := range connRec.Capabilities.Ollama.Models {
+				if m.Name == req.Model && m.ContextLength > 0 {
+					modelCtxTokens = m.ContextLength
+					break
+				}
+			}
+		}
+	}
 
 	// Auto-compaction check (persisted mode only; never deletes original messages).
-	if !unsaved && backend != nil && conv.AutoCompact {
-		budget := s.ContextBudgetChars
-		if budget <= 0 {
+	budget := s.ContextBudgetChars
+	if budget <= 0 {
+		if modelCtxTokens > 0 {
+			// Trigger auto-compaction at ~75% of the model's context window (approx 4 chars/token).
+			budget = int(float64(modelCtxTokens) * 0.75 * 4)
+		} else {
 			budget = DefaultContextBudgetChars
 		}
+	}
+	if !unsaved && backend != nil && conv.AutoCompact {
 		keepRecent := s.KeepRecentMessages
 		if keepRecent <= 0 {
 			keepRecent = DefaultKeepRecentMessages
@@ -668,10 +717,30 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 
 	// Build prompt messages with caller's instructions (never connector owner's!), project instructions, memories, and checkpoint.
 	ollamaMessages, usedRevID := buildPromptMessages(proj, conv, userInst, recalledMemories, latestCP, history, req.EphemeralMessages, req.Content, unsaved)
+	if len(req.Attachments) > 0 && len(ollamaMessages) > 0 {
+		last := ollamaMessages[len(ollamaMessages)-1]
+		if role, _ := last["role"].(string); role == "user" {
+			if attachCtx := s.buildAttachmentContext(r.Context(), actor, conv.ID, req.Attachments); attachCtx != "" {
+				cur, _ := last["content"].(string)
+				last["content"] = cur + attachCtx
+			}
+			if visionImages := s.collectVisionImagesBase64(r.Context(), actor, conv.ID, req.Attachments); len(visionImages) > 0 {
+				last["images"] = visionImages
+			}
+		}
+	}
 	instRevID = usedRevID
 
 	// Build Ollama tool definitions for explicitly allowed MCP and built-in tools.
 	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, req.AllowedTools)
+	var lazyCatalog *LazyToolCatalog
+	if len(ollamaTools) > LazyToolThreshold {
+		lazyCatalog = NewLazyToolCatalog(ollamaTools, toolMap)
+		ollamaTools = []map[string]any{lazyCatalog.MetaToolDef()}
+		toolMap = map[string]allowedToolSpec{
+			ToolFindMCPTools: {ServerID: "lma_mcp", ToolName: "find_tools"},
+		}
+	}
 	if !unsaved && backend != nil {
 		ollamaTools, toolMap = registerBuiltInMemoryAndHistoryTools(ollamaTools, toolMap, true, memoryOptIn)
 	}
@@ -696,8 +765,15 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	attachedByID := make(map[string]datastore.AttachmentRef, len(req.Attachments))
 	if s.Files != nil && len(req.Attachments) > 0 {
 		for _, att := range req.Attachments {
-			attachedByID[att.FileID] = att
-			attachedByID[att.Name] = att
+			if att.FileID != "" {
+				attachedByID[att.FileID] = att
+			}
+			if att.Name != "" {
+				attachedByID[att.Name] = att
+			}
+			if att.Path != "" {
+				attachedByID[att.Path] = att
+			}
 		}
 		if defaultFilesConnID == "" {
 			defaultFilesConnID = req.Attachments[0].ConnectorID
@@ -832,8 +908,11 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		finalUsage      *datastore.TurnUsage
 		interrupted     bool
 		interruptWhy    string
-		emittedOutput   bool
-		sideEffectGuard = routing.NewSideEffectGuard()
+		emittedOutput     bool
+		toolLimitReached  bool
+		sideEffectGuard   = routing.NewSideEffectGuard()
+		toolBudget        = NewToolCallBudget(MaxTurnToolOutputBytes)
+		turnApprovedTools = make(map[string]bool)
 		triedConnectors = []string{activeConnectorID}
 	)
 
@@ -916,7 +995,31 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
-		if len(roundToolCalls) == 0 || round == MaxToolRounds {
+		if len(roundToolCalls) == 0 {
+			break
+		}
+		if round == MaxToolRounds {
+			toolLimitReached = true
+			// Graceful final-round wrap-up: ask the model to summarize without tools instead of cutting off abruptly.
+			ollamaMessages = append(ollamaMessages, map[string]any{
+				"role":    "system",
+				"content": "You have reached the tool call limit for this turn. Summarize what you found so far clearly for the user and let them know they can reply 'continue' if more tool calls are needed.",
+			})
+			sendEvent("status", map[string]any{"state": "finalizing"})
+			_, _, wrapUsage, _ := s.streamOllamaRound(
+				turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, nil,
+				func(delta string) {
+					if !emittedOutput {
+						emittedOutput = true
+						sendEvent("status", map[string]any{"state": "generating"})
+					}
+					assistantText.WriteString(delta)
+					sendEvent("text_delta", map[string]any{"delta": delta})
+				},
+			)
+			if wrapUsage != nil {
+				finalUsage = wrapUsage
+			}
 			break
 		}
 
@@ -926,6 +1029,36 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			"content":    roundText,
 			"tool_calls": roundToolCalls,
 		})
+
+		// If this round has multiple read-only built-in calls, prefetch them concurrently (bounded to 4)
+		// to cut multi-tool latency while preserving deterministic result ordering.
+		type prefetchedRead struct {
+			out string
+			err error
+			ok  bool
+		}
+		prefetched := make([]prefetchedRead, len(roundToolCalls))
+		if len(roundToolCalls) > 1 && backend != nil {
+			var pwg sync.WaitGroup
+			sem := make(chan struct{}, 4)
+			for idx, tc := range roundToolCalls {
+				spec, exists := toolMap[tc.Function.Name]
+				if !exists || !IsReadOnlyBuiltInTool(spec) || spec.ServerID == "lma_files" {
+					continue
+				}
+				pwg.Add(1)
+				go func(i int, sp allowedToolSpec, callArgs map[string]any) {
+					defer pwg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					out, handled, err := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, sp, callArgs)
+					if handled {
+						prefetched[i] = prefetchedRead{out: out, err: err, ok: true}
+					}
+				}(idx, spec, tc.Function.Arguments)
+			}
+			pwg.Wait()
+		}
 
 		for tcIdx, tc := range roundToolCalls {
 			callID := uuid.NewString()
@@ -953,6 +1086,59 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
+			// Loop detector: if the model repeats the exact same tool + arguments, short-circuit with guidance.
+			if toolBudget.CheckRepeat(fnName, tc.Function.Arguments) {
+				ollamaMessages = append(ollamaMessages, map[string]any{
+					"role":    "tool",
+					"content": fmt.Sprintf("You already called %s with identical arguments in this turn. Use the previous result above or try different parameters.", fnName),
+				})
+				continue
+			}
+
+			// Dynamic lazy MCP tool loader (lma_mcp__find_tools).
+			if fnName == ToolFindMCPTools && lazyCatalog != nil {
+				q, _ := tc.Function.Arguments["query"].(string)
+				lim := 5
+				if l, ok := tc.Function.Arguments["limit"].(float64); ok && int(l) > 0 {
+					lim = int(l)
+				}
+				summary, newlyLoaded := lazyCatalog.SearchAndActivate(q, lim)
+				for _, entry := range newlyLoaded {
+					ollamaTools = append(ollamaTools, entry.Definition)
+					toolMap[entry.Alias] = entry.Spec
+				}
+				sendEvent("tool_finished", map[string]any{
+					"call_id":   callID,
+					"server_id": "lma_mcp",
+					"tool_name": "find_tools",
+				})
+				ollamaMessages = append(ollamaMessages, map[string]any{
+					"role":    "tool",
+					"content": summary,
+				})
+				continue
+			}
+
+			// If this tool requires per-call user approval ("ask" policy), pause and wait for
+			// an explicit decision via POST /v1/chat/tool-approvals/{callId}.
+			approvalKey := spec.ServerID + "::" + spec.ToolName
+			approvalDenied := false
+			if strings.EqualFold(spec.Policy, "ask") && !turnApprovedTools[approvalKey] {
+				sendEvent("status", map[string]any{"state": "awaiting_approval", "tool_name": spec.ToolName, "server_id": spec.ServerID})
+				sendEvent("tool_approval_required", map[string]any{
+					"call_id":   callID,
+					"server_id": spec.ServerID,
+					"tool_name": spec.ToolName,
+					"arguments": tc.Function.Arguments,
+				})
+				decision, waitErr := s.waitForToolApproval(turnCtx, userID, callID)
+				if waitErr != nil || (decision != "allow_once" && decision != "allow_chat") {
+					approvalDenied = true
+				} else if decision == "allow_chat" {
+					turnApprovedTools[approvalKey] = true
+				}
+			}
+
 			sendEvent("status", map[string]any{"state": "calling_tool", "tool_name": spec.ToolName, "server_id": spec.ServerID})
 			sendEvent("tool_started", map[string]any{
 				"call_id":      callID,
@@ -965,7 +1151,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				toolOut string
 				toolErr error
 			)
-			if spec.ServerID == BuiltinServerID {
+			if approvalDenied {
+				toolErr = fmt.Errorf("user denied permission to run tool %s", spec.ToolName)
+			} else if spec.ServerID == BuiltinServerID {
 				toolOut, toolErr = s.invokeBuiltinTool(turnCtx, builtinToolContext{
 					backend:   backend,
 					projectID: projID,
@@ -1036,7 +1224,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				targetPath := ""
 				if att, okAtt := attachedByID[fileKey]; okAtt {
 					targetConnID = att.ConnectorID
-					targetPath = att.Name
+					targetPath = attachmentTargetPath(att)
 				} else if len(filesConnIDs) > 0 && fileKey != "" {
 					targetConnID = defaultFilesConnID
 					if reqConn, _ := tc.Function.Arguments["connector_id"].(string); strings.TrimSpace(reqConn) != "" {
@@ -1052,16 +1240,19 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				if targetConnID == "" || targetPath == "" {
 					toolErr = errors.New("file is not attached or granted to this chat turn")
 				} else {
-					data, _, truncated, ferr := s.Files.ReadFileForTool(turnCtx, actor, targetConnID, targetPath, conv.ID, files.DefaultMaxPreview)
+					readLimit := files.DefaultMaxPreview
+					if strings.HasSuffix(strings.ToLower(targetPath), ".pdf") {
+						readLimit = maxPDFReadBytes
+					}
+					data, fileEntry, truncated, ferr := s.Files.ReadFileForTool(turnCtx, actor, targetConnID, targetPath, conv.ID, readLimit)
 					if ferr != nil {
 						toolErr = ferr
 					} else {
-						toolOut = string(data)
-						if truncated {
-							toolOut += "\n...(truncated)"
-						}
+						toolOut = formatFileToolContent(fileEntry, data, truncated)
 					}
 				}
+			} else if prefetched[tcIdx].ok {
+				toolOut, toolErr = prefetched[tcIdx].out, prefetched[tcIdx].err
 			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments); handled {
 				toolOut, toolErr = out, berr
 			} else {
@@ -1110,7 +1301,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				})
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
-					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, toolOut),
+					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, toolBudget.ClampOutput(toolOut)),
 				})
 			}
 		}
@@ -1135,6 +1326,17 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:             time.Now().UTC(),
 	}
 
+	savedMemoryCount := 0
+	savedMemoryStatus := "candidate"
+	if memoryAutoConfirm {
+		savedMemoryStatus = "confirmed"
+	}
+	for _, tr := range toolRecords {
+		if tr.ServerID == "lma_memory" && tr.ToolName == "remember" && tr.Status == "finished" {
+			savedMemoryCount++
+		}
+	}
+
 	if !unsaved && backend != nil {
 		// Use a short detached context for final persistence if the stream was cancelled.
 		saveCtx, cancelSave := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1146,7 +1348,20 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			_ = s.FollowUps.PauseAll(saveCtx, conv.ID, userID, "previous turn "+interruptWhy)
 		}
 		if !interrupted && memoryOptIn && strings.TrimSpace(assistantMsg.Content) != "" {
-			go s.autoCaptureMemoryCandidates(actor, backend, projID, userID, conv.ID, assistantMsg.ID, req.Content, assistantMsg.Content, activeConnectorID, memoryExtractorModel, memoryAutoConfirm)
+			if savedItems, st := s.saveHeuristicMemoriesSync(saveCtx, backend, projID, userID, conv.ID, assistantMsg.ID, req.Content, memoryAutoConfirm); len(savedItems) > 0 {
+				savedMemoryCount += len(savedItems)
+				savedMemoryStatus = st
+				sendEvent("memory", map[string]any{
+					"action": "saved",
+					"count":  len(savedItems),
+					"status": st,
+					"items":  savedItems,
+				})
+			}
+			// If a dedicated/loaded extractor model is configured, run deeper model extraction asynchronously.
+			if strings.TrimSpace(memoryExtractorModel) != "" || strings.TrimSpace(s.MemoryExtractorModel) != "" {
+				go s.autoCaptureMemoryCandidates(actor, backend, projID, userID, conv.ID, assistantMsg.ID, req.Content, assistantMsg.Content, connRec, req.Model, memoryExtractorModel, memoryAutoConfirm)
+			}
 		}
 	}
 
@@ -1162,6 +1377,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		"unsaved":              unsaved,
 		"message":              assistantMsg,
 		"interrupted":          interrupted,
+		"tool_limit_reached":   toolLimitReached,
 		"rolling_sample_count": speedStats.RollingSampleCount,
 		"actual_route": map[string]any{
 			"connector_id": activeConnectorID,
@@ -1170,6 +1386,43 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			"mode":         routeDec.Mode,
 			"digest":       routeDec.Digest,
 		},
+	}
+	if len(recalledMemories) > 0 || savedMemoryCount > 0 {
+		finalPayload["memory_summary"] = map[string]any{
+			"recalled_count": len(recalledMemories),
+			"saved_count":    savedMemoryCount,
+			"saved_status":   savedMemoryStatus,
+		}
+	}
+	limitTokens := modelCtxTokens
+	ctxSource := "ollama"
+	if limitTokens <= 0 {
+		limitTokens = budget / 4
+		if limitTokens <= 0 {
+			limitTokens = DefaultContextBudgetChars / 4
+		}
+		ctxSource = "estimated"
+	}
+	var usedTokens int64
+	if finalUsage != nil && (finalUsage.PromptTokens > 0 || finalUsage.EvalCount > 0) {
+		usedTokens = finalUsage.PromptTokens + finalUsage.EvalCount
+	} else {
+		usedTokens = int64((EstimateContextChars(history, latestCP) + len(assistantMsg.Content)) / 4)
+	}
+	pct := 0.0
+	if limitTokens > 0 {
+		pct = (float64(usedTokens) / float64(limitTokens)) * 100.0
+		if pct > 100 {
+			pct = 100
+		}
+	}
+	finalPayload["context_usage"] = map[string]any{
+		"used_tokens":             usedTokens,
+		"limit_tokens":            limitTokens,
+		"percent":                 pct,
+		"auto_compact_at_percent": 75,
+		"auto_compact_enabled":    conv.AutoCompact,
+		"source":                  ctxSource,
 	}
 	if speedStats.TurnTokensPerSecond != nil {
 		finalPayload["tokens_per_second"] = *speedStats.TurnTokensPerSecond

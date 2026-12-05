@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,35 @@ import (
 
 	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/models"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
 )
+
+const (
+	MemoryExtractorModeLoaded   = "loaded"
+	MemoryExtractorLoadedPrefix = "loaded:"
+)
+
+// parseMemoryExtractorSetting parses memory_extractor_model values:
+//   - ""               -> heuristic only
+//   - "loaded"         -> loaded tool-capable model, fallback to heuristic
+//   - "loaded:<model>" -> loaded tool-capable model, fallback to <model>
+//   - "<model>"        -> always use <model>
+func parseMemoryExtractorSetting(raw string) (preferLoaded bool, fallbackModel string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false, ""
+	}
+	lower := strings.ToLower(s)
+	if lower == MemoryExtractorModeLoaded {
+		return true, ""
+	}
+	if strings.HasPrefix(lower, MemoryExtractorLoadedPrefix) {
+		return true, strings.TrimSpace(s[len(MemoryExtractorLoadedPrefix):])
+	}
+	return false, s
+}
 
 const (
 	ToolSearchHistory    = "lma_chat__search_history"
@@ -303,24 +330,86 @@ func ExtractHeuristicMemoryCandidates(userPrompt string) []string {
 }
 
 // autoCaptureMemoryCandidates runs after a completed persisted turn when memory_opt_in=true.
-// If a dedicated memory-extraction model is configured on Service, it calls that model;
-// otherwise it uses ExtractHeuristicMemoryCandidates with zero extra GPU overhead.
+// If extractorModel is "loaded", it uses the currently loaded Ollama model on the connector
+// only if that model advertises tool-calling support (avoiding VRAM swaps or weak non-tool models).
+// If a dedicated model name is configured, it calls that model; otherwise it falls back to
+// ExtractHeuristicMemoryCandidates with zero extra GPU overhead.
+// saveHeuristicMemoriesSync saves any explicit heuristic memory candidates
+// synchronously (zero GPU latency) so the turn's SSE stream can immediately
+// report saved memories to the user.
+func (s *Service) saveHeuristicMemoriesSync(
+	ctx context.Context,
+	backend datastore.Backend,
+	projID, userID, convID, msgID, userPrompt string,
+	autoConfirm bool,
+) ([]string, string) {
+	status := "candidate"
+	if autoConfirm {
+		status = "confirmed"
+	}
+	if backend == nil {
+		return nil, status
+	}
+	candidates := ExtractHeuristicMemoryCandidates(userPrompt)
+	if len(candidates) == 0 {
+		return nil, status
+	}
+	existing, _ := backend.ListMemories(ctx, projID, "")
+	existSet := make(map[string]bool, len(existing))
+	for _, m := range existing {
+		existSet[strings.ToLower(strings.TrimSpace(m.Content))] = true
+	}
+	var saved []string
+	for _, c := range candidates {
+		clean := strings.TrimSpace(c)
+		norm := strings.ToLower(clean)
+		if norm == "" || existSet[norm] {
+			continue
+		}
+		existSet[norm] = true
+		if _, err := backend.UpsertMemory(ctx, datastore.MemoryRecord{
+			ProjectID:            projID,
+			OwnerUserID:          userID,
+			Status:               status,
+			Content:              clean,
+			SourceConversationID: convID,
+			SourceMessageID:      msgID,
+		}); err == nil {
+			saved = append(saved, clean)
+		}
+	}
+	return saved, status
+}
+
 func (s *Service) autoCaptureMemoryCandidates(
 	actor authz.Principal,
 	backend datastore.Backend,
-	projID, userID, convID, msgID, userPrompt, assistantReply, fallbackConnectorID string,
+	projID, userID, convID, msgID, userPrompt, assistantReply string,
+	connRec *tunnel.ConnectorRecord,
+	activeModel string,
 	extractorModel string,
 	autoConfirm bool,
 ) {
 	if backend == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	modelToUse := strings.TrimSpace(extractorModel)
-	if modelToUse == "" {
-		modelToUse = strings.TrimSpace(s.MemoryExtractorModel)
+	fallbackConnectorID := ""
+	if connRec != nil {
+		fallbackConnectorID = connRec.ID
+	}
+	rawSetting := strings.TrimSpace(extractorModel)
+	if rawSetting == "" {
+		rawSetting = strings.TrimSpace(s.MemoryExtractorModel)
+	}
+	preferLoaded, fallbackModel := parseMemoryExtractorSetting(rawSetting)
+	modelToUse := fallbackModel
+	if preferLoaded {
+		if loaded := s.resolveLoadedToolCapableModel(ctx, actor, connRec, activeModel); loaded != "" {
+			modelToUse = loaded
+		}
 	}
 	var candidates []string
 	if modelToUse != "" && fallbackConnectorID != "" && s.Hub != nil {
@@ -361,6 +450,79 @@ func (s *Service) autoCaptureMemoryCandidates(
 			SourceMessageID:      msgID,
 		})
 	}
+}
+
+func (s *Service) modelSupportsTools(ctx context.Context, actor authz.Principal, connID, modelName string) bool {
+	if s.Hub == nil || connID == "" || strings.TrimSpace(modelName) == "" {
+		return false
+	}
+	body, _ := json.Marshal(map[string]string{"name": strings.TrimSpace(modelName)})
+	var out bytes.Buffer
+	err := s.Hub.RouteStream(ctx, tunnel.RouteRequest{
+		ConnectorID: connID,
+		StreamType:  tunnel.StreamModel,
+		Actor:       actor,
+		Action:      authz.ModelUse,
+		Envelope: tunnel.StreamEnvelope{
+			RequestID:   uuid.NewString(),
+			Service:     "ollama",
+			TargetID:    "/api/show",
+			Method:      "POST",
+			ContentType: "application/json",
+		},
+		Body: body,
+	}, nil, func(chunk []byte) error {
+		if out.Len() < 256<<10 {
+			out.Write(chunk)
+		}
+		return nil
+	})
+	if err != nil || out.Len() == 0 {
+		return false
+	}
+	caps, _ := models.ParseShowCapabilities(out.Bytes())
+	for _, capName := range caps {
+		if strings.EqualFold(capName, "tools") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) resolveLoadedToolCapableModel(ctx context.Context, actor authz.Principal, connRec *tunnel.ConnectorRecord, activeModel string) string {
+	if connRec == nil || connRec.ID == "" {
+		return ""
+	}
+	seen := make(map[string]bool)
+	candidates := make([]string, 0, 4)
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		candidates = append(candidates, name)
+	}
+	// Prefer the active turn's model first if it is currently loaded (or if running_models is empty,
+	// since the active model was just used for this turn and is warm in VRAM).
+	if connRec.Capabilities.Ollama != nil && len(connRec.Capabilities.Ollama.RunningModels) > 0 {
+		for _, rm := range connRec.Capabilities.Ollama.RunningModels {
+			if strings.EqualFold(rm.Name, activeModel) {
+				add(rm.Name)
+			}
+		}
+		for _, rm := range connRec.Capabilities.Ollama.RunningModels {
+			add(rm.Name)
+		}
+	} else {
+		add(activeModel)
+	}
+	for _, cand := range candidates {
+		if s.modelSupportsTools(ctx, actor, connRec.ID, cand) {
+			return cand
+		}
+	}
+	return ""
 }
 
 func (s *Service) extractMemoriesViaModel(ctx context.Context, actor authz.Principal, connID, model, userPrompt, assistantReply string) []string {

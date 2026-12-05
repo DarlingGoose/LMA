@@ -1,0 +1,673 @@
+<script setup lang="ts">
+interface StorePluginItem {
+  id: string
+  slug: string
+  name: string
+  description: string
+  kind: 'mcp' | 'command'
+  tags: string[]
+  yaml_manifest?: string
+  manifest_sha256: string
+  author_user_id: string
+  author_username: string
+  trust_tier: 'official' | 'verified' | 'community'
+  install_count: number
+  created_at: string
+  updated_at: string
+}
+
+interface TagCountItem {
+  tag: string
+  count: number
+}
+
+const api = useApi()
+const toast = useToast()
+const { user } = useAuth()
+const { connectors, refresh: refreshConnectors } = useConnectors()
+
+const ownedOnlineConnectors = computed(() =>
+  connectors.value.filter(c => !c.shared && c.connected && c.healthy),
+)
+const remoteCapableConnectors = computed(() =>
+  ownedOnlineConnectors.value.filter(c => c.capabilities?.plugins?.allow_remote_install),
+)
+const targetConnectorId = ref('')
+const managingRemote = ref(false)
+
+watch(
+  remoteCapableConnectors,
+  (list) => {
+    if (!targetConnectorId.value && list.length > 0) {
+      targetConnectorId.value = list[0]?.id ?? ''
+    } else if (targetConnectorId.value && !list.some(c => c.id === targetConnectorId.value)) {
+      targetConnectorId.value = list[0]?.id ?? ''
+    }
+  },
+  { immediate: true },
+)
+
+const selectedTargetConnector = computed(() =>
+  remoteCapableConnectors.value.find(c => c.id === targetConnectorId.value) ?? null,
+)
+
+function getInstalledOnTarget(slug: string) {
+  const list = selectedTargetConnector.value?.capabilities?.plugins?.installed ?? []
+  return list.find(i => i.id.toLowerCase() === slug.toLowerCase()) ?? null
+}
+
+async function manageOnConnector(action: 'install' | 'enable' | 'disable' | 'uninstall', slug: string) {
+  if (!targetConnectorId.value) return
+  managingRemote.value = true
+  try {
+    const res = await api.request<{ ok: boolean; install_count?: number }>(
+      `/v1/connectors/${encodeURIComponent(targetConnectorId.value)}/plugins/manage`,
+      {
+        method: 'POST',
+        body: {
+          action,
+          slug,
+          plugin_id: slug,
+        },
+      },
+    )
+    if (action === 'install' && typeof res.install_count === 'number' && inspectedPlugin.value?.slug === slug) {
+      inspectedPlugin.value = { ...inspectedPlugin.value, install_count: res.install_count }
+      const idx = plugins.value.findIndex(x => x.slug === slug)
+      if (idx >= 0 && plugins.value[idx]) {
+        plugins.value[idx]!.install_count = res.install_count
+      }
+    }
+    await refreshConnectors()
+    const past = action === 'install' ? 'installed & started' : action === 'uninstall' ? 'uninstalled' : `${action}d`
+    toast.add({
+      title: `Plugin ${past}`,
+      description: `${slug} on ${selectedTargetConnector.value?.device_name || 'connector'}`,
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({ title: `Plugin ${action} failed`, description: String(e), color: 'error' })
+  } finally {
+    managingRemote.value = false
+  }
+}
+
+const loading = ref(false)
+const plugins = ref<StorePluginItem[]>([])
+const availableTags = ref<TagCountItem[]>([])
+const searchQuery = ref('')
+const selectedTag = ref('')
+const selectedKind = ref('')
+const selectedTrust = ref('')
+const sortBy = ref<'popular' | 'new'>('popular')
+
+// Inspect & install review modal
+const inspectOpen = ref(false)
+const inspectLoading = ref(false)
+const inspectedPlugin = ref<StorePluginItem | null>(null)
+const reviewedConfirmed = ref(false)
+
+// Publish modal
+const publishOpen = ref(false)
+const publishing = ref(false)
+const pubSlug = ref('')
+const pubName = ref('')
+const pubDescription = ref('')
+const pubTagsText = ref('')
+const pubYAML = ref(`version: 1
+id: my-tool
+name: My Custom Tool
+description: Read-only local helper
+kind: command
+enabled: true
+tools:
+  - name: hello
+    description: Print a greeting
+    command: echo
+    args: ["Hello", "{{name}}"]
+    timeout_seconds: 10
+    read_only: true
+    parameters:
+      name:
+        type: string
+        default: "world"
+`)
+
+async function loadStore() {
+  loading.value = true
+  try {
+    const res = await api.request<{ plugins?: StorePluginItem[]; tags?: TagCountItem[] }>('/v1/plugins/store', {
+      query: {
+        q: searchQuery.value.trim() || undefined,
+        tag: selectedTag.value || undefined,
+        kind: selectedKind.value || undefined,
+        trust: selectedTrust.value || undefined,
+        sort: sortBy.value,
+      },
+    })
+    plugins.value = res.plugins ?? []
+    availableTags.value = res.tags ?? []
+  } catch (e) {
+    toast.add({ title: 'Could not load Plugin Store', description: String(e), color: 'error' })
+  } finally {
+    loading.value = false
+  }
+}
+
+async function openInspect(slug: string) {
+  inspectOpen.value = true
+  inspectLoading.value = true
+  reviewedConfirmed.value = false
+  inspectedPlugin.value = null
+  try {
+    inspectedPlugin.value = await api.request<StorePluginItem>(`/v1/plugins/store/${encodeURIComponent(slug)}`)
+  } catch (e) {
+    toast.add({ title: 'Could not load plugin manifest', description: String(e), color: 'error' })
+    inspectOpen.value = false
+  } finally {
+    inspectLoading.value = false
+  }
+}
+
+function trustBadgeColor(tier: string): 'success' | 'info' | 'warning' {
+  if (tier === 'official') return 'success'
+  if (tier === 'verified') return 'info'
+  return 'warning'
+}
+
+function trustLabel(tier: string): string {
+  if (tier === 'official') return 'Official'
+  if (tier === 'verified') return 'Verified'
+  return 'Community'
+}
+
+async function copyInstallCmd(slug: string) {
+  const cmd = `lma plugin install store:${slug}`
+  try {
+    await navigator.clipboard.writeText(cmd)
+    toast.add({ title: 'Copied CLI install command', description: cmd, color: 'success' })
+  } catch {
+    toast.add({ title: 'Copy failed', color: 'warning' })
+  }
+}
+
+async function downloadPluginYAML() {
+  const p = inspectedPlugin.value
+  if (!p?.yaml_manifest) return
+  try {
+    const updated = await api.request<StorePluginItem>(`/v1/plugins/store/${encodeURIComponent(p.slug)}/install`, {
+      method: 'POST',
+    })
+    inspectedPlugin.value = { ...p, install_count: updated.install_count }
+    const idx = plugins.value.findIndex(x => x.slug === p.slug)
+    if (idx >= 0 && plugins.value[idx]) {
+      plugins.value[idx]!.install_count = updated.install_count
+    }
+  } catch {
+    // Best-effort install count tracking.
+  }
+  const blob = new Blob([p.yaml_manifest], { type: 'text/yaml;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${p.slug}.yaml`
+  a.click()
+  URL.revokeObjectURL(url)
+  toast.add({
+    title: `Downloaded ${p.slug}.yaml`,
+    description: 'Save it to ~/.config/lma/plugins/ and run `lma connect`.',
+    color: 'success',
+  })
+}
+
+async function publishPlugin() {
+  if (!pubSlug.value.trim() || !pubYAML.value.trim()) {
+    toast.add({ title: 'Slug and YAML manifest are required', color: 'warning' })
+    return
+  }
+  publishing.value = true
+  try {
+    const tags = pubTagsText.value
+      .split(',')
+      .map(t => t.trim())
+      .filter(Boolean)
+    await api.request('/v1/plugins/store', {
+      method: 'POST',
+      body: {
+        slug: pubSlug.value.trim(),
+        name: pubName.value.trim(),
+        description: pubDescription.value.trim(),
+        tags,
+        yaml_manifest: pubYAML.value,
+      },
+    })
+    toast.add({ title: 'Plugin published to store', color: 'success' })
+    publishOpen.value = false
+    pubSlug.value = ''
+    pubName.value = ''
+    pubDescription.value = ''
+    pubTagsText.value = ''
+    await loadStore()
+  } catch (e) {
+    toast.add({ title: 'Publish failed', description: String(e), color: 'error' })
+  } finally {
+    publishing.value = false
+  }
+}
+
+async function deletePlugin(slug: string) {
+  try {
+    await api.request(`/v1/plugins/store/${encodeURIComponent(slug)}`, { method: 'DELETE' })
+    toast.add({ title: 'Plugin removed from store', color: 'success' })
+    inspectOpen.value = false
+    await loadStore()
+  } catch (e) {
+    toast.add({ title: 'Delete failed', description: String(e), color: 'error' })
+  }
+}
+
+watch([sortBy, selectedTag, selectedKind, selectedTrust], () => {
+  loadStore()
+})
+
+onMounted(() => {
+  loadStore()
+  refreshConnectors()
+})
+</script>
+
+<template>
+  <div class="max-w-6xl w-full mx-auto p-4 sm:p-6 space-y-6">
+    <!-- Header -->
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h1 class="text-xl font-semibold text-highlighted">Plugin Store</h1>
+        <p class="text-sm text-muted">
+          Discover, review, and share pre-configured MCP server packs and safe local command plugins for <code class="font-mono text-xs">~/.config/lma/plugins/</code>.
+        </p>
+      </div>
+      <div class="flex items-center gap-2">
+        <UButton
+          icon="i-lucide-upload"
+          color="primary"
+          label="Publish plugin"
+          @click="publishOpen = true"
+        />
+        <UButton
+          icon="i-lucide-refresh-cw"
+          color="neutral"
+          variant="outline"
+          label="Refresh"
+          :loading="loading"
+          @click="loadStore"
+        />
+      </div>
+    </div>
+
+    <!-- Trust & Safety banner -->
+    <UAlert
+      color="info"
+      variant="soft"
+      icon="i-lucide-shield-alert"
+      title="Always review a plugin manifest before installing"
+      description="Plugins run locally on your connector machine. Inspect every command, argument, URL, and environment variable first — especially for Community plugins. Official and Verified badges indicate reviewed sources."
+    />
+
+    <!-- Search, Sort & Filters -->
+    <div class="lma-panel p-4 space-y-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <form class="flex flex-1 min-w-56 gap-2" @submit.prevent="loadStore">
+          <UInput
+            v-model="searchQuery"
+            icon="i-lucide-search"
+            placeholder="Search plugins by name, tag, or author…"
+            class="flex-1"
+            aria-label="Search plugins"
+          />
+          <UButton type="submit" color="neutral" variant="outline" label="Search" />
+        </form>
+
+        <div class="flex items-center gap-1 rounded-lg border border-muted bg-default p-0.5">
+          <UButton
+            size="xs"
+            :color="sortBy === 'popular' ? 'primary' : 'neutral'"
+            :variant="sortBy === 'popular' ? 'soft' : 'ghost'"
+            icon="i-lucide-flame"
+            label="Popular"
+            @click="sortBy = 'popular'"
+          />
+          <UButton
+            size="xs"
+            :color="sortBy === 'new' ? 'primary' : 'neutral'"
+            :variant="sortBy === 'new' ? 'soft' : 'ghost'"
+            icon="i-lucide-sparkles"
+            label="Newest"
+            @click="sortBy = 'new'"
+          />
+        </div>
+
+        <select
+          v-if="ownedOnlineConnectors.length > 0"
+          v-model="targetConnectorId"
+          aria-label="Target node for plugin status and installs"
+          class="rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+        >
+          <option
+            v-for="c in ownedOnlineConnectors"
+            :key="c.id"
+            :value="c.id"
+            :disabled="!c.capabilities?.plugins?.allow_remote_install"
+          >
+            Node: {{ c.device_name || c.id.slice(0, 8) }}{{ c.capabilities?.plugins?.allow_remote_install ? '' : ' (CLI-only)' }}
+          </option>
+        </select>
+
+        <select
+          v-model="selectedKind"
+          aria-label="Filter by plugin kind"
+          class="rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+        >
+          <option value="">All kinds</option>
+          <option value="mcp">MCP servers</option>
+          <option value="command">Command tools</option>
+        </select>
+
+        <select
+          v-model="selectedTrust"
+          aria-label="Filter by trust level"
+          class="rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+        >
+          <option value="">All trust levels</option>
+          <option value="official">Official</option>
+          <option value="verified">Verified</option>
+          <option value="community">Community</option>
+        </select>
+      </div>
+
+      <!-- Tag chips -->
+      <div v-if="availableTags.length > 0" class="flex flex-wrap items-center gap-1.5">
+        <span class="text-xs text-muted mr-1">Tags:</span>
+        <UButton
+          size="xs"
+          :color="!selectedTag ? 'primary' : 'neutral'"
+          :variant="!selectedTag ? 'soft' : 'ghost'"
+          label="All"
+          @click="selectedTag = ''"
+        />
+        <UButton
+          v-for="t in availableTags"
+          :key="t.tag"
+          size="xs"
+          :color="selectedTag === t.tag ? 'primary' : 'neutral'"
+          :variant="selectedTag === t.tag ? 'soft' : 'outline'"
+          :label="`#${t.tag} (${t.count})`"
+          @click="selectedTag = selectedTag === t.tag ? '' : t.tag"
+        />
+      </div>
+    </div>
+
+    <!-- Plugin Grid -->
+    <div v-if="loading && plugins.length === 0" class="py-12 text-center text-sm text-muted">
+      Loading Plugin Store…
+    </div>
+
+    <div v-else-if="plugins.length === 0" class="lma-panel p-8 text-center space-y-2">
+      <p class="text-sm font-medium text-highlighted">No plugins matched your filters</p>
+      <p class="text-xs text-muted">Try clearing the search query or tag filter, or publish your own plugin.</p>
+    </div>
+
+    <div v-else class="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+      <UCard
+        v-for="p in plugins"
+        :key="p.id"
+        class="lma-panel flex flex-col justify-between cursor-pointer hover:border-primary/50 transition-colors"
+        @click="openInspect(p.slug)"
+      >
+        <div class="space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <h2 class="text-sm font-semibold text-highlighted truncate">{{ p.name }}</h2>
+              <p class="text-[11px] text-muted truncate">
+                by @{{ p.author_username }} · <span class="font-mono">{{ p.slug }}</span>
+              </p>
+            </div>
+            <div class="flex items-center gap-1 shrink-0">
+              <UBadge
+                v-if="getInstalledOnTarget(p.slug)"
+                :color="getInstalledOnTarget(p.slug)?.enabled ? 'primary' : 'neutral'"
+                variant="subtle"
+                size="xs"
+              >
+                {{ getInstalledOnTarget(p.slug)?.enabled ? 'Installed' : 'Disabled' }}
+              </UBadge>
+              <UBadge :color="trustBadgeColor(p.trust_tier)" variant="soft" size="xs">
+                {{ trustLabel(p.trust_tier) }}
+              </UBadge>
+            </div>
+          </div>
+
+          <p class="text-xs text-default line-clamp-3">
+            {{ p.description }}
+          </p>
+
+          <div class="flex flex-wrap gap-1">
+            <UBadge color="neutral" variant="subtle" size="xs">
+              {{ p.kind === 'mcp' ? 'MCP' : 'Command' }}
+            </UBadge>
+            <UBadge
+              v-for="tag in p.tags.filter(t => t !== p.kind)"
+              :key="tag"
+              color="neutral"
+              variant="outline"
+              size="xs"
+            >
+              #{{ tag }}
+            </UBadge>
+          </div>
+        </div>
+
+        <template #footer>
+          <div class="flex items-center justify-between text-xs text-muted">
+            <span class="inline-flex items-center gap-1">
+              <UIcon name="i-lucide-download" class="size-3.5" />
+              {{ p.install_count }} {{ p.install_count === 1 ? 'install' : 'installs' }}
+            </span>
+            <span class="text-primary font-medium inline-flex items-center gap-1">
+              Review &amp; install
+              <UIcon name="i-lucide-arrow-right" class="size-3.5" />
+            </span>
+          </div>
+        </template>
+      </UCard>
+    </div>
+
+    <!-- Review & Install Modal -->
+    <UModal v-model:open="inspectOpen" title="Review Plugin Before Installing" :ui="{ content: 'max-w-2xl' }">
+      <template #body>
+        <div v-if="inspectLoading" class="py-8 text-center text-xs text-muted">
+          Loading plugin manifest…
+        </div>
+        <div v-else-if="inspectedPlugin" class="space-y-4 text-xs">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 class="text-base font-semibold text-highlighted">{{ inspectedPlugin.name }}</h3>
+              <p class="text-muted">
+                by <span class="font-medium text-default">@{{ inspectedPlugin.author_username }}</span>
+                · {{ inspectedPlugin.install_count }} {{ inspectedPlugin.install_count === 1 ? 'install' : 'installs' }}
+                · SHA-256 <code class="font-mono">{{ inspectedPlugin.manifest_sha256.slice(0, 12) }}</code>
+              </p>
+            </div>
+            <UBadge :color="trustBadgeColor(inspectedPlugin.trust_tier)" variant="soft" size="sm">
+              {{ trustLabel(inspectedPlugin.trust_tier) }}
+            </UBadge>
+          </div>
+
+          <p class="text-default">{{ inspectedPlugin.description }}</p>
+
+          <UAlert
+            v-if="inspectedPlugin.trust_tier === 'community'"
+            color="warning"
+            variant="soft"
+            icon="i-lucide-triangle-alert"
+            title="Community plugin — read the manifest carefully"
+            description="This plugin was published by a community member. Verify every command, argument, URL, and environment variable below before installing it on your machine."
+          />
+          <UAlert
+            v-else
+            color="success"
+            variant="soft"
+            icon="i-lucide-shield-check"
+            :title="`${trustLabel(inspectedPlugin.trust_tier)} source`"
+            description="This plugin is from a trusted source, but you should still review its YAML manifest to understand what it runs locally."
+          />
+
+          <div class="space-y-1.5">
+            <p class="font-semibold text-highlighted">Full YAML Manifest</p>
+            <pre class="rounded-lg border border-muted bg-default p-3 font-mono text-[11px] overflow-x-auto max-h-72 overflow-y-auto text-default">{{ inspectedPlugin.yaml_manifest }}</pre>
+          </div>
+
+          <label class="flex items-start gap-2 rounded-lg border border-muted bg-muted/30 p-3 cursor-pointer">
+            <input v-model="reviewedConfirmed" type="checkbox" class="mt-0.5 rounded border-default">
+            <span class="text-default">
+              I have read the YAML manifest above and understand what commands or MCP servers this plugin will run on my machine.
+            </span>
+          </label>
+
+          <!-- Remote 1-click connector management (only when connector opted in with --allow-remote-plugin-install) -->
+          <div class="rounded-lg border border-muted bg-default p-3 space-y-2">
+            <div v-if="remoteCapableConnectors.length > 0" class="space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-medium text-highlighted flex items-center gap-1.5">
+                  <UIcon name="i-lucide-laptop" class="size-3.5 text-primary" />
+                  Manage on connected machine
+                </span>
+                <select
+                  v-model="targetConnectorId"
+                  aria-label="Target connector for plugin install"
+                  class="rounded-md border border-default bg-elevated px-2 py-1 text-xs text-default"
+                >
+                  <option v-for="c in remoteCapableConnectors" :key="c.id" :value="c.id">
+                    {{ c.device_name || c.id }}
+                  </option>
+                </select>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <template v-if="getInstalledOnTarget(inspectedPlugin.slug)">
+                  <UButton
+                    v-if="getInstalledOnTarget(inspectedPlugin.slug)?.enabled"
+                    size="xs"
+                    color="warning"
+                    variant="soft"
+                    icon="i-lucide-pause"
+                    label="Disable"
+                    :loading="managingRemote"
+                    @click="manageOnConnector('disable', inspectedPlugin.slug)"
+                  />
+                  <UButton
+                    v-else
+                    size="xs"
+                    color="primary"
+                    variant="soft"
+                    icon="i-lucide-play"
+                    label="Enable"
+                    :loading="managingRemote"
+                    @click="manageOnConnector('enable', inspectedPlugin.slug)"
+                  />
+                  <UButton
+                    size="xs"
+                    color="error"
+                    variant="outline"
+                    icon="i-lucide-trash-2"
+                    label="Uninstall"
+                    :loading="managingRemote"
+                    @click="manageOnConnector('uninstall', inspectedPlugin.slug)"
+                  />
+                </template>
+                <UButton
+                  v-else
+                  size="sm"
+                  color="primary"
+                  icon="i-lucide-download"
+                  :label="`Install & start on ${selectedTargetConnector?.device_name || 'connector'}`"
+                  :disabled="!reviewedConfirmed"
+                  :loading="managingRemote"
+                  @click="manageOnConnector('install', inspectedPlugin.slug)"
+                />
+              </div>
+            </div>
+            <p v-else class="text-[11px] text-muted">
+              Want 1-click install/disable/uninstall from this page? Run <code class="font-mono text-default">lma connect --allow-remote-plugin-install</code> on your machine, or use the CLI/YAML options below.
+            </p>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-muted">
+            <UButton
+              v-if="user && (inspectedPlugin.author_user_id === user.id)"
+              size="xs"
+              color="error"
+              variant="ghost"
+              icon="i-lucide-trash-2"
+              label="Unpublish"
+              @click="deletePlugin(inspectedPlugin.slug)"
+            />
+            <span v-else />
+
+            <div class="flex flex-wrap items-center gap-2">
+              <UButton
+                size="sm"
+                color="neutral"
+                variant="outline"
+                icon="i-lucide-download"
+                label="Download YAML"
+                :disabled="!reviewedConfirmed"
+                @click="downloadPluginYAML"
+              />
+              <UButton
+                size="sm"
+                color="primary"
+                icon="i-lucide-terminal"
+                :label="`Copy: lma plugin install store:${inspectedPlugin.slug}`"
+                :disabled="!reviewedConfirmed"
+                @click="copyInstallCmd(inspectedPlugin.slug)"
+              />
+            </div>
+          </div>
+        </div>
+      </template>
+    </UModal>
+
+    <!-- Publish Plugin Modal -->
+    <UModal v-model:open="publishOpen" title="Publish Plugin to Store" :ui="{ content: 'max-w-2xl' }">
+      <template #body>
+        <form class="space-y-3 text-xs" @submit.prevent="publishPlugin">
+          <div class="grid gap-3 sm:grid-cols-2">
+            <UFormField label="Slug" hint="3-64 lowercase letters, digits, or hyphens">
+              <UInput v-model="pubSlug" placeholder="e.g. homelab-docker" size="sm" class="w-full" required />
+            </UFormField>
+            <UFormField label="Display name">
+              <UInput v-model="pubName" placeholder="e.g. Homelab Docker Info" size="sm" class="w-full" />
+            </UFormField>
+          </div>
+
+          <UFormField label="Description">
+            <UInput v-model="pubDescription" placeholder="What does this plugin do?" size="sm" class="w-full" required />
+          </UFormField>
+
+          <UFormField label="Tags (comma-separated)" hint="e.g. dev, docker, monitoring, readonly">
+            <UInput v-model="pubTagsText" placeholder="system, monitoring, readonly" size="sm" class="w-full" />
+          </UFormField>
+
+          <UFormField label="Plugin YAML Manifest" hint="Never include real API tokens — use placeholders like REPLACE_WITH_YOUR_TOKEN.">
+            <UTextarea v-model="pubYAML" :rows="12" class="w-full font-mono text-[11px]" required />
+          </UFormField>
+
+          <div class="flex justify-end gap-2 pt-2">
+            <UButton type="button" color="neutral" variant="ghost" label="Cancel" @click="publishOpen = false" />
+            <UButton type="submit" color="primary" :loading="publishing" label="Publish plugin" />
+          </div>
+        </form>
+      </template>
+    </UModal>
+  </div>
+</template>

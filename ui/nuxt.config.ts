@@ -11,6 +11,9 @@ const darkThemeIds = [
 
 const noFlashThemeScript = `(function(){try{var k='lma-app-theme';var d=${JSON.stringify(darkThemeIds)};var prefersDark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;var fallback=prefersDark?'sumi-ink':'sumi-ink-light';var s=localStorage.getItem(k)||fallback;var isDark=d.indexOf(s)!==-1;var el=document.documentElement;el.dataset.lmaTheme=s;el.classList.toggle('dark',isDark);el.classList.toggle('light',!isDark);}catch(_e){var pd=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;var fb=pd?'sumi-ink':'sumi-ink-light';document.documentElement.dataset.lmaTheme=fb;document.documentElement.classList.toggle('dark',pd);document.documentElement.classList.toggle('light',!pd);}})();`
 
+const envProxyTarget = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NUXT_API_PROXY_TARGET
+const apiProxyTarget = (envProxyTarget || 'http://127.0.0.1:8079').replace(/\/+$/, '')
+
 export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
   devtools: { enabled: false },
@@ -41,10 +44,10 @@ export default defineNuxtConfig({
   },
 
   routeRules: {
-    '/api/**': { proxy: 'http://127.0.0.1:8079/**' },
-    '/user': { proxy: 'http://127.0.0.1:8079/user' },
-    '/user/**': { proxy: 'http://127.0.0.1:8079/user/**' },
-    '/v1/**': { proxy: 'http://127.0.0.1:8079/v1/**' },
+    '/api/**': { proxy: `${apiProxyTarget}/**` },
+    '/user': { proxy: `${apiProxyTarget}/user` },
+    '/user/**': { proxy: `${apiProxyTarget}/user/**` },
+    '/v1/**': { proxy: `${apiProxyTarget}/v1/**` },
   },
 
   runtimeConfig: {

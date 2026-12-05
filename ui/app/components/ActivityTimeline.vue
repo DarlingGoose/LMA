@@ -4,6 +4,7 @@ import type { ActivityEventItem } from '~/types/api'
 const props = defineProps<{
   events: ActivityEventItem[]
   streaming?: boolean
+  compact?: boolean
 }>()
 
 const expanded = ref(false)
@@ -19,7 +20,7 @@ const detailSteps = computed(() =>
 
 const headlineLabel = computed(() => {
   const last = latestEvent.value
-  if (!last) return ''
+  if (!last) return props.streaming ? 'Connecting…' : ''
   if (last.kind === 'error') return last.detail || 'Response interrupted'
   if (last.kind === 'cancelled') return 'Stopped'
   if (!props.streaming) {
@@ -31,13 +32,15 @@ const headlineLabel = computed(() => {
   if (lower.includes('generating')) return 'Streaming…'
   if (lower.includes('waiting')) return 'Thinking…'
   if (lower.includes('finalizing')) return 'Finishing…'
-  return `${last.label}…`
+  if (lower.includes('connected to model')) return 'Thinking…'
+  return last.label.endsWith('…') ? last.label : `${last.label}…`
 })
 
-// Only show after completion if there were tools, errors, cancellations, or compaction events.
+// Show while streaming (even before the first SSE event arrives), or after completion
+// only if there were tools, errors, cancellations, or compaction events.
 const shouldRender = computed(() => {
-  if (props.events.length === 0) return false
   if (props.streaming) return true
+  if (props.events.length === 0) return false
   return detailSteps.value.some(e => e.kind !== 'connection')
 })
 
@@ -63,7 +66,10 @@ function iconFor(ev: ActivityEventItem): string {
     <!-- Active streaming bar -->
     <div
       v-if="streaming"
-      class="rounded-lg border border-default/70 bg-elevated/60 px-3 py-2 text-xs space-y-2"
+      class="text-xs space-y-2"
+      :class="compact
+        ? ''
+        : 'rounded-lg border border-default/70 bg-elevated/60 px-3 py-2'"
     >
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">

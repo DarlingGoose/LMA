@@ -30,6 +30,10 @@ var DefaultAllowedTypes = []string{
 	"image/jpeg",
 	"image/webp",
 	"application/pdf",
+	"audio/wav",
+	"audio/mpeg",
+	"audio/webm",
+	"audio/ogg",
 }
 
 type ExecutionLimits struct {

@@ -147,30 +147,114 @@ func DiscoverOllama(ctx context.Context, client *http.Client, baseURL string, ca
 	}
 
 	// /api/ps
+	runningCtx := make(map[string]int)
 	psReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/ps", nil)
 	if psResp, err := client.Do(psReq); err == nil {
 		var ps struct {
 			Models []struct {
-				Name      string    `json:"name"`
-				Size      int64     `json:"size"`
-				SizeVRAM  int64     `json:"size_vram"`
-				ExpiresAt time.Time `json:"expires_at"`
+				Name          string    `json:"name"`
+				Size          int64     `json:"size"`
+				SizeVRAM      int64     `json:"size_vram"`
+				ContextLength int       `json:"context_length"`
+				ExpiresAt     time.Time `json:"expires_at"`
 			} `json:"models"`
 		}
 		if psResp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(psResp.Body, 1<<20)).Decode(&ps) == nil {
 			for _, m := range ps.Models {
+				if m.ContextLength > 0 {
+					runningCtx[m.Name] = m.ContextLength
+				}
 				capInfo.RunningModels = append(capInfo.RunningModels, tunnel.RunningModel{
-					Name:      m.Name,
-					Size:      m.Size,
-					SizeVRAM:  m.SizeVRAM,
-					ExpiresAt: m.ExpiresAt,
+					Name:          m.Name,
+					Size:          m.Size,
+					SizeVRAM:      m.SizeVRAM,
+					ContextLength: m.ContextLength,
+					ExpiresAt:     m.ExpiresAt,
 				})
 			}
 		}
 		psResp.Body.Close()
 	}
 
+	// Populate context_length for installed models (runtime /api/ps first, then cached /api/show).
+	for i := range capInfo.Models {
+		m := &capInfo.Models[i]
+		if cl := runningCtx[m.Name]; cl > 0 {
+			m.ContextLength = cl
+			continue
+		}
+		if cl := lookupModelContextLength(ctx, client, base, m.Name, m.Digest); cl > 0 {
+			m.ContextLength = cl
+		}
+	}
+
 	return capInfo, nil
+}
+
+var modelContextCache sync.Map // key: base+"|"+name+"|"+digest -> int
+
+func lookupModelContextLength(ctx context.Context, client *http.Client, base, name, digest string) int {
+	if name == "" {
+		return 0
+	}
+	cacheKey := base + "|" + name + "|" + digest
+	if v, ok := modelContextCache.Load(cacheKey); ok {
+		if n, ok := v.(int); ok {
+			return n
+		}
+	}
+	body, _ := json.Marshal(map[string]string{"name": name})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/show", bytes.NewReader(body))
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
+	var show struct {
+		Parameters string         `json:"parameters"`
+		ModelInfo  map[string]any `json:"model_info"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&show); err != nil {
+		return 0
+	}
+	ctxLen := 0
+	// Check explicit num_ctx override in Modelfile parameters first.
+	for _, line := range strings.Split(show.Parameters, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "num_ctx") {
+			var parsed int
+			if _, err := fmt.Sscanf(fields[1], "%d", &parsed); err == nil && parsed > 0 {
+				ctxLen = parsed
+				break
+			}
+		}
+	}
+	// Otherwise read <family>.context_length from model_info.
+	if ctxLen == 0 {
+		for k, v := range show.ModelInfo {
+			if strings.HasSuffix(strings.ToLower(k), ".context_length") || strings.EqualFold(k, "context_length") {
+				switch n := v.(type) {
+				case float64:
+					if int(n) > ctxLen {
+						ctxLen = int(n)
+					}
+				case int:
+					if n > ctxLen {
+						ctxLen = n
+					}
+				}
+			}
+		}
+	}
+	modelContextCache.Store(cacheKey, ctxLen)
+	return ctxLen
 }
 
 type OllamaAgentConfig struct {
