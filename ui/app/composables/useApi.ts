@@ -3,6 +3,33 @@ export interface SSEParsedEvent {
   data: string
 }
 
+export function extractApiError(err: unknown): { code?: string; message: string } {
+  if (err && typeof err === 'object') {
+    const anyErr = err as {
+      data?: { error?: string | { code?: string; message?: string }; message?: string; code?: string }
+      response?: { _data?: { error?: string | { code?: string; message?: string }; message?: string; code?: string } }
+      statusMessage?: string
+      message?: string
+    }
+    const data = anyErr.data ?? anyErr.response?._data
+    if (data) {
+      if (data.error && typeof data.error === 'object') {
+        if (data.error.message) {
+          return { code: data.error.code, message: data.error.message }
+        }
+      }
+      if (typeof data.error === 'string' && data.error.trim()) {
+        return { code: data.code, message: data.error.trim() }
+      }
+      if (typeof data.message === 'string' && data.message.trim()) {
+        return { code: data.code, message: data.message.trim() }
+      }
+    }
+    if (anyErr.message) return { message: anyErr.message }
+  }
+  return { message: String(err) }
+}
+
 export function useApi() {
   const config = useRuntimeConfig()
   const apiBase = computed(() => (config.public.apiBase || '').replace(/\/$/, ''))

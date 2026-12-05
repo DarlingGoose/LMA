@@ -55,6 +55,7 @@ export interface WorkspaceInvitationRecord {
 }
 
 export interface ConnectorCapabilities {
+  services?: string[]
   ollama?: {
     models?: Array<string | OllamaModelInfo>
     running_models?: Array<{ name: string }>
@@ -92,6 +93,11 @@ export interface ConnectorCapabilities {
       kind: string
       enabled: boolean
     }>
+  }
+  opencode?: {
+    enabled: boolean
+    repos?: string[]
+    execute_mode?: string
   }
 }
 

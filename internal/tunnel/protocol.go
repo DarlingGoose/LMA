@@ -116,9 +116,10 @@ type Capabilities struct {
 	Ollama   *OllamaCapability  `json:"ollama,omitempty"`
 	MCP      *MCPCapability     `json:"mcp,omitempty"`
 	Files    *FilesCapability   `json:"files,omitempty"`
-	Data     *DataCapability    `json:"data,omitempty"`
-	Plugins  *PluginsCapability `json:"plugins,omitempty"`
-	Hardware *HardwareSummary   `json:"hardware,omitempty"`
+	Data     *DataCapability     `json:"data,omitempty"`
+	Plugins  *PluginsCapability  `json:"plugins,omitempty"`
+	OpenCode *OpenCodeCapability `json:"opencode,omitempty"`
+	Hardware *HardwareSummary    `json:"hardware,omitempty"`
 }
 
 type InstalledPluginSummary struct {
@@ -257,6 +258,12 @@ type FilesCapability struct {
 	AllowedExtensions   []string `json:"allowed_extensions,omitempty"`
 	MaxFileBytes        int64    `json:"max_file_bytes,omitempty"`
 	RemainingQuotaBytes int64    `json:"remaining_quota_bytes,omitempty"`
+}
+
+type OpenCodeCapability struct {
+	Enabled     bool     `json:"enabled"`
+	Repos       []string `json:"repos,omitempty"`
+	ExecuteMode string   `json:"execute_mode,omitempty"`
 }
 
 // TaskSummary reports sanitized active work without prompts, tool args, or local paths.

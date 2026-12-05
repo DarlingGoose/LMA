@@ -260,8 +260,14 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		services = append(services, "files")
 		filesCap = a.cfg.FileSandbox.Capability()
 	}
+	var openCodeCap *tunnel.OpenCodeCapability
 	if a.cfg.OpenCodeWorkspace != nil {
 		services = append(services, "opencode")
+		openCodeCap = &tunnel.OpenCodeCapability{
+			Enabled:     true,
+			Repos:       a.cfg.OpenCodeWorkspace.RepoLabels(),
+			ExecuteMode: a.cfg.OpenCodeWorkspace.ExecuteMode(),
+		}
 	}
 
 	var pluginsCap *tunnel.PluginsCapability
@@ -285,6 +291,7 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		Files:    filesCap,
 		Data:     dataCap,
 		Plugins:  pluginsCap,
+		OpenCode: openCodeCap,
 		Hardware: hw,
 	}, healthy
 }

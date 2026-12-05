@@ -92,6 +92,15 @@ func HandleLocalRPC(ctx context.Context, store *LocalStore, raw []byte) []byte {
 		if err = json.Unmarshal(req.Payload, &in); err == nil {
 			res, err = store.ListMessages(ctx, in.ProjectID, in.ConvID)
 		}
+	case "truncate_messages_from":
+		var in struct {
+			ProjectID     string `json:"project_id"`
+			ConvID        string `json:"conv_id"`
+			FromMessageID string `json:"from_message_id"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.TruncateMessagesFrom(ctx, in.ProjectID, in.ConvID, in.FromMessageID)
+		}
 	case "search_messages":
 		var in SearchQuery
 		if err = json.Unmarshal(req.Payload, &in); err == nil {
@@ -412,6 +421,16 @@ func (r RemoteStore) AppendMessage(ctx context.Context, msg Message) (Message, e
 func (r RemoteStore) ListMessages(ctx context.Context, projectID, convID string) ([]Message, error) {
 	var out []Message
 	err := r.call(ctx, "list_messages", authz.ChatRead, map[string]string{"project_id": projectID, "conv_id": convID}, &out)
+	return out, err
+}
+
+func (r RemoteStore) TruncateMessagesFrom(ctx context.Context, projectID, convID, fromMessageID string) (int, error) {
+	var out int
+	err := r.call(ctx, "truncate_messages_from", authz.ChatWrite, map[string]string{
+		"project_id":      projectID,
+		"conv_id":         convID,
+		"from_message_id": fromMessageID,
+	}, &out)
 	return out, err
 }
 

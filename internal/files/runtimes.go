@@ -79,6 +79,7 @@ func PrepareRuntimeSpec(req ExecuteRequest, effectiveNetwork bool) (RuntimeSpec,
 			Image: img,
 			Env: map[string]string{
 				"HOME":        "/tmp",
+				"GOTMPDIR":    "/tmp",
 				"GOCACHE":     "/tmp/go-build",
 				"GOPATH":      "/tmp/gopath",
 				"GOMODCACHE":  "/tmp/gopath/pkg/mod",
@@ -86,7 +87,7 @@ func PrepareRuntimeSpec(req ExecuteRequest, effectiveNetwork bool) (RuntimeSpec,
 			},
 			Command:      cmd,
 			InlineFiles:  inline,
-			TmpfsOptions: "/tmp:rw,nosuid,size=256m",
+			TmpfsOptions: "/tmp:rw,exec,nosuid,nodev,size=256m",
 		}, nil
 
 	case "python_uv", "python":
@@ -127,7 +128,7 @@ func PrepareRuntimeSpec(req ExecuteRequest, effectiveNetwork bool) (RuntimeSpec,
 			},
 			Command:      uvArgs,
 			InlineFiles:  inline,
-			TmpfsOptions: "/tmp:rw,nosuid,size=256m",
+			TmpfsOptions: "/tmp:rw,exec,nosuid,nodev,size=256m",
 		}, nil
 
 	default:

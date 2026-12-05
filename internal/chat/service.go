@@ -447,10 +447,11 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		Model              string                    `json:"model"`
 		AllowedTools       []allowedToolSpec         `json:"allowed_tools"`
 		EphemeralMessages  []ephemeralMsg            `json:"ephemeral_messages"`
-		AllowUnsaved       bool                      `json:"allow_unsaved"`
-		AutoCompact        *bool                     `json:"auto_compact"`
-		Timezone           string                    `json:"timezone"`
-		ActiveDocument     *struct {
+		AllowUnsaved          bool                      `json:"allow_unsaved"`
+		AutoCompact           *bool                     `json:"auto_compact"`
+		Timezone              string                    `json:"timezone"`
+		TruncateFromMessageID string                    `json:"truncate_from_message_id"`
+		ActiveDocument        *struct {
 			Kind     string `json:"kind"`
 			Title    string `json:"title"`
 			FilePath string `json:"file_path"`
@@ -600,6 +601,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				writeErrForStore(w, err)
 				return
 			}
+		}
+
+		// If regenerating or editing & resending, remove the replaced turn (and any
+		// later turns) atomically before appending the replacement user message.
+		if strings.TrimSpace(req.TruncateFromMessageID) != "" {
+			_, _ = backend.TruncateMessagesFrom(r.Context(), projID, conv.ID, strings.TrimSpace(req.TruncateFromMessageID))
 		}
 
 		// Persist user message (idempotent on turn_id + role).
@@ -876,6 +883,15 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			toolMap[k] = v
 		}
 		ollamaTools = append(ollamaTools, builtinDefs...)
+		if _, hasDocs := builtinMap[BuiltinServerID+"__"+BuiltinToolDocsSearch]; hasDocs && len(ollamaMessages) > 0 {
+			docsHint := "You are running inside Local Model Anywhere (LMA). When the user asks how LMA works, how to install or configure it, or about LMA features, CLI commands, plugins, MCP servers, OAuth, or workspaces, call `lma_builtin__docs_search` to consult the official built-in documentation before answering."
+			if ollamaMessages[0]["role"] == "system" {
+				cur, _ := ollamaMessages[0]["content"].(string)
+				ollamaMessages[0]["content"] = cur + "\n\n" + docsHint
+			} else {
+				ollamaMessages = append([]map[string]any{{"role": "system", "content": docsHint}}, ollamaMessages...)
+			}
+		}
 	}
 	if len(userSkills) > 0 {
 		loadAlias := BuiltinServerID + "__" + BuiltinToolLoadSkill

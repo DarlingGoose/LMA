@@ -15,6 +15,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/pluginoauth"
 	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/webmcp"
@@ -101,6 +102,22 @@ func newConnectCommand() *cobra.Command {
 			} else if enableWeb && webCfgPath == "" {
 				if defPath, err := webmcp.DefaultConfigPath(); err == nil {
 					webCfgPath = defPath
+				}
+			}
+
+			// OpenCode remote coding workspace: enabled explicitly via --opencode/--opencode-config,
+			// or auto-enabled when ~/.config/lma/opencode.yaml exists and --opencode=false was not passed.
+			opencodeCfgPath := strings.TrimSpace(v.GetString("opencode-config"))
+			opencodeExplicit := cmd.Flags().Changed("opencode") || opencodeCfgPath != ""
+			enableOpenCode := v.GetBool("opencode") || opencodeCfgPath != ""
+			if !opencodeExplicit {
+				if defPath, err := opencode.DefaultConfigPath(); err == nil && fileExists(defPath) {
+					enableOpenCode = true
+					opencodeCfgPath = defPath
+				}
+			} else if enableOpenCode && opencodeCfgPath == "" {
+				if defPath, err := opencode.DefaultConfigPath(); err == nil {
+					opencodeCfgPath = defPath
 				}
 			}
 
@@ -304,6 +321,20 @@ func newConnectCommand() *cobra.Command {
 				}
 			}
 
+			var ocMgr *opencode.WorkspaceManager
+			if enableOpenCode && opencodeCfgPath != "" {
+				ocCfg, err := opencode.LoadConfig(opencodeCfgPath)
+				if err != nil {
+					return fmt.Errorf("load opencode config: %w", err)
+				}
+				ocMgr, err = opencode.NewWorkspaceManager(ocCfg)
+				if err != nil {
+					return fmt.Errorf("initialize opencode workspace: %w", err)
+				}
+				defer ocMgr.Close()
+				activeServices = append(activeServices, fmt.Sprintf("opencode(%d)", len(ocMgr.RepoLabels())))
+			}
+
 			maxRAMPct := 90
 			if profiles.MaxRAMPercent > 0 {
 				maxRAMPct = profiles.MaxRAMPercent
@@ -335,6 +366,7 @@ func newConnectCommand() *cobra.Command {
 				FileSandbox:              sb,
 				MCPManager:               mgr,
 				WebMCP:                   webSrv,
+				OpenCodeWorkspace:        ocMgr,
 				PluginRunner:             pluginRunner,
 				PluginsDir:               pluginsDir,
 				SkillsDir:                skillsDir,
@@ -371,6 +403,8 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().String("data-config", "", "optional path to data.yaml when --data is enabled")
 	cmd.Flags().Bool("web", false, "enable local web search/fetch MCP server (direct or FlareSolverr; auto-enabled when ~/.config/lma/web.yaml has enabled: true)")
 	cmd.Flags().String("web-config", "", "optional path to web.yaml")
+	cmd.Flags().Bool("opencode", false, "enable isolated OpenCode coding workspace (auto-enabled when ~/.config/lma/opencode.yaml exists)")
+	cmd.Flags().String("opencode-config", "", "optional path to opencode.yaml")
 	cmd.Flags().Bool("plugins", true, "auto-load YAML plugins from ~/.config/lma/plugins/")
 	cmd.Flags().String("plugins-dir", "", "optional directory containing plugin YAML files")
 	cmd.Flags().String("skills-dir", "", "optional directory containing local SKILL.md files (default ~/.config/lma/skills)")
@@ -386,6 +420,7 @@ func newConnectCommand() *cobra.Command {
 		"mcp", "mcp-config",
 		"data", "data-config",
 		"web", "web-config",
+		"opencode", "opencode-config",
 		"plugins", "plugins-dir", "skills-dir", "allow-remote-plugin-install",
 		"profile", "server", "device-name", "capacity", "heartbeat-interval",
 	} {

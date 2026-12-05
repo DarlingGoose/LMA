@@ -59,26 +59,40 @@ type Session struct {
 }
 
 // WorkspaceManager manages isolated coding sessions, diff proposals, and single-use
-// Allow-once / Reject command approvals with fail-closed local auditing.
+// Allow-once / Reject command approvals with fail-closed local auditing across one or more
+// labeled repositories/areas.
 type WorkspaceManager struct {
-	mu       sync.Mutex
-	cfg      Config
-	repoRoot *os.Root
-	audit    *files.AuditLogger
-	sessions map[string]*Session
+	mu        sync.Mutex
+	cfg       Config
+	repoOrder []RepoMount
+	repoRoots map[string]*os.Root // keyed by lowercase label
+	audit     *files.AuditLogger
+	sessions  map[string]*Session
 }
 
 func NewWorkspaceManager(cfg Config) (*WorkspaceManager, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	canon, err := filepath.EvalSymlinks(cfg.RepoPath)
-	if err != nil {
-		return nil, err
+	repos := cfg.EffectiveRepos()
+	roots := make(map[string]*os.Root, len(repos))
+	closeRoots := func() {
+		for _, rt := range roots {
+			_ = rt.Close()
+		}
 	}
-	root, err := os.OpenRoot(canon)
-	if err != nil {
-		return nil, err
+	for _, r := range repos {
+		canon, err := filepath.EvalSymlinks(r.Path)
+		if err != nil {
+			closeRoots()
+			return nil, err
+		}
+		root, err := os.OpenRoot(canon)
+		if err != nil {
+			closeRoots()
+			return nil, err
+		}
+		roots[strings.ToLower(r.Label)] = root
 	}
 	auditPath := cfg.AuditLogPath
 	if strings.TrimSpace(auditPath) == "" {
@@ -86,20 +100,65 @@ func NewWorkspaceManager(cfg Config) (*WorkspaceManager, error) {
 	}
 	audit, err := files.NewAuditLogger(auditPath)
 	if err != nil {
-		_ = root.Close()
+		closeRoots()
 		return nil, err
 	}
 	return &WorkspaceManager{
-		cfg:      cfg,
-		repoRoot: root,
-		audit:    audit,
-		sessions: make(map[string]*Session),
+		cfg:       cfg,
+		repoOrder: repos,
+		repoRoots: roots,
+		audit:     audit,
+		sessions:  make(map[string]*Session),
 	}, nil
 }
 
 func (m *WorkspaceManager) Close() error {
-	if m.repoRoot != nil {
-		return m.repoRoot.Close()
+	var firstErr error
+	for _, rt := range m.repoRoots {
+		if rt != nil {
+			if err := rt.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// RepoLabels returns the ordered list of configured repository/area labels.
+func (m *WorkspaceManager) RepoLabels() []string {
+	out := make([]string, 0, len(m.repoOrder))
+	for _, r := range m.repoOrder {
+		out = append(out, r.Label)
+	}
+	return out
+}
+
+// ExecuteMode returns the configured sandbox execution mode.
+func (m *WorkspaceManager) ExecuteMode() string {
+	return m.cfg.ExecuteMode
+}
+
+// ListSessions returns all active sessions owned by ownerUserID.
+func (m *WorkspaceManager) ListSessions(ownerUserID string) []*Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*Session
+	for _, s := range m.sessions {
+		if s.OwnerUserID == ownerUserID && s.Status == "active" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (m *WorkspaceManager) rootForSession(sess *Session) *os.Root {
+	if sess != nil {
+		if rt := m.repoRoots[strings.ToLower(sess.RepoLabel)]; rt != nil {
+			return rt
+		}
+	}
+	if len(m.repoOrder) > 0 {
+		return m.repoRoots[strings.ToLower(m.repoOrder[0].Label)]
 	}
 	return nil
 }
@@ -123,9 +182,27 @@ func (m *WorkspaceManager) validateRepoRelPath(raw string) (string, error) {
 	return rel, nil
 }
 
-func (m *WorkspaceManager) CreateSession(ownerUserID, connectorID string) (*Session, error) {
+func (m *WorkspaceManager) CreateSession(ownerUserID, connectorID string, repoLabel ...string) (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(m.repoOrder) == 0 {
+		return nil, errors.New("no opencode repositories configured")
+	}
+	chosen := m.repoOrder[0].Label
+	if len(repoLabel) > 0 && strings.TrimSpace(repoLabel[0]) != "" {
+		reqLabel := strings.TrimSpace(repoLabel[0])
+		found := ""
+		for _, r := range m.repoOrder {
+			if strings.EqualFold(r.Label, reqLabel) {
+				found = r.Label
+				break
+			}
+		}
+		if found == "" {
+			return nil, fmt.Errorf("unknown opencode repo/area %q", reqLabel)
+		}
+		chosen = found
+	}
 	id := uuid.NewString()
 	wtDir, err := os.MkdirTemp("", "lma-opencode-wt-*")
 	if err != nil {
@@ -135,7 +212,7 @@ func (m *WorkspaceManager) CreateSession(ownerUserID, connectorID string) (*Sess
 		ID:            id,
 		OwnerUserID:   ownerUserID,
 		ConnectorID:   connectorID,
-		RepoLabel:     filepath.Base(filepath.Clean(m.cfg.RepoPath)),
+		RepoLabel:     chosen,
 		WorktreeDir:   wtDir,
 		PolicyVersion: m.cfg.PolicyVersion,
 		Status:        "active",
@@ -169,8 +246,12 @@ func (m *WorkspaceManager) ProposeEdit(ownerUserID, sessionID, rawRel, newConten
 	if int64(len(newContent)) > m.cfg.MaxFileBytes {
 		return nil, errors.New("proposed edit exceeds max_file_bytes")
 	}
+	root := m.rootForSession(sess)
+	if root == nil {
+		return nil, errors.New("repository root unavailable")
+	}
 	var oldBytes []byte
-	if f, err := m.repoRoot.Open(rel); err == nil {
+	if f, err := root.Open(rel); err == nil {
 		info, _ := f.Stat()
 		if info != nil && info.Mode().IsRegular() {
 			buf := make([]byte, m.cfg.MaxFileBytes)
@@ -213,12 +294,16 @@ func (m *WorkspaceManager) ApplyEdit(ownerUserID, sessionID, editID string) erro
 	}); err != nil {
 		return fmt.Errorf("%w: %v", files.ErrAuditFailed, err)
 	}
+	root := m.rootForSession(sess)
+	if root == nil {
+		return errors.New("repository root unavailable")
+	}
 	if dir := path.Dir(edit.RelPath); dir != "." && dir != "" {
-		if err := m.repoRoot.MkdirAll(dir, 0o750); err != nil {
+		if err := root.MkdirAll(dir, 0o750); err != nil {
 			return err
 		}
 	}
-	f, err := m.repoRoot.OpenFile(edit.RelPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	f, err := root.OpenFile(edit.RelPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
 	if err != nil {
 		return err
 	}

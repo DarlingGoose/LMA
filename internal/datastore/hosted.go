@@ -404,6 +404,37 @@ func (s HostedStore) ListMessages(ctx context.Context, projectID, convID string)
 	return out, rows.Err()
 }
 
+func (s HostedStore) TruncateMessagesFrom(ctx context.Context, projectID, convID, fromMessageID string) (int, error) {
+	if _, err := s.GetConversation(ctx, projectID, convID); err != nil {
+		return 0, err
+	}
+	target := strings.TrimSpace(fromMessageID)
+	if target == "" {
+		return 0, nil
+	}
+	turnCandidate := strings.TrimPrefix(strings.TrimPrefix(target, "u-"), "a-")
+	var pivotAt time.Time
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT created_at FROM lma_chat_messages WHERE conversation_id=? AND (id=? OR turn_id=?) ORDER BY created_at ASC LIMIT 1`,
+		convID, target, turnCandidate,
+	).Scan(&pivotAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	res, err := s.DB.ExecContext(ctx,
+		`DELETE FROM lma_chat_messages WHERE conversation_id=? AND created_at >= ?`,
+		convID, pivotAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 func (s HostedStore) SearchMessages(ctx context.Context, q SearchQuery) ([]SearchHit, error) {
 	term := strings.TrimSpace(q.Query)
 	if term == "" {

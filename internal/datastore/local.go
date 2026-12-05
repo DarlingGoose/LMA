@@ -605,6 +605,38 @@ func (ls *LocalStore) ListMessages(_ context.Context, projectID, convID string) 
 	return out, nil
 }
 
+func (ls *LocalStore) TruncateMessagesFrom(_ context.Context, projectID, convID, fromMessageID string) (int, error) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	conv, ok := ls.data.Conversations[convID]
+	if !ok || (projectID != "" && conv.ProjectID != projectID) {
+		return 0, ErrNotFound
+	}
+	target := strings.TrimSpace(fromMessageID)
+	if target == "" {
+		return 0, nil
+	}
+	turnCandidate := strings.TrimPrefix(strings.TrimPrefix(target, "u-"), "a-")
+	msgs := ls.data.Messages[convID]
+	pivot := -1
+	for i, m := range msgs {
+		if m.ID == target || (turnCandidate != "" && m.TurnID == turnCandidate) {
+			pivot = i
+			break
+		}
+	}
+	if pivot < 0 {
+		return 0, nil
+	}
+	removed := len(msgs) - pivot
+	ls.data.Messages[convID] = append([]Message(nil), msgs[:pivot]...)
+	ls.rebuildIndexLocked()
+	if err := ls.saveLocked(); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
 func (ls *LocalStore) SearchMessages(_ context.Context, q SearchQuery) ([]SearchHit, error) {
 	ls.mu.RLock()
 	defer ls.mu.RUnlock()

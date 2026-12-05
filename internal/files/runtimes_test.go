@@ -17,6 +17,9 @@ func TestPrepareRuntimeSpecGoAndPythonUV(t *testing.T) {
 	if goSpec.Image != DefaultGoSandboxImage || goSpec.InlineFiles["main.go"] == "" || goSpec.Env["GOCACHE"] != "/tmp/go-build" {
 		t.Fatalf("unexpected go spec: %+v", goSpec)
 	}
+	if !strings.Contains(goSpec.TmpfsOptions, ",exec,") {
+		t.Fatalf("expected explicit exec mount option on Go tmpfs so `go run` can execute compiled binaries, got %q", goSpec.TmpfsOptions)
+	}
 
 	// 2. Go with packages denied when network is disabled.
 	if _, err := PrepareRuntimeSpec(ExecuteRequest{

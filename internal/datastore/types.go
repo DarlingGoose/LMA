@@ -260,6 +260,7 @@ type Backend interface {
 
 	AppendMessage(ctx context.Context, msg Message) (Message, error)
 	ListMessages(ctx context.Context, projectID, convID string) ([]Message, error)
+	TruncateMessagesFrom(ctx context.Context, projectID, convID, fromMessageID string) (int, error)
 	SearchMessages(ctx context.Context, q SearchQuery) ([]SearchHit, error)
 	Reindex(ctx context.Context, projectID string) error
 
