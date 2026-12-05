@@ -68,9 +68,11 @@ type AgentConfig struct {
 	// Optional local web search & fetch MCP server (direct or local FlareSolverr).
 	WebMCP *webmcp.Server
 
-	// Optional local YAML command plugins (~/.config/lma/plugins/*.yaml).
+	// Optional local YAML command plugins (~/.config/lma/plugins/*.yaml) and
+	// local SKILL.md directories (~/.config/lma/skills/*/SKILL.md).
 	PluginRunner             *plugins.CommandRunner
 	PluginsDir               string
+	SkillsDir                string
 	AllowRemotePluginInstall bool
 }
 
@@ -263,11 +265,12 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	}
 
 	var pluginsCap *tunnel.PluginsCapability
-	if strings.TrimSpace(a.cfg.PluginsDir) != "" {
+	if strings.TrimSpace(a.cfg.PluginsDir) != "" || strings.TrimSpace(a.cfg.SkillsDir) != "" {
 		pluginsCap = &tunnel.PluginsCapability{
 			Enabled:            true,
 			AllowRemoteInstall: a.cfg.AllowRemotePluginInstall,
 			Installed:          plugins.ListInstalledSummaries(a.cfg.PluginsDir),
+			Skills:             plugins.CollectLocalSkills(a.cfg.PluginsDir, a.cfg.SkillsDir, a.log),
 		}
 	}
 
@@ -698,6 +701,10 @@ func (a *Agent) handleOllamaStream(parentCtx context.Context, stream *yamux.Stre
 }
 
 func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
+	if env.Method == "prompts/get" {
+		a.handleMCPPromptGetStream(parentCtx, stream, env, gen, body)
+		return
+	}
 	var callReq mcp.CallRequest
 	if err := json.Unmarshal(body, &callReq); err != nil || callReq.ServerID == "" || callReq.ToolName == "" {
 		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeForbidden, "invalid MCP call request")
@@ -771,6 +778,53 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 		return
 	}
 	_ = tunnel.StreamBodyToChunks(stream, bytes.NewReader(raw), 16*1024)
+}
+
+func (a *Agent) handleMCPPromptGetStream(parentCtx context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
+	var promptReq mcp.PromptGetRequest
+	if err := json.Unmarshal(body, &promptReq); err != nil || promptReq.ServerID == "" || promptReq.PromptName == "" {
+		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeForbidden, "invalid MCP prompt request")
+		return
+	}
+	reqID := env.RequestID
+	if reqID == "" {
+		reqID = uuid.NewString()
+	}
+	reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+	defer stop()
+	if !env.Deadline.IsZero() {
+		var cancelDeadline context.CancelFunc
+		reqCtx, cancelDeadline = context.WithDeadline(reqCtx, env.Deadline)
+		defer cancelDeadline()
+	}
+	if a.cfg.MCPManager == nil {
+		writeStreamErr(stream, tunnel.StreamMCPCall, reqID, gen, tunnel.ErrCodeToolUnavailable, "mcp manager is not enabled on this connector")
+		return
+	}
+	resp, err := a.cfg.MCPManager.GetPrompt(reqCtx, promptReq)
+	if err != nil {
+		code := tunnel.ErrCodeUpstreamError
+		var te *tunnel.TunnelError
+		if errors.As(err, &te) && te.Code != "" {
+			code = te.Code
+		}
+		writeStreamErr(stream, tunnel.StreamMCPCall, reqID, gen, code, mcp.SanitizeText(err.Error(), mcp.MaxErrorBytes))
+		return
+	}
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		writeStreamErr(stream, tunnel.StreamMCPCall, reqID, gen, tunnel.ErrCodeUpstreamError, "failed to encode MCP prompt response")
+		return
+	}
+	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamMCPCall, tunnel.StreamEnvelope{
+		RequestID:           reqID,
+		ConnectorGeneration: gen,
+		StatusCode:          http.StatusOK,
+		ContentType:         "application/json",
+	}); err != nil {
+		return
+	}
+	_ = tunnel.StreamBodyToChunks(stream, bytes.NewReader(payload), 16*1024)
 }
 
 func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {

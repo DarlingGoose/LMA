@@ -3,15 +3,38 @@ export interface ChatArtifact {
   kind: 'slides' | 'html' | 'url' | 'markdown'
   title: string
   content: string
+  filePath?: string
+  connectorId?: string
+  dirty?: boolean
 }
 
 export function useChatArtifact() {
   const artifact = useState<ChatArtifact | null>('lma-chat-artifact', () => null)
   const panelOpen = useState<boolean>('lma-chat-artifact-open', () => false)
+  const syncWithChat = useState<boolean>('lma-chat-artifact-sync', () => true)
 
   function openArtifact(next: ChatArtifact) {
-    artifact.value = next
+    artifact.value = { ...next }
     panelOpen.value = true
+  }
+
+  function updateArtifactContent(content: string, markDirty = true) {
+    if (!artifact.value) return
+    artifact.value = {
+      ...artifact.value,
+      content,
+      dirty: markDirty,
+    }
+  }
+
+  function setArtifactFile(filePath: string, connectorId?: string, clearDirty = false) {
+    if (!artifact.value) return
+    artifact.value = {
+      ...artifact.value,
+      filePath,
+      connectorId: connectorId ?? artifact.value.connectorId,
+      dirty: clearDirty ? false : artifact.value.dirty,
+    }
   }
 
   function togglePanel() {
@@ -31,7 +54,10 @@ export function useChatArtifact() {
   return {
     artifact,
     panelOpen,
+    syncWithChat,
     openArtifact,
+    updateArtifactContent,
+    setArtifactFile,
     togglePanel,
     closePanel,
     clearArtifact,

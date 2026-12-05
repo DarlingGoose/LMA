@@ -40,6 +40,7 @@ func newOpenCodeCommand() *cobra.Command {
 			}
 
 			nonInteractive, _ := cmd.Flags().GetBool("non-interactive")
+			useTUI, _ := cmd.Flags().GetBool("tui")
 			repo, _ := cmd.Flags().GetString("repo")
 			execMode, _ := cmd.Flags().GetString("execute")
 			allowNet, _ := cmd.Flags().GetBool("allow-network")
@@ -68,37 +69,122 @@ func newOpenCodeCommand() *cobra.Command {
 				cfg.AllowNetwork = allowNet
 			}
 
-			if !nonInteractive && !cmd.Flags().Changed("repo") {
-				reader := bufio.NewReader(cmd.InOrStdin())
-				prompt := func(label, def string) string {
-					if def != "" {
-						fmt.Fprintf(cmd.OutOrStdout(), "%s [%s]: ", label, def)
-					} else {
-						fmt.Fprintf(cmd.OutOrStdout(), "%s: ", label)
+			if !nonInteractive && (!cmd.Flags().Changed("repo") || useTUI) {
+				if isInteractiveTTY(cmd.InOrStdin(), cmd.OutOrStdout()) {
+					netDefault := "no"
+					if cfg.AllowNetwork {
+						netDefault = "yes"
 					}
-					line, _ := reader.ReadString('\n')
-					line = strings.TrimSpace(line)
-					if line == "" {
-						return def
+					execDefault := strings.ToLower(strings.TrimSpace(cfg.ExecuteMode))
+					if execDefault == "" {
+						execDefault = "none"
 					}
-					return line
-				}
-
-				fmt.Fprintln(cmd.OutOrStdout(), "=== LMA OpenCode Workspace Setup ===")
-				repoInput := prompt("Absolute Git repository path to expose (never inferred from CWD)", cfg.RepoPath)
-				if repoInput != "" {
-					abs, err := expandPath(repoInput)
+					answers, err := runWizard(
+						cmd.Context(),
+						cmd.InOrStdin(),
+						cmd.OutOrStdout(),
+						"Local Model Anywhere · OpenCode Workspace Setup",
+						"Configure ~/.config/lma/opencode.yaml",
+						[]wizardField{
+							{
+								Key:         "repo_path",
+								Title:       "Git repository path",
+								Description: "Absolute path to the Git repository to expose (never inferred from CWD; ~ is expanded).",
+								Placeholder: "~/projects/my-repo",
+								Default:     cfg.RepoPath,
+								Kind:        wizardFieldText,
+								Validate: func(v string, _ map[string]string) error {
+									if strings.TrimSpace(v) == "" {
+										return fmt.Errorf("a repository directory path is required")
+									}
+									abs, err := expandPath(v)
+									if err != nil {
+										return err
+									}
+									info, err := os.Stat(abs)
+									if err != nil {
+										return fmt.Errorf("directory does not exist: %s", abs)
+									}
+									if !info.IsDir() {
+										return fmt.Errorf("path is not a directory: %s", abs)
+									}
+									return nil
+								},
+							},
+							{
+								Key:         "execute_mode",
+								Title:       "Sandbox execution mode",
+								Description: "Choose whether remote commands can run inside an isolated sandbox.",
+								Default:     execDefault,
+								Kind:        wizardFieldSelect,
+								Options: []wizardOption{
+									{Value: "none", Label: "None (read/edit only)", Description: "Disable remote command execution (safest)"},
+									{Value: "docker", Label: "Docker sandbox", Description: "Run commands inside an isolated Docker container"},
+									{Value: "kubernetes", Label: "Kubernetes sandbox", Description: "Run commands inside an isolated Kubernetes pod"},
+								},
+							},
+							{
+								Key:         "allow_network",
+								Title:       "Allow outbound network inside sandbox?",
+								Description: "Permit outbound network access during sandboxed command execution.",
+								Default:     netDefault,
+								Kind:        wizardFieldSelect,
+								SkipWhen: func(a map[string]string) bool {
+									return strings.ToLower(strings.TrimSpace(a["execute_mode"])) == "none"
+								},
+								Options: []wizardOption{
+									{Value: "no", Label: "No (Recommended)", Description: "Block outbound network inside the sandbox"},
+									{Value: "yes", Label: "Yes", Description: "Allow outbound network inside the sandbox"},
+								},
+							},
+						},
+					)
+					if err != nil {
+						return err
+					}
+					abs, err := expandPath(answers["repo_path"])
 					if err != nil {
 						return err
 					}
 					cfg.RepoPath = abs
-				}
-				cfg.ExecuteMode = strings.ToLower(prompt("Sandbox execution mode (none | docker | kubernetes)", cfg.ExecuteMode))
-				if cfg.ExecuteMode != "none" {
-					netAns := strings.ToLower(prompt("Allow outbound network inside sandbox? (y/N)", "n"))
-					cfg.AllowNetwork = netAns == "y" || netAns == "yes"
+					cfg.ExecuteMode = strings.ToLower(strings.TrimSpace(answers["execute_mode"]))
+					if cfg.ExecuteMode == "none" {
+						cfg.AllowNetwork = false
+					} else {
+						cfg.AllowNetwork = answers["allow_network"] == "yes"
+					}
 				} else {
-					cfg.AllowNetwork = false
+					reader := bufio.NewReader(cmd.InOrStdin())
+					prompt := func(label, def string) string {
+						if def != "" {
+							fmt.Fprintf(cmd.OutOrStdout(), "%s [%s]: ", label, def)
+						} else {
+							fmt.Fprintf(cmd.OutOrStdout(), "%s: ", label)
+						}
+						line, _ := reader.ReadString('\n')
+						line = strings.TrimSpace(line)
+						if line == "" {
+							return def
+						}
+						return line
+					}
+
+					fmt.Fprintln(cmd.OutOrStdout(), "=== LMA OpenCode Workspace Setup ===")
+					repoInput := prompt("Absolute Git repository path to expose (never inferred from CWD)", cfg.RepoPath)
+					if repoInput != "" {
+						abs, err := expandPath(repoInput)
+						if err != nil {
+							return err
+						}
+						cfg.RepoPath = abs
+					}
+					cfg.ExecuteMode = strings.ToLower(prompt("Sandbox execution mode (none | docker | kubernetes)", cfg.ExecuteMode))
+					if cfg.ExecuteMode != "none" {
+						netAns := strings.ToLower(prompt("Allow outbound network inside sandbox? (y/N)", "n"))
+						cfg.AllowNetwork = netAns == "y" || netAns == "yes"
+					} else {
+						cfg.AllowNetwork = false
+					}
 				}
 			}
 
@@ -116,6 +202,7 @@ func newOpenCodeCommand() *cobra.Command {
 	setup.Flags().String("repo", "", "absolute path to Git repository (required)")
 	setup.Flags().String("execute", "none", "sandbox execution mode: none|docker|kubernetes")
 	setup.Flags().Bool("allow-network", false, "allow outbound network inside the execution sandbox")
+	setup.Flags().Bool("tui", false, "launch interactive Bubble Tea setup wizard")
 	setup.Flags().Bool("non-interactive", false, "skip interactive prompts")
 
 	status := &cobra.Command{

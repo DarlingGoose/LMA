@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { DOC_GUIDES } from '~/data/docs'
+import { parseContentSegments } from '~/utils/markdown'
 import type { SlashCommandItem } from '~/components/ChatComposer.vue'
 import type {
   ActivityEventItem,
@@ -23,14 +24,156 @@ import type {
 const api = useApi()
 const toast = useToast()
 const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
-const { activeProjectId, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
+const { activeProject, activeProjectId, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
 const {
   artifact: activeArtifact,
   panelOpen: artifactPanelOpen,
+  syncWithChat: canvasSyncWithChat,
   openArtifact,
+  updateArtifactContent,
+  setArtifactFile,
   togglePanel: toggleArtifactPanel,
   closePanel: closeArtifactPanel,
 } = useChatArtifact()
+
+const canvasMode = ref<'preview' | 'edit'>('preview')
+const canvasFilePath = ref('')
+const savingCanvas = ref(false)
+
+function deriveCanvasFilePath(art: { kind: string; title: string; filePath?: string }): string {
+  if (art.filePath) return art.filePath
+  const slug = (art.title || 'document')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'document'
+  const ext = art.kind === 'html' ? '.html' : '.md'
+  return `${slug}${ext}`
+}
+
+watch(
+  () => activeArtifact.value?.id,
+  () => {
+    canvasMode.value = 'preview'
+    if (activeArtifact.value && activeArtifact.value.kind !== 'url') {
+      canvasFilePath.value = deriveCanvasFilePath(activeArtifact.value)
+    } else {
+      canvasFilePath.value = ''
+    }
+  },
+  { immediate: true },
+)
+
+async function saveCanvasToFiles() {
+  const art = activeArtifact.value
+  if (!art || art.kind === 'url' || savingCanvas.value) return
+  const targetConn = onlineConnectors.value.find(c => c.id === art.connectorId && c.capabilities?.files?.enabled)
+    ?? onlineConnectors.value.find(c => c.capabilities?.files?.enabled)
+  if (!targetConn) {
+    toast.add({
+      title: 'No Sandboxed Files connector online',
+      description: 'Connect a local folder with lma files connect first.',
+      color: 'warning',
+    })
+    return
+  }
+  const relPath = (canvasFilePath.value || deriveCanvasFilePath(art)).trim().replace(/^\/+/, '')
+  if (!relPath) return
+  savingCanvas.value = true
+  try {
+    let bodyText = art.content
+    if (art.kind === 'slides' && !/^---\n[\s\S]{0,200}marp:\s*true/i.test(bodyText)) {
+      bodyText = `---\nmarp: true\npaginate: true\n---\n\n${bodyText.trim()}\n`
+    }
+    const contentType = art.kind === 'html' ? 'text/html' : 'text/markdown'
+    const url = api.resolveUrl(
+      `/v1/connectors/${encodeURIComponent(targetConn.id)}/files/upload?path=${encodeURIComponent(relPath)}`,
+    )
+    const resp = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': contentType },
+      body: bodyText,
+    })
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `Save failed (${resp.status})`)
+    }
+    canvasFilePath.value = relPath
+    setArtifactFile(relPath, targetConn.id, true)
+    toast.add({
+      title: `Saved ${relPath}`,
+      description: `Uploaded to ${targetConn.device_name || targetConn.id.slice(0, 8)} sandboxed files.`,
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({
+      title: 'Could not save document',
+      description: e instanceof Error ? e.message : String(e),
+      color: 'error',
+    })
+  } finally {
+    savingCanvas.value = false
+  }
+}
+
+function isCanvasEditableEntry(entry: ConnectorFileEntry): boolean {
+  const lower = (entry.name || '').toLowerCase()
+  return lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.html') || lower.endsWith('.htm') || lower.endsWith('.txt')
+}
+
+async function openFileInCanvas(entry: ConnectorFileEntry) {
+  const cid = attachConnectorId.value || onlineConnectors.value.find(c => c.capabilities?.files?.enabled)?.id
+  if (!cid) return
+  try {
+    const url = api.resolveUrl(
+      `/v1/connectors/${encodeURIComponent(cid)}/files/download?path=${encodeURIComponent(entry.path)}`,
+    )
+    const resp = await fetch(url, { credentials: 'include' })
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `Load failed (${resp.status})`)
+    }
+    const text = await resp.text()
+    const lower = entry.name.toLowerCase()
+    let kind: 'slides' | 'markdown' | 'html' = 'markdown'
+    if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+      kind = 'html'
+    } else if ((lower.endsWith('.md') || lower.endsWith('.markdown')) && (/\b(?:marp|presentation):\s*true/i.test(text) || /\n---\n/.test(text))) {
+      kind = 'slides'
+    }
+    openArtifact({
+      id: `file-${cid}-${entry.path}`,
+      kind,
+      title: entry.name,
+      content: text,
+      filePath: entry.path,
+      connectorId: cid,
+      dirty: false,
+    })
+    attachModalOpen.value = false
+  } catch (e) {
+    toast.add({
+      title: 'Could not open file in Live Canvas',
+      description: e instanceof Error ? e.message : String(e),
+      color: 'error',
+    })
+  }
+}
+
+function syncCanvasFromAssistantReply(replyText: string) {
+  const art = activeArtifact.value
+  if (!art || !artifactPanelOpen.value || !canvasSyncWithChat.value || art.kind === 'url') return
+  const targetKind = art.kind === 'markdown' ? 'doc' : art.kind
+  const segs = parseContentSegments(replyText || '').filter(s => s.kind === targetKind)
+  const lastMatch = segs.length > 0 ? segs[segs.length - 1]!.content : null
+  if (lastMatch && lastMatch !== art.content) {
+    updateArtifactContent(lastMatch, true)
+    toast.add({
+      title: 'Live Canvas updated',
+      description: `Applied changes to ${art.filePath || art.title}.`,
+      color: 'primary',
+    })
+  }
+}
 const { preferredConnectorId, defaultModels, refreshPreferences } = useModelPreferences()
 const { effectiveTimezone } = useUserTimezone()
 
@@ -98,7 +241,8 @@ function toggleToolPreview(key: string) {
 
 const activeToolCount = computed(() => {
   const builtinEnabled = builtinTools.filter(t => (builtinToolPolicies.value[t.key] ?? 'off') !== 'off').length
-  return builtinEnabled + selectedToolKeys.value.length
+  const sandboxCount = sandboxExecConnectors.value.length > 0 ? 2 : 0
+  return builtinEnabled + selectedToolKeys.value.length + sandboxCount
 })
 
 const {
@@ -353,6 +497,10 @@ const fileConnectors = computed(() => {
   return withFiles.length > 0 ? withFiles : onlineConnectors.value
 })
 
+const sandboxExecConnectors = computed(() =>
+  onlineConnectors.value.filter(c => c.capabilities?.files?.enabled && c.capabilities?.files?.allow_execute),
+)
+
 async function browseAttachDir(path = '') {
   if (!attachConnectorId.value) return
   attachLoading.value = true
@@ -551,6 +699,21 @@ const builtinTools = [
   },
 ]
 
+const projectAllowedModelsSet = computed(() => {
+  const list = activeProject.value?.allowed_models ?? []
+  return new Set(list.map(m => m.trim().toLowerCase()).filter(Boolean))
+})
+
+const projectAllowedMCPSet = computed(() => {
+  const list = activeProject.value?.allowed_mcp_servers ?? []
+  return new Set(list.map(s => s.trim().toLowerCase()).filter(Boolean))
+})
+
+const projectFilteredModels = computed(() => {
+  if (projectAllowedModelsSet.value.size === 0) return availableModels.value
+  return availableModels.value.filter(m => projectAllowedModelsSet.value.has(m.name.trim().toLowerCase()))
+})
+
 const mcpAvailableTools = computed(() => {
   const byTool = new Map<string, {
     key: string
@@ -562,8 +725,12 @@ const mcpAvailableTools = computed(() => {
     deviceCount: number
     builtin?: boolean
   }>()
+  const allowSet = projectAllowedMCPSet.value
   for (const srv of mcpServers.value) {
     const sid = srv.server_id || srv.id || srv.name
+    if (allowSet.size > 0 && !allowSet.has(sid.trim().toLowerCase())) {
+      continue
+    }
     for (const t of srv.tools ?? []) {
       const dedupeKey = `mcp::${sid}::${t.name}`
       const existing = byTool.get(dedupeKey)
@@ -692,7 +859,30 @@ const slashCommands = computed<SlashCommandItem[]>(() => {
     icon: 'i-lucide-plug',
   }))
 
-  return [...base, ...mcpCmds]
+  const skillCmds: SlashCommandItem[] = userSkills.value.map(sk => ({
+    command: sk.slug,
+    usage: `${sk.slug} [request]`,
+    description: sk.description || `Apply skill "${sk.name}"`,
+    category: 'Skills',
+    icon: 'i-lucide-sparkles',
+  }))
+
+  const mcpPromptCmds: SlashCommandItem[] = []
+  for (const srv of mcpServers.value) {
+    if (srv.enabled === false || !srv.healthy) continue
+    for (const pr of srv.prompts ?? []) {
+      const cmdKey = `${srv.server_id}:${pr.name}`
+      mcpPromptCmds.push({
+        command: cmdKey,
+        usage: `${cmdKey} [args]`,
+        description: pr.description || `Run MCP prompt ${pr.name} from ${srv.name}`,
+        category: 'MCP Prompts',
+        icon: 'i-lucide-wand-sparkles',
+      })
+    }
+  }
+
+  return [...base, ...skillCmds, ...mcpPromptCmds, ...mcpCmds]
 })
 
 function handleSlashCommand(command: string, args: string) {
@@ -830,6 +1020,68 @@ function handleSlashCommand(command: string, args: string) {
     ensureBuiltinEnabled('builtin::lma_builtin::current_time')
     sendMessage('Use current_time to tell me the current date and time.')
     return
+  }
+
+  // Dynamic User Skill slash command (/<skill-slug>)
+  const matchedSkill = userSkills.value.find(sk => sk.slug.toLowerCase() === cmd)
+  if (matchedSkill) {
+    const promptBody = q
+      ? `Apply the "${matchedSkill.name}" skill (load it via lma_builtin__load_skill with id="${matchedSkill.slug}") to handle this request:\n\n${q}`
+      : `Load the "${matchedSkill.name}" skill (lma_builtin__load_skill with id="${matchedSkill.slug}") and ask me what I'd like to work on.`
+    sendMessage(promptBody)
+    return
+  }
+
+  // Dynamic MCP Prompt slash command (/<server_id>:<prompt_name>)
+  if (cmd.includes(':')) {
+    const [srvKey, ...restParts] = cmd.split(':')
+    const promptName = restParts.join(':')
+    const matchedSrv = mcpServers.value.find(s => s.server_id.toLowerCase() === srvKey && (s.prompts ?? []).some(p => p.name.toLowerCase() === promptName))
+    const matchedPrompt = matchedSrv?.prompts?.find(p => p.name.toLowerCase() === promptName)
+    if (matchedSrv && matchedPrompt) {
+      const promptArgs: Record<string, string> = {}
+      if (q && matchedPrompt.arguments?.length) {
+        // Parse key=value pairs or assign the whole query to the first argument.
+        const kvRe = /(\w+)=("([^"]+)"|'([^']+)'|(\S+))/g
+        let foundKV = false
+        let m: RegExpExecArray | null
+        while ((m = kvRe.exec(q)) !== null) {
+          foundKV = true
+          if (m[1]) promptArgs[m[1]] = m[3] ?? m[4] ?? m[5] ?? ''
+        }
+        if (!foundKV && matchedPrompt.arguments[0]?.name) {
+          promptArgs[matchedPrompt.arguments[0].name] = q
+        }
+      }
+      void (async () => {
+        try {
+          const res = await api.request<{ result?: { messages?: Array<{ role?: string; content?: unknown }> } }>(
+            `/v1/mcp/servers/${encodeURIComponent(matchedSrv.server_id)}/prompts/${encodeURIComponent(matchedPrompt.name)}`,
+            {
+              method: 'POST',
+              body: { connector_id: matchedSrv.connector_id, arguments: promptArgs },
+            },
+          )
+          const parts: string[] = []
+          for (const msg of res.result?.messages ?? []) {
+            if (typeof msg.content === 'string') {
+              parts.push(msg.content)
+            } else if (msg.content && typeof msg.content === 'object' && 'text' in msg.content && typeof (msg.content as { text?: unknown }).text === 'string') {
+              parts.push((msg.content as { text: string }).text)
+            }
+          }
+          const expanded = parts.join('\n\n').trim()
+          if (expanded) {
+            sendMessage(expanded)
+          } else {
+            toast.add({ title: `Prompt "${matchedPrompt.name}" returned no text`, color: 'warning' })
+          }
+        } catch (e) {
+          toast.add({ title: `Failed to load MCP prompt "${matchedPrompt.name}"`, description: String(e), color: 'error' })
+        }
+      })()
+      return
+    }
   }
 
   // Dynamic MCP tool slash command
@@ -1252,23 +1504,30 @@ function isModelLoaded(m: OllamaModelInfo): boolean {
 }
 
 function applyPreferredDefaultModel() {
-  if (availableModels.value.length === 0) {
+  const candidates = projectFilteredModels.value
+  if (candidates.length === 0) {
     selectedModel.value = ''
     return
   }
   // Sort loaded models first so they are immediately visible at the top.
   availableModels.value.sort((a, b) => Number(isModelLoaded(b)) - Number(isModelLoaded(a)))
+  const sortedCandidates = projectFilteredModels.value
+  const projectDefault = (activeProject.value?.default_model || '').trim()
+  const projectDefaultMatch = projectDefault
+    ? sortedCandidates.find(m => m.name.trim().toLowerCase() === projectDefault.toLowerCase())?.name || ''
+    : ''
   const targetConn = selectedConnectorId.value === 'auto' ? preferredConnectorId.value : selectedConnectorId.value
   const configuredDefault = (targetConn ? defaultModels.value[targetConn] : '') || ''
-  const defaultExists = Boolean(configuredDefault && availableModels.value.some(m => m.name === configuredDefault))
-  const loadedModel = availableModels.value.find(m => isModelLoaded(m))
-  const currentStillExists = availableModels.value.some(m => m.name === selectedModel.value)
-  const currentIsLoaded = availableModels.value.some(m => m.name === selectedModel.value && isModelLoaded(m))
+  const defaultExists = Boolean(configuredDefault && sortedCandidates.some(m => m.name === configuredDefault))
+  const loadedModel = sortedCandidates.find(m => isModelLoaded(m))
+  const currentStillExists = sortedCandidates.some(m => m.name === selectedModel.value)
+  const currentIsLoaded = sortedCandidates.some(m => m.name === selectedModel.value && isModelLoaded(m))
 
+  const preferred = projectDefaultMatch || (defaultExists ? configuredDefault : '')
   if (!selectedModel.value || !currentStillExists) {
-    selectedModel.value = (defaultExists ? configuredDefault : '') || loadedModel?.name || availableModels.value[0]?.name || ''
-  } else if (!userPickedModel.value && defaultExists && configuredDefault) {
-    selectedModel.value = configuredDefault
+    selectedModel.value = preferred || loadedModel?.name || sortedCandidates[0]?.name || ''
+  } else if (!userPickedModel.value && preferred) {
+    selectedModel.value = preferred
   } else if (!userPickedModel.value && loadedModel && !currentIsLoaded) {
     selectedModel.value = loadedModel.name
   }
@@ -1314,10 +1573,13 @@ async function loadModelsForConnector(connectorId: string) {
   await refreshRoutePreview()
 }
 
+const userSkills = ref<import('~/types/api').UserSkillRecord[]>([])
+
 async function loadMetadata() {
-  const [mcpRes, instRes] = await Promise.allSettled([
+  const [mcpRes, instRes, skillsRes] = await Promise.allSettled([
     api.request<{ items?: MCPServerRecord[]; servers?: MCPServerRecord[] } | MCPServerRecord[]>('/v1/mcp/servers'),
     api.request<UserInstructions>('/v1/chat/instructions'),
+    api.request<{ skills?: import('~/types/api').UserSkillRecord[] }>('/v1/skills?enabled=true'),
   ])
   if (mcpRes.status === 'fulfilled') {
     const raw = Array.isArray(mcpRes.value) ? mcpRes.value : (mcpRes.value.items ?? mcpRes.value.servers ?? [])
@@ -1328,6 +1590,9 @@ async function loadMetadata() {
   }
   if (instRes.status === 'fulfilled') {
     globalInstructions.value = instRes.value
+  }
+  if (skillsRes.status === 'fulfilled') {
+    userSkills.value = skillsRes.value.skills ?? []
   }
 }
 
@@ -1451,6 +1716,21 @@ async function sendMessage(content: string) {
     instruction_override: chatInstructionOverride.value.trim() || undefined,
     instructions_disabled: chatInstructionsDisabled.value,
     timezone: effectiveTimezone.value,
+  }
+
+  if (
+    activeArtifact.value
+    && artifactPanelOpen.value
+    && canvasSyncWithChat.value
+    && activeArtifact.value.kind !== 'url'
+    && activeArtifact.value.content.trim()
+  ) {
+    body.active_document = {
+      kind: activeArtifact.value.kind,
+      title: activeArtifact.value.title,
+      file_path: activeArtifact.value.filePath || canvasFilePath.value || '',
+      content: activeArtifact.value.content,
+    }
   }
 
   if (isLocalOffline.value || unsavedSession.value) {
@@ -1610,6 +1890,9 @@ async function sendMessage(content: string) {
           notifyReplyFinished(doneConvId, doneTitle)
           if (payload.unsaved && isViewingRun()) {
             unsavedSession.value = true
+          }
+          if (isViewingRun() && assistantMsg.content) {
+            syncCanvasFromAssistantReply(assistantMsg.content)
           }
           if (payload.metrics || payload.tokens_per_second !== undefined) {
             assistantMsg.metrics = payload.metrics ?? {
@@ -1973,10 +2256,30 @@ function resendEditedUserMessage() {
 }
 
 watch(activeProjectId, (id) => {
+  userPickedModel.value = false
   startNewChat()
   loadConversations()
   syncPresence()
   if (id) loadProjectToolPreset(id)
+  if (projectAllowedMCPSet.value.size > 0) {
+    selectedToolKeys.value = selectedToolKeys.value.filter((k) => {
+      if (!k.startsWith('mcp::')) return true
+      const sid = (k.split('::')[1] || '').trim().toLowerCase()
+      return projectAllowedMCPSet.value.has(sid)
+    })
+  }
+  applyPreferredDefaultModel()
+})
+
+watch(activeProject, () => {
+  if (projectAllowedMCPSet.value.size > 0) {
+    selectedToolKeys.value = selectedToolKeys.value.filter((k) => {
+      if (!k.startsWith('mcp::')) return true
+      const sid = (k.split('::')[1] || '').trim().toLowerCase()
+      return projectAllowedMCPSet.value.has(sid)
+    })
+  }
+  applyPreferredDefaultModel()
 })
 
 watch([activeConversationId, streaming, hideMyPresence], () => {
@@ -2363,7 +2666,7 @@ onMounted(async () => {
               @change="userPickedModel = true"
             >
               <option value="" disabled>Select model…</option>
-              <option v-for="m in availableModels" :key="m.name" :value="m.name">
+              <option v-for="m in projectFilteredModels" :key="m.name" :value="m.name">
                 {{ m.name }}{{ isModelLoaded(m) ? ' (loaded)' : '' }}
               </option>
             </select>
@@ -2408,6 +2711,35 @@ onMounted(async () => {
                         </button>
                       </div>
                     </div>
+                  </div>
+
+                  <div class="border-t border-muted pt-2.5 space-y-1.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <p class="text-xs font-semibold text-highlighted">Sandboxed Code Execution</p>
+                      <UBadge
+                        v-if="sandboxExecConnectors.length > 0"
+                        color="success"
+                        variant="subtle"
+                        size="xs"
+                      >
+                        Go &amp; Python · Ask
+                      </UBadge>
+                      <UBadge
+                        v-else
+                        color="neutral"
+                        variant="subtle"
+                        size="xs"
+                      >
+                        Disabled
+                      </UBadge>
+                    </div>
+                    <p v-if="sandboxExecConnectors.length > 0" class="text-[11px] text-muted">
+                      Active on {{ sandboxExecConnectors.map(c => c.device_name || c.id.slice(0, 8)).join(', ') }}.
+                      Exposes <code class="font-mono">lma_sandbox__run_go</code> &amp; <code class="font-mono">lma_sandbox__run_python</code> with per-run approval.
+                    </p>
+                    <p v-else class="text-[11px] text-muted">
+                      Run <code class="font-mono">lma files init --execute docker</code> (or set <code class="font-mono">execute_mode: docker</code> in <code class="font-mono">files.yaml</code>) to enable ephemeral Go &amp; Python (uv) containers.
+                    </p>
                   </div>
 
                   <div class="border-t border-muted pt-2.5 space-y-1.5">
@@ -2943,24 +3275,54 @@ onMounted(async () => {
       </div>
     </section>
 
-    <!-- Collapsible Right-Hand Artifact / Preview Panel (wide screens: xl+) -->
+    <!-- Collapsible Right-Hand Artifact / Live Canvas Panel (wide screens: xl+) -->
     <aside
       v-if="activeArtifact && artifactPanelOpen"
       class="hidden xl:flex w-[46%] min-w-[420px] max-w-[820px] shrink-0 flex-col min-h-0 overflow-hidden border-l border-muted bg-elevated/60"
-      aria-label="Preview panel"
+      aria-label="Live Canvas panel"
     >
       <div class="px-4 py-2.5 border-b border-muted bg-elevated flex items-center justify-between gap-2 text-xs shrink-0">
         <div class="flex items-center gap-2 min-w-0">
           <UIcon
-            :name="activeArtifact.kind === 'slides' ? 'i-lucide-presentation' : activeArtifact.kind === 'html' ? 'i-lucide-code-2' : 'i-lucide-globe'"
+            :name="activeArtifact.kind === 'slides' ? 'i-lucide-presentation' : activeArtifact.kind === 'html' ? 'i-lucide-code-2' : activeArtifact.kind === 'markdown' ? 'i-lucide-file-text' : 'i-lucide-globe'"
             class="size-4 text-primary shrink-0"
           />
           <span class="font-semibold text-highlighted truncate">{{ activeArtifact.title }}</span>
           <UBadge color="primary" variant="soft" size="xs" class="capitalize shrink-0">
-            {{ activeArtifact.kind === 'html' ? 'Live HTML' : activeArtifact.kind === 'url' ? 'Website' : 'Slides' }}
+            {{ activeArtifact.kind === 'html' ? 'Live HTML' : activeArtifact.kind === 'url' ? 'Website' : activeArtifact.kind === 'markdown' ? 'Document' : 'Slides' }}
+          </UBadge>
+          <UBadge v-if="activeArtifact.dirty" color="warning" variant="subtle" size="xs" class="shrink-0">
+            Unsaved
           </UBadge>
         </div>
         <div class="flex items-center gap-1 shrink-0">
+          <template v-if="activeArtifact.kind !== 'url'">
+            <UButton
+              size="xs"
+              :color="canvasMode === 'preview' ? 'primary' : 'neutral'"
+              :variant="canvasMode === 'preview' ? 'soft' : 'ghost'"
+              icon="i-lucide-eye"
+              label="Preview"
+              @click="canvasMode = 'preview'"
+            />
+            <UButton
+              size="xs"
+              :color="canvasMode === 'edit' ? 'primary' : 'neutral'"
+              :variant="canvasMode === 'edit' ? 'soft' : 'ghost'"
+              icon="i-lucide-pencil"
+              label="Edit"
+              @click="canvasMode = 'edit'"
+            />
+            <UButton
+              size="xs"
+              :color="canvasSyncWithChat ? 'success' : 'neutral'"
+              :variant="canvasSyncWithChat ? 'subtle' : 'ghost'"
+              icon="i-lucide-refresh-cw"
+              :label="canvasSyncWithChat ? 'Syncing' : 'Paused'"
+              title="Automatically send this document to Chat and apply updates in place"
+              @click="canvasSyncWithChat = !canvasSyncWithChat"
+            />
+          </template>
           <UButton
             v-if="activeArtifact.kind === 'url'"
             :to="activeArtifact.content"
@@ -2977,20 +3339,57 @@ onMounted(async () => {
             color="neutral"
             variant="ghost"
             icon="i-lucide-panel-right-close"
-            aria-label="Collapse preview panel"
+            aria-label="Collapse Live Canvas panel"
             @click="closeArtifactPanel"
           />
         </div>
       </div>
 
+      <!-- Save-to-Files bar for editable Canvas documents -->
+      <div
+        v-if="activeArtifact.kind !== 'url'"
+        class="px-3 py-2 border-b border-muted bg-default/70 flex items-center gap-2 text-xs shrink-0"
+      >
+        <UIcon name="i-lucide-folder" class="size-3.5 text-muted shrink-0" />
+        <input
+          v-model="canvasFilePath"
+          type="text"
+          placeholder="path/to/document.md"
+          aria-label="Sandboxed file path"
+          class="flex-1 min-w-0 rounded border border-muted bg-default px-2 py-1 font-mono text-[11px] text-default focus:outline-none focus:border-primary"
+        >
+        <UButton
+          size="xs"
+          color="primary"
+          variant="soft"
+          icon="i-lucide-save"
+          :loading="savingCanvas"
+          label="Save to Files"
+          @click="saveCanvasToFiles"
+        />
+      </div>
+
       <div class="flex-1 min-h-0 overflow-y-auto p-3 flex flex-col">
+        <textarea
+          v-if="activeArtifact.kind !== 'url' && canvasMode === 'edit'"
+          :value="activeArtifact.content"
+          aria-label="Edit Live Canvas document"
+          class="w-full flex-1 min-h-[420px] rounded-lg border border-muted bg-default p-3 font-mono text-xs text-default resize-none focus:outline-none focus:border-primary"
+          @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value, true)"
+        />
         <SlideDeckViewer
-          v-if="activeArtifact.kind === 'slides'"
+          v-else-if="activeArtifact.kind === 'slides'"
           :source="activeArtifact.content"
           :title="activeArtifact.title"
           in-side-panel
           class="my-0"
         />
+        <div
+          v-else-if="activeArtifact.kind === 'markdown'"
+          class="rounded-xl border border-muted bg-default p-4"
+        >
+          <MarkdownRenderer :content="activeArtifact.content" />
+        </div>
         <iframe
           v-else-if="activeArtifact.kind === 'html'"
           sandbox="allow-scripts"
@@ -3012,7 +3411,7 @@ onMounted(async () => {
       </div>
     </aside>
 
-    <!-- Slideover fallback for Preview Panel on smaller screens (< xl) -->
+    <!-- Slideover fallback for Live Canvas Panel on smaller screens (< xl) -->
     <USlideover
       v-if="activeArtifact"
       :open="artifactPanelOpen"
@@ -3023,12 +3422,50 @@ onMounted(async () => {
     >
       <template #body>
         <div class="h-full flex flex-col gap-3">
+          <div v-if="activeArtifact.kind !== 'url'" class="flex flex-wrap items-center gap-2">
+            <UButton
+              size="xs"
+              :color="canvasMode === 'preview' ? 'primary' : 'neutral'"
+              :variant="canvasMode === 'preview' ? 'soft' : 'outline'"
+              label="Preview"
+              @click="canvasMode = 'preview'"
+            />
+            <UButton
+              size="xs"
+              :color="canvasMode === 'edit' ? 'primary' : 'neutral'"
+              :variant="canvasMode === 'edit' ? 'soft' : 'outline'"
+              label="Edit"
+              @click="canvasMode = 'edit'"
+            />
+            <UButton
+              size="xs"
+              color="primary"
+              variant="soft"
+              icon="i-lucide-save"
+              :loading="savingCanvas"
+              label="Save to Files"
+              @click="saveCanvasToFiles"
+            />
+          </div>
+          <textarea
+            v-if="activeArtifact.kind !== 'url' && canvasMode === 'edit'"
+            :value="activeArtifact.content"
+            aria-label="Edit Live Canvas document"
+            class="w-full flex-1 min-h-[55vh] rounded-lg border border-muted bg-default p-3 font-mono text-xs text-default resize-none focus:outline-none focus:border-primary"
+            @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value, true)"
+          />
           <SlideDeckViewer
-            v-if="activeArtifact.kind === 'slides'"
+            v-else-if="activeArtifact.kind === 'slides'"
             :source="activeArtifact.content"
             :title="activeArtifact.title"
             in-side-panel
           />
+          <div
+            v-else-if="activeArtifact.kind === 'markdown'"
+            class="rounded-xl border border-muted bg-default p-4"
+          >
+            <MarkdownRenderer :content="activeArtifact.content" />
+          </div>
           <iframe
             v-else-if="activeArtifact.kind === 'html'"
             sandbox="allow-scripts"
@@ -3138,6 +3575,16 @@ onMounted(async () => {
                 </button>
 
                 <div v-if="!entry.is_dir" class="flex items-center gap-1 shrink-0">
+                  <UButton
+                    v-if="isCanvasEditableEntry(entry)"
+                    size="xs"
+                    color="neutral"
+                    variant="ghost"
+                    icon="i-lucide-panel-right"
+                    label="Canvas"
+                    title="Open in Live Canvas for multi-turn editing"
+                    @click="openFileInCanvas(entry)"
+                  />
                   <UButton
                     size="xs"
                     color="neutral"

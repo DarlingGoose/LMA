@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	SchemaVersion         = 1
-	DefaultTimeoutSeconds = 15
-	MaxTimeoutSeconds     = 60
-	MaxCommandOutputBytes = 32 << 10
+	SchemaVersion             = 1
+	DefaultTimeoutSeconds     = 15
+	MaxTimeoutSeconds         = 60
+	MaxCommandOutputBytes     = 32 << 10
+	MaxSkillInstructionsBytes = 64 << 10
 )
 
 var (
@@ -81,7 +82,7 @@ type Plugin struct {
 	ID          string `yaml:"id" json:"id"`
 	Name        string `yaml:"name" json:"name"`
 	Description string `yaml:"description,omitempty" json:"description,omitempty"`
-	Kind        string `yaml:"kind" json:"kind"` // mcp | command
+	Kind        string `yaml:"kind" json:"kind"` // mcp | command | skill
 	Enabled     bool   `yaml:"enabled" json:"enabled"`
 
 	// Required system binaries checked before installing the plugin.
@@ -99,6 +100,10 @@ type Plugin struct {
 
 	// For kind: command
 	Tools []CommandToolSpec `yaml:"tools,omitempty" json:"tools,omitempty"`
+
+	// For kind: skill (and optional guidance attached to mcp/command plugins)
+	Instructions string   `yaml:"instructions,omitempty" json:"instructions,omitempty"`
+	AllowedTools []string `yaml:"allowed_tools,omitempty" json:"allowed_tools,omitempty"`
 
 	// Optional test prompts shown in the Plugin Store UI so users can click
 	// "Try in Chat" immediately after installing a plugin.
@@ -256,8 +261,16 @@ func (p Plugin) Validate() error {
 		if err := p.Auth.Validate("command"); err != nil {
 			return err
 		}
+	case "skill":
+		inst := strings.TrimSpace(p.Instructions)
+		if inst == "" {
+			return errors.New("skill plugin requires non-empty instructions")
+		}
+		if len(inst) > MaxSkillInstructionsBytes {
+			return fmt.Errorf("skill instructions exceed %d bytes", MaxSkillInstructionsBytes)
+		}
 	default:
-		return fmt.Errorf("invalid plugin kind %q (must be mcp or command)", p.Kind)
+		return fmt.Errorf("invalid plugin kind %q (must be mcp, command, or skill)", p.Kind)
 	}
 	return nil
 }
@@ -1004,6 +1017,32 @@ func BuiltinPresets() []Plugin {
 		},
 		{
 			Version:     SchemaVersion,
+			ID:          "marp-slides",
+			Name:        "Marp Slide Deck Exporter",
+			Description: "Convert Marp Markdown slide decks into PowerPoint (.pptx), PDF, or standalone HTML using Marp CLI.",
+			Kind:        "command",
+			Enabled:     true,
+			ExamplePrompts: []string{
+				"Convert my deck.md file into a PowerPoint .pptx presentation using Marp.",
+				"Export quarterly-review.md to PDF slides.",
+			},
+			Tools: []CommandToolSpec{
+				{
+					Name:           "marp_export",
+					Description:    "Render a Marp Markdown slide deck to PowerPoint (.pptx), PDF, or HTML via `marp` CLI.",
+					Command:        "marp",
+					Args:           []string{"--no-stdin", "{{input}}", "--{{format}}", "-o", "{{output}}"},
+					TimeoutSeconds: 60,
+					Parameters: map[string]ParamSpec{
+						"input":  {Type: "string", Description: "Path to the input Marp Markdown file (e.g. ./deck.md)", Required: true},
+						"format": {Type: "string", Description: "Output format: pptx, pdf, or html", Required: true, Enum: []string{"pptx", "pdf", "html"}},
+						"output": {Type: "string", Description: "Output file path (e.g. ./deck.pptx)", Required: true},
+					},
+				},
+			},
+		},
+		{
+			Version:     SchemaVersion,
 			ID:          "kubectl-readonly",
 			Name:        "Kubernetes Read-Only (kubectl)",
 			Description: "Strictly read-only Kubernetes cluster inspection (nodes, pods, deployments, events, and bounded pod logs — never secrets or mutations).",
@@ -1263,6 +1302,89 @@ func BuiltinPresets() []Plugin {
 			Transport:   "stdio",
 			Command:     "uvx",
 			Args:        []string{"mcp-server-sqlite", "--db-path", "/REPLACE_WITH_PATH_TO_DB.sqlite"},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "code-reviewer",
+			Name:        "Code Reviewer Skill",
+			Description: "Structured, high-signal code review focusing on correctness, security, edge cases, and minimal diffs.",
+			Kind:        "skill",
+			Enabled:     true,
+			Instructions: `# Code Reviewer Skill
+
+When reviewing code, diffs, or pull requests:
+
+1. **Prioritize real bugs over style**: Focus on correctness, concurrency races, nil/null dereferences, injection/auth flaws, resource leaks, and broken error paths.
+2. **Structure your review clearly**:
+   - **Blocking Issues**: Must fix before merge (include exact file/symbol, failure scenario, and concrete fix).
+   - **Suggestions**: Meaningful readability, performance, or maintainability improvements.
+   - **Verified / Looks Good**: Briefly call out what was checked and looks solid.
+3. **Keep fixes minimal and idiomatic**: Match the surrounding codebase conventions. Never suggest unrelated refactors.
+4. **Be specific**: Cite exact lines, variables, or inputs that trigger the issue.`,
+			ExamplePrompts: []string{
+				"Review this Go handler for race conditions, input validation bugs, and error handling gaps.",
+			},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "slide-designer",
+			Name:        "Slide Deck Designer Skill",
+			Description: "Create crisp, executive-ready 16:9 Markdown slide decks compatible with LMA's interactive Slide Deck viewer.",
+			Kind:        "skill",
+			Enabled:     true,
+			Instructions: `# Slide Deck Designer Skill
+
+When asked to build a presentation or slide deck:
+
+1. Always wrap the full presentation inside a single fenced code block using ` + "```slides" + ` (so LMA renders it in the interactive 16:9 viewer and side panel).
+2. Separate slides with ` + "`---`" + ` on its own line.
+3. Keep each slide scannable:
+   - 1 clear headline (` + "`#`" + ` or ` + "`##`" + `)
+   - 3–5 concise bullets (max ~12 words per bullet) OR a clean Markdown table / code snippet
+   - Never dump walls of paragraphs on a slide.
+4. Use speaker notes (` + "`<!-- notes: ... -->`" + `) for talking points that shouldn't clutter the slide.
+5. Follow a clear arc: Title → Context/Problem → Key Insights (2–4 slides) → Architecture/Demo → Takeaways & Next Steps.`,
+			ExamplePrompts: []string{
+				"Create a 6-slide presentation explaining how Local Model Anywhere connects local GPUs to a web UI.",
+			},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "sql-analyst",
+			Name:        "SQL Analyst Skill",
+			Description: "Write safe, readable, read-only SQL queries and explain query results clearly.",
+			Kind:        "skill",
+			Enabled:     true,
+			Instructions: `# SQL Analyst Skill
+
+When helping with databases or SQL queries:
+
+1. **Default to read-only**: Never emit ` + "`DROP`" + `, ` + "`TRUNCATE`" + `, ` + "`DELETE`" + `, or ` + "`UPDATE`" + ` unless explicitly requested and confirmed.
+2. **Inspect schema first**: If database tools are available, check table names and column types before writing queries.
+3. **Write clean, bounded queries**: Use explicit column lists, CTEs for clarity, and ` + "`LIMIT`" + ` on exploratory queries.
+4. **Summarize results**: Present tabular outputs clearly and call out anomalies, nulls, or caveats in the data.`,
+			ExamplePrompts: []string{
+				"Help me write a SQL query to find our top 10 most active users over the last 30 days.",
+			},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "incident-triage",
+			Name:        "Incident Triage & Debugging Skill",
+			Description: "Systematic root-cause analysis for Kubernetes, Docker, backend services, and production outages.",
+			Kind:        "skill",
+			Enabled:     true,
+			Instructions: `# Incident Triage Skill
+
+When troubleshooting an outage, crash, or failing service:
+
+1. **Gather facts before guessing**: Check symptoms, recent deployments/changes, logs, pod/container status, and resource pressure (CPU/RAM/disk).
+2. **Form ranked hypotheses**: List the top 2–3 most likely root causes with what evidence would confirm or rule out each one.
+3. **Prefer read-only diagnostics first**: Run status/log/describe checks before suggesting restarts or mutations.
+4. **Give a crisp action plan**: Separate **Immediate Mitigation** (restore service fast) from **Permanent Fix** (prevent recurrence).`,
+			ExamplePrompts: []string{
+				"My Kubernetes pod is stuck in CrashLoopBackOff after a deploy — walk me through triaging it.",
+			},
 		},
 	}
 }

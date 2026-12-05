@@ -53,6 +53,7 @@ type Service struct {
 	MemoryExtractorModel string
 	OnAudit              AuditCallback
 	OnItemDeleted      func(ctx context.Context, ownerID, itemKind, itemID string)
+	Skills             SkillProvider
 	RepoRoot           string
 	WebSearchURL       string
 	WebHTTPClient      *http.Client
@@ -198,7 +199,7 @@ func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
 		return
 	}
-	projID, _, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
+	projID, proj, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
 	if err != nil {
 		writeErrForStore(w, err)
 		return
@@ -206,6 +207,14 @@ func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Reques
 	acc, err := s.Workspaces.CheckProjectAccess(r.Context(), userID, projID)
 	if err != nil || !acc.CanWrite {
 		writeErr(w, http.StatusForbidden, "forbidden", "write access required for this project")
+		return
+	}
+	preferredModel := strings.TrimSpace(req.PreferredModel)
+	if preferredModel == "" && proj.DefaultModel != "" {
+		preferredModel = proj.DefaultModel
+	}
+	if preferredModel != "" && !proj.IsModelAllowed(preferredModel) {
+		writeErr(w, http.StatusForbidden, "project_model_forbidden", fmt.Sprintf("model %q is not allowed in project %q", preferredModel, proj.Name))
 		return
 	}
 	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
@@ -225,7 +234,7 @@ func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Reques
 		ProjectID:                projID,
 		OwnerUserID:              userID,
 		Title:                    strings.TrimSpace(req.Title),
-		PreferredModel:           strings.TrimSpace(req.PreferredModel),
+		PreferredModel:           preferredModel,
 		PreferredConnectorID:     strings.TrimSpace(req.PreferredConnectorID),
 		AutoCompact:              autoCompact,
 		InstructionOverride:      req.InstructionOverride,
@@ -441,6 +450,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		AllowUnsaved       bool                      `json:"allow_unsaved"`
 		AutoCompact        *bool                     `json:"auto_compact"`
 		Timezone           string                    `json:"timezone"`
+		ActiveDocument     *struct {
+			Kind     string `json:"kind"`
+			Title    string `json:"title"`
+			FilePath string `json:"file_path"`
+			Content  string `json:"content"`
+		} `json:"active_document"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -461,6 +476,10 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	projID, proj, err := s.resolveProjectID(r.Context(), userID, req.ProjectID)
 	if err != nil {
 		writeErrForStore(w, err)
+		return
+	}
+	if !proj.IsModelAllowed(req.Model) {
+		writeErr(w, http.StatusForbidden, "project_model_forbidden", fmt.Sprintf("model %q is not allowed in project %q", req.Model, proj.Name))
 		return
 	}
 
@@ -730,6 +749,20 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 
 	// Build prompt messages with caller's instructions (never connector owner's!), project instructions, memories, and checkpoint.
 	ollamaMessages, usedRevID := buildPromptMessages(proj, conv, userInst, recalledMemories, latestCP, history, req.EphemeralMessages, req.Content, unsaved)
+	var userSkills []SkillSummary
+	if s.Skills != nil {
+		if list, serr := s.Skills.ListUserSkills(r.Context(), userID); serr == nil && len(list) > 0 {
+			userSkills = list
+			if block := formatAvailableSkillsBlock(userSkills); block != "" {
+				if len(ollamaMessages) > 0 && ollamaMessages[0]["role"] == "system" {
+					cur, _ := ollamaMessages[0]["content"].(string)
+					ollamaMessages[0]["content"] = cur + "\n\n" + block
+				} else {
+					ollamaMessages = append([]map[string]any{{"role": "system", "content": block}}, ollamaMessages...)
+				}
+			}
+		}
+	}
 	if len(req.Attachments) > 0 && len(ollamaMessages) > 0 {
 		last := ollamaMessages[len(ollamaMessages)-1]
 		if role, _ := last["role"].(string); role == "user" {
@@ -751,8 +784,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			deniedTools[spec.ServerID+"__"+spec.ToolName] = true
 		}
 	}
-	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, activeConnectorID, req.AllowedTools)
-	discDefs, discMap := s.resolveDiscoverableMCPTools(r.Context(), userID, activeConnectorID, toolMap, deniedTools)
+	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, activeConnectorID, req.AllowedTools, proj.AllowedMCPServers)
+	discDefs, discMap := s.resolveDiscoverableMCPTools(r.Context(), userID, activeConnectorID, toolMap, deniedTools, proj.AllowedMCPServers)
 
 	var lazyCatalog *LazyToolCatalog
 	if len(ollamaTools) > LazyToolThreshold {
@@ -782,8 +815,58 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	if !unsaved && backend != nil {
 		ollamaTools, toolMap = registerBuiltInMemoryAndHistoryTools(ollamaTools, toolMap, true, memoryOptIn)
 	}
-	if s.Files != nil && connRec != nil && connRec.Capabilities.Files != nil && connRec.Capabilities.Files.AllowExecute {
-		ollamaTools, toolMap = registerSandboxExecTools(ollamaTools, toolMap, connRec.ID)
+	// Detect online file connectors owned by this user so the model can list/read/write
+	// authorized sandboxed files and run ephemeral Go/Python sandboxes even when the files
+	// connector runs on a different device than the selected Ollama model.
+	filesConnIDs, filesConnLabels, writableFilesConns, execFilesConnIDs := s.resolveUserFilesConnectors(r.Context(), userID, connRec)
+	defaultFilesConnID := ""
+	if len(filesConnIDs) > 0 {
+		defaultFilesConnID = filesConnIDs[0]
+	}
+
+	// Inject optional active Canvas document context and sandboxed image embedding hint.
+	var canvasHints []string
+	if req.ActiveDocument != nil && strings.TrimSpace(req.ActiveDocument.Content) != "" {
+		docContent := req.ActiveDocument.Content
+		if len(docContent) > 32<<10 {
+			docContent = docContent[:32<<10] + "\n...[truncated]"
+		}
+		docKind := strings.TrimSpace(req.ActiveDocument.Kind)
+		if docKind == "" {
+			docKind = "markdown"
+		}
+		fenceHint := "```markdown"
+		if docKind == "slides" {
+			fenceHint = "```slides (with `---` between slides)"
+		} else if docKind == "html" {
+			fenceHint = "```html"
+		}
+		var docBuf strings.Builder
+		fmt.Fprintf(&docBuf, "The user currently has an open %s document in the Live Canvas", docKind)
+		if strings.TrimSpace(req.ActiveDocument.Title) != "" {
+			fmt.Fprintf(&docBuf, " titled %q", strings.TrimSpace(req.ActiveDocument.Title))
+		}
+		if strings.TrimSpace(req.ActiveDocument.FilePath) != "" {
+			fmt.Fprintf(&docBuf, " (linked file: %s)", strings.TrimSpace(req.ActiveDocument.FilePath))
+		}
+		fmt.Fprintf(&docBuf, ". When the user asks to edit, refine, or expand it, return the complete updated document inside a single %s fenced code block so the Live Canvas updates in place.\n\nCurrent document:\n%s", fenceHint, docContent)
+		canvasHints = append(canvasHints, docBuf.String())
+	}
+	if len(filesConnIDs) > 0 {
+		canvasHints = append(canvasHints, "Connected sandboxed files are available. When creating Markdown documents or slide decks, you can discover user images (.png, .jpg, .jpeg, .webp) with lma_files__list and embed them directly using standard Markdown image syntax like ![caption](relative/path/to/image.png).")
+	}
+	if len(canvasHints) > 0 && len(ollamaMessages) > 0 {
+		hintMsg := map[string]any{
+			"role":    "system",
+			"content": strings.Join(canvasHints, "\n\n"),
+		}
+		// Insert right before the final user message so it stays fresh in context.
+		lastIdx := len(ollamaMessages) - 1
+		ollamaMessages = append(ollamaMessages[:lastIdx], append([]map[string]any{hintMsg}, ollamaMessages[lastIdx:]...)...)
+	}
+
+	if s.Files != nil && len(execFilesConnIDs) > 0 {
+		ollamaTools, toolMap = registerSandboxExecTools(ollamaTools, toolMap, execFilesConnIDs[0])
 	}
 	if builtinDefs, builtinMap := s.resolveBuiltinTools(req.AllowedTools); len(builtinDefs) > 0 {
 		if toolMap == nil {
@@ -794,13 +877,21 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		ollamaTools = append(ollamaTools, builtinDefs...)
 	}
-
-	// Detect online file connectors owned by this user so the model can list/read
-	// (and write when allow_write is enabled) authorized sandboxed files directly.
-	filesConnIDs, filesConnLabels, writableFilesConns := s.resolveUserFilesConnectors(r.Context(), userID, connRec)
-	defaultFilesConnID := ""
-	if len(filesConnIDs) > 0 {
-		defaultFilesConnID = filesConnIDs[0]
+	if len(userSkills) > 0 {
+		loadAlias := BuiltinServerID + "__" + BuiltinToolLoadSkill
+		if !deniedTools[loadAlias] {
+			if toolMap == nil {
+				toolMap = make(map[string]allowedToolSpec)
+			}
+			if _, exists := toolMap[loadAlias]; !exists {
+				toolMap[loadAlias] = allowedToolSpec{
+					ServerID: BuiltinServerID,
+					ToolName: BuiltinToolLoadSkill,
+					Policy:   "auto",
+				}
+				ollamaTools = append(ollamaTools, loadSkillToolDef())
+			}
+		}
 	}
 
 	attachedByID := make(map[string]datastore.AttachmentRef, len(req.Attachments))
@@ -1218,6 +1309,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				toolOut, toolErr = s.invokeBuiltinTool(turnCtx, builtinToolContext{
 					backend:      backend,
 					projectID:    projID,
+					userID:       userID,
 					unsaved:      unsaved,
 					userTimezone: req.Timezone,
 				}, spec, tc.Function.Arguments)
@@ -1700,10 +1792,11 @@ func mcpCandidateBetter(a, b mcpServerCandidate) bool {
 	return a.server.ConnectorID < b.server.ConnectorID
 }
 
-func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConnectorID string, requested []allowedToolSpec) ([]map[string]any, map[string]allowedToolSpec) {
+func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConnectorID string, requested []allowedToolSpec, projectAllowedServers []string) ([]map[string]any, map[string]allowedToolSpec) {
 	if len(requested) == 0 || s.MCPStore.DB == nil {
 		return nil, nil
 	}
+	projFilter := workspace.Project{AllowedMCPServers: projectAllowedServers}
 	type taggedServer struct {
 		srv     mcp.RegisteredServer
 		isOwned bool
@@ -1740,6 +1833,9 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 
 	for _, spec := range requested {
 		if spec.ServerID == BuiltinServerID {
+			continue
+		}
+		if !projFilter.IsMCPServerAllowed(spec.ServerID) {
 			continue
 		}
 		var best *mcpServerCandidate
@@ -1821,10 +1917,12 @@ func (s *Service) resolveDiscoverableMCPTools(
 	userID, activeConnectorID string,
 	alreadyLoaded map[string]allowedToolSpec,
 	denied map[string]bool,
+	projectAllowedServers []string,
 ) ([]map[string]any, map[string]allowedToolSpec) {
 	if s.MCPStore.DB == nil {
 		return nil, nil
 	}
+	projFilter := workspace.Project{AllowedMCPServers: projectAllowedServers}
 	type taggedServer struct {
 		srv     mcp.RegisteredServer
 		isOwned bool
@@ -1861,6 +1959,9 @@ func (s *Service) resolveDiscoverableMCPTools(
 	bestByAlias := make(map[string]mcpServerCandidate)
 	for _, entry := range servers {
 		srv := entry.srv
+		if !projFilter.IsMCPServerAllowed(srv.ServerID) {
+			continue
+		}
 		online := srv.Enabled && srv.Healthy && now.Before(srv.LeaseExpiresAt)
 		activeCount := 0
 		if rec, ok := getConn(srv.ConnectorID); ok {

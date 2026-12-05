@@ -29,9 +29,10 @@ type Service struct {
 	Policy        authz.Policy
 	SessionUser   func(r *http.Request) (*session.UserSessionData, error)
 	TokenAuth     func(ctx context.Context, rawToken string) (deviceID, userID string, err error)
-	RateLimiter   *RateLimiter
-	OAuthResolver *pluginoauth.Resolver
-	OnAudit       func(ctx context.Context, actorUserID, action, scopeKind, scopeID, outcome string, detail map[string]any)
+	RateLimiter           *RateLimiter
+	OAuthResolver         *pluginoauth.Resolver
+	CheckProjectMCPServer func(ctx context.Context, userID, projectID, serverID string) error
+	OnAudit               func(ctx context.Context, actorUserID, action, scopeKind, scopeID, outcome string, detail map[string]any)
 }
 
 type apiError struct {
@@ -122,8 +123,9 @@ type APIServerView struct {
 	Enabled         bool                    `json:"enabled"`
 	Healthy         bool                    `json:"healthy"`
 	Revision        string                  `json:"revision"`
-	Auth            *tunnel.MCPAuthMetadata `json:"auth,omitempty"`
-	Tools           []APIToolView           `json:"tools"`
+	Auth            *tunnel.MCPAuthMetadata   `json:"auth,omitempty"`
+	Tools           []APIToolView             `json:"tools"`
+	Prompts         []tunnel.MCPPromptSummary `json:"prompts,omitempty"`
 }
 
 func (s Service) buildServerView(ctx context.Context, srv RegisteredServer, now time.Time) APIServerView {
@@ -176,6 +178,7 @@ func (s Service) buildServerView(ctx context.Context, srv RegisteredServer, now 
 		Revision:        fmt.Sprintf("%d", srv.CatalogRevision),
 		Auth:            srv.Auth,
 		Tools:           tools,
+		Prompts:         srv.Prompts,
 	}
 }
 
@@ -590,6 +593,7 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		TimeoutMS          int64          `json:"timeout_ms,omitempty"`
 		ChatID             string         `json:"chat_id,omitempty"`
 		WorkspaceID        string         `json:"workspace_id,omitempty"`
+		ProjectID          string         `json:"project_id,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512*1024)).Decode(&req); err != nil {
 		writeErrReq(w, http.StatusBadRequest, tunnel.ErrCodeForbidden, "invalid JSON body", reqID)
@@ -597,6 +601,9 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ConnectorID == "" {
 		req.ConnectorID = strings.TrimSpace(r.URL.Query().Get("connector_id"))
+	}
+	if req.ProjectID == "" {
+		req.ProjectID = strings.TrimSpace(r.URL.Query().Get("project_id"))
 	}
 
 	recordAudit := func(connectorID, scope, outcome, errCode string) {
@@ -622,6 +629,14 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 				"error_code":   errCode,
 				"duration_ms":  durMS,
 			})
+		}
+	}
+
+	if req.ProjectID != "" && s.CheckProjectMCPServer != nil {
+		if perr := s.CheckProjectMCPServer(r.Context(), principal.UserID, req.ProjectID, serverID); perr != nil {
+			recordAudit(req.ConnectorID, "project", "denied", tunnel.ErrCodeForbidden)
+			writeErrReq(w, http.StatusForbidden, tunnel.ErrCodeForbidden, perr.Error(), reqID)
+			return
 		}
 	}
 
@@ -926,6 +941,101 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(respBytes)
+}
+
+// HandleGetPrompt serves POST /v1/mcp/servers/{serverId}/prompts/{promptName}
+// and resolves an MCP server's prompt template (prompts/get) over the connector tunnel.
+func (s Service) HandleGetPrompt(w http.ResponseWriter, r *http.Request) {
+	reqID := uuid.NewString()
+	principal, err := s.requireMCPConsumer(r)
+	if err != nil {
+		writeErrReq(w, http.StatusUnauthorized, tunnel.ErrCodeUnauthenticated, "authentication required", reqID)
+		return
+	}
+	vars := mux.Vars(r)
+	serverID := strings.TrimSpace(vars["serverId"])
+	promptName := strings.TrimSpace(vars["promptName"])
+	if serverID == "" || promptName == "" {
+		writeErrReq(w, http.StatusBadRequest, "invalid_request", "serverId and promptName are required", reqID)
+		return
+	}
+
+	var req struct {
+		ConnectorID string            `json:"connector_id"`
+		Arguments   map[string]string `json:"arguments"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
+	}
+	if strings.TrimSpace(req.ConnectorID) == "" {
+		req.ConnectorID = strings.TrimSpace(r.URL.Query().Get("connector_id"))
+	}
+
+	srv, err := s.resolveServer(r.Context(), principal, req.ConnectorID, serverID, authz.MCPRead)
+	if err != nil {
+		writeResolvedError(w, err, reqID)
+		return
+	}
+
+	timeout := DefaultCallTimeout
+	callCtx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	wireBody, err := json.Marshal(PromptGetRequest{
+		ServerID:   srv.ServerID,
+		PromptName: promptName,
+		Arguments:  req.Arguments,
+	})
+	if err != nil {
+		writeErrReq(w, http.StatusInternalServerError, tunnel.ErrCodeUpstreamError, "failed to encode MCP prompt request", reqID)
+		return
+	}
+
+	var outBuf bytes.Buffer
+	err = s.Hub.RouteStream(
+		callCtx,
+		tunnel.RouteRequest{
+			ConnectorID: srv.ConnectorID,
+			Actor:       principal,
+			Action:      authz.MCPRead,
+			StreamType:  tunnel.StreamMCPCall,
+			Envelope: tunnel.StreamEnvelope{
+				RequestID:       reqID,
+				Service:         "mcp",
+				TargetID:        srv.ServerID + "/" + promptName,
+				Method:          "prompts/get",
+				ContentType:     "application/json",
+				Deadline:        time.Now().UTC().Add(timeout),
+				MaxPayloadBytes: int64(HardMaxOutputBytes),
+			},
+			Body: wireBody,
+		},
+		nil,
+		func(chunk []byte) error {
+			if outBuf.Len()+len(chunk) > HardMaxOutputBytes {
+				return &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "prompt response exceeded size limit"}
+			}
+			outBuf.Write(chunk)
+			return nil
+		},
+	)
+	if err != nil {
+		writeResolvedError(w, err, reqID)
+		return
+	}
+
+	var promptResp PromptGetResponse
+	if err := json.Unmarshal(outBuf.Bytes(), &promptResp); err != nil {
+		writeErrReq(w, http.StatusBadGateway, tunnel.ErrCodeUpstreamError, "invalid prompt response from MCP connector", reqID)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"request_id":   reqID,
+		"server_id":    promptResp.ServerID,
+		"prompt_name":  promptResp.PromptName,
+		"connector_id": srv.ConnectorID,
+		"result":       promptResp.Result,
+	})
 }
 
 func (s Service) resolveServer(

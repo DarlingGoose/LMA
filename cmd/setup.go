@@ -180,6 +180,19 @@ func newSetupCommand() *cobra.Command {
 						return err
 					},
 				},
+				{
+					Key:         "files_execute_mode",
+					Title:       "Sandboxed Go & Python code execution",
+					Description: "Allow Chat to run ephemeral Go and Python (uv) containers with per-run approval.",
+					Default:     "none",
+					Kind:        wizardFieldSelect,
+					SkipWhen:    func(a map[string]string) bool { return !hasFeatureSelected(a, "files") },
+					Options: []wizardOption{
+						{Value: "none", Label: "Disabled (none)", Description: "Files read/write only — recommended default"},
+						{Value: "docker", Label: "Docker sandbox", Description: "Enable lma_sandbox__run_go and lma_sandbox__run_python via ephemeral --rm containers"},
+						{Value: "kubernetes", Label: "Kubernetes Jobs", Description: "Run ephemeral Restricted PSS Jobs on a cluster"},
+					},
+				},
 
 				// --- Local Private Data Store ---
 				{
@@ -327,10 +340,13 @@ func newSetupCommand() *cobra.Command {
 						fcfg.MaxFileBytes = totalB
 					}
 				}
+				if mode := strings.ToLower(strings.TrimSpace(answers["files_execute_mode"])); mode != "" {
+					fcfg.ExecuteMode = mode
+				}
 				if err := files.SaveConfig(cfgPath, fcfg); err != nil {
 					return fmt.Errorf("save files.yaml: %w", err)
 				}
-				fmt.Fprintf(out, "  ✓ Sandboxed files saved to %s\n", cfgPath)
+				fmt.Fprintf(out, "  ✓ Sandboxed files saved to %s (execute=%s)\n", cfgPath, fcfg.ExecuteMode)
 			}
 
 			// 2. Apply Local Private Data Store config

@@ -169,6 +169,8 @@ const builtinToolsReference = [
   { name: 'docs_search', desc: 'Search LMA built-in guides and repo docs (default: Auto)', badge: 'Built-in' },
   { name: 'current_time', desc: 'Get current UTC date & time (default: Auto)', badge: 'Built-in' },
   { name: 'lma_files', desc: 'List, read, and write sandboxed local files when connected', badge: 'Connector' },
+  { name: 'lma_sandbox__run_go', desc: 'Run Go code in an ephemeral Docker/K8s container (requires execute_mode: docker in files.yaml)', badge: 'Sandbox · Ask' },
+  { name: 'lma_sandbox__run_python', desc: 'Run Python (uv) code in an ephemeral Docker/K8s container (requires execute_mode: docker in files.yaml)', badge: 'Sandbox · Ask' },
 ]
 
 async function loadAll() {

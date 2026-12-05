@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { renderSafeMarkdown } from '~/utils/markdown'
+import { parseContentSegments, renderSafeMarkdown, type ParsedContentSegment } from '~/utils/markdown'
 
 const props = withDefaults(defineProps<{
   content: string
@@ -9,49 +9,25 @@ const props = withDefaults(defineProps<{
 })
 
 const { openArtifact } = useChatArtifact()
+const { resolveLocalFileImage } = useLocalFileImage()
 
-interface ContentSegment {
-  kind: 'markdown' | 'slides' | 'html'
-  content: string
-  lang?: string
+const collapsedDocs = reactive<Record<number, boolean>>({})
+
+// Nesting-aware split so nested code blocks inside ```slides or ```markdown never break the deck.
+const segments = computed<ParsedContentSegment[]>(() => parseContentSegments(props.content || ''))
+
+function openDocInCanvas(seg: ParsedContentSegment) {
+  const heading = seg.content.match(/^#\s+(.+)$/m)?.[1]?.trim() || 'Document'
+  openArtifact({
+    id: `doc-${Date.now()}`,
+    kind: 'markdown',
+    title: heading,
+    content: seg.content,
+    dirty: true,
+  })
 }
 
-// Split out ```slides / ```marp / ```presentation blocks (interactive deck) and
-// ```html / ```svg blocks (code + one-click sandboxed live preview in the right panel).
-const segments = computed<ContentSegment[]>(() => {
-  const raw = props.content || ''
-  const fenceRe = /```(slides|marp|presentation|html|svg)\s*\n([\s\S]*?)```/gi
-  const out: ContentSegment[] = []
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-
-  while ((match = fenceRe.exec(raw)) !== null) {
-    if (match.index > lastIndex) {
-      const before = raw.slice(lastIndex, match.index).trim()
-      if (before) out.push({ kind: 'markdown', content: before })
-    }
-    const lang = (match[1] ?? '').toLowerCase()
-    const body = (match[2] ?? '').trim()
-    if (body) {
-      if (lang === 'slides' || lang === 'marp' || lang === 'presentation') {
-        out.push({ kind: 'slides', content: body, lang })
-      } else {
-        out.push({ kind: 'html', content: body, lang })
-      }
-    }
-    lastIndex = match.index + match[0].length
-  }
-
-  if (lastIndex < raw.length) {
-    const rest = raw.slice(lastIndex)
-    if (rest.trim() || out.length === 0) {
-      out.push({ kind: 'markdown', content: rest })
-    }
-  }
-  return out
-})
-
-function previewHtmlInPanel(seg: ContentSegment) {
+function previewHtmlInPanel(seg: ParsedContentSegment) {
   const htmlDoc = seg.lang === 'svg'
     ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#fff;">${seg.content}</body></html>`
     : seg.content
@@ -89,6 +65,50 @@ async function handleClick(event: MouseEvent) {
         v-if="seg.kind === 'slides'"
         :source="seg.content"
       />
+      <MermaidDiagram
+        v-else-if="seg.kind === 'mermaid'"
+        :code="seg.content"
+        :streaming="streaming"
+      />
+      <div v-else-if="seg.kind === 'doc'" class="rounded-xl border border-muted bg-default/60 overflow-hidden">
+        <div class="px-3 py-1.5 border-b border-muted bg-elevated/70 flex items-center justify-between gap-2 text-xs">
+          <button
+            type="button"
+            class="font-medium text-highlighted flex items-center gap-1.5 hover:text-primary transition-colors min-w-0"
+            @click="collapsedDocs[idx] = !collapsedDocs[idx]"
+          >
+            <UIcon
+              :name="collapsedDocs[idx] ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'"
+              class="size-3.5 text-muted shrink-0"
+            />
+            <UIcon name="i-lucide-file-text" class="size-3.5 text-primary shrink-0" />
+            <span class="truncate">{{ seg.content.match(/^#\s+(.+)$/m)?.[1]?.trim() || 'Markdown Document' }}</span>
+          </button>
+          <div class="flex items-center gap-1 shrink-0">
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              :label="collapsedDocs[idx] ? 'Expand' : 'Collapse'"
+              @click="collapsedDocs[idx] = !collapsedDocs[idx]"
+            />
+            <UButton
+              size="xs"
+              color="primary"
+              variant="soft"
+              icon="i-lucide-panel-right"
+              label="Edit in Live Canvas"
+              @click="openDocInCanvas(seg)"
+            />
+          </div>
+        </div>
+        <!-- eslint-disable-next-line vue/no-v-html -->
+        <div
+          v-if="!collapsedDocs[idx]"
+          class="lma-markdown p-3"
+          v-html="renderSafeMarkdown(seg.content, { streaming, resolveLocalImage: resolveLocalFileImage })"
+        />
+      </div>
       <div v-else-if="seg.kind === 'html'" class="space-y-1.5">
         <div class="flex items-center justify-end">
           <UButton
@@ -111,7 +131,7 @@ async function handleClick(event: MouseEvent) {
       <div
         v-else
         class="lma-markdown"
-        v-html="renderSafeMarkdown(seg.content, { streaming: props.streaming })"
+        v-html="renderSafeMarkdown(seg.content, { streaming: props.streaming, resolveLocalImage: resolveLocalFileImage })"
       />
     </template>
   </div>

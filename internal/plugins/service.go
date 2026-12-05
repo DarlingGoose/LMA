@@ -27,6 +27,7 @@ type DeviceTokenLookup interface {
 
 type StoreService struct {
 	Store       Store
+	Skills      SkillStore
 	Connectors  tunnel.Store
 	Hub         *tunnel.Hub
 	Users       UserLookup
@@ -168,6 +169,21 @@ func (s StoreService) HandleInstall(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	// If this store item is a server-side skill, install/enable it directly in
+	// the user's account without requiring a local connector.
+	if strings.EqualFold(p.Kind, "skill") && s.Skills.DB != nil {
+		if parsed, perr := ParseYAML(p.YAMLManifest); perr == nil && strings.TrimSpace(parsed.Instructions) != "" {
+			_, _ = s.Skills.Upsert(r.Context(), UserSkill{
+				UserID:       userID,
+				Slug:         p.Slug,
+				Name:         p.Name,
+				Description:  p.Description,
+				Instructions: parsed.Instructions,
+				Source:       "store",
+				Enabled:      true,
+			})
+		}
 	}
 	writePluginJSON(w, http.StatusOK, p)
 }

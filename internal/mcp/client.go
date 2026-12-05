@@ -76,6 +76,35 @@ type listToolsResult struct {
 	NextCursor string       `json:"nextCursor,omitempty"`
 }
 
+type rawMCPPromptArg struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+}
+
+type rawMCPPrompt struct {
+	Name        string            `json:"name"`
+	Description string            `json:"description,omitempty"`
+	Arguments   []rawMCPPromptArg `json:"arguments,omitempty"`
+}
+
+type listPromptsResult struct {
+	Prompts    []rawMCPPrompt `json:"prompts"`
+	NextCursor string         `json:"nextCursor,omitempty"`
+}
+
+// PromptMessage represents one message returned by MCP prompts/get.
+type PromptMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+// GetPromptResult is the structured result returned by MCP prompts/get.
+type GetPromptResult struct {
+	Description string          `json:"description,omitempty"`
+	Messages    []PromptMessage `json:"messages,omitempty"`
+}
+
 // CallAuth carries an ephemeral per-call OAuth2 bearer token resolved by the
 // LMA API (for caller-scoped or hosted-owner OAuth) or by the local `lma data`
 // store (for offline/local owner OAuth). It is never logged or persisted on
@@ -437,6 +466,84 @@ func (c *Client) ListTools(ctx context.Context) ([]tunnel.MCPToolSummary, error)
 		cursor = res.NextCursor
 	}
 	return tools, nil
+}
+
+// ListPrompts queries prompts/list (following pagination cursors) and returns
+// sanitized prompt summaries. If the MCP server does not implement prompts,
+// it returns an empty slice and nil error.
+func (c *Client) ListPrompts(ctx context.Context) ([]tunnel.MCPPromptSummary, error) {
+	if !c.Healthy() {
+		return nil, &tunnel.TunnelError{Code: tunnel.ErrCodeConnectionLost, Message: "mcp server is not running"}
+	}
+	var prompts []tunnel.MCPPromptSummary
+	cursor := ""
+	for page := 0; page < 10; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		var res listPromptsResult
+		if err := c.call(ctx, "prompts/list", params, &res); err != nil {
+			// Many MCP servers only expose tools and return "Method not found" (-32601)
+			// or "not supported" for prompts/list. Treat that gracefully as zero prompts.
+			lower := strings.ToLower(err.Error())
+			if strings.Contains(lower, "method not found") || strings.Contains(lower, "-32601") || strings.Contains(lower, "not supported") || strings.Contains(lower, "not implemented") {
+				return nil, nil
+			}
+			return nil, err
+		}
+		for _, p := range res.Prompts {
+			name := SanitizeText(p.Name, MaxToolNameBytes)
+			if name == "" {
+				continue
+			}
+			args := make([]tunnel.MCPPromptArgument, 0, len(p.Arguments))
+			for _, a := range p.Arguments {
+				aname := SanitizeText(a.Name, MaxToolNameBytes)
+				if aname == "" {
+					continue
+				}
+				args = append(args, tunnel.MCPPromptArgument{
+					Name:        aname,
+					Description: SanitizeText(RedactSecrets(a.Description, c.secrets), MaxToolDescBytes),
+					Required:    a.Required,
+				})
+			}
+			prompts = append(prompts, tunnel.MCPPromptSummary{
+				Name:        name,
+				Description: SanitizeText(RedactSecrets(p.Description, c.secrets), MaxToolDescBytes),
+				Arguments:   args,
+			})
+		}
+		if res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	return prompts, nil
+}
+
+// GetPrompt invokes MCP prompts/get with bounded timeout and secret redaction.
+func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]string) (GetPromptResult, error) {
+	if !c.Healthy() {
+		return GetPromptResult{}, &tunnel.TunnelError{
+			Code:    tunnel.ErrCodeConnectionLost,
+			Message: fmt.Sprintf("mcp server %q is unavailable", c.cfg.ID),
+		}
+	}
+	params := map[string]any{"name": name}
+	if len(args) > 0 {
+		params["arguments"] = args
+	}
+	callCtx, cancel := context.WithTimeout(ctx, c.cfg.EffectiveTimeout())
+	defer cancel()
+
+	var res GetPromptResult
+	if err := c.call(callCtx, "prompts/get", params, &res); err != nil {
+		return GetPromptResult{}, err
+	}
+	res.Description = SanitizeText(RedactSecrets(res.Description, c.secrets), MaxToolDescBytes)
+	return res, nil
 }
 
 // CallTool invokes a specific tool with bounded timeout, bounded output,

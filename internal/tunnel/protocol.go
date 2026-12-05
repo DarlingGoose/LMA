@@ -128,10 +128,18 @@ type InstalledPluginSummary struct {
 	Enabled bool   `json:"enabled"`
 }
 
+type LocalSkillSummary struct {
+	Slug         string `json:"slug"`
+	Name         string `json:"name,omitempty"`
+	Description  string `json:"description,omitempty"`
+	Instructions string `json:"instructions"`
+}
+
 type PluginsCapability struct {
 	Enabled            bool                     `json:"enabled"`
 	AllowRemoteInstall bool                     `json:"allow_remote_install"`
 	Installed          []InstalledPluginSummary `json:"installed,omitempty"`
+	Skills             []LocalSkillSummary      `json:"skills,omitempty"`
 }
 
 // DataCapability advertises a user-owned local private data connector without
@@ -212,16 +220,29 @@ type MCPAuthMetadata struct {
 	Scopes          []string `json:"scopes,omitempty"`
 }
 
+type MCPPromptArgument struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+}
+
+type MCPPromptSummary struct {
+	Name        string              `json:"name"`
+	Description string              `json:"description,omitempty"`
+	Arguments   []MCPPromptArgument `json:"arguments,omitempty"`
+}
+
 type MCPServerSummary struct {
-	ID              string           `json:"id"`
-	Name            string           `json:"name"`
-	Transport       string           `json:"transport"`
-	OwnerScope      string           `json:"owner_scope,omitempty"`
-	ProtocolVersion string           `json:"protocol_version,omitempty"`
-	CatalogRevision int64            `json:"catalog_revision"`
-	Healthy         bool             `json:"healthy"`
-	Auth            *MCPAuthMetadata `json:"auth,omitempty"`
-	Tools           []MCPToolSummary `json:"tools,omitempty"`
+	ID              string             `json:"id"`
+	Name            string             `json:"name"`
+	Transport       string             `json:"transport"`
+	OwnerScope      string             `json:"owner_scope,omitempty"`
+	ProtocolVersion string             `json:"protocol_version,omitempty"`
+	CatalogRevision int64              `json:"catalog_revision"`
+	Healthy         bool               `json:"healthy"`
+	Auth            *MCPAuthMetadata   `json:"auth,omitempty"`
+	Tools           []MCPToolSummary   `json:"tools,omitempty"`
+	Prompts         []MCPPromptSummary `json:"prompts,omitempty"`
 }
 
 type MCPCapability struct {

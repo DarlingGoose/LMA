@@ -5,7 +5,7 @@ export interface SlashCommandItem {
   command: string
   usage: string
   description: string
-  category: 'Help & Docs' | 'Tools' | 'Actions' | 'MCP Plugins'
+  category: 'Help & Docs' | 'Tools' | 'Actions' | 'Skills' | 'MCP Prompts' | 'MCP Plugins'
   icon: string
   immediate?: boolean
 }

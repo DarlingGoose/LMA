@@ -111,6 +111,12 @@ func newConnectCommand() *cobra.Command {
 					pluginsDir = defDir
 				}
 			}
+			skillsDir := strings.TrimSpace(v.GetString("skills-dir"))
+			if skillsDir == "" {
+				if defDir, err := plugins.DefaultSkillsDir(); err == nil {
+					skillsDir = defDir
+				}
+			}
 
 			if !enableOllama && !enableFiles && !enableData && !enableMCP && !enableWeb && !enablePlugins {
 				return fmt.Errorf("no services enabled; enable --ollama, --files, --data, --web, --plugins, and/or --mcp-config")
@@ -331,6 +337,7 @@ func newConnectCommand() *cobra.Command {
 				WebMCP:                   webSrv,
 				PluginRunner:             pluginRunner,
 				PluginsDir:               pluginsDir,
+				SkillsDir:                skillsDir,
 				AllowRemotePluginInstall: func() bool {
 					if cmd.Flags().Changed("allow-remote-plugin-install") || os.Getenv("LMA_ALLOW_REMOTE_PLUGIN_INSTALL") != "" {
 						return v.GetBool("allow-remote-plugin-install")
@@ -366,6 +373,7 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().String("web-config", "", "optional path to web.yaml")
 	cmd.Flags().Bool("plugins", true, "auto-load YAML plugins from ~/.config/lma/plugins/")
 	cmd.Flags().String("plugins-dir", "", "optional directory containing plugin YAML files")
+	cmd.Flags().String("skills-dir", "", "optional directory containing local SKILL.md files (default ~/.config/lma/skills)")
 	cmd.Flags().Bool("allow-remote-plugin-install", false, "opt-in: allow the connector owner to install/enable/disable/uninstall plugins remotely from the Plugin Store UI")
 	cmd.Flags().String("profile", "", "local profile name")
 	cmd.Flags().String("server", "", "API base URL override (must match profile credential origin)")
@@ -378,7 +386,7 @@ func newConnectCommand() *cobra.Command {
 		"mcp", "mcp-config",
 		"data", "data-config",
 		"web", "web-config",
-		"plugins", "plugins-dir", "allow-remote-plugin-install",
+		"plugins", "plugins-dir", "skills-dir", "allow-remote-plugin-install",
 		"profile", "server", "device-name", "capacity", "heartbeat-interval",
 	} {
 		_ = v.BindPFlag(key, cmd.Flags().Lookup(key))

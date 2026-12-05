@@ -4,7 +4,7 @@ interface StorePluginItem {
   slug: string
   name: string
   description: string
-  kind: 'mcp' | 'command'
+  kind: 'mcp' | 'command' | 'skill'
   tags: string[]
   yaml_manifest?: string
   manifest_sha256: string
@@ -13,6 +13,18 @@ interface StorePluginItem {
   trust_tier: 'official' | 'verified' | 'community'
   install_count: number
   created_at: string
+  updated_at: string
+}
+
+interface UserSkillItem {
+  id: string
+  slug: string
+  name: string
+  description: string
+  instructions: string
+  source: 'store' | 'custom' | 'connector'
+  connector_id?: string
+  enabled: boolean
   updated_at: string
 }
 
@@ -413,8 +425,101 @@ watch([sortBy, selectedTag, selectedKind, selectedTrust], () => {
   loadStore()
 })
 
+const mySkills = ref<UserSkillItem[]>([])
+const loadingSkills = ref(false)
+const importSkillOpen = ref(false)
+const importSkillMD = ref('')
+const importingSkill = ref(false)
+const enablingStoreSkill = ref(false)
+
+async function loadMySkills() {
+  loadingSkills.value = true
+  try {
+    const res = await api.request<{ skills?: UserSkillItem[] }>('/v1/skills')
+    mySkills.value = res.skills ?? []
+  } catch {
+    mySkills.value = []
+  } finally {
+    loadingSkills.value = false
+  }
+}
+
+async function handleImportSkillFile(e: Event) {
+  const input = e.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (!file) return
+  importSkillMD.value = await file.text()
+}
+
+async function importSkill() {
+  if (!importSkillMD.value.trim()) {
+    toast.add({ title: 'Paste or upload a SKILL.md file first', color: 'warning' })
+    return
+  }
+  importingSkill.value = true
+  try {
+    const saved = await api.request<UserSkillItem>('/v1/skills', {
+      method: 'POST',
+      body: { skill_md: importSkillMD.value },
+    })
+    toast.add({ title: `Skill "${saved.name}" imported`, description: `Available in chat as /${saved.slug} and via load_skill`, color: 'success' })
+    importSkillMD.value = ''
+    importSkillOpen.value = false
+    await loadMySkills()
+  } catch (e) {
+    toast.add({ title: 'Failed to import SKILL.md', description: String(e), color: 'error' })
+  } finally {
+    importingSkill.value = false
+  }
+}
+
+async function toggleUserSkill(sk: UserSkillItem) {
+  try {
+    await api.request(`/v1/skills/${encodeURIComponent(sk.slug)}`, {
+      method: 'PUT',
+      body: { enabled: !sk.enabled },
+    })
+    sk.enabled = !sk.enabled
+  } catch (e) {
+    toast.add({ title: 'Failed to update skill', description: String(e), color: 'error' })
+  }
+}
+
+async function deleteUserSkill(sk: UserSkillItem) {
+  try {
+    await api.request(`/v1/skills/${encodeURIComponent(sk.slug)}`, { method: 'DELETE' })
+    mySkills.value = mySkills.value.filter(s => s.id !== sk.id)
+    toast.add({ title: `Removed skill "${sk.name}"`, color: 'neutral' })
+  } catch (e) {
+    toast.add({ title: 'Failed to remove skill', description: String(e), color: 'error' })
+  }
+}
+
+async function installStoreSkill(slug: string) {
+  enablingStoreSkill.value = true
+  try {
+    const res = await api.request<StorePluginItem>(`/v1/plugins/store/${encodeURIComponent(slug)}/install`, {
+      method: 'POST',
+    })
+    if (inspectedPlugin.value?.slug === slug) {
+      inspectedPlugin.value = { ...inspectedPlugin.value, install_count: res.install_count }
+    }
+    await loadMySkills()
+    toast.add({
+      title: `Skill "${res.name}" enabled`,
+      description: `Use /${res.slug} in chat or let the model call load_skill automatically.`,
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({ title: 'Failed to enable skill', description: String(e), color: 'error' })
+  } finally {
+    enablingStoreSkill.value = false
+  }
+}
+
 onMounted(() => {
   loadStore()
+  loadMySkills()
   refreshConnectors()
 })
 </script>
@@ -430,6 +535,13 @@ onMounted(() => {
         </p>
       </div>
       <div class="flex items-center gap-2">
+        <UButton
+          icon="i-lucide-file-text"
+          color="neutral"
+          variant="outline"
+          label="Import SKILL.md"
+          @click="importSkillOpen = true"
+        />
         <UButton
           icon="i-lucide-upload"
           color="primary"
@@ -455,6 +567,62 @@ onMounted(() => {
       title="Always review a plugin manifest before installing"
       description="Plugins run locally on your connector machine. Inspect every command, argument, URL, and environment variable first — especially for Community plugins. Official and Verified badges indicate reviewed sources."
     />
+
+    <!-- My Skills (server-side & local connector-synced SKILL.md) -->
+    <div v-if="mySkills.length > 0" class="lma-panel p-4 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold text-highlighted flex items-center gap-1.5">
+            <UIcon name="i-lucide-sparkles" class="size-4 text-primary" />
+            My Skills ({{ mySkills.length }})
+          </h2>
+          <p class="text-xs text-muted">
+            Enabled skills appear in Chat's <code class="font-mono">/</code> menu and load on demand via <code class="font-mono">load_skill</code>. Local <code class="font-mono">~/.config/lma/skills/*/SKILL.md</code> files sync automatically on <code class="font-mono">lma connect</code>.
+          </p>
+        </div>
+      </div>
+      <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        <div
+          v-for="sk in mySkills"
+          :key="sk.id"
+          class="rounded-lg border border-muted bg-default p-3 flex flex-col justify-between gap-2 text-xs"
+        >
+          <div class="space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-highlighted truncate">{{ sk.name }}</span>
+              <UBadge
+                :color="sk.source === 'connector' ? 'info' : sk.source === 'store' ? 'primary' : 'neutral'"
+                variant="soft"
+                size="xs"
+                class="capitalize shrink-0"
+              >
+                {{ sk.source === 'connector' ? 'Local' : sk.source }}
+              </UBadge>
+            </div>
+            <p class="text-[11px] font-mono text-muted">/{{ sk.slug }}</p>
+            <p class="text-default line-clamp-2">{{ sk.description }}</p>
+          </div>
+          <div class="flex items-center justify-between gap-2 pt-1 border-t border-muted/60">
+            <UButton
+              size="xs"
+              :color="sk.enabled ? 'success' : 'neutral'"
+              :variant="sk.enabled ? 'soft' : 'outline'"
+              :label="sk.enabled ? 'Enabled' : 'Disabled'"
+              @click="toggleUserSkill(sk)"
+            />
+            <UButton
+              v-if="sk.source !== 'connector'"
+              size="xs"
+              color="error"
+              variant="ghost"
+              icon="i-lucide-trash-2"
+              aria-label="Remove skill"
+              @click="deleteUserSkill(sk)"
+            />
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- Search, Sort & Filters -->
     <div class="lma-panel p-4 space-y-3">
@@ -513,6 +681,7 @@ onMounted(() => {
           <option value="">All kinds</option>
           <option value="mcp">MCP servers</option>
           <option value="command">Command tools</option>
+          <option value="skill">Skills</option>
         </select>
 
         <select
@@ -730,8 +899,32 @@ onMounted(() => {
             </span>
           </label>
 
+          <!-- Server-side 1-click Skill enable (no local connector required!) -->
+          <div v-if="inspectedPlugin.kind === 'skill'" class="rounded-lg border border-primary/30 bg-primary/5 p-3 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <div class="space-y-0.5">
+                <p class="font-medium text-highlighted flex items-center gap-1.5">
+                  <UIcon name="i-lucide-sparkles" class="size-3.5 text-primary" />
+                  Server-side Skill — works everywhere
+                </p>
+                <p class="text-[11px] text-muted">
+                  No local connector or binaries needed. Enables immediately for your account on desktop and mobile.
+                </p>
+              </div>
+              <UButton
+                size="xs"
+                color="primary"
+                icon="i-lucide-check"
+                :label="mySkills.some(s => s.slug === inspectedPlugin?.slug) ? 'Re-sync Skill' : 'Enable Skill'"
+                :disabled="!reviewedConfirmed"
+                :loading="enablingStoreSkill"
+                @click="installStoreSkill(inspectedPlugin.slug)"
+              />
+            </div>
+          </div>
+
           <!-- Remote 1-click connector management (only when connector opted in with --allow-remote-plugin-install) -->
-          <div class="rounded-lg border border-muted bg-default p-3 space-y-2">
+          <div v-else class="rounded-lg border border-muted bg-default p-3 space-y-2">
             <div v-if="remoteCapableConnectors.length > 0" class="space-y-2">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="font-medium text-highlighted flex items-center gap-1.5">
@@ -862,6 +1055,43 @@ onMounted(() => {
           <div class="flex justify-end gap-2 pt-2">
             <UButton type="button" color="neutral" variant="ghost" label="Cancel" @click="publishOpen = false" />
             <UButton type="submit" color="primary" :loading="publishing" label="Publish plugin" />
+          </div>
+        </form>
+      </template>
+    </UModal>
+
+    <!-- Import SKILL.md Modal -->
+    <UModal v-model:open="importSkillOpen" title="Import SKILL.md" :ui="{ content: 'max-w-2xl' }">
+      <template #body>
+        <form class="space-y-3 text-xs" @submit.prevent="importSkill">
+          <p class="text-muted">
+            Paste any standard <code class="font-mono">SKILL.md</code> (with YAML frontmatter <code class="font-mono">name</code> + <code class="font-mono">description</code> and Markdown instructions) or upload a <code class="font-mono">.md</code> file.
+          </p>
+          <div class="flex items-center gap-2">
+            <input
+              type="file"
+              accept=".md,.markdown,.txt"
+              class="text-xs text-muted file:mr-2 file:rounded-md file:border file:border-muted file:bg-elevated file:px-2.5 file:py-1 file:text-xs file:text-default"
+              @change="handleImportSkillFile"
+            >
+          </div>
+          <UFormField label="SKILL.md content">
+            <UTextarea
+              v-model="importSkillMD"
+              :rows="12"
+              class="w-full font-mono text-[11px]"
+              placeholder="---
+name: Go Reviewer
+description: Reviews Go code for concurrency bugs and clean error handling.
+---
+# Go Reviewer
+..."
+              required
+            />
+          </UFormField>
+          <div class="flex justify-end gap-2 pt-2">
+            <UButton type="button" color="neutral" variant="ghost" label="Cancel" @click="importSkillOpen = false" />
+            <UButton type="submit" color="primary" icon="i-lucide-sparkles" :loading="importingSkill" label="Import & Enable Skill" />
           </div>
         </form>
       </template>

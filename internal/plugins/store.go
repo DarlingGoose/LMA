@@ -101,6 +101,9 @@ func MigrateStore(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("migrate plugin store: %w", err)
 		}
 	}
+	if err := MigrateSkills(ctx, db); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -188,6 +191,7 @@ func (s Store) SeedOfficialPresets(ctx context.Context) error {
 		"sysinfo":             {"system", "monitoring", "readonly", "command"},
 		"gpu-monitor":         {"gpu", "nvidia", "hardware", "monitoring", "readonly", "command"},
 		"amd-gpu-monitor":     {"gpu", "amd", "rocm", "hardware", "monitoring", "readonly", "command"},
+		"marp-slides":         {"slides", "powerpoint", "pptx", "pdf", "marp", "presentations", "command"},
 		"neofetch":            {"system", "hardware", "info", "readonly", "command"},
 		"kubectl-readonly":    {"kubernetes", "k8s", "homelab", "monitoring", "readonly", "command"},
 		"docker-readonly":     {"docker", "homelab", "monitoring", "readonly", "command"},

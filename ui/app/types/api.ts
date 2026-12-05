@@ -74,6 +74,9 @@ export interface ConnectorCapabilities {
   }
   files?: {
     enabled: boolean
+    allow_write?: boolean
+    allow_delete?: boolean
+    allow_execute?: boolean
     roots?: Array<{
       id: string
       label: string
@@ -187,6 +190,18 @@ export interface OAuthCredentialSummary {
   updated_at: string
 }
 
+export interface MCPPromptArgument {
+  name: string
+  description?: string
+  required?: boolean
+}
+
+export interface MCPPromptSummary {
+  name: string
+  description?: string
+  arguments?: MCPPromptArgument[]
+}
+
 export interface MCPServerRecord {
   id?: string
   connector_id: string
@@ -199,6 +214,18 @@ export interface MCPServerRecord {
   shared?: boolean
   auth?: MCPAuthMetadata
   tools?: MCPToolRecord[]
+  prompts?: MCPPromptSummary[]
+}
+
+export interface UserSkillRecord {
+  id: string
+  slug: string
+  name: string
+  description: string
+  instructions: string
+  source: 'store' | 'custom' | 'connector'
+  connector_id?: string
+  enabled: boolean
 }
 
 export interface MCPGrantRecord {
@@ -252,6 +279,9 @@ export interface ProjectRecord {
   my_role?: 'owner' | 'editor' | 'viewer'
   contributor_storage_notice?: string
   instructions?: string
+  default_model?: string
+  allowed_models?: string[]
+  allowed_mcp_servers?: string[]
   members?: ProjectMember[]
 }
 

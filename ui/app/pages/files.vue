@@ -48,6 +48,10 @@ const fileConnectors = computed(() =>
   connectors.value.filter(c => c.capabilities?.files?.enabled || c.connected),
 )
 
+const selectedFileConnector = computed(() =>
+  connectors.value.find(c => c.id === selectedConnectorId.value) ?? null,
+)
+
 const breadcrumbs = computed(() => {
   const parts = currentPath.value.split('/').filter(Boolean)
   const items = [{ label: quota.value?.friendly_root_name || 'Root', path: '' }]
@@ -387,9 +391,28 @@ onBeforeUnmount(() => {
 
     <!-- Quota summary -->
     <div v-if="quota" class="rounded-lg border border-muted bg-elevated px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-      <span class="font-medium text-highlighted">
-        Root: {{ quota.friendly_root_name }}
-      </span>
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="font-medium text-highlighted">
+          Root: {{ quota.friendly_root_name }}
+        </span>
+        <UBadge
+          v-if="selectedFileConnector?.capabilities?.files?.allow_execute"
+          color="success"
+          variant="subtle"
+          size="xs"
+        >
+          Go &amp; Python sandbox ready
+        </UBadge>
+        <UBadge
+          v-else
+          color="neutral"
+          variant="subtle"
+          size="xs"
+          title="Enable with: lma files init --execute docker"
+        >
+          Code sandbox: off
+        </UBadge>
+      </div>
       <span class="text-muted">
         Used {{ formatBytes(quota.used_bytes) }} / {{ formatBytes(quota.max_total_bytes) }}
         ({{ formatBytes(quota.remaining_bytes) }} remaining · {{ quota.file_count }}/{{ quota.max_file_count }} files)
