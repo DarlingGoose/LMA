@@ -180,7 +180,9 @@ func newSetupCommand() *cobra.Command {
 					SkipWhen:    func(a map[string]string) bool { return !hasFeatureSelected(a, "plugins") },
 					Options: []wizardOption{
 						{Value: "sysinfo", Label: "sysinfo", Description: "Disk usage, uptime & RAM (command, read-only)"},
+						{Value: "neofetch", Label: "neofetch", Description: "OS, kernel, CPU, GPU & RAM summary (neofetch / fastfetch)"},
 						{Value: "gpu-monitor", Label: "gpu-monitor", Description: "NVIDIA VRAM, temp & GPU processes via nvidia-smi"},
+						{Value: "amd-gpu-monitor", Label: "amd-gpu-monitor", Description: "AMD GPU VRAM, temp & power via rocm-smi / amd-smi"},
 						{Value: "docker-readonly", Label: "docker-readonly", Description: "Docker containers, stats & recent logs"},
 						{Value: "network-diag", Label: "network-diag", Description: "Read-only ping & DNS diagnostics"},
 						{Value: "context7", Label: "context7", Description: "Live library/framework docs MCP (npx)"},
