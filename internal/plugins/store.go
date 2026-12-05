@@ -186,7 +186,10 @@ func (s Store) SeedOfficialPresets(ctx context.Context) error {
 	}
 	presetTags := map[string][]string{
 		"sysinfo":             {"system", "monitoring", "readonly", "command"},
-		"gpu-monitor":         {"gpu", "hardware", "monitoring", "readonly", "command"},
+		"gpu-monitor":         {"gpu", "nvidia", "hardware", "monitoring", "readonly", "command"},
+		"amd-gpu-monitor":     {"gpu", "amd", "rocm", "hardware", "monitoring", "readonly", "command"},
+		"neofetch":            {"system", "hardware", "info", "readonly", "command"},
+		"kubectl-readonly":    {"kubernetes", "k8s", "homelab", "monitoring", "readonly", "command"},
 		"docker-readonly":     {"docker", "homelab", "monitoring", "readonly", "command"},
 		"network-diag":        {"network", "homelab", "readonly", "command"},
 		"git-readonly":        {"git", "dev", "readonly", "command"},

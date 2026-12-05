@@ -1,6 +1,7 @@
 <script setup lang="ts">
 const api = useApi()
 const toast = useToast()
+const { user } = useAuth()
 const {
   workspaces,
   pendingInvitations,
@@ -56,6 +57,133 @@ const linkExpiresHours = ref(168)
 const workspaceLinks = ref<WorkspaceInviteLinkUI[]>([])
 const creatingLink = ref(false)
 const latestWorkspaceLink = ref<string>('')
+
+// Shared workspace members, role management & live online presence
+interface WorkspaceMemberUI {
+  workspace_id: string
+  user_id: string
+  username?: string
+  role: 'owner' | 'editor' | 'viewer'
+  all_projects_access: boolean
+  joined_at: string
+}
+
+const membersWorkspaceId = ref('')
+const workspaceMembers = ref<WorkspaceMemberUI[]>([])
+const onlineUserIds = ref<Record<string, boolean>>({})
+const loadingMembers = ref(false)
+const updatingMemberId = ref('')
+
+const sharedWorkspaces = computed(() => workspaces.value.filter(w => w.kind === 'shared'))
+const selectedMembersWorkspace = computed(() =>
+  sharedWorkspaces.value.find(w => w.id === membersWorkspaceId.value) ?? null,
+)
+const canManageSelectedWorkspace = computed(() =>
+  (selectedMembersWorkspace.value?.role || '').toLowerCase() === 'owner',
+)
+
+async function loadWorkspaceMembers() {
+  if (!membersWorkspaceId.value) {
+    workspaceMembers.value = []
+    onlineUserIds.value = {}
+    return
+  }
+  loadingMembers.value = true
+  try {
+    const res = await api.request<{ members?: WorkspaceMemberUI[] }>(
+      `/v1/workspaces/${encodeURIComponent(membersWorkspaceId.value)}/members`,
+    )
+    workspaceMembers.value = res.members ?? []
+
+    // Fetch live presence across projects in this workspace to show who is currently online.
+    const wsProjects = projects.value.filter(p => p.workspace_id === membersWorkspaceId.value)
+    const presenceResults = await Promise.allSettled(
+      wsProjects.map(p =>
+        api.request<{ participants?: Array<{ user_id: string; state?: string }> }>(
+          `/v1/projects/${encodeURIComponent(p.id)}/presence`,
+        ),
+      ),
+    )
+    const online: Record<string, boolean> = {}
+    for (const r of presenceResults) {
+      if (r.status === 'fulfilled') {
+        for (const part of r.value.participants ?? []) {
+          if (part.user_id) {
+            online[part.user_id] = true
+          }
+        }
+      }
+    }
+    onlineUserIds.value = online
+  } catch {
+    workspaceMembers.value = []
+    onlineUserIds.value = {}
+  } finally {
+    loadingMembers.value = false
+  }
+}
+
+watch(membersWorkspaceId, () => {
+  loadWorkspaceMembers()
+})
+
+watch(
+  () => sharedWorkspaces.value.map(w => w.id).join('|'),
+  () => {
+    if (!membersWorkspaceId.value && sharedWorkspaces.value.length > 0) {
+      membersWorkspaceId.value = sharedWorkspaces.value[0]?.id ?? ''
+    }
+  },
+  { immediate: true },
+)
+
+async function updateMemberPermission(member: WorkspaceMemberUI, role: 'owner' | 'editor' | 'viewer', allProjectsAccess: boolean) {
+  if (!membersWorkspaceId.value) return
+  updatingMemberId.value = member.user_id
+  try {
+    await api.request(
+      `/v1/workspaces/${encodeURIComponent(membersWorkspaceId.value)}/members/${encodeURIComponent(member.user_id)}`,
+      {
+        method: 'PUT',
+        body: {
+          role,
+          all_projects_access: allProjectsAccess,
+        },
+      },
+    )
+    toast.add({
+      title: `Updated @${member.username || member.user_id.slice(0, 8)} to ${role}`,
+      color: 'success',
+    })
+    await loadWorkspaceMembers()
+  } catch (e) {
+    toast.add({ title: 'Update failed', description: String(e), color: 'error' })
+  } finally {
+    updatingMemberId.value = ''
+  }
+}
+
+async function removeMember(member: WorkspaceMemberUI) {
+  if (!membersWorkspaceId.value) return
+  updatingMemberId.value = member.user_id
+  try {
+    await api.request(
+      `/v1/workspaces/${encodeURIComponent(membersWorkspaceId.value)}/members/${encodeURIComponent(member.user_id)}`,
+      { method: 'DELETE' },
+    )
+    const isSelf = member.user_id === user.value?.id
+    toast.add({
+      title: isSelf ? 'Left workspace' : `Removed @${member.username || member.user_id.slice(0, 8)}`,
+      color: 'success',
+    })
+    await refreshAll()
+    await loadWorkspaceMembers()
+  } catch (e) {
+    toast.add({ title: 'Remove failed', description: String(e), color: 'error' })
+  } finally {
+    updatingMemberId.value = ''
+  }
+}
 
 async function loadWorkspaceLinks() {
   if (!linkWorkspaceId.value) {
@@ -345,6 +473,125 @@ onMounted(refreshAll)
               </UBadge>
             </li>
           </ul>
+        </UCard>
+
+        <UCard class="lma-panel">
+          <template #header>
+            <div class="flex items-center justify-between gap-2">
+              <h2 class="text-sm font-semibold text-highlighted">Shared Workspace Members &amp; Permissions</h2>
+              <UButton
+                v-if="membersWorkspaceId"
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                icon="i-lucide-refresh-cw"
+                :loading="loadingMembers"
+                aria-label="Refresh members"
+                @click="loadWorkspaceMembers"
+              />
+            </div>
+          </template>
+
+          <div v-if="sharedWorkspaces.length === 0" class="text-xs text-muted py-3">
+            Create or join a shared workspace to manage members and see who is online.
+          </div>
+
+          <div v-else class="space-y-3 text-xs">
+            <select
+              v-model="membersWorkspaceId"
+              aria-label="Select shared workspace to manage members"
+              class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+            >
+              <option v-for="ws in sharedWorkspaces" :key="ws.id" :value="ws.id">
+                {{ ws.name }} ({{ ws.role || 'owner' }})
+              </option>
+            </select>
+
+            <p v-if="loadingMembers" class="text-muted py-2">Loading members…</p>
+            <p v-else-if="workspaceMembers.length === 0" class="text-muted py-2">No members found.</p>
+
+            <ul v-else class="space-y-2">
+              <li
+                v-for="m in workspaceMembers"
+                :key="m.user_id"
+                class="rounded-lg border border-muted bg-default p-2.5 flex flex-wrap items-center justify-between gap-2"
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <div class="relative shrink-0">
+                    <UserAvatar :username="m.username || m.user_id.slice(0, 8)" size="xs" />
+                    <span
+                      v-if="onlineUserIds[m.user_id]"
+                      class="absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full bg-success ring-2 ring-default"
+                      title="Currently online in this workspace"
+                    />
+                  </div>
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-1.5">
+                      <span class="font-medium text-highlighted truncate">
+                        @{{ m.username || m.user_id.slice(0, 8) }}
+                      </span>
+                      <UBadge v-if="m.user_id === user?.id" color="neutral" variant="subtle" size="xs">
+                        You
+                      </UBadge>
+                      <UBadge v-if="onlineUserIds[m.user_id]" color="success" variant="soft" size="xs">
+                        Online
+                      </UBadge>
+                    </div>
+                    <p class="text-[11px] text-muted">
+                      {{ m.all_projects_access ? 'All projects' : 'Invited projects' }}
+                    </p>
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <template v-if="canManageSelectedWorkspace && m.user_id !== user?.id">
+                    <select
+                      :value="m.role"
+                      :disabled="updatingMemberId === m.user_id"
+                      aria-label="Member role"
+                      class="rounded-md border border-default bg-elevated px-2 py-1 text-xs text-default"
+                      @change="updateMemberPermission(m, ($event.target as HTMLSelectElement).value as 'owner' | 'editor' | 'viewer', m.all_projects_access)"
+                    >
+                      <option value="owner">Owner</option>
+                      <option value="editor">Editor</option>
+                      <option value="viewer">Viewer</option>
+                    </select>
+                    <UButton
+                      size="xs"
+                      :color="m.all_projects_access ? 'primary' : 'neutral'"
+                      :variant="m.all_projects_access ? 'soft' : 'outline'"
+                      :disabled="updatingMemberId === m.user_id"
+                      :label="m.all_projects_access ? 'All projects' : 'Scoped'"
+                      @click="updateMemberPermission(m, m.role, !m.all_projects_access)"
+                    />
+                    <UButton
+                      size="xs"
+                      color="error"
+                      variant="ghost"
+                      icon="i-lucide-user-minus"
+                      :loading="updatingMemberId === m.user_id"
+                      label="Remove"
+                      @click="removeMember(m)"
+                    />
+                  </template>
+                  <template v-else>
+                    <UBadge color="neutral" variant="soft" size="xs" class="capitalize">
+                      {{ m.role }}
+                    </UBadge>
+                    <UButton
+                      v-if="m.user_id === user?.id && m.role !== 'owner'"
+                      size="xs"
+                      color="error"
+                      variant="ghost"
+                      :loading="updatingMemberId === m.user_id"
+                      label="Leave"
+                      @click="removeMember(m)"
+                    />
+                  </template>
+                </div>
+              </li>
+            </ul>
+          </div>
         </UCard>
 
         <UCard class="lma-panel">

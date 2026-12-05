@@ -203,6 +203,13 @@ func (s Service) HandleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	// Create a default "General" hosted project so the new shared workspace is immediately selectable in Chat.
+	_, _ = s.Store.CreateProject(r.Context(), CreateProjectInput{
+		WorkspaceID: ws.ID,
+		ActorUserID: userID,
+		Name:        "General",
+		StorageMode: StorageHosted,
+	})
 	s.audit(r.Context(), userID, "workspace.create", "workspace", ws.ID, ws.ID, "allow", http.StatusCreated)
 	writeJSON(w, http.StatusCreated, ws)
 }
@@ -330,6 +337,13 @@ func (s Service) HandleListWorkspaceMembers(w http.ResponseWriter, r *http.Reque
 	}
 	if members == nil {
 		members = []WorkspaceMember{}
+	}
+	if s.Users != nil {
+		for i := range members {
+			if u, err := s.Users.GetUserByID(r.Context(), members[i].UserID); err == nil && u != nil {
+				members[i].Username = u.Username
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"members": members})
 }

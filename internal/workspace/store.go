@@ -85,6 +85,7 @@ type Workspace struct {
 type WorkspaceMember struct {
 	WorkspaceID       string    `json:"workspace_id"`
 	UserID            string    `json:"user_id"`
+	Username          string    `json:"username,omitempty"`
 	Role              Role      `json:"role"`
 	AllProjectsAccess bool      `json:"all_projects_access"`
 	JoinedAt          time.Time `json:"joined_at"`

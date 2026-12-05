@@ -440,6 +440,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		EphemeralMessages  []ephemeralMsg            `json:"ephemeral_messages"`
 		AllowUnsaved       bool                      `json:"allow_unsaved"`
 		AutoCompact        *bool                     `json:"auto_compact"`
+		Timezone           string                    `json:"timezone"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -678,8 +679,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	budget := s.ContextBudgetChars
 	if budget <= 0 {
 		if modelCtxTokens > 0 {
-			// Trigger auto-compaction at ~75% of the model's context window (approx 4 chars/token).
-			budget = int(float64(modelCtxTokens) * 0.75 * 4)
+			// Full model context window in approx chars (4 chars/token); ShouldAutoCompact triggers at 80%.
+			budget = modelCtxTokens * 4
 		} else {
 			budget = DefaultContextBudgetChars
 		}
@@ -744,14 +745,39 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	instRevID = usedRevID
 
 	// Build Ollama tool definitions for explicitly allowed MCP and built-in tools.
+	deniedTools := make(map[string]bool)
+	for _, spec := range req.AllowedTools {
+		if strings.EqualFold(spec.Policy, "deny") {
+			deniedTools[spec.ServerID+"__"+spec.ToolName] = true
+		}
+	}
 	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, activeConnectorID, req.AllowedTools)
+	discDefs, discMap := s.resolveDiscoverableMCPTools(r.Context(), userID, activeConnectorID, toolMap, deniedTools)
+
 	var lazyCatalog *LazyToolCatalog
 	if len(ollamaTools) > LazyToolThreshold {
-		lazyCatalog = NewLazyToolCatalog(ollamaTools, toolMap)
+		combinedDefs := append(append([]map[string]any(nil), ollamaTools...), discDefs...)
+		combinedMap := make(map[string]allowedToolSpec, len(toolMap)+len(discMap))
+		for k, v := range toolMap {
+			combinedMap[k] = v
+		}
+		for k, v := range discMap {
+			if _, exists := combinedMap[k]; !exists {
+				combinedMap[k] = v
+			}
+		}
+		lazyCatalog = NewLazyToolCatalog(combinedDefs, combinedMap)
 		ollamaTools = []map[string]any{lazyCatalog.MetaToolDef()}
 		toolMap = map[string]allowedToolSpec{
 			ToolFindMCPTools: {ServerID: "lma_mcp", ToolName: "find_tools"},
 		}
+	} else if len(discDefs) > 0 {
+		lazyCatalog = NewLazyToolCatalog(discDefs, discMap)
+		if toolMap == nil {
+			toolMap = make(map[string]allowedToolSpec)
+		}
+		ollamaTools = append(ollamaTools, lazyCatalog.MetaToolDef())
+		toolMap[ToolFindMCPTools] = allowedToolSpec{ServerID: "lma_mcp", ToolName: "find_tools"}
 	}
 	if !unsaved && backend != nil {
 		ollamaTools, toolMap = registerBuiltInMemoryAndHistoryTools(ollamaTools, toolMap, true, memoryOptIn)
@@ -1167,9 +1193,10 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				toolErr = fmt.Errorf("user denied permission to run tool %s", spec.ToolName)
 			} else if spec.ServerID == BuiltinServerID {
 				toolOut, toolErr = s.invokeBuiltinTool(turnCtx, builtinToolContext{
-					backend:   backend,
-					projectID: projID,
-					unsaved:   unsaved,
+					backend:      backend,
+					projectID:    projID,
+					unsaved:      unsaved,
+					userTimezone: req.Timezone,
 				}, spec, tc.Function.Arguments)
 			} else if spec.ServerID == "lma_files" && spec.ToolName == "write" && s.Files != nil {
 				fileKey, _ := tc.Function.Arguments["file"].(string)
@@ -1432,7 +1459,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		"used_tokens":             usedTokens,
 		"limit_tokens":            limitTokens,
 		"percent":                 pct,
-		"auto_compact_at_percent": 75,
+		"auto_compact_at_percent": 80,
 		"auto_compact_enabled":    conv.AutoCompact,
 		"source":                  ctxSource,
 	}
@@ -1705,6 +1732,121 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 			"function": map[string]any{
 				"name":        alias,
 				"description": "[Untrusted MCP tool description] " + best.tool.Description,
+				"parameters":  params,
+			},
+		})
+	}
+	return defs, byName
+}
+
+// resolveDiscoverableMCPTools returns authorized, online, non-denied MCP tools that were
+// not explicitly enabled in the chat. They are loaded into LazyToolCatalog with Policy: "ask"
+// so the model can discover them on demand via lma_mcp__find_tools and prompt the user for
+// interactive approval before executing them.
+func (s *Service) resolveDiscoverableMCPTools(
+	ctx context.Context,
+	userID, activeConnectorID string,
+	alreadyLoaded map[string]allowedToolSpec,
+	denied map[string]bool,
+) ([]map[string]any, map[string]allowedToolSpec) {
+	if s.MCPStore.DB == nil {
+		return nil, nil
+	}
+	type taggedServer struct {
+		srv     mcp.RegisteredServer
+		isOwned bool
+	}
+	var servers []taggedServer
+	if owned, err := s.MCPStore.ListOwnerServers(ctx, userID); err == nil {
+		for _, srv := range owned {
+			servers = append(servers, taggedServer{srv: srv, isOwned: true})
+		}
+	}
+	if granted, err := s.MCPStore.ListGrantedServers(ctx, userID, []string{"user:" + userID}); err == nil {
+		for _, srv := range granted {
+			servers = append(servers, taggedServer{srv: srv, isOwned: false})
+		}
+	}
+	if len(servers) == 0 {
+		return nil, nil
+	}
+
+	now := time.Now().UTC()
+	connCache := make(map[string]tunnel.ConnectorRecord)
+	getConn := func(connID string) (tunnel.ConnectorRecord, bool) {
+		if rec, ok := connCache[connID]; ok {
+			return rec, true
+		}
+		rec, err := s.Connectors.GetConnector(ctx, connID)
+		if err != nil {
+			return tunnel.ConnectorRecord{}, false
+		}
+		connCache[connID] = rec
+		return rec, true
+	}
+
+	bestByAlias := make(map[string]mcpServerCandidate)
+	for _, entry := range servers {
+		srv := entry.srv
+		online := srv.Enabled && srv.Healthy && now.Before(srv.LeaseExpiresAt)
+		activeCount := 0
+		if rec, ok := getConn(srv.ConnectorID); ok {
+			online = online && rec.IsRoutable(now)
+			activeCount = rec.ActiveCount
+		}
+		if !online {
+			continue
+		}
+		tools := srv.Tools
+		if len(tools) == 0 {
+			tools, _ = s.MCPStore.ListServerTools(ctx, srv.ConnectorID, srv.ServerID)
+		}
+		for _, t := range tools {
+			alias := srv.ServerID + "__" + t.Name
+			if _, loaded := alreadyLoaded[alias]; loaded {
+				continue
+			}
+			if denied[alias] {
+				continue
+			}
+			cand := mcpServerCandidate{
+				server:      srv,
+				tool:        t,
+				isOwned:     entry.isOwned,
+				online:      online,
+				isActive:    activeConnectorID != "" && srv.ConnectorID == activeConnectorID,
+				activeCount: activeCount,
+			}
+			if prev, exists := bestByAlias[alias]; !exists || mcpCandidateBetter(cand, prev) {
+				bestByAlias[alias] = cand
+			}
+		}
+	}
+
+	if len(bestByAlias) == 0 {
+		return nil, nil
+	}
+	var defs []map[string]any
+	byName := make(map[string]allowedToolSpec, len(bestByAlias))
+	for alias, best := range bestByAlias {
+		byName[alias] = allowedToolSpec{
+			ServerID:    best.server.ServerID,
+			ToolName:    best.tool.Name,
+			ConnectorID: best.server.ConnectorID,
+			Policy:      "ask", // Always require explicit user approval for tools not pre-enabled in the chat!
+		}
+		var params any = map[string]any{"type": "object"}
+		if len(best.tool.InputSchema) > 0 {
+			var parsed any
+			if err := json.Unmarshal(best.tool.InputSchema, &parsed); err == nil {
+				params = parsed
+			}
+		}
+		defs = append(defs, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        alias,
+				"description": "[Untrusted MCP tool description — requires user approval] " + best.tool.Description,
 				"parameters":  params,
 			},
 		})

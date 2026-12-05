@@ -127,7 +127,7 @@ func (c *LazyToolCatalog) MetaToolDef() map[string]any {
 		"type": "function",
 		"function": map[string]any{
 			"name":        ToolFindMCPTools,
-			"description": fmt.Sprintf("Search and load from %d available MCP tools across servers [%s]. Call this first when you need an external tool.", len(c.entries), strings.Join(srvList, ", ")),
+			"description": fmt.Sprintf("Search and load from %d available MCP/plugin tools across servers [%s]. Tools not pre-enabled in this chat will prompt the user for approval before running.", len(c.entries), strings.Join(srvList, ", ")),
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

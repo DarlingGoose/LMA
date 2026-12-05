@@ -130,10 +130,15 @@ export interface OllamaModelInfo {
   name: string
   size?: number
   digest?: string
+  family?: string
+  parameter_size?: string
+  quantization?: string
   modified_at?: string
   running?: boolean
   loaded?: boolean
   context_length?: number
+  capabilities?: string[]
+  capability_source?: string
 }
 
 export interface ModelPullPreflight {

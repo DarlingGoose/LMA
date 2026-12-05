@@ -395,7 +395,7 @@ lma plugin remove mytool
 Open **Plugins** (\`/plugins\`) in the top navigation bar to browse, search, filter by tags (\`#gpu\`, \`#docker\`, \`#dev\`, \`#web\`, \`#database\`, \`#readonly\`), and sort by **Popular** (unique installs) or **Newest**.
 
 Every store plugin displays its author, unique install count, SHA-256 manifest digest, and a trust badge:
-- **Official** — Curated starter plugins shipped with LMA (\`sysinfo\`, \`gpu-monitor\`, \`docker-readonly\`, \`network-diag\`, \`git-readonly\`, \`context7\`, \`sequential-thinking\`, \`fetch-mcp\`, \`playwright\`, \`github\`, \`postgres-readonly\`, \`sqlite-mcp\`).
+- **Official** — Curated starter plugins shipped with LMA (\`sysinfo\`, \`gpu-monitor\`, \`amd-gpu-monitor\`, \`kubectl-readonly\`, \`docker-readonly\`, \`network-diag\`, \`git-readonly\`, \`context7\`, \`sequential-thinking\`, \`fetch-mcp\`, \`playwright\`, \`github\`, \`postgres-readonly\`, \`sqlite-mcp\`).
 - **Verified** — Reviewed by a platform administrator.
 - **Community** — Published by another signed-in user.
 

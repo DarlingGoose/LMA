@@ -266,6 +266,95 @@ async function deletePlugin(slug: string) {
   }
 }
 
+const BUILTIN_TEST_PROMPTS: Record<string, string[]> = {
+  'sysinfo': [
+    'Check my machine uptime, CPU load, memory, and disk usage.',
+    'Report which filesystems are running low on disk space.',
+  ],
+  'gpu-monitor': [
+    'Check my NVIDIA GPU utilization, VRAM usage, and temperature right now.',
+    'Show a compact summary of all GPUs and their free VRAM.',
+  ],
+  'amd-gpu-monitor': [
+    'Check my AMD GPU utilization, VRAM usage, and temperature.',
+    'List running compute processes on my AMD GPU.',
+  ],
+  'kubectl-readonly': [
+    'Check the health of my Kubernetes nodes and list pods in the default namespace.',
+    'Show recent Kubernetes events in the default namespace and flag any warnings.',
+  ],
+  'docker-readonly': [
+    'List all running Docker containers and their CPU/memory usage.',
+    'Show any unhealthy or restarting Docker containers.',
+  ],
+  'network-diag': [
+    'List listening TCP/UDP ports and check DNS resolution for github.com.',
+  ],
+  'git-readonly': [
+    'Summarize the current git status and last 10 commits in my repo.',
+  ],
+  'context7': [
+    'Use Context7 to look up the latest Nuxt 4 documentation for useFetch.',
+  ],
+  'sequential-thinking': [
+    'Use sequential thinking to design a zero-downtime database migration plan.',
+  ],
+  'fetch-mcp': [
+    'Fetch https://example.com and summarize the page contents.',
+  ],
+  'playwright': [
+    'Open https://example.com in Playwright and verify the page title and links.',
+  ],
+  'github': [
+    'List my open GitHub pull requests and summarize any failing checks.',
+  ],
+  'postgres-readonly': [
+    'List the tables in my PostgreSQL database and show their row counts.',
+  ],
+  'sqlite-mcp': [
+    'List the tables and schema in my configured SQLite database.',
+  ],
+}
+
+function getTestPrompts(plugin: StorePluginItem): string[] {
+  const fromYaml: string[] = []
+  if (plugin.yaml_manifest) {
+    const lines = plugin.yaml_manifest.split('\n')
+    let inSection = false
+    for (const line of lines) {
+      if (/^example_prompts:\s*$/.test(line.trim())) {
+        inSection = true
+        continue
+      }
+      if (inSection) {
+        const m = line.match(/^\s+-\s+(.+)$/)
+        if (m && m[1]) {
+          const cleaned = m[1].trim().replace(/^["']|["']$/g, '')
+          if (cleaned) fromYaml.push(cleaned)
+        } else if (line.trim() !== '' && !line.startsWith(' ')) {
+          inSection = false
+        }
+      }
+    }
+  }
+  if (fromYaml.length > 0) return fromYaml
+  const preset = BUILTIN_TEST_PROMPTS[plugin.slug.toLowerCase()]
+  if (preset && preset.length > 0) return preset
+  return [`Use the ${plugin.name} plugin tools to run a quick read-only status check.`]
+}
+
+function tryPromptInChat(slug: string, prompt: string) {
+  inspectOpen.value = false
+  const query: Record<string, string> = {
+    prompt,
+    plugin: slug,
+  }
+  if (targetConnectorId.value) {
+    query.connector = targetConnectorId.value
+  }
+  navigateTo({ path: '/', query })
+}
+
 watch([sortBy, selectedTag, selectedKind, selectedTrust], () => {
   loadStore()
 })
@@ -524,6 +613,34 @@ onMounted(() => {
           <div class="space-y-1.5">
             <p class="font-semibold text-highlighted">Full YAML Manifest</p>
             <pre class="rounded-lg border border-muted bg-default p-3 font-mono text-[11px] overflow-x-auto max-h-72 overflow-y-auto text-default">{{ inspectedPlugin.yaml_manifest }}</pre>
+          </div>
+
+          <!-- Test Prompts: click after installing to open a new chat pre-filled with the prompt & plugin tools enabled -->
+          <div class="rounded-lg border border-primary/30 bg-primary/5 p-3 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <p class="font-semibold text-highlighted flex items-center gap-1.5">
+                <UIcon name="i-lucide-sparkles" class="size-3.5 text-primary" />
+                Test Prompts — Try in Chat
+              </p>
+              <span class="text-[11px] text-muted">
+                Opens a new chat with this plugin enabled
+              </span>
+            </div>
+            <div class="space-y-1.5">
+              <button
+                v-for="(promptText, idx) in getTestPrompts(inspectedPlugin)"
+                :key="idx"
+                type="button"
+                class="w-full text-left rounded-md border border-muted bg-default hover:border-primary/60 hover:bg-accented/30 px-2.5 py-2 text-xs text-default transition-colors flex items-center justify-between gap-2 group"
+                @click="tryPromptInChat(inspectedPlugin.slug, promptText)"
+              >
+                <span class="leading-snug">{{ promptText }}</span>
+                <span class="text-[11px] font-medium text-primary shrink-0 flex items-center gap-1 opacity-80 group-hover:opacity-100">
+                  Try
+                  <UIcon name="i-lucide-arrow-up-right" class="size-3" />
+                </span>
+              </button>
+            </div>
           </div>
 
           <label class="flex items-start gap-2 rounded-lg border border-muted bg-muted/30 p-3 cursor-pointer">

@@ -217,3 +217,46 @@ func TestBuiltinCurrentTimeAndOfflineChatMemorySearch(t *testing.T) {
 		t.Fatalf("expected graceful offline memory_search message, got out=%q err=%v", memOut, err)
 	}
 }
+
+func TestFetchLinkPreviewOpenGraphAndSSRF(t *testing.T) {
+	ogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><head>
+			<meta property="og:title" content="Tokyo Weather Forecast" />
+			<meta property="og:description" content="Light rain expected in Tokyo today." />
+			<meta property="og:site_name" content="AccuWeather" />
+			<meta property="og:image" content="/img/rain.png" />
+		</head><body>ok</body></html>`))
+	}))
+	defer ogSrv.Close()
+
+	// Loopback must be blocked by default.
+	defaultSvc := &Service{}
+	if _, err := defaultSvc.FetchLinkPreview(context.Background(), "http://127.0.0.1:8080/secret"); err == nil {
+		t.Fatal("expected loopback URL to be blocked")
+	}
+
+	pubClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			cloned := req.Clone(req.Context())
+			cloned.URL.Scheme = "http"
+			cloned.URL.Host = strings.TrimPrefix(ogSrv.URL, "http://")
+			resp, err := ogSrv.Client().Transport.RoundTrip(cloned)
+			if resp != nil {
+				resp.Request = req
+			}
+			return resp, err
+		}),
+	}
+	svc := &Service{
+		WebHTTPClient: pubClient,
+		WebLookupIP:   func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("93.184.216.34")}, nil },
+	}
+	lp, err := svc.FetchLinkPreview(context.Background(), "https://weather.example.com/tokyo")
+	if err != nil {
+		t.Fatalf("FetchLinkPreview failed: %v", err)
+	}
+	if lp.Title != "Tokyo Weather Forecast" || lp.SiteName != "AccuWeather" || lp.Image != "https://weather.example.com/img/rain.png" {
+		t.Fatalf("unexpected link preview: %+v", lp)
+	}
+}

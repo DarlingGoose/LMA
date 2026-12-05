@@ -6,6 +6,16 @@ const api = useApi()
 const toast = useToast()
 const { user, fetchUser } = useAuth()
 const { themes, activeTheme, setTheme, resetToSystemDefault } = useTheme()
+const {
+  browserEnabled: browserNotifEnabled,
+  notifyReplies: browserNotifReplies,
+  permission: browserNotifPermission,
+  init: initNotifications,
+  setBrowserEnabled: setBrowserNotifEnabled,
+  setNotifyReplies: setBrowserNotifReplies,
+  sendTestNotification,
+} = useNotifications()
+const { manualTimezone, browserTimezone, effectiveTimezone, timezoneOptions, setTimezone } = useUserTimezone()
 const { storageMode, activeProjectId, refreshStorageMode } = useWorkspaceContext()
 
 type SettingsTab = 'appearance' | 'instructions' | 'memory' | 'storage' | 'sharing' | 'integrations' | 'invites'
@@ -835,6 +845,162 @@ const newOAuthClientID = ref('')
 const newOAuthScopes = ref('')
 const trustConnectorInput = ref<Record<string, string>>({})
 
+interface PublicOAuthProvider {
+  id: string
+  name: string
+  configured: boolean
+  enabled: boolean
+  default_scopes?: string[]
+}
+
+interface AdminOAuthProvider {
+  id: string
+  name: string
+  auth_url: string
+  token_url: string
+  client_id: string
+  default_scopes?: string[]
+  extra_auth_params?: Record<string, string>
+  enabled: boolean
+  has_client_secret: boolean
+}
+
+interface AdminOAuthTemplate {
+  id: string
+  name: string
+  auth_url: string
+  token_url: string
+  default_scopes?: string[]
+  extra_auth_params?: Record<string, string>
+  docs_hint?: string
+}
+
+const publicOAuthProviders = ref<PublicOAuthProvider[]>([])
+const oauthCallbackURL = ref('')
+const adminOAuthProviders = ref<AdminOAuthProvider[]>([])
+const adminOAuthTemplates = ref<AdminOAuthTemplate[]>([])
+const adminOAuthSaving = ref(false)
+
+const admProvID = ref('google')
+const admProvName = ref('Google (Gmail / Calendar / Drive)')
+const admProvAuthURL = ref('https://accounts.google.com/o/oauth2/v2/auth')
+const admProvTokenURL = ref('https://oauth2.googleapis.com/token')
+const admProvClientID = ref('')
+const admProvClientSecret = ref('')
+const admProvScopes = ref('https://www.googleapis.com/auth/gmail.readonly')
+const admProvExtraParams = ref<Record<string, string>>({ access_type: 'offline', prompt: 'consent' })
+const admProvHint = ref('')
+
+function applyAdminOAuthTemplate(tpl: AdminOAuthTemplate) {
+  admProvID.value = tpl.id
+  admProvName.value = tpl.name
+  admProvAuthURL.value = tpl.auth_url
+  admProvTokenURL.value = tpl.token_url
+  admProvScopes.value = (tpl.default_scopes ?? []).join(' ')
+  admProvExtraParams.value = { ...(tpl.extra_auth_params ?? {}) }
+  admProvHint.value = tpl.docs_hint || ''
+  const existing = adminOAuthProviders.value.find(p => p.id === tpl.id)
+  admProvClientID.value = existing?.client_id || ''
+  admProvClientSecret.value = ''
+}
+
+function editExistingAdminOAuthProvider(p: AdminOAuthProvider) {
+  admProvID.value = p.id
+  admProvName.value = p.name
+  admProvAuthURL.value = p.auth_url
+  admProvTokenURL.value = p.token_url
+  admProvClientID.value = p.client_id
+  admProvClientSecret.value = ''
+  admProvScopes.value = (p.default_scopes ?? []).join(' ')
+  admProvExtraParams.value = { ...(p.extra_auth_params ?? {}) }
+  admProvHint.value = adminOAuthTemplates.value.find(t => t.id === p.id)?.docs_hint || ''
+}
+
+async function loadPublicOAuthProviders() {
+  try {
+    const res = await api.request<{ providers?: PublicOAuthProvider[]; callback_url?: string }>('/v1/integrations/oauth/providers')
+    publicOAuthProviders.value = res.providers ?? []
+    if (res.callback_url) oauthCallbackURL.value = res.callback_url
+  } catch {
+    publicOAuthProviders.value = []
+  }
+}
+
+async function loadAdminOAuthProviders() {
+  if (!user.value?.is_admin) return
+  try {
+    const res = await api.request<{
+      providers?: AdminOAuthProvider[]
+      templates?: AdminOAuthTemplate[]
+      callback_url?: string
+    }>('/v1/admin/oauth-providers')
+    adminOAuthProviders.value = res.providers ?? []
+    adminOAuthTemplates.value = res.templates ?? []
+    if (res.callback_url) oauthCallbackURL.value = res.callback_url
+  } catch {
+    adminOAuthProviders.value = []
+  }
+}
+
+async function saveAdminOAuthProvider() {
+  const id = admProvID.value.trim().toLowerCase()
+  if (!id || !admProvClientID.value.trim()) {
+    toast.add({ title: 'Provider ID and Client ID are required', color: 'warning' })
+    return
+  }
+  adminOAuthSaving.value = true
+  try {
+    const scopes = admProvScopes.value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
+    await api.request(`/v1/admin/oauth-providers/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: {
+        name: admProvName.value.trim() || id,
+        auth_url: admProvAuthURL.value.trim(),
+        token_url: admProvTokenURL.value.trim(),
+        client_id: admProvClientID.value.trim(),
+        client_secret: admProvClientSecret.value.trim() || undefined,
+        default_scopes: scopes,
+        extra_auth_params: admProvExtraParams.value,
+        enabled: true,
+      },
+    })
+    admProvClientSecret.value = ''
+    toast.add({ title: `Saved ${id} OAuth provider`, description: 'Users can now sign in with this provider in Integrations & OAuth.', color: 'success' })
+    await Promise.allSettled([loadAdminOAuthProviders(), loadPublicOAuthProviders()])
+  } catch (e) {
+    toast.add({ title: 'Save failed', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  } finally {
+    adminOAuthSaving.value = false
+  }
+}
+
+async function deleteAdminOAuthProvider(id: string) {
+  try {
+    await api.request(`/v1/admin/oauth-providers/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    toast.add({ title: `Removed ${id} OAuth provider`, color: 'success' })
+    await Promise.allSettled([loadAdminOAuthProviders(), loadPublicOAuthProviders()])
+  } catch (e) {
+    toast.add({ title: 'Delete failed', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  }
+}
+
+async function quickConnectProvider(prov: PublicOAuthProvider) {
+  try {
+    const res = await api.request<{ authorize_url: string }>('/v1/integrations/oauth/start', {
+      method: 'POST',
+      body: {
+        integration_key: prov.id,
+        provider: prov.id,
+      },
+    })
+    if (res.authorize_url) {
+      window.location.href = res.authorize_url
+    }
+  } catch (e) {
+    toast.add({ title: `Could not start ${prov.name} login`, description: e instanceof Error ? e.message : String(e), color: 'error' })
+  }
+}
+
 async function loadOAuthIntegrations() {
   oauthLoading.value = true
   try {
@@ -919,6 +1085,7 @@ async function disconnectOAuthIntegration(integrationKey: string) {
 }
 
 onMounted(async () => {
+  initNotifications()
   const qTab = String(route.query.tab || '')
   if (qTab === 'integrations' || qTab === 'sharing' || qTab === 'storage' || qTab === 'memory' || qTab === 'instructions' || qTab === 'appearance') {
     activeTab.value = qTab as SettingsTab
@@ -933,6 +1100,8 @@ onMounted(async () => {
     loadApps(),
     loadItemShares(),
     loadOAuthIntegrations(),
+    loadPublicOAuthProviders(),
+    loadAdminOAuthProviders(),
     loadAdminInvites(),
     loadPurgePreview(),
   ])
@@ -1016,6 +1185,34 @@ onMounted(async () => {
           </div>
         </div>
       </UCard>
+
+      <UCard class="lma-panel">
+        <div class="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 class="text-sm font-semibold text-highlighted">Region &amp; Timezone</h2>
+            <p class="text-xs text-muted">
+              Used by chat tools like <code class="font-mono">current_time</code>. Defaults automatically to your browser timezone (<span class="font-mono text-default">{{ browserTimezone }}</span>).
+            </p>
+          </div>
+          <div class="flex items-center gap-2">
+            <select
+              :value="manualTimezone"
+              aria-label="Preferred timezone"
+              class="rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+              @change="setTimezone(($event.target as HTMLSelectElement).value)"
+            >
+              <option value="">Auto (Browser: {{ browserTimezone }})</option>
+              <option v-for="tz in timezoneOptions" :key="tz" :value="tz">
+                {{ tz }}
+              </option>
+            </select>
+            <UBadge color="neutral" variant="subtle" size="xs">
+              Active: {{ effectiveTimezone }}
+            </UBadge>
+          </div>
+        </div>
+      </UCard>
+
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 class="text-base font-semibold text-highlighted">Color Themes</h2>
@@ -1069,6 +1266,73 @@ onMounted(async () => {
           </p>
         </button>
       </div>
+
+      <!-- Desktop / Browser Notifications -->
+      <UCard class="lma-panel">
+        <template #header>
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold text-highlighted">Browser &amp; Desktop Notifications</h2>
+              <p class="text-xs text-muted">
+                Opt-in OS alerts when a chat needs tool approval while you are in another tab or window.
+              </p>
+            </div>
+            <UBadge
+              :color="browserNotifEnabled ? 'success' : browserNotifPermission === 'denied' ? 'error' : 'neutral'"
+              variant="soft"
+              size="xs"
+            >
+              {{ browserNotifPermission === 'unsupported' ? 'Unsupported' : browserNotifPermission === 'denied' ? 'Blocked' : browserNotifEnabled ? 'Enabled' : 'Off' }}
+            </UBadge>
+          </div>
+        </template>
+
+        <div class="space-y-3 text-sm">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p class="font-medium text-default">Tool approval alerts</p>
+              <p class="text-xs text-muted">
+                Notify when a background chat pauses and requests permission to run a tool.
+              </p>
+            </div>
+            <div class="flex items-center gap-2">
+              <UButton
+                v-if="browserNotifEnabled"
+                size="xs"
+                color="neutral"
+                variant="outline"
+                icon="i-lucide-bell-ring"
+                label="Test notification"
+                @click="sendTestNotification"
+              />
+              <UButton
+                size="xs"
+                :color="browserNotifEnabled ? 'neutral' : 'primary'"
+                :variant="browserNotifEnabled ? 'outline' : 'solid'"
+                :disabled="browserNotifPermission === 'unsupported' || browserNotifPermission === 'denied'"
+                :label="browserNotifEnabled ? 'Disable' : 'Enable browser notifications'"
+                @click="setBrowserNotifEnabled(!browserNotifEnabled)"
+              />
+            </div>
+          </div>
+
+          <label class="flex items-center justify-between gap-3 pt-2 border-t border-muted cursor-pointer">
+            <div>
+              <p class="font-medium text-default">Notify when background replies finish</p>
+              <p class="text-xs text-muted">
+                Also send a desktop notification when a long local-model generation completes while this tab is hidden.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              class="rounded border-default"
+              :checked="browserNotifReplies"
+              :disabled="!browserNotifEnabled"
+              @change="setBrowserNotifReplies(($event.target as HTMLInputElement).checked)"
+            >
+          </label>
+        </div>
+      </UCard>
     </section>
 
     <!-- 2. Custom Instructions -->
@@ -1771,7 +2035,57 @@ onMounted(async () => {
 
     <!-- 6. Admin & Registration Invites -->
     <!-- Integrations & OAuth -->
-    <section v-else-if="activeTab === 'integrations'" class="grid gap-6 lg:grid-cols-2">
+    <section v-else-if="activeTab === 'integrations'" class="space-y-6">
+      <!-- Admin-configured OAuth providers ready for 1-click sign-in -->
+      <UCard v-if="publicOAuthProviders.length > 0" class="lma-panel">
+        <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold text-highlighted">Available OAuth Providers</h2>
+              <p class="text-xs text-muted">
+                Sign in with your own account for plugins and MCP servers that require these providers.
+              </p>
+            </div>
+            <UButton
+              v-if="user?.is_admin"
+              size="xs"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-settings-2"
+              label="Configure in Admin"
+              @click="activeTab = 'invites'"
+            />
+          </div>
+        </template>
+
+        <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          <div
+            v-for="prov in publicOAuthProviders"
+            :key="prov.id"
+            class="rounded-lg border border-muted bg-default p-3 flex items-center justify-between gap-2"
+          >
+            <div class="min-w-0">
+              <p class="text-sm font-medium text-highlighted truncate">{{ prov.name }}</p>
+              <p class="text-[11px] text-muted">
+                <span v-if="prov.configured && prov.enabled" class="text-success">Ready for sign-in</span>
+                <span v-else>Requires admin setup</span>
+              </p>
+            </div>
+            <UButton
+              v-if="prov.configured && prov.enabled"
+              size="xs"
+              color="primary"
+              variant="soft"
+              icon="i-lucide-log-in"
+              label="Sign in"
+              @click="quickConnectProvider(prov)"
+            />
+            <UBadge v-else color="neutral" variant="subtle" size="xs">Not set up</UBadge>
+          </div>
+        </div>
+      </UCard>
+
+      <div class="grid gap-6 lg:grid-cols-2">
       <UCard class="lma-panel">
         <template #header>
           <div class="flex items-center justify-between gap-2">
@@ -1932,6 +2246,7 @@ onMounted(async () => {
           </div>
         </form>
       </UCard>
+      </div>
     </section>
 
     <section v-else-if="activeTab === 'invites' && user?.is_admin" class="grid gap-6 lg:grid-cols-12">
@@ -2042,6 +2357,118 @@ onMounted(async () => {
             />
           </li>
         </ul>
+      </UCard>
+
+      <!-- Admin OAuth Providers Registry (for multi-user plugins & MCP servers) -->
+      <UCard class="lma-panel lg:col-span-12">
+        <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold text-highlighted">OAuth Providers (Multi-User Plugins &amp; MCP)</h2>
+              <p class="text-xs text-muted">
+                Configure OAuth2 Client IDs &amp; Secrets once so any user on this LMA instance can sign into Google/Gmail, GitHub, Microsoft, Linear, Notion, Slack, or Apple plugins. Secrets are encrypted at rest with AES-256-GCM.
+              </p>
+            </div>
+            <div v-if="oauthCallbackURL" class="flex items-center gap-1.5 text-xs">
+              <span class="text-muted">Callback URL:</span>
+              <code class="px-2 py-0.5 rounded bg-muted font-mono text-[11px]">{{ oauthCallbackURL }}</code>
+            </div>
+          </div>
+        </template>
+
+        <div class="grid gap-6 lg:grid-cols-12">
+          <div class="lg:col-span-5 space-y-3">
+            <p class="text-xs font-semibold uppercase tracking-wider text-muted">Provider Templates</p>
+            <div class="flex flex-wrap gap-1.5">
+              <UButton
+                v-for="tpl in adminOAuthTemplates"
+                :key="tpl.id"
+                size="xs"
+                :color="admProvID === tpl.id ? 'primary' : 'neutral'"
+                :variant="admProvID === tpl.id ? 'soft' : 'outline'"
+                :label="tpl.name"
+                @click="applyAdminOAuthTemplate(tpl)"
+              />
+            </div>
+
+            <div class="pt-2 space-y-2">
+              <p class="text-xs font-semibold uppercase tracking-wider text-muted">
+                Configured Providers ({{ adminOAuthProviders.length }})
+              </p>
+              <p v-if="adminOAuthProviders.length === 0" class="text-xs text-muted">
+                No OAuth providers configured yet. Pick a template above and paste your Client ID &amp; Secret.
+              </p>
+              <div
+                v-for="p in adminOAuthProviders"
+                :key="p.id"
+                class="rounded-lg border border-muted bg-default p-2.5 flex items-center justify-between gap-2 text-xs"
+              >
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5">
+                    <span class="font-medium text-highlighted">{{ p.name }}</span>
+                    <code class="text-[11px] text-muted">{{ p.id }}</code>
+                    <UBadge :color="p.enabled ? 'success' : 'neutral'" variant="soft" size="xs">
+                      {{ p.enabled ? 'Enabled' : 'Disabled' }}
+                    </UBadge>
+                  </div>
+                  <p class="text-muted truncate">
+                    Client ID: {{ p.client_id }} · Secret: {{ p.has_client_secret ? 'Saved (encrypted)' : 'None (PKCE public)' }}
+                  </p>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <UButton size="xs" color="neutral" variant="ghost" label="Edit" @click="editExistingAdminOAuthProvider(p)" />
+                  <UButton size="xs" color="error" variant="soft" label="Remove" @click="deleteAdminOAuthProvider(p.id)" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <form class="lg:col-span-7 space-y-3" @submit.prevent="saveAdminOAuthProvider">
+            <UAlert
+              v-if="admProvHint"
+              color="info"
+              variant="soft"
+              icon="i-lucide-info"
+              :description="admProvHint"
+            />
+            <div class="grid gap-3 sm:grid-cols-2">
+              <UFormField label="Provider ID (referenced by plugins)" required>
+                <UInput v-model="admProvID" placeholder="google, github, linear, apple..." />
+              </UFormField>
+              <UFormField label="Display Name" required>
+                <UInput v-model="admProvName" placeholder="Google (Gmail / Calendar)" />
+              </UFormField>
+            </div>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <UFormField label="Authorization URL" required>
+                <UInput v-model="admProvAuthURL" placeholder="https://accounts.google.com/o/oauth2/v2/auth" />
+              </UFormField>
+              <UFormField label="Token URL" required>
+                <UInput v-model="admProvTokenURL" placeholder="https://oauth2.googleapis.com/token" />
+              </UFormField>
+            </div>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <UFormField label="Client ID" required>
+                <UInput v-model="admProvClientID" placeholder="OAuth2 Client ID" />
+              </UFormField>
+              <UFormField label="Client Secret (leave blank to keep existing)">
+                <UInput v-model="admProvClientSecret" type="password" placeholder="Encrypted at rest with AES-256-GCM" />
+              </UFormField>
+            </div>
+            <UFormField label="Default Scopes (space or comma separated)">
+              <UInput v-model="admProvScopes" placeholder="https://www.googleapis.com/auth/gmail.readonly" />
+            </UFormField>
+            <div class="flex justify-end pt-1">
+              <UButton
+                type="submit"
+                color="primary"
+                icon="i-lucide-save"
+                label="Save OAuth Provider"
+                :loading="adminOAuthSaving"
+              />
+            </div>
+          </form>
+        </div>
       </UCard>
     </section>
   </div>

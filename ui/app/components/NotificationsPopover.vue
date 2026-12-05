@@ -19,6 +19,13 @@ const api = useApi()
 const toast = useToast()
 const { user } = useAuth()
 const { pendingInvitations, refreshAll: refreshWorkspaces, respondToWorkspaceInvitation } = useWorkspaceContext()
+const {
+  pendingApprovals,
+  browserEnabled,
+  permission: notifPermission,
+  init: initNotifications,
+  setBrowserEnabled,
+} = useNotifications()
 
 const pendingDeviceShares = ref<PendingDeviceShare[]>([])
 const pendingItemShares = ref<PendingItemShare[]>([])
@@ -26,7 +33,7 @@ const loading = ref(false)
 const actingId = ref('')
 
 const totalPending = computed(
-  () => pendingInvitations.value.length + pendingDeviceShares.value.length + pendingItemShares.value.length,
+  () => pendingApprovals.value.length + pendingInvitations.value.length + pendingDeviceShares.value.length + pendingItemShares.value.length,
 )
 
 async function refreshNotifications() {
@@ -103,6 +110,7 @@ async function handleItemShare(id: string, decision: 'accept' | 'decline') {
 }
 
 onMounted(() => {
+  initNotifications()
   if (user.value) {
     refreshNotifications()
   }
@@ -145,10 +153,39 @@ onMounted(() => {
         </div>
 
         <p v-if="totalPending === 0" class="py-4 text-center text-muted">
-          No pending invitations right now.
+          No pending approvals or invitations right now.
         </p>
 
         <div v-else class="space-y-3 max-h-80 overflow-y-auto">
+          <!-- Pending tool approvals -->
+          <div v-if="pendingApprovals.length > 0" class="space-y-2">
+            <p class="font-semibold uppercase tracking-wider text-[11px] text-warning">
+              Tool Approvals Needed ({{ pendingApprovals.length }})
+            </p>
+            <div
+              v-for="ap in pendingApprovals"
+              :key="ap.call_id"
+              class="rounded-lg border border-warning/40 bg-warning/10 p-2.5 space-y-2"
+            >
+              <div>
+                <p class="font-medium text-highlighted">
+                  {{ ap.server_id ? `${ap.server_id}/${ap.tool_name}` : ap.tool_name }}
+                </p>
+                <p class="text-muted">
+                  {{ ap.conversation_title || 'Active chat' }} is waiting for permission
+                </p>
+              </div>
+              <UButton
+                size="xs"
+                color="warning"
+                variant="solid"
+                icon="i-lucide-message-square"
+                label="Open chat to approve"
+                @click="navigateTo({ path: '/', query: ap.conversation_id ? { conversation: ap.conversation_id } : {} })"
+              />
+            </div>
+          </div>
+
           <!-- Workspace invitations -->
           <div v-if="pendingInvitations.length > 0" class="space-y-2">
             <p class="font-semibold uppercase tracking-wider text-[11px] text-muted">
@@ -263,6 +300,23 @@ onMounted(() => {
               </div>
             </div>
           </div>
+        </div>
+
+        <div class="pt-2 border-t border-muted flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <p class="font-medium text-default">Browser notifications</p>
+            <p class="text-[11px] text-muted">
+              {{ notifPermission === 'denied' ? 'Blocked in browser settings' : browserEnabled ? 'Alerts active when tab is hidden' : 'Get alerted when away from chat' }}
+            </p>
+          </div>
+          <UButton
+            size="xs"
+            :color="browserEnabled ? 'success' : 'neutral'"
+            :variant="browserEnabled ? 'soft' : 'outline'"
+            :disabled="notifPermission === 'unsupported' || notifPermission === 'denied'"
+            :label="browserEnabled ? 'On' : 'Enable'"
+            @click="setBrowserEnabled(!browserEnabled)"
+          />
         </div>
 
         <div class="pt-2 border-t border-muted flex items-center justify-between">

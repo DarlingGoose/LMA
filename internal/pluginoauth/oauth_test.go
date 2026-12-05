@@ -235,3 +235,63 @@ func TestDiscoverMetadataPKCECallbackAndSerializedRefresh(t *testing.T) {
 		t.Fatalf("expected trusted foreign connector to pass, got %v", err)
 	}
 }
+
+func TestAdminOAuthProviderRegistryAndGoogleExtraParams(t *testing.T) {
+	pStore := &ProviderStore{EncryptionKey: DeriveProviderKey("test-server-secret")}
+	isAdmin := false
+	svc := Service{
+		Resolver:     NewResolver(nil, nil),
+		States:       &StateStore{},
+		Providers:    pStore,
+		PublicAPIURL: "https://lma.example/api",
+		SessionUser: func(_ *http.Request) (*session.UserSessionData, error) {
+			return &session.UserSessionData{UserID: "user-1"}, nil
+		},
+		IsAdmin: func(_ context.Context, _ string) bool { return isAdmin },
+	}
+
+	// Non-admin must be forbidden from configuring providers.
+	body := []byte(`{"name":"Google","auth_url":"https://accounts.google.com/o/oauth2/v2/auth","token_url":"https://oauth2.googleapis.com/token","client_id":"gid-123","client_secret":"gsec-topsecret","default_scopes":["https://www.googleapis.com/auth/gmail.readonly"],"extra_auth_params":{"access_type":"offline","prompt":"consent"}}`)
+	req := httptest.NewRequest(http.MethodPut, "/v1/admin/oauth-providers/google", bytes.NewReader(body))
+	req.SetPathValue("providerId", "google")
+	rec := httptest.NewRecorder()
+	svc.HandleAdminUpsertProvider(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin upsert expected 403, got %d", rec.Code)
+	}
+
+	// Admin configures Google provider.
+	isAdmin = true
+	req2 := httptest.NewRequest(http.MethodPut, "/v1/admin/oauth-providers/google", bytes.NewReader(body))
+	req2.SetPathValue("providerId", "google")
+	rec2 := httptest.NewRecorder()
+	svc.HandleAdminUpsertProvider(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("admin upsert status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if bytes.Contains(rec2.Body.Bytes(), []byte("gsec-topsecret")) {
+		t.Fatalf("admin upsert leaked client_secret: %s", rec2.Body.String())
+	}
+
+	// Regular user starts Google OAuth with only {"provider":"google"}.
+	isAdmin = false
+	startReq := httptest.NewRequest(http.MethodPost, "/v1/integrations/oauth/start", bytes.NewReader([]byte(`{"provider":"google"}`)))
+	startRec := httptest.NewRecorder()
+	svc.HandleStart(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start with admin provider failed: status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var startResp struct {
+		AuthorizeURL string `json:"authorize_url"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatal(err)
+	}
+	au, err := url.Parse(startResp.AuthorizeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if au.Query().Get("client_id") != "gid-123" || au.Query().Get("access_type") != "offline" || au.Query().Get("prompt") != "consent" {
+		t.Fatalf("missing hydrated Google params in authorize URL: %s", startResp.AuthorizeURL)
+	}
+}

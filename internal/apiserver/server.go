@@ -549,10 +549,15 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			})
 		},
 	}
+	pluginOAuthProviders := &pluginoauth.ProviderStore{
+		DB:            db,
+		EncryptionKey: pluginoauth.DeriveProviderKey(cfg.SessionSecret),
+	}
 	pluginOAuthResolver := pluginoauth.NewResolver(func(ctx context.Context, userID string) (datastore.Backend, datastore.StorageMode, error) {
 		backend, mode, _, err := dataSvc.ResolveBackend(ctx, userID, "")
 		return backend, mode, err
 	}, nil)
+	pluginOAuthResolver.Providers = pluginOAuthProviders
 	mcpSvc.OAuthResolver = pluginOAuthResolver
 	publicAPIURL := ""
 	if cfg.PublicURL != nil {
@@ -561,9 +566,13 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	pluginOAuthSvc := pluginoauth.Service{
 		Resolver:     pluginOAuthResolver,
 		States:       &pluginoauth.StateStore{DB: db},
+		Providers:    pluginOAuthProviders,
 		PublicAPIURL: publicAPIURL,
 		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		IsAdmin: func(ctx context.Context, userID string) bool {
+			return policy.Check(ctx, authz.Principal{Kind: authz.BrowserPrincipal, UserID: userID}, authz.Resource{ScopeKind: authz.PlatformScope, ScopeID: "platform"}, authz.AuditRead) == nil
 		},
 		LookupAuth: func(ctx context.Context, connectorID, serverID string) (*tunnel.MCPAuthMetadata, error) {
 			srv, err := mcpSvc.Store.GetServer(ctx, connectorID, serverID)
@@ -815,13 +824,17 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/policy", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleSetToolPolicy},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/call", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleCallTool},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleList},
+		&mserve.Endpoint{Path: "/v1/integrations/oauth/providers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleListPublicProviders},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/start", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleStart},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/callback", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleCallback},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/{integrationKey}/trust", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleSetTrust},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/{integrationKey}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleDelete},
+		&mserve.Endpoint{Path: "/v1/admin/oauth-providers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleAdminListProviders},
+		&mserve.Endpoint{Path: "/v1/admin/oauth-providers/{providerId}", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleAdminUpsertProvider},
+		&mserve.Endpoint{Path: "/v1/admin/oauth-providers/{providerId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleAdminDeleteProvider},
 		&mserve.Endpoint{Path: "/v1/workspaces", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListWorkspaces},
 		&mserve.Endpoint{Path: "/v1/workspaces", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateWorkspace},
-		&mserve.Endpoint{Path: "/v1/workspaces/join/preview", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandlePreviewInviteLink},
+		&mserve.Endpoint{Path: "/v1/workspaces/join/preview", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: workspaceSvc.HandlePreviewInviteLink},
 		&mserve.Endpoint{Path: "/v1/workspaces/join", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleJoinWorkspaceByLink},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateWorkspace},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/invitations", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateInvitation},
@@ -873,6 +886,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/routing/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleRoutePreview},
 		&mserve.Endpoint{Path: "/v1/chat/turns/{turnId}/cancel", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCancelTurn},
 		&mserve.Endpoint{Path: "/v1/chat/search", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSearch},
+		&mserve.Endpoint{Path: "/v1/chat/link-preview", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleLinkPreview},
 		&mserve.Endpoint{Path: "/v1/chat/search/reindex", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleReindex},
 		&mserve.Endpoint{Path: "/v1/chat/instructions", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetInstructions},
 		&mserve.Endpoint{Path: "/v1/chat/instructions", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveInstructions},

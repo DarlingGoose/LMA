@@ -22,6 +22,10 @@ type ModelView struct {
 	ConnectorID            string     `json:"connector_id"`
 	Digest                 string     `json:"digest,omitempty"`
 	Size                   int64      `json:"size,omitempty"`
+	Family                 string     `json:"family,omitempty"`
+	ParameterSize          string     `json:"parameter_size,omitempty"`
+	Quantization           string     `json:"quantization,omitempty"`
+	ContextLength          int        `json:"context_length,omitempty"`
 	Loaded                 bool       `json:"loaded"`
 	Capabilities           []string   `json:"capabilities,omitempty"`
 	CapabilitySource       string     `json:"capability_source"`
@@ -123,6 +127,12 @@ func (s Service) HandleListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	now := time.Now().UTC()
+	canInspect := s.Hub != nil && rec.IsRoutable(now)
+	inspectBudgetCtx, cancelInspect := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancelInspect()
+	inspectedCount := 0
+
 	items := make([]ModelView, 0, len(models))
 	for _, m := range models {
 		if !shareAll && !shareAllowed[strings.ToLower(strings.TrimSpace(m.Name))] {
@@ -133,14 +143,27 @@ func (s Service) HandleListModels(w http.ResponseWriter, r *http.Request) {
 			ConnectorID:      connectorID,
 			Digest:           m.Digest,
 			Size:             m.Size,
+			Family:           m.Family,
+			ParameterSize:    m.ParameterSize,
+			Quantization:     m.Quantization,
 			Loaded:           loadedSet[m.Name],
 			CapabilitySource: CapabilitySourceUnknown,
 		}
 		if vc, exists := verified[m.Name]; exists && vc.Digest == m.Digest && vc.OllamaVersion == ollamaVersion {
 			mv.Capabilities = vc.Capabilities
 			mv.CapabilitySource = vc.CapabilitySource
+			mv.ContextLength = vc.ContextLength
 			t := vc.VerifiedAt
 			mv.CapabilitiesVerifiedAt = &t
+		} else if canInspect && inspectedCount < 20 && inspectBudgetCtx.Err() == nil {
+			inspectedCount++
+			if vc, ok := s.inspectAndCacheModelShow(inspectBudgetCtx, principal, connectorID, m.Name, m.Digest, ollamaVersion); ok {
+				mv.Capabilities = vc.Capabilities
+				mv.CapabilitySource = vc.CapabilitySource
+				mv.ContextLength = vc.ContextLength
+				t := vc.VerifiedAt
+				mv.CapabilitiesVerifiedAt = &t
+			}
 		}
 		items = append(items, mv)
 	}
@@ -497,6 +520,7 @@ func (s Service) verifyInstalledCapabilities(ctx context.Context, connectorID st
 		return
 	}
 	caps, source := ParseShowCapabilities(out.Bytes())
+	ctxLen := ParseShowContextLength(out.Bytes())
 	var digest, ollamaVer string
 	if rec.Capabilities.Ollama != nil {
 		ollamaVer = rec.Capabilities.Ollama.Version
@@ -544,8 +568,58 @@ func (s Service) verifyInstalledCapabilities(ctx context.Context, connectorID st
 		OllamaVersion:    ollamaVer,
 		Capabilities:     caps,
 		CapabilitySource: source,
+		ContextLength:    ctxLen,
 		VerifiedAt:       time.Now().UTC(),
 	})
+}
+
+func (s Service) inspectAndCacheModelShow(
+	ctx context.Context,
+	principal authz.Principal,
+	connectorID, modelName, digest, ollamaVer string,
+) (VerifiedCapabilityRecord, bool) {
+	showBody, _ := json.Marshal(map[string]string{"name": modelName})
+	var out bytes.Buffer
+	err := s.Hub.RouteStream(
+		ctx,
+		tunnel.RouteRequest{
+			ConnectorID: connectorID,
+			Actor:       principal,
+			Action:      authz.ModelUse,
+			StreamType:  tunnel.StreamModel,
+			Envelope: tunnel.StreamEnvelope{
+				Service:     "ollama",
+				TargetID:    "/api/show",
+				Method:      http.MethodPost,
+				ContentType: "application/json",
+			},
+			Body: showBody,
+		},
+		nil,
+		func(chunk []byte) error {
+			if out.Len() < 512<<10 {
+				out.Write(chunk)
+			}
+			return nil
+		},
+	)
+	if err != nil || out.Len() == 0 {
+		return VerifiedCapabilityRecord{}, false
+	}
+	caps, source := ParseShowCapabilities(out.Bytes())
+	ctxLen := ParseShowContextLength(out.Bytes())
+	rec := VerifiedCapabilityRecord{
+		ConnectorID:      connectorID,
+		ModelName:        modelName,
+		Digest:           digest,
+		OllamaVersion:    ollamaVer,
+		Capabilities:     caps,
+		CapabilitySource: source,
+		ContextLength:    ctxLen,
+		VerifiedAt:       time.Now().UTC(),
+	}
+	_ = s.Store.SaveCapabilities(ctx, rec)
+	return rec, true
 }
 
 // HandleDeleteModel serves DELETE /v1/connectors/{connectorId}/models/{modelName}.

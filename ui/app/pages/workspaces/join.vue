@@ -3,18 +3,11 @@ definePageMeta({
   layout: 'auth',
 })
 
-usePageSeo({
-  title: "You're invited to join a workspace — Local Model Anywhere",
-  description: 'Open this invite link to join a shared workspace on Local Model Anywhere.',
-  path: '/workspaces/join',
-  type: 'website',
-})
-
 interface WorkspaceInvitePreview {
-  workspace_id: string
+  workspace_id?: string
   workspace_name: string
   role: string
-  already_member: boolean
+  already_member?: boolean
   active: boolean
   expires_at?: string
 }
@@ -29,10 +22,42 @@ const code = computed(() =>
   typeof route.query.code === 'string' ? route.query.code.trim() : '',
 )
 
-const preview = ref<WorkspaceInvitePreview | null>(null)
+const { data: ssrPreview } = await useAsyncData<WorkspaceInvitePreview | null>(
+  () => `ws-invite-preview-${code.value}`,
+  async () => {
+    if (!code.value) return null
+    try {
+      return await api.request<WorkspaceInvitePreview>('/v1/workspaces/join/preview', {
+        query: { code: code.value },
+      })
+    } catch {
+      return null
+    }
+  },
+  { watch: [code] },
+)
+
+const preview = ref<WorkspaceInvitePreview | null>(ssrPreview.value ?? null)
 const loadingPreview = ref(false)
 const joining = ref(false)
 const errorMessage = ref('')
+
+watch(ssrPreview, (val) => {
+  if (val && !preview.value) {
+    preview.value = val
+  }
+})
+
+usePageSeo({
+  title: () => preview.value?.workspace_name
+    ? `You've been invited to join "${preview.value.workspace_name}" — Local Model Anywhere`
+    : "You've been invited to join a workspace — Local Model Anywhere",
+  description: () => preview.value?.workspace_name
+    ? `You have been invited to join the "${preview.value.workspace_name}" shared workspace${preview.value.role ? ` as a ${preview.value.role}` : ''} on Local Model Anywhere.`
+    : 'Open this invite link to join a shared workspace on Local Model Anywhere.',
+  path: '/workspaces/join',
+  type: 'website',
+})
 
 const loginRedirectQuery = computed(() => ({
   redirect: route.fullPath,
@@ -94,10 +119,12 @@ onMounted(async () => {
         <BrandMark size="lg" />
       </div>
       <h1 class="text-2xl font-semibold tracking-tight text-highlighted">
-        Workspace Invitation
+        {{ preview?.workspace_name ? `You've been invited to join ${preview.workspace_name}` : 'Workspace Invitation' }}
       </h1>
       <p class="text-sm text-muted">
-        Join a shared workspace on Local Model Anywhere.
+        {{ preview?.workspace_name
+          ? `Join this shared workspace${preview.role ? ` as a ${preview.role}` : ''} on Local Model Anywhere.`
+          : 'Join a shared workspace on Local Model Anywhere.' }}
       </p>
     </div>
 
