@@ -29,6 +29,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/models"
 	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/peerauth"
+	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/presence"
 	"github.com/DarlingGoose/lma/internal/scheduler"
 	"github.com/DarlingGoose/lma/internal/shares"
@@ -249,6 +250,11 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := plugins.MigrateStore(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	_ = (plugins.Store{DB: db}).SeedOfficialPresets(ctx)
 	if err := BootstrapAdminAccount(ctx, store, manager, cfg.BootstrapAdminUsername, cfg.BootstrapAdminPassword, cfg.BootstrapAdminPasswordFile, cfg.Logger); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -633,8 +639,30 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		DB:    db,
 		Users: store,
 	}
+	pluginStoreSvc := plugins.StoreService{
+		Store:      plugins.Store{DB: db},
+		Connectors: tunnel.Store{DB: db},
+		Hub:        hub,
+		Users:      store,
+		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
+			return session.GetSessionFromCookieWithKeyRing(r, keys)
+		},
+		IsAdmin: func(ctx context.Context, userID string) bool {
+			return policy.Check(ctx, authz.Principal{Kind: authz.BrowserPrincipal, UserID: userID}, authz.Resource{ScopeKind: authz.PlatformScope, ScopeID: "platform"}, authz.AuditRead) == nil
+		},
+		DeviceAuth: func(ctx context.Context, rawToken string) (string, error) {
+			_, uid, err := devices.AuthenticateToken(ctx, rawToken)
+			return uid, err
+		},
+	}
 
 	if err := s.AddEndpoints(ctx,
+		&mserve.Endpoint{Path: "/v1/plugins/store", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleList},
+		&mserve.Endpoint{Path: "/v1/plugins/store", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandlePublish},
+		&mserve.Endpoint{Path: "/v1/plugins/store/{slug}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleGet},
+		&mserve.Endpoint{Path: "/v1/plugins/store/{slug}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleDelete},
+		&mserve.Endpoint{Path: "/v1/plugins/store/{slug}/install", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleInstall},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/plugins/manage", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginStoreSvc.HandleRemoteManage},
 		&mserve.Endpoint{Path: "/user/registration-policy", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandlePolicy},
 		&mserve.Endpoint{Path: "/user/register", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandleRegister},
 		&mserve.Endpoint{Path: "/v1/user/privacy", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: privacySvc.HandleUpdatePrivacy},
@@ -714,12 +742,12 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleAudit},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/download", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleDownload},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/upload", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleUpload},
-		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/rename", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleRename},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/rename", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleRename},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/execute", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleExecute},
 		&mserve.Endpoint{Path: "/v1/shares", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleListShares},
 		&mserve.Endpoint{Path: "/v1/shares", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleCreateShare},
 		&mserve.Endpoint{Path: "/v1/shares/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleListSharedConnectors},
-		&mserve.Endpoint{Path: "/v1/shares/{shareId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleUpdateShare},
+		&mserve.Endpoint{Path: "/v1/shares/{shareId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleUpdateShare},
 		&mserve.Endpoint{Path: "/v1/shares/{shareId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleRevokeShare},
 		&mserve.Endpoint{Path: "/v1/shares/{shareId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: shareSvc.HandleRespondShare},
 		&mserve.Endpoint{Path: "/v1/item-shares", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: itemShareSvc.HandleList},
@@ -745,7 +773,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}/commands/{cmdId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleRespondCommand},
 		&mserve.Endpoint{Path: "/v1/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleInferenceStream},
 		&mserve.Endpoint{Path: "/v1/mcp/servers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServers},
-		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleUpdateServer},
+		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleUpdateServer},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleDeleteServer},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServerTools},
 		&mserve.Endpoint{Path: "/v1/mcp/grants", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleListGrants},
@@ -759,20 +787,20 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/workspaces", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateWorkspace},
 		&mserve.Endpoint{Path: "/v1/workspaces/join/preview", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandlePreviewInviteLink},
 		&mserve.Endpoint{Path: "/v1/workspaces/join", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleJoinWorkspaceByLink},
-		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateWorkspace},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateWorkspace},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/invitations", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateInvitation},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/invitations/{invitationId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleRespondInvitation},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/invite-links", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListInviteLinks},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/invite-links", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateInviteLink},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/invite-links/{linkId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleRevokeInviteLink},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/members", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListWorkspaceMembers},
-		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/members/{memberUserId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateWorkspaceMember},
+		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/members/{memberUserId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateWorkspaceMember},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/members/{memberUserId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleRemoveWorkspaceMember},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/projects", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListWorkspaceProjects},
 		&mserve.Endpoint{Path: "/v1/workspaces/{workspaceId}/projects", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleCreateProject},
 		&mserve.Endpoint{Path: "/v1/projects", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleListAllProjects},
 		&mserve.Endpoint{Path: "/v1/projects/{projectId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleGetProject},
-		&mserve.Endpoint{Path: "/v1/projects/{projectId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateProject},
+		&mserve.Endpoint{Path: "/v1/projects/{projectId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleUpdateProject},
 		&mserve.Endpoint{Path: "/v1/projects/{projectId}/move", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleMoveProject},
 		&mserve.Endpoint{Path: "/v1/projects/{projectId}/storage/migrate", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleMigrateProjectStorage},
 		&mserve.Endpoint{Path: "/v1/projects/{projectId}/instructions/effective", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workspaceSvc.HandleEffectiveInstructions},
@@ -790,7 +818,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/conversations", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleListConversations},
 		&mserve.Endpoint{Path: "/v1/chat/conversations", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCreateConversation},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetConversation},
-		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUpdateConversation},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUpdateConversation},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDeleteConversation},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/messages", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleStreamTurn},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/compact/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCompactPreview},
@@ -800,10 +828,11 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDeleteFollowUp},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue/pause", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandlePauseFollowUpQueue},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue/resume", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleResumeFollowUpQueue},
-		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue/{itemId}", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUpdateFollowUp},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue/{itemId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUpdateFollowUp},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/queue/{itemId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDeleteFollowUp},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/active", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleActiveTurnStatus},
 		&mserve.Endpoint{Path: "/v1/chat/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleStreamTurn},
+		&mserve.Endpoint{Path: "/v1/chat/tool-approvals/{callId}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleRespondToolApproval},
 		&mserve.Endpoint{Path: "/v1/chat/divided", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDividedTask},
 		&mserve.Endpoint{Path: "/v1/routing/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleRoutePreview},
 		&mserve.Endpoint{Path: "/v1/chat/turns/{turnId}/cancel", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCancelTurn},

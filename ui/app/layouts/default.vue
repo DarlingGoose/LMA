@@ -13,6 +13,7 @@ const navItems = [
   { label: 'Chat', to: '/', icon: 'i-lucide-message-square' },
   { label: 'Devices', to: '/devices', icon: 'i-lucide-laptop' },
   { label: 'MCP', to: '/mcp', icon: 'i-lucide-wrench' },
+  { label: 'Plugins', to: '/plugins', icon: 'i-lucide-blocks' },
   { label: 'Files', to: '/files', icon: 'i-lucide-folder-open' },
   { label: 'OpenCode', to: '/opencode', icon: 'i-lucide-terminal' },
   { label: 'Workspaces', to: '/workspaces', icon: 'i-lucide-layers' },

@@ -65,6 +65,7 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 			byName[alias] = allowedToolSpec{
 				ServerID: BuiltinServerID,
 				ToolName: BuiltinToolDocsSearch,
+				Policy:   spec.Policy,
 			}
 			defs = append(defs, map[string]any{
 				"type": "function",
@@ -100,6 +101,7 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 			byName[alias] = allowedToolSpec{
 				ServerID: BuiltinServerID,
 				ToolName: BuiltinToolWebSearch,
+				Policy:   spec.Policy,
 			}
 			defs = append(defs, map[string]any{
 				"type": "function",
@@ -132,6 +134,7 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 			byName[alias] = allowedToolSpec{
 				ServerID: BuiltinServerID,
 				ToolName: BuiltinToolWebFetch,
+				Policy:   spec.Policy,
 			}
 			defs = append(defs, map[string]any{
 				"type": "function",
@@ -164,6 +167,7 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 			byName[alias] = allowedToolSpec{
 				ServerID: BuiltinServerID,
 				ToolName: BuiltinToolCurrentTime,
+				Policy:   spec.Policy,
 			}
 			defs = append(defs, map[string]any{
 				"type": "function",
@@ -191,6 +195,7 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 			byName[alias] = allowedToolSpec{
 				ServerID: BuiltinServerID,
 				ToolName: BuiltinToolChatSearch,
+				Policy:   spec.Policy,
 			}
 			defs = append(defs, map[string]any{
 				"type": "function",
@@ -223,6 +228,7 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 			byName[alias] = allowedToolSpec{
 				ServerID: BuiltinServerID,
 				ToolName: BuiltinToolMemorySearch,
+				Policy:   spec.Policy,
 			}
 			defs = append(defs, map[string]any{
 				"type": "function",

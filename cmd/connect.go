@@ -14,6 +14,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/webmcp"
 	"github.com/spf13/cobra"
 )
@@ -101,8 +102,16 @@ func newConnectCommand() *cobra.Command {
 				}
 			}
 
-			if !enableOllama && !enableFiles && !enableData && !enableMCP && !enableWeb {
-				return fmt.Errorf("no services enabled; enable --ollama, --files, --data, --web, and/or --mcp-config")
+			enablePlugins := v.GetBool("plugins")
+			pluginsDir := strings.TrimSpace(v.GetString("plugins-dir"))
+			if pluginsDir == "" {
+				if defDir, err := plugins.DefaultPluginsDir(); err == nil {
+					pluginsDir = defDir
+				}
+			}
+
+			if !enableOllama && !enableFiles && !enableData && !enableMCP && !enableWeb && !enablePlugins {
+				return fmt.Errorf("no services enabled; enable --ollama, --files, --data, --web, --plugins, and/or --mcp-config")
 			}
 
 			configPath, credPath, err := configFiles()
@@ -153,21 +162,66 @@ func newConnectCommand() *cobra.Command {
 				activeServices = append(activeServices, fmt.Sprintf("files(%s)", sb.FriendlyName()))
 			}
 
+			var pluginRes plugins.LoadResult
+			var pluginRunner *plugins.CommandRunner
+			if enablePlugins && pluginsDir != "" {
+				pluginRes = plugins.LoadDir(pluginsDir, logger)
+				if pluginRes.Total > 0 || len(pluginRes.Errors) > 0 {
+					fmt.Fprintf(
+						cmd.OutOrStdout(),
+						"Loaded %d of %d plugins from %s",
+						len(pluginRes.Plugins), pluginRes.Total, pluginsDir,
+					)
+					if len(pluginRes.Errors) > 0 {
+						fmt.Fprintf(cmd.OutOrStdout(), " (%d failed; see warnings)", len(pluginRes.Errors))
+					}
+					if pluginRes.Skipped > 0 {
+						fmt.Fprintf(cmd.OutOrStdout(), " (%d disabled)", pluginRes.Skipped)
+					}
+					fmt.Fprintln(cmd.OutOrStdout())
+				}
+				pluginRunner = plugins.NewCommandRunner(pluginRes.CommandPlugins(), logger)
+				if pluginRunner.Count() > 0 {
+					activeServices = append(activeServices, fmt.Sprintf("plugins(%d)", pluginRunner.Count()))
+				}
+				if v.GetBool("allow-remote-plugin-install") {
+					activeServices = append(activeServices, "remote-plugin-install")
+				}
+			}
+
 			var mgr *mcp.Manager
+			var mergedMCPCfg mcp.Config
 			if enableMCP && mcpCfgPath != "" {
 				mcpCfg, err := mcp.LoadConfig(mcpCfgPath)
 				if err != nil {
 					return fmt.Errorf("load mcp config: %w", err)
 				}
-				mgr, err = mcp.NewManager(mcpCfg, Version, logger)
+				mergedMCPCfg = mcpCfg
+			}
+			if pluginMCPs := pluginRes.MCPConfigs(); len(pluginMCPs) > 0 {
+				existingID := make(map[string]bool, len(mergedMCPCfg.Servers))
+				for _, s := range mergedMCPCfg.Servers {
+					existingID[strings.ToLower(s.ID)] = true
+				}
+				for _, ps := range pluginMCPs {
+					if existingID[strings.ToLower(ps.ID)] {
+						logger.Warn("mcp plugin id collides with mcp.yaml server; skipping plugin", "id", ps.ID)
+						continue
+					}
+					mergedMCPCfg.Servers = append(mergedMCPCfg.Servers, ps)
+				}
+			}
+			if len(mergedMCPCfg.Servers) > 0 {
+				mgr, err = mcp.NewManager(mergedMCPCfg, Version, logger)
 				if err != nil {
-					return err
+					logger.Warn("mcp manager initialization failed; continuing without mcp servers", "error", err)
+				} else {
+					if err := mgr.Start(runCtx); err != nil {
+						logger.Warn("one or more mcp servers failed to start; continuing", "error", err)
+					}
+					defer mgr.Close()
+					activeServices = append(activeServices, "mcp")
 				}
-				if err := mgr.Start(runCtx); err != nil {
-					return err
-				}
-				defer mgr.Close()
-				activeServices = append(activeServices, "mcp")
 			}
 
 			var ls *datastore.LocalStore
@@ -219,10 +273,13 @@ func newConnectCommand() *cobra.Command {
 				EnableOllama:      enableOllama,
 				OllamaURL:         v.GetString("ollama-url"),
 				AllowRemoteOllama: v.GetBool("allow-remote-ollama"),
-				FileSandbox:       sb,
-				MCPManager:        mgr,
-				WebMCP:            webSrv,
-				DataStore:         ls,
+				FileSandbox:              sb,
+				MCPManager:               mgr,
+				WebMCP:                   webSrv,
+				PluginRunner:             pluginRunner,
+				PluginsDir:               pluginsDir,
+				AllowRemotePluginInstall: v.GetBool("allow-remote-plugin-install"),
+				DataStore:                ls,
 			})
 			if err != nil {
 				return err
@@ -247,6 +304,9 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().String("data-config", "", "optional path to data.yaml when --data is enabled")
 	cmd.Flags().Bool("web", false, "enable local web search/fetch MCP server (direct or FlareSolverr; auto-enabled when ~/.config/lma/web.yaml has enabled: true)")
 	cmd.Flags().String("web-config", "", "optional path to web.yaml")
+	cmd.Flags().Bool("plugins", true, "auto-load YAML plugins from ~/.config/lma/plugins/")
+	cmd.Flags().String("plugins-dir", "", "optional directory containing plugin YAML files")
+	cmd.Flags().Bool("allow-remote-plugin-install", false, "opt-in: allow the connector owner to install/enable/disable/uninstall plugins remotely from the Plugin Store UI")
 	cmd.Flags().String("profile", "", "local profile name")
 	cmd.Flags().String("server", "", "API base URL override (must match profile credential origin)")
 	cmd.Flags().String("device-name", "", "display name for this connector")
@@ -258,6 +318,7 @@ func newConnectCommand() *cobra.Command {
 		"mcp", "mcp-config",
 		"data", "data-config",
 		"web", "web-config",
+		"plugins", "plugins-dir", "allow-remote-plugin-install",
 		"profile", "server", "device-name", "capacity", "heartbeat-interval",
 	} {
 		_ = v.BindPFlag(key, cmd.Flags().Lookup(key))

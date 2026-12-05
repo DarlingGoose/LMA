@@ -80,6 +80,16 @@ export interface ConnectorCapabilities {
       read_only?: boolean
     }>
   }
+  plugins?: {
+    enabled: boolean
+    allow_remote_install: boolean
+    installed?: Array<{
+      id: string
+      name?: string
+      kind: string
+      enabled: boolean
+    }>
+  }
 }
 
 export type ConnectorStatusState = 'available' | 'working' | 'at_capacity' | 'queued' | 'offline'
@@ -122,6 +132,7 @@ export interface OllamaModelInfo {
   modified_at?: string
   running?: boolean
   loaded?: boolean
+  context_length?: number
 }
 
 export interface ModelPullPreflight {
@@ -137,17 +148,24 @@ export interface MCPToolRecord {
   name: string
   description: string
   input_schema?: Record<string, unknown>
+  allowed?: boolean
+  require_confirmation?: boolean
+  read_only_hint?: boolean
+  destructive_hint?: boolean
   policy?: {
     mode: 'allow' | 'ask' | 'deny'
   }
 }
 
 export interface MCPServerRecord {
+  id?: string
   connector_id: string
   server_id: string
   name: string
   transport: string
-  status: string
+  status?: string
+  healthy?: boolean
+  enabled?: boolean
   shared?: boolean
   tools?: MCPToolRecord[]
 }
@@ -166,6 +184,8 @@ export interface MCPAuditRecord {
   actor_id: string
   operation: string
   target_id: string
+  server_id?: string
+  tool_name?: string
   decision: string
   created_at: string
 }
@@ -319,6 +339,7 @@ export interface ChatMessage {
   tool_calls?: ToolCallRecord[]
   instruction_revision_id?: string
   interrupted?: boolean
+  tool_limit_reached?: boolean
   metrics?: TurnSpeedMetrics
   actual_route?: ActualRouteInfo
   created_at?: string

@@ -11,8 +11,10 @@ const previewLoading = ref(false)
 const previewError = ref('')
 const previewText = ref('')
 const previewImageUrl = ref('')
+const previewAudioUrl = ref('')
 
 const isImage = computed(() => props.attachment.content_type.startsWith('image/'))
+const isAudio = computed(() => props.attachment.content_type.startsWith('audio/'))
 const isTextOrMarkdown = computed(() =>
   props.attachment.content_type.startsWith('text/')
   || props.attachment.content_type === 'application/json'
@@ -24,8 +26,18 @@ const isBlocked = computed(() =>
   props.attachment.auth_state === 'revoked' || props.attachment.auth_state === 'offline',
 )
 
+const attachmentPath = computed(() => props.attachment.path || props.attachment.name)
+
 const downloadHref = computed(() =>
-  api.resolveUrl(`/v1/connectors/${encodeURIComponent(props.attachment.connector_id)}/files/${encodeURIComponent(props.attachment.file_id)}`),
+  api.resolveUrl(
+    `/v1/connectors/${encodeURIComponent(props.attachment.connector_id)}/files/download?path=${encodeURIComponent(attachmentPath.value)}`,
+  ),
+)
+
+const textPreviewHref = computed(() =>
+  api.resolveUrl(
+    `/v1/connectors/${encodeURIComponent(props.attachment.connector_id)}/files/download?path=${encodeURIComponent(attachmentPath.value)}&preview=1`,
+  ),
 )
 
 function formatBytes(n: number): string {
@@ -44,10 +56,15 @@ async function togglePreview() {
   if (isBlocked.value) return
   previewOpen.value = true
 
-  if (previewText.value || previewImageUrl.value) return
+  if (previewText.value || previewImageUrl.value || previewAudioUrl.value) return
 
   if (isImage.value) {
     previewImageUrl.value = downloadHref.value
+    return
+  }
+
+  if (isAudio.value) {
+    previewAudioUrl.value = downloadHref.value
     return
   }
 
@@ -55,7 +72,7 @@ async function togglePreview() {
     previewLoading.value = true
     previewError.value = ''
     try {
-      const resp = await fetch(downloadHref.value, { credentials: 'include' })
+      const resp = await fetch(textPreviewHref.value, { credentials: 'include' })
       if (!resp.ok) {
         throw new Error(resp.status === 403 ? 'File permission revoked' : 'Connector unavailable')
       }
@@ -75,7 +92,7 @@ async function togglePreview() {
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2 min-w-0">
         <UIcon
-          :name="isImage ? 'i-lucide-image' : isPdf ? 'i-lucide-file-text' : 'i-lucide-paperclip'"
+          :name="isImage ? 'i-lucide-image' : isAudio ? 'i-lucide-audio-lines' : isPdf ? 'i-lucide-file-text' : 'i-lucide-paperclip'"
           class="size-4 text-primary shrink-0"
         />
         <div class="min-w-0">
@@ -110,11 +127,11 @@ async function togglePreview() {
         </UBadge>
 
         <UButton
-          v-if="!isBlocked && (isImage || isTextOrMarkdown)"
+          v-if="!isBlocked && (isImage || isAudio || isTextOrMarkdown)"
           size="xs"
           color="neutral"
           variant="outline"
-          :label="previewOpen ? 'Hide preview' : 'Preview'"
+          :label="previewOpen ? 'Hide preview' : (isAudio ? 'Play audio' : 'Preview')"
           :aria-expanded="previewOpen"
           @click="togglePreview"
         />
@@ -152,6 +169,13 @@ async function togglePreview() {
         class="max-h-72 rounded border border-muted object-contain"
         loading="lazy"
       >
+      <audio
+        v-else-if="previewAudioUrl"
+        :src="previewAudioUrl"
+        controls
+        preload="none"
+        class="w-full max-w-md"
+      />
       <MarkdownRenderer
         v-else-if="attachment.name.endsWith('.md') && previewText"
         :content="previewText"

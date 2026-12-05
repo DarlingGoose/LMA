@@ -274,6 +274,14 @@ func (s *Sandbox) isAllowedMIME(filename, detected string) (string, bool) {
 		extMIME = "image/webp"
 	case ".pdf":
 		extMIME = "application/pdf"
+	case ".wav":
+		extMIME = "audio/wav"
+	case ".mp3":
+		extMIME = "audio/mpeg"
+	case ".webm":
+		extMIME = "audio/webm"
+	case ".ogg":
+		extMIME = "audio/ogg"
 	default:
 		if m := mime.TypeByExtension(ext); m != "" {
 			extMIME = strings.ToLower(strings.TrimSpace(strings.Split(m, ";")[0]))
@@ -299,6 +307,15 @@ func (s *Sandbox) isAllowedMIME(filename, detected string) (string, bool) {
 		}
 	case extMIME == "application/pdf":
 		if baseDetected != "application/pdf" {
+			return baseDetected, false
+		}
+	case strings.HasPrefix(extMIME, "audio/"):
+		// Go's http.DetectContentType detects WAV as audio/wave, MP3 as audio/mpeg or application/octet-stream (ID3), OGG as application/ogg, WebM as video/webm.
+		validAudio := baseDetected == extMIME ||
+			(extMIME == "audio/wav" && baseDetected == "audio/wave") ||
+			(extMIME == "audio/ogg" && baseDetected == "application/ogg") ||
+			(extMIME == "audio/webm" && baseDetected == "video/webm")
+		if !validAudio {
 			return baseDetected, false
 		}
 	default:

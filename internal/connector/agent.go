@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/opencode"
+	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/DarlingGoose/lma/internal/webmcp"
 	"github.com/google/uuid"
@@ -63,6 +65,11 @@ type AgentConfig struct {
 
 	// Optional local web search & fetch MCP server (direct or local FlareSolverr).
 	WebMCP *webmcp.Server
+
+	// Optional local YAML command plugins (~/.config/lma/plugins/*.yaml).
+	PluginRunner             *plugins.CommandRunner
+	PluginsDir               string
+	AllowRemotePluginInstall bool
 }
 
 // Agent maintains one outbound tunnel to LMA and multiplexes configured local
@@ -91,8 +98,8 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	if strings.TrimSpace(cfg.Token) == "" {
 		return nil, errors.New("device token is required; run 'lma auth login' first")
 	}
-	if !cfg.EnableOllama && cfg.MCPManager == nil && cfg.DataStore == nil && cfg.FileSandbox == nil && cfg.OpenCodeWorkspace == nil && cfg.WebMCP == nil {
-		return nil, errors.New("at least one local service (Ollama, MCP, Web, Data, Files, or OpenCode) must be enabled")
+	if !cfg.EnableOllama && cfg.MCPManager == nil && cfg.DataStore == nil && cfg.FileSandbox == nil && cfg.OpenCodeWorkspace == nil && cfg.WebMCP == nil && (cfg.PluginRunner == nil || cfg.PluginRunner.Count() == 0) {
+		return nil, errors.New("at least one local service (Ollama, MCP, Plugins, Web, Data, Files, or OpenCode) must be enabled")
 	}
 	var ollamaURL *url.URL
 	if cfg.EnableOllama {
@@ -226,6 +233,16 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		}
 		mcpCap.Servers = append(mcpCap.Servers, a.cfg.WebMCP.MCPSummary())
 	}
+	if a.cfg.PluginRunner != nil && a.cfg.PluginRunner.Count() > 0 {
+		if a.cfg.MCPManager == nil && a.cfg.WebMCP == nil {
+			services = append(services, "mcp")
+		}
+		services = append(services, "plugins")
+		if mcpCap == nil {
+			mcpCap = &tunnel.MCPCapability{}
+		}
+		mcpCap.Servers = append(mcpCap.Servers, a.cfg.PluginRunner.MCPSummaries()...)
+	}
 	if a.cfg.DataStore != nil {
 		services = append(services, "data")
 		dataCap = &tunnel.DataCapability{
@@ -243,6 +260,15 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		services = append(services, "opencode")
 	}
 
+	var pluginsCap *tunnel.PluginsCapability
+	if strings.TrimSpace(a.cfg.PluginsDir) != "" {
+		pluginsCap = &tunnel.PluginsCapability{
+			Enabled:            true,
+			AllowRemoteInstall: a.cfg.AllowRemotePluginInstall,
+			Installed:          plugins.ListInstalledSummaries(a.cfg.PluginsDir),
+		}
+	}
+
 	var hw *tunnel.HardwareSummary
 	if a.cfg.EnableOllama {
 		hw = a.cfg.HardwareProbe(ctx)
@@ -253,6 +279,7 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		MCP:      mcpCap,
 		Files:    filesCap,
 		Data:     dataCap,
+		Plugins:  pluginsCap,
 		Hardware: hw,
 	}, healthy
 }
@@ -519,7 +546,7 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 		}
 		a.handleOllamaStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamMCPCall:
-		if a.cfg.MCPManager == nil && a.cfg.WebMCP == nil {
+		if a.cfg.MCPManager == nil && a.cfg.WebMCP == nil && (a.cfg.PluginRunner == nil || a.cfg.PluginRunner.Count() == 0) {
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "mcp service is not enabled on this connector")
 			return
 		}
@@ -556,6 +583,8 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 		reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
 		defer stop()
 		a.cfg.FileSandbox.HandleExecuteStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
+	case tunnel.StreamPluginManage:
+		a.handlePluginManageStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	default:
 		writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, fmt.Sprintf("unsupported stream type 0x%02x", streamType))
 	}
@@ -703,6 +732,8 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 	)
 	if callReq.ServerID == webmcp.MCPServerID && a.cfg.WebMCP != nil {
 		callResp, err = a.cfg.WebMCP.CallMCP(reqCtx, a.cfg.ConnectorID, callReq.ToolName, callReq.Arguments)
+	} else if a.cfg.PluginRunner != nil && a.cfg.PluginRunner.Handles(callReq.ServerID) {
+		callResp, err = a.cfg.PluginRunner.CallMCP(reqCtx, callReq.ServerID, callReq.ToolName, callReq.Arguments)
 	} else if a.cfg.MCPManager != nil {
 		callResp, err = a.cfg.MCPManager.Call(reqCtx, callReq)
 	} else {
@@ -726,6 +757,113 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 		return
 	}
 	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamMCPCall, tunnel.StreamEnvelope{
+		RequestID:           reqID,
+		ConnectorGeneration: gen,
+		StatusCode:          http.StatusOK,
+		ContentType:         "application/json",
+	}); err != nil {
+		return
+	}
+	_ = tunnel.StreamBodyToChunks(stream, bytes.NewReader(raw), 16*1024)
+}
+
+func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
+	reqID := env.RequestID
+	if reqID == "" {
+		reqID = uuid.NewString()
+	}
+	if !a.cfg.AllowRemotePluginInstall || strings.TrimSpace(a.cfg.PluginsDir) == "" {
+		writeStreamErr(stream, tunnel.StreamPluginManage, reqID, gen, tunnel.ErrCodeForbidden, "remote plugin install is disabled on this connector; start with 'lma connect --allow-remote-plugin-install' to opt in")
+		return
+	}
+	var req plugins.RemoteManageRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeStreamErr(stream, tunnel.StreamPluginManage, reqID, gen, tunnel.ErrCodeForbidden, "invalid plugin management request")
+		return
+	}
+
+	dir := a.cfg.PluginsDir
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	var targetID string
+	var opErr error
+
+	switch action {
+	case "install":
+		if strings.TrimSpace(req.ExpectedSHA256) != "" {
+			if actual := plugins.ManifestSHA256(req.YAMLManifest); !strings.EqualFold(actual, strings.TrimSpace(req.ExpectedSHA256)) {
+				opErr = errors.New("manifest SHA-256 mismatch")
+				break
+			}
+		}
+		p, err := plugins.ParseYAML(req.YAMLManifest)
+		if err != nil {
+			opErr = err
+			break
+		}
+		targetID = p.ID
+		destPath := filepath.Join(dir, p.ID+".yaml")
+		opErr = plugins.SaveFile(destPath, p)
+
+	case "enable", "disable":
+		targetID = strings.TrimSpace(req.ID)
+		if targetID == "" || strings.ContainsAny(targetID, "/\\..") {
+			opErr = errors.New("invalid plugin id")
+			break
+		}
+		path := filepath.Join(dir, targetID+".yaml")
+		if _, statErr := os.Stat(path); statErr != nil {
+			path = filepath.Join(dir, targetID+".yml")
+		}
+		p, err := plugins.LoadFile(path)
+		if err != nil {
+			opErr = err
+			break
+		}
+		p.Enabled = action == "enable"
+		opErr = plugins.SaveFile(path, p)
+
+	case "uninstall":
+		targetID = strings.TrimSpace(req.ID)
+		if targetID == "" || strings.ContainsAny(targetID, "/\\..") {
+			opErr = errors.New("invalid plugin id")
+			break
+		}
+		removed := false
+		for _, ext := range []string{".yaml", ".yml"} {
+			if err := os.Remove(filepath.Join(dir, targetID+ext)); err == nil {
+				removed = true
+			}
+		}
+		if !removed {
+			opErr = fmt.Errorf("plugin %q not found", targetID)
+		}
+
+	default:
+		opErr = fmt.Errorf("unsupported plugin action %q", req.Action)
+	}
+
+	if opErr != nil {
+		writeStreamErr(stream, tunnel.StreamPluginManage, reqID, gen, tunnel.ErrCodeUpstreamError, opErr.Error())
+		return
+	}
+
+	// Hot-reload plugins and push updated catalog to the API immediately!
+	res := plugins.LoadDir(dir, a.log)
+	if a.cfg.PluginRunner != nil {
+		a.cfg.PluginRunner.Reload(res.CommandPlugins())
+	}
+	go a.pushCatalogUpdate()
+
+	a.log.Info("remote plugin action applied", "action", action, "plugin_id", targetID, "loaded", len(res.Plugins), "attempted", res.Total)
+
+	respPayload := plugins.RemoteManageResponse{
+		OK:        true,
+		PluginID:  targetID,
+		Action:    action,
+		Installed: plugins.ListInstalledSummaries(dir),
+	}
+	raw, _ := json.Marshal(respPayload)
+	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamPluginManage, tunnel.StreamEnvelope{
 		RequestID:           reqID,
 		ConnectorGeneration: gen,
 		StatusCode:          http.StatusOK,

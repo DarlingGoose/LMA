@@ -23,6 +23,7 @@ type AttachmentRef struct {
 	FileID      string `json:"file_id"`
 	ConnectorID string `json:"connector_id"`
 	Name        string `json:"name"`
+	Path        string `json:"path,omitempty"`
 	ContentType string `json:"content_type,omitempty"`
 	SizeBytes   int64  `json:"size_bytes,omitempty"`
 }

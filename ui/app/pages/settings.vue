@@ -88,6 +88,36 @@ const retention = ref<RetentionPolicy>({
 const pendingMemoryCount = computed(() =>
   memories.value.filter(m => m.status === 'candidate').length,
 )
+const extractorPrimaryMode = computed({
+  get(): string {
+    const raw = (retention.value.memory_extractor_model || '').trim()
+    if (raw === 'loaded' || raw.startsWith('loaded:')) return 'loaded'
+    return raw
+  },
+  set(next: string) {
+    if (next === 'loaded') {
+      const fb = extractorFallbackModel.value
+      retention.value.memory_extractor_model = fb ? `loaded:${fb}` : 'loaded'
+    } else {
+      retention.value.memory_extractor_model = next
+    }
+  },
+})
+
+const extractorFallbackModel = computed({
+  get(): string {
+    const raw = (retention.value.memory_extractor_model || '').trim()
+    if (raw.startsWith('loaded:')) {
+      return raw.slice('loaded:'.length).trim()
+    }
+    return ''
+  },
+  set(next: string) {
+    const clean = next.trim()
+    retention.value.memory_extractor_model = clean ? `loaded:${clean}` : 'loaded'
+  },
+})
+
 const extractorModelChoices = computed(() => {
   const seen = new Set<string>()
   for (const c of connectors.value) {
@@ -965,21 +995,41 @@ onMounted(async () => {
         <div class="space-y-4">
           <!-- Memory extraction model & auto-confirm controls -->
           <div class="grid gap-3 sm:grid-cols-2 rounded-lg border border-muted bg-muted/30 p-3 text-xs">
-            <UFormField
-              label="Memory extraction model"
-              hint="Optional small/fast local model for background memory extraction."
-            >
-              <select
-                v-model="retention.memory_extractor_model"
-                aria-label="Memory extraction model"
-                class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+            <div class="space-y-2.5">
+              <UFormField
+                label="Memory extraction model"
+                hint="Optional small/fast local model for background memory extraction."
               >
-                <option value="">Lightweight heuristic (no extra GPU call)</option>
-                <option v-for="m in extractorModelChoices" :key="m" :value="m">
-                  {{ m }}
-                </option>
-              </select>
-            </UFormField>
+                <select
+                  v-model="extractorPrimaryMode"
+                  aria-label="Memory extraction model"
+                  class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+                >
+                  <option value="">Lightweight heuristic (no extra GPU call)</option>
+                  <option value="loaded">Currently loaded model (if tool-capable)</option>
+                  <option v-for="m in extractorModelChoices" :key="m" :value="m">
+                    {{ m }}
+                  </option>
+                </select>
+              </UFormField>
+
+              <UFormField
+                v-if="extractorPrimaryMode === 'loaded'"
+                label="Fallback if loaded model isn't tool-capable"
+                hint="Used when no currently loaded model advertises tool-calling support."
+              >
+                <select
+                  v-model="extractorFallbackModel"
+                  aria-label="Memory extraction fallback model"
+                  class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+                >
+                  <option value="">Lightweight heuristic (no extra GPU call)</option>
+                  <option v-for="m in extractorModelChoices" :key="m" :value="m">
+                    {{ m }}
+                  </option>
+                </select>
+              </UFormField>
+            </div>
 
             <div class="flex flex-col justify-between gap-2">
               <USwitch

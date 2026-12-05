@@ -1,0 +1,16 @@
+# Example pre-configured MCP server plugin for LMA.
+# Copy to ~/.config/lma/plugins/github.yaml or run: lma plugin install github
+# Credentials stay local on this machine (mode 0600) and are never sent to the LMA server.
+version: 1
+id: github
+name: GitHub MCP
+description: Official GitHub MCP server
+kind: mcp
+enabled: false
+transport: stdio
+command: npx
+args:
+  - "-y"
+  - "@modelcontextprotocol/server-github"
+env:
+  GITHUB_PERSONAL_ACCESS_TOKEN: "REPLACE_WITH_YOUR_TOKEN"

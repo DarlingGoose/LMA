@@ -210,7 +210,7 @@ onMounted(async () => {
           No connectors registered yet. Run <code class="font-mono">lma connect</code> on your machine.
         </div>
 
-        <ul v-else class="space-y-3">
+        <ul v-else class="space-y-3 max-h-[28rem] overflow-y-auto pr-1">
           <li
             v-for="c in connectors"
             :key="c.id"
@@ -326,7 +326,7 @@ onMounted(async () => {
           <div v-else-if="models.length === 0" class="text-xs text-muted py-4">
             No models reported on this connector.
           </div>
-          <ul v-else class="space-y-2">
+          <ul v-else class="space-y-2 max-h-[24rem] overflow-y-auto pr-1">
             <li
               v-for="m in models"
               :key="m.name"
@@ -336,6 +336,7 @@ onMounted(async () => {
                 <p class="font-mono font-medium text-highlighted truncate">{{ m.name }}</p>
                 <p class="text-muted">
                   {{ m.size ? `${(m.size / (1024 ** 3)).toFixed(2)} GB` : 'Size unknown' }}
+                  <span v-if="m.context_length" class="ml-1">· {{ Math.round(m.context_length / 1024) }}k ctx</span>
                   <span v-if="m.running" class="text-success ml-1">· Loaded</span>
                 </p>
               </div>

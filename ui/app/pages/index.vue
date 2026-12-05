@@ -47,6 +47,65 @@ const mcpServers = ref<MCPServerRecord[]>([])
 const selectedToolKeys = ref<string[]>([])
 const routePreview = ref<RoutePreviewResponse | null>(null)
 
+// Built-in tool permission policies: 'allow' (Auto), 'ask' (Prompt before running), 'off' (Disabled)
+type ToolPolicyMode = 'allow' | 'ask' | 'off'
+const BUILTIN_POLICY_STORAGE_KEY = 'lma-builtin-tool-policies'
+const defaultBuiltinPolicies: Record<string, ToolPolicyMode> = {
+  'builtin::lma_builtin::docs_search': 'allow',
+  'builtin::lma_builtin::current_time': 'allow',
+  'builtin::lma_builtin::chat_search': 'allow',
+  'builtin::lma_builtin::memory_search': 'allow',
+  'builtin::lma_builtin::web_search': 'ask',
+  'builtin::lma_builtin::web_fetch': 'ask',
+}
+const builtinToolPolicies = ref<Record<string, ToolPolicyMode>>({ ...defaultBuiltinPolicies })
+const chatSessionApprovedTools = ref<Record<string, boolean>>({})
+
+interface PendingToolApproval {
+  call_id: string
+  server_id: string
+  tool_name: string
+  arguments?: Record<string, unknown>
+}
+const pendingToolApproval = ref<PendingToolApproval | null>(null)
+const respondingApproval = ref(false)
+
+function setBuiltinToolPolicy(key: string, mode: ToolPolicyMode) {
+  builtinToolPolicies.value = { ...builtinToolPolicies.value, [key]: mode }
+  if (import.meta.client) {
+    try {
+      localStorage.setItem(BUILTIN_POLICY_STORAGE_KEY, JSON.stringify(builtinToolPolicies.value))
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+}
+
+const activeToolCount = computed(() => {
+  const builtinEnabled = builtinTools.filter(t => (builtinToolPolicies.value[t.key] ?? 'off') !== 'off').length
+  return builtinEnabled + selectedToolKeys.value.length
+})
+
+async function respondToolApproval(decision: 'allow_once' | 'allow_chat' | 'deny') {
+  const current = pendingToolApproval.value
+  if (!current) return
+  respondingApproval.value = true
+  try {
+    await api.request(`/v1/chat/tool-approvals/${encodeURIComponent(current.call_id)}`, {
+      method: 'POST',
+      body: { decision },
+    })
+    if (decision === 'allow_chat') {
+      chatSessionApprovedTools.value[`${current.server_id}::${current.tool_name}`] = true
+    }
+    pendingToolApproval.value = null
+  } catch (e) {
+    toast.add({ title: 'Could not submit tool decision', description: String(e), color: 'error' })
+  } finally {
+    respondingApproval.value = false
+  }
+}
+
 // Optional Divided Work mode state
 const dividedModalOpen = ref(false)
 const dividedMode = ref<'sequential' | 'parallel'>('sequential')
@@ -145,6 +204,94 @@ async function watchSharedConversation(conversationId: string) {
     // Ignore stream close
   }
 }
+
+// Smart auto-scroll for the message list
+const messagesContainerRef = ref<HTMLElement | null>(null)
+const userScrolledUp = ref(false)
+
+function handleMessagesScroll() {
+  const el = messagesContainerRef.value
+  if (!el) return
+  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+  userScrolledUp.value = distFromBottom > 120
+}
+
+function scrollToBottom(force = false) {
+  if (!force && userScrolledUp.value) return
+  nextTick(() => {
+    const el = messagesContainerRef.value
+    if (el) {
+      el.scrollTop = el.scrollHeight
+    }
+  })
+}
+
+// Per-conversation active streaming runs (lets users switch chats or start a new chat mid-stream)
+interface ActiveConversationRun {
+  convKey: string
+  conversationId: string
+  turnId: string
+  abortController: AbortController
+  messages: ChatMessage[]
+  activityEvents: ActivityEventItem[]
+  checkpoints: CompactionCheckpoint[]
+  streaming: boolean
+}
+const draftKey = ref(`draft-${Date.now()}`)
+const activeViewKey = computed(() => activeConversationId.value || draftKey.value)
+const activeRuns = reactive<Record<string, ActiveConversationRun>>({})
+const failedTurnPrompts = reactive<Record<string, { prompt: string; error: string }>>({})
+const turnMemorySummary = reactive<Record<string, { recalledCount: number; savedCount: number; savedStatus: string }>>({})
+
+// Live context window usage meter for auto-compaction visibility
+interface ContextUsageInfo {
+  used_tokens: number
+  limit_tokens: number
+  percent: number
+  auto_compact_at_percent?: number
+  auto_compact_enabled?: boolean
+  source?: string
+}
+const serverContextUsage = ref<ContextUsageInfo | null>(null)
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1)}k`
+  return String(Math.round(n))
+}
+
+const effectiveContextUsage = computed(() => {
+  const selModel = availableModels.value.find(m => m.name === selectedModel.value)
+  const modelLimit = selModel?.context_length || serverContextUsage.value?.limit_tokens || 6000
+  const source = selModel?.context_length ? 'ollama' : (serverContextUsage.value?.source || 'estimated')
+
+  let usedTokens = 0
+  if (serverContextUsage.value && serverContextUsage.value.used_tokens > 0) {
+    usedTokens = serverContextUsage.value.used_tokens
+  } else {
+    // Estimate tokens (~4 chars/token) from active messages since last compaction checkpoint.
+    const lastCP = checkpoints.value[checkpoints.value.length - 1]
+    let chars = lastCP?.summary?.length ?? 0
+    let startIdx = 0
+    if (lastCP?.covered_until_message_id) {
+      const idx = messages.value.findIndex(m => m.id === lastCP.covered_until_message_id)
+      if (idx >= 0) startIdx = idx + 1
+    }
+    for (let i = startIdx; i < messages.value.length; i++) {
+      chars += (messages.value[i]?.content?.length ?? 0)
+    }
+    usedTokens = Math.round(chars / 4)
+  }
+
+  const pct = modelLimit > 0 ? Math.min(100, Math.round((usedTokens / modelLimit) * 100)) : 0
+  return {
+    usedTokens,
+    limitTokens: modelLimit,
+    percent: pct,
+    autoCompactAt: serverContextUsage.value?.auto_compact_at_percent ?? 75,
+    source,
+  }
+})
 
 // Pending follow-ups & draft attachments
 const pendingFollowUps = ref<PendingFollowUp[]>([])
@@ -490,16 +637,61 @@ async function loadMoreConversations() {
   }
 }
 
+async function loadPersistedQueue(conversationId: string) {
+  if (!conversationId || isLocalOffline.value) {
+    pendingFollowUps.value = []
+    queuePaused.value = false
+    return
+  }
+  try {
+    const res = await api.request<{ items?: PendingFollowUp[]; paused?: boolean }>(
+      `/v1/chat/conversations/${encodeURIComponent(conversationId)}/queue`,
+    )
+    if (activeConversationId.value !== conversationId) return
+    pendingFollowUps.value = res.items ?? []
+    queuePaused.value = Boolean(res.paused)
+  } catch {
+    if (activeConversationId.value === conversationId) {
+      pendingFollowUps.value = []
+      queuePaused.value = false
+    }
+  }
+}
+
 async function openConversation(conversationId: string) {
   activeConversationId.value = conversationId
   mobileHistoryOpen.value = false
   unsavedSession.value = false
+  userScrolledUp.value = false
+  pendingFollowUps.value = []
+  queuePaused.value = false
+  serverContextUsage.value = null
+
+  // If this conversation is already streaming in this browser tab, reattach immediately!
+  const inFlight = activeRuns[conversationId]
+  if (inFlight && inFlight.streaming) {
+    messages.value = inFlight.messages
+    checkpoints.value = inFlight.checkpoints
+    activityEvents.value = inFlight.activityEvents
+    streaming.value = true
+    activeTurnId.value = inFlight.turnId
+    abortController.value = inFlight.abortController
+    scrollToBottom(true)
+    void loadPersistedQueue(conversationId)
+    return
+  }
+
+  streaming.value = false
+  activeTurnId.value = ''
+  abortController.value = null
   activityEvents.value = []
+
   try {
     const detail = await api.request<ConversationDetail>(
       `/v1/chat/conversations/${encodeURIComponent(conversationId)}`,
       { query: activeProjectId.value ? { project_id: activeProjectId.value } : undefined },
     )
+    if (activeConversationId.value !== conversationId) return
     messages.value = detail.messages ?? []
     checkpoints.value = detail.checkpoints ?? []
     chatInstructionOverride.value = detail.conversation?.instruction_override ?? ''
@@ -509,6 +701,20 @@ async function openConversation(conversationId: string) {
     }
     if (detail.conversation?.model) {
       selectedModel.value = detail.conversation.model
+    }
+    scrollToBottom(true)
+    void loadPersistedQueue(conversationId)
+
+    // If a detached turn is still running on the server (e.g. after a tab reload), reattach live!
+    try {
+      const act = await api.request<{ active?: boolean; turn_id?: string }>(
+        `/v1/chat/conversations/${encodeURIComponent(conversationId)}/active`,
+      )
+      if (act.active && activeConversationId.value === conversationId) {
+        void watchSharedConversation(conversationId)
+      }
+    } catch {
+      // Ignore active-status check failures.
     }
   } catch (e) {
     toast.add({
@@ -520,14 +726,22 @@ async function openConversation(conversationId: string) {
 }
 
 function startNewChat() {
+  draftKey.value = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
   activeConversationId.value = ''
   messages.value = []
   checkpoints.value = []
   activityEvents.value = []
+  pendingFollowUps.value = []
+  queuePaused.value = false
+  serverContextUsage.value = null
+  streaming.value = false
+  activeTurnId.value = ''
+  abortController.value = null
   chatInstructionOverride.value = ''
   chatInstructionsDisabled.value = false
   unsavedSession.value = isLocalOffline.value
   mobileHistoryOpen.value = false
+  userScrolledUp.value = false
 }
 
 async function deleteConversation(conversationId: string) {
@@ -687,7 +901,10 @@ function isModelLoaded(m: OllamaModelInfo): boolean {
 }
 
 function applyPreferredDefaultModel() {
-  if (availableModels.value.length === 0) return
+  if (availableModels.value.length === 0) {
+    selectedModel.value = ''
+    return
+  }
   // Sort loaded models first so they are immediately visible at the top.
   availableModels.value.sort((a, b) => Number(isModelLoaded(b)) - Number(isModelLoaded(a)))
   const targetConn = selectedConnectorId.value === 'auto' ? preferredConnectorId.value : selectedConnectorId.value
@@ -741,6 +958,7 @@ async function loadModelsForConnector(connectorId: string) {
     applyPreferredDefaultModel()
   } catch {
     availableModels.value = []
+    selectedModel.value = ''
   }
   await refreshRoutePreview()
 }
@@ -751,7 +969,11 @@ async function loadMetadata() {
     api.request<UserInstructions>('/v1/chat/instructions'),
   ])
   if (mcpRes.status === 'fulfilled') {
-    mcpServers.value = Array.isArray(mcpRes.value) ? mcpRes.value : (mcpRes.value.items ?? mcpRes.value.servers ?? [])
+    const raw = Array.isArray(mcpRes.value) ? mcpRes.value : (mcpRes.value.items ?? mcpRes.value.servers ?? [])
+    mcpServers.value = raw.map(s => ({
+      ...s,
+      server_id: s.server_id || s.id || s.name,
+    }))
   }
   if (instRes.status === 'fulfilled') {
     globalInstructions.value = instRes.value
@@ -780,9 +1002,9 @@ async function sendMessage(content: string) {
   }
 
   const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  activeTurnId.value = turnId
-  streaming.value = true
-  activityEvents.value = []
+  const initialConvId = activeConversationId.value
+  const initialKey = activeViewKey.value
+  const ctrl = new AbortController()
 
   const attachmentsToSend = [...draftAttachments.value]
   draftAttachments.value = []
@@ -805,25 +1027,70 @@ async function sendMessage(content: string) {
   }
   messages.value.push(userMsg, assistantMsg)
 
-  const allowedTools = selectedToolKeys.value
-    .map(k => allAvailableTools.value.find(t => t.key === k))
+  const run: ActiveConversationRun = reactive({
+    convKey: initialKey,
+    conversationId: initialConvId,
+    turnId,
+    abortController: ctrl,
+    messages: messages.value,
+    activityEvents: [],
+    checkpoints: checkpoints.value,
+    streaming: true,
+  })
+  activeRuns[initialKey] = run
+
+  const isViewingRun = () => activeViewKey.value === run.convKey
+
+  activeTurnId.value = turnId
+  streaming.value = true
+  abortController.value = ctrl
+  activityEvents.value = run.activityEvents
+  userScrolledUp.value = false
+  scrollToBottom(true)
+
+  const pushRunActivity = (kind: ActivityEventItem['kind'], label: string, detail?: string, status?: ActivityEventItem['status']) => {
+    run.activityEvents.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      kind,
+      label,
+      detail,
+      status,
+      timestamp: new Date().toISOString(),
+    })
+  }
+
+  const builtinAllowed = builtinTools
+    .filter(t => (builtinToolPolicies.value[t.key] ?? 'off') !== 'off')
+    .map((t) => {
+      const configured = builtinToolPolicies.value[t.key] ?? 'ask'
+      const effectivePolicy = configured === 'ask' && chatSessionApprovedTools.value[`${t.serverId}::${t.toolName}`]
+        ? 'allow'
+        : configured
+      return {
+        server_id: t.serverId,
+        tool_name: t.toolName,
+        connector_id: t.connectorId,
+        policy: effectivePolicy,
+      }
+    })
+  const mcpAllowed = selectedToolKeys.value
+    .map(k => mcpAvailableTools.value.find(t => t.key === k))
     .filter((t): t is NonNullable<typeof t> => Boolean(t))
     .map(t => ({
       server_id: t.serverId,
       tool_name: t.toolName,
       connector_id: t.connectorId,
+      policy: 'allow',
     }))
+  const allowedTools = [...builtinAllowed, ...mcpAllowed]
 
-  const ctrl = new AbortController()
-  abortController.value = ctrl
-
-  const endpoint = activeConversationId.value && !unsavedSession.value
-    ? `/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/messages`
+  const endpoint = initialConvId && !unsavedSession.value
+    ? `/v1/chat/conversations/${encodeURIComponent(initialConvId)}/messages`
     : '/v1/chat/stream'
 
   const body: Record<string, unknown> = {
     project_id: activeProjectId.value || undefined,
-    conversation_id: activeConversationId.value || undefined,
+    conversation_id: initialConvId || undefined,
     turn_id: turnId,
     connector_id: selectedConnectorId.value,
     model: selectedModel.value,
@@ -835,9 +1102,24 @@ async function sendMessage(content: string) {
   }
 
   if (isLocalOffline.value || unsavedSession.value) {
-    body.ephemeral_messages = messages.value
+    body.ephemeral_messages = run.messages
       .slice(0, -2)
       .map(m => ({ role: m.role, content: m.content }))
+  }
+
+  const rekeyRunIfNeeded = (newConvId?: string, unsaved?: boolean) => {
+    if (!newConvId || unsaved || run.conversationId === newConvId) return
+    const wasViewing = isViewingRun()
+    const oldKey = run.convKey
+    run.conversationId = newConvId
+    run.convKey = newConvId
+    activeRuns[newConvId] = run
+    if (oldKey !== newConvId) {
+      delete activeRuns[oldKey]
+    }
+    if (wasViewing) {
+      activeConversationId.value = newConvId
+    }
   }
 
   try {
@@ -853,28 +1135,43 @@ async function sendMessage(content: string) {
         }
 
         if (ev.event === 'connection_selected') {
+          rekeyRunIfNeeded(payload.conversation_id, Boolean(payload.unsaved))
           const conn = connectors.value.find(c => c.id === payload.connector_id)
           activeRoute.value = {
             connectorId: payload.connector_id || selectedConnectorId.value,
             connectorName: conn?.device_name || payload.connector_id || selectedConnectorId.value,
             model: payload.model || selectedModel.value,
           }
-          if (payload.unsaved) {
+          if (payload.unsaved && isViewingRun()) {
             unsavedSession.value = true
           }
-          pushActivity('connection', 'Connected to model', `${activeRoute.value.connectorName} · ${activeRoute.value.model}`, 'completed')
+          pushRunActivity('connection', 'Connected to model', `${activeRoute.value.connectorName} · ${activeRoute.value.model}`, 'completed')
         } else if (ev.event === 'status') {
-          pushActivity('status', String(payload.state || 'working').replace(/_/g, ' '), payload.detail, 'running')
+          pushRunActivity('status', String(payload.state || 'working').replace(/_/g, ' '), payload.detail, 'running')
         } else if (ev.event === 'text_delta') {
           assistantMsg.content += String(payload.delta ?? payload.content ?? '')
+          if (isViewingRun()) {
+            scrollToBottom()
+          }
+        } else if (ev.event === 'tool_approval_required') {
+          pendingToolApproval.value = {
+            call_id: String(payload.call_id || ''),
+            server_id: String(payload.server_id || ''),
+            tool_name: String(payload.tool_name || ''),
+            arguments: payload.arguments && typeof payload.arguments === 'object' ? payload.arguments : undefined,
+          }
+          pushRunActivity('status', `Waiting for approval: ${payload.tool_name}`, undefined, 'running')
         } else if (ev.event === 'tool_started') {
+          if (pendingToolApproval.value?.call_id === payload.call_id) {
+            pendingToolApproval.value = null
+          }
           assistantMsg.tool_calls?.push({
             server_id: payload.server_id || '',
             tool_name: payload.tool_name || '',
             connector_id: payload.connector_id,
             status: 'started',
           })
-          pushActivity('tool', `Calling tool ${payload.server_id}/${payload.tool_name}`, undefined, 'running')
+          pushRunActivity('tool', `Calling tool ${payload.server_id}/${payload.tool_name}`, undefined, 'running')
         } else if (ev.event === 'tool_finished' || ev.event === 'tool_failed') {
           const failed = ev.event === 'tool_failed'
           const existing = assistantMsg.tool_calls?.find(
@@ -884,7 +1181,7 @@ async function sendMessage(content: string) {
             existing.status = failed ? 'failed' : 'finished'
             existing.summary = payload.error || payload.summary
           }
-          pushActivity(
+          pushRunActivity(
             'tool',
             failed ? `Tool failed: ${payload.tool_name}` : `Tool finished: ${payload.tool_name}`,
             payload.error,
@@ -896,14 +1193,14 @@ async function sendMessage(content: string) {
             : payload.status === 'running'
               ? 'running'
               : 'completed'
-          pushActivity('compaction', `Context compaction ${cpStatus}`, payload.error, cpStatus)
+          pushRunActivity('compaction', `Context compaction ${cpStatus}`, payload.error, cpStatus)
           if (payload.checkpoint) {
-            checkpoints.value.push(payload.checkpoint)
+            run.checkpoints.push(payload.checkpoint)
           } else if (cpStatus === 'failed') {
-            checkpoints.value.push({
+            run.checkpoints.push({
               id: `cp-err-${Date.now()}`,
-              conversation_id: activeConversationId.value,
-              revision: checkpoints.value.length + 1,
+              conversation_id: run.conversationId,
+              revision: run.checkpoints.length + 1,
               trigger: 'auto',
               status: 'failed',
               covered_until_message_id: '',
@@ -912,16 +1209,36 @@ async function sendMessage(content: string) {
               created_at: new Date().toISOString(),
             })
           }
+        } else if (ev.event === 'memory') {
+          const count = Number(payload.count || 0)
+          if (count > 0) {
+            const cur = turnMemorySummary[assistantMsg.id] ?? { recalledCount: 0, savedCount: 0, savedStatus: 'candidate' }
+            if (payload.action === 'recalled') {
+              cur.recalledCount = count
+              pushRunActivity('status', `Recalled ${count} ${count === 1 ? 'memory' : 'memories'}`, undefined, 'completed')
+            } else if (payload.action === 'saved') {
+              cur.savedCount += count
+              cur.savedStatus = String(payload.status || 'candidate')
+              const label = cur.savedStatus === 'confirmed'
+                ? `Saved ${count} ${count === 1 ? 'memory' : 'memories'}`
+                : `Saved ${count} memory ${count === 1 ? 'candidate' : 'candidates'} for review`
+              pushRunActivity('status', label, undefined, 'completed')
+            }
+            turnMemorySummary[assistantMsg.id] = cur
+          }
         } else if (ev.event === 'cancelled') {
           assistantMsg.interrupted = true
-          pushActivity('cancelled', 'Generation stopped by user', undefined, 'completed')
+          pushRunActivity('cancelled', 'Generation stopped by user', undefined, 'completed')
         } else if (ev.event === 'error') {
-          pushActivity('error', 'Error', payload.error || payload.message || 'Streaming error', 'failed')
-        } else if (ev.event === 'final') {
-          if (payload.conversation_id && !payload.unsaved) {
-            activeConversationId.value = payload.conversation_id
+          const errText = payload.error || payload.message || 'Streaming error'
+          pushRunActivity('error', 'Error', errText, 'failed')
+          if (!assistantMsg.content) {
+            assistantMsg.interrupted = true
+            failedTurnPrompts[assistantMsg.id] = { prompt: content, error: errText }
           }
-          if (payload.unsaved) {
+        } else if (ev.event === 'final') {
+          rekeyRunIfNeeded(payload.conversation_id, Boolean(payload.unsaved))
+          if (payload.unsaved && isViewingRun()) {
             unsavedSession.value = true
           }
           if (payload.metrics || payload.tokens_per_second !== undefined) {
@@ -936,7 +1253,25 @@ async function sendMessage(content: string) {
           if (payload.actual_route) {
             assistantMsg.actual_route = payload.actual_route
           }
-          pushActivity('status', 'Completed', undefined, 'completed')
+          if (payload.tool_limit_reached) {
+            assistantMsg.tool_limit_reached = true
+          }
+          if (payload.memory_summary) {
+            const ms = payload.memory_summary
+            const recalled = Number(ms.recalled_count || 0)
+            const saved = Number(ms.saved_count || 0)
+            if (recalled > 0 || saved > 0) {
+              turnMemorySummary[assistantMsg.id] = {
+                recalledCount: recalled,
+                savedCount: saved,
+                savedStatus: String(ms.saved_status || 'candidate'),
+              }
+            }
+          }
+          if (payload.context_usage && isViewingRun()) {
+            serverContextUsage.value = payload.context_usage
+          }
+          pushRunActivity('status', 'Completed', undefined, 'completed')
         }
       },
       ctrl.signal,
@@ -945,35 +1280,61 @@ async function sendMessage(content: string) {
     if (!unsavedSession.value) {
       await loadConversations()
     }
-    // Sequential FIFO dispatch: send exactly one next queued follow-up after a successful reply.
-    if (!assistantMsg.interrupted && !queuePaused.value && pendingFollowUps.value.length > 0) {
-      const next = pendingFollowUps.value.shift()
-      if (next) {
-        if (next.attachments?.length) {
-          draftAttachments.value = [...next.attachments]
+    // Sequential FIFO dispatch (only if still viewing this conversation):
+    if (isViewingRun()) {
+      if (!assistantMsg.interrupted && !queuePaused.value && pendingFollowUps.value.length > 0) {
+        const next = pendingFollowUps.value.shift()
+        if (next) {
+          if (next.attachments?.length) {
+            draftAttachments.value = [...next.attachments]
+          }
+          nextTick(() => sendMessage(next.content))
         }
-        nextTick(() => sendMessage(next.content))
+      } else if (assistantMsg.interrupted && pendingFollowUps.value.length > 0) {
+        queuePaused.value = true
       }
-    } else if (assistantMsg.interrupted && pendingFollowUps.value.length > 0) {
-      queuePaused.value = true
     }
   } catch (e) {
-    if (pendingFollowUps.value.length > 0) {
+    if (isViewingRun() && pendingFollowUps.value.length > 0) {
       queuePaused.value = true
     }
     if ((e as Error)?.name !== 'AbortError') {
-      pushActivity('error', 'Stream failed', e instanceof Error ? e.message : String(e), 'failed')
+      const errMsg = e instanceof Error ? e.message : String(e)
+      pushRunActivity('error', 'Stream failed', errMsg, 'failed')
+      if (!assistantMsg.content) {
+        assistantMsg.interrupted = true
+        failedTurnPrompts[assistantMsg.id] = { prompt: content, error: errMsg }
+      }
       toast.add({
         title: 'Chat stream error',
-        description: e instanceof Error ? e.message : String(e),
+        description: errMsg,
         color: 'error',
       })
     }
   } finally {
-    streaming.value = false
-    abortController.value = null
-    activeTurnId.value = ''
+    run.streaming = false
+    if (activeRuns[run.convKey] === run) {
+      delete activeRuns[run.convKey]
+    }
+    if (isViewingRun()) {
+      streaming.value = false
+      abortController.value = null
+      activeTurnId.value = ''
+    }
   }
+}
+
+function retryFailedTurn(assistantMsgId: string) {
+  const info = failedTurnPrompts[assistantMsgId]
+  if (!info || streaming.value) return
+  const idx = messages.value.findIndex(m => m.id === assistantMsgId)
+  if (idx >= 0) {
+    // Remove the failed assistant placeholder (and its preceding user message) before retrying cleanly.
+    const removeStart = idx > 0 && messages.value[idx - 1]?.role === 'user' ? idx - 1 : idx
+    messages.value.splice(removeStart, idx - removeStart + 1)
+  }
+  delete failedTurnPrompts[assistantMsgId]
+  void sendMessage(info.prompt)
 }
 
 async function stopGeneration() {
@@ -1050,13 +1411,24 @@ async function clearFollowUpQueue() {
   }
 }
 
-function updateFollowUp(id: string, content: string) {
+async function updateFollowUp(id: string, content: string) {
   const item = pendingFollowUps.value.find(i => i.id === id)
   if (item) item.content = content
+  if (activeConversationId.value && !unsavedSession.value && !id.startsWith('fu-')) {
+    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { content },
+    }).catch(() => {})
+  }
 }
 
-function removeFollowUp(id: string) {
+async function removeFollowUp(id: string) {
   pendingFollowUps.value = pendingFollowUps.value.filter(i => i.id !== id)
+  if (activeConversationId.value && !unsavedSession.value && !id.startsWith('fu-')) {
+    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }).catch(() => {})
+  }
 }
 
 function moveFollowUp(index: number, direction: -1 | 1) {
@@ -1168,10 +1540,73 @@ watch(selectedModel, () => {
   refreshRoutePreview()
 })
 
-watch(activeProjectId, () => {
+// Per-project MCP tool preset persistence + message actions (Copy / Regenerate / Edit & Resend)
+function loadProjectToolPreset(projectId: string) {
+  if (!import.meta.client || !projectId) return
+  try {
+    const raw = localStorage.getItem(`lma-project-tools:${projectId}`)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        selectedToolKeys.value = parsed.filter((x): x is string => typeof x === 'string')
+      }
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+watch(selectedToolKeys, (keys) => {
+  if (!import.meta.client || !activeProjectId.value) return
+  try {
+    localStorage.setItem(`lma-project-tools:${activeProjectId.value}`, JSON.stringify(keys))
+  } catch {
+    // Ignore storage failures.
+  }
+}, { deep: true })
+
+async function copyMessageContent(content: string) {
+  try {
+    await navigator.clipboard.writeText(content)
+    toast.add({ title: 'Copied message Markdown', color: 'success' })
+  } catch {
+    toast.add({ title: 'Copy failed', color: 'warning' })
+  }
+}
+
+function regenerateFromAssistant(msgIndex: number) {
+  if (streaming.value) return
+  for (let i = msgIndex - 1; i >= 0; i--) {
+    const prev = messages.value[i]
+    if (prev && prev.role === 'user' && prev.content.trim()) {
+      sendMessage(prev.content)
+      return
+    }
+  }
+}
+
+const editingUserMsgId = ref<string | null>(null)
+const editingUserText = ref('')
+
+function startEditUserMessage(msg: ChatMessage) {
+  editingUserMsgId.value = msg.id
+  editingUserText.value = msg.content
+}
+
+function resendEditedUserMessage() {
+  const next = editingUserText.value.trim()
+  editingUserMsgId.value = null
+  editingUserText.value = ''
+  if (next && !streaming.value) {
+    sendMessage(next)
+  }
+}
+
+watch(activeProjectId, (id) => {
   startNewChat()
   loadConversations()
   syncPresence()
+  if (id) loadProjectToolPreset(id)
 })
 
 watch([activeConversationId, streaming, hideMyPresence], () => {
@@ -1183,6 +1618,19 @@ onBeforeUnmount(() => {
 })
 
 onMounted(async () => {
+  if (import.meta.client) {
+    try {
+      const saved = localStorage.getItem(BUILTIN_POLICY_STORAGE_KEY)
+      if (saved) {
+        const parsed = JSON.parse(saved)
+        if (parsed && typeof parsed === 'object') {
+          builtinToolPolicies.value = { ...defaultBuiltinPolicies, ...parsed }
+        }
+      }
+    } catch {
+      // Ignore malformed stored policies.
+    }
+  }
   await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata(), refreshPreferences()])
   await loadConversations()
   await syncPresence()
@@ -1293,10 +1741,16 @@ onMounted(async () => {
             @click="openConversation(conv.id)"
           >
             <p
-              class="truncate"
+              class="truncate flex items-center gap-1.5"
               :class="activeConversationId === conv.id ? 'font-semibold text-highlighted' : 'font-medium text-default'"
             >
-              {{ conv.title || 'Untitled chat' }}
+              <UIcon
+                v-if="activeRuns[conv.id]?.streaming"
+                name="i-lucide-loader-circle"
+                class="size-3 shrink-0 animate-spin text-primary"
+                aria-label="Generating response"
+              />
+              <span class="truncate">{{ conv.title || 'Untitled chat' }}</span>
             </p>
             <div class="flex items-center gap-1.5 text-[11px] text-muted">
               <span :title="formatChatFullTimestamp(conv)" class="shrink-0">
@@ -1420,8 +1874,8 @@ onMounted(async () => {
               <span class="font-mono font-medium text-highlighted truncate">
                 {{ selectedModel || 'Select model' }}
               </span>
-              <UBadge v-if="selectedToolKeys.length > 0" color="primary" variant="soft" size="xs">
-                {{ selectedToolKeys.length }} tools
+              <UBadge v-if="activeToolCount > 0" color="primary" variant="soft" size="xs">
+                {{ activeToolCount }} tools
               </UBadge>
               <UBadge v-if="unsavedSession || isLocalOffline" color="warning" variant="soft" size="xs">
                 Unsaved
@@ -1485,28 +1939,39 @@ onMounted(async () => {
                 color="neutral"
                 variant="outline"
                 icon="i-lucide-wrench"
-                :label="`Tools (${selectedToolKeys.length})`"
+                :label="`Tools (${activeToolCount})`"
               />
               <template #content>
-                <div class="w-80 p-3 space-y-3">
-                  <div class="space-y-1.5">
-                    <p class="text-xs font-semibold text-highlighted">Built-in tools</p>
-                    <label
+                <div class="w-96 max-w-[92vw] p-3 space-y-3">
+                  <div class="space-y-2">
+                    <div class="flex items-center justify-between">
+                      <p class="text-xs font-semibold text-highlighted">Built-in tools</p>
+                      <span class="text-[11px] text-muted">Saved automatically</span>
+                    </div>
+                    <div
                       v-for="tool in builtinTools"
                       :key="tool.key"
-                      class="flex items-start gap-2 text-xs text-default cursor-pointer rounded p-1 hover:bg-muted/50"
+                      class="flex items-center justify-between gap-2 text-xs rounded-lg border border-muted/60 bg-default/60 px-2.5 py-2"
                     >
-                      <input
-                        v-model="selectedToolKeys"
-                        type="checkbox"
-                        :value="tool.key"
-                        class="mt-0.5 rounded border-default"
-                      >
-                      <span class="min-w-0">
-                        <span class="block font-medium text-highlighted">{{ tool.label }}</span>
-                        <span class="block text-[11px] text-muted">{{ tool.description }}</span>
-                      </span>
-                    </label>
+                      <div class="min-w-0">
+                        <span class="block font-medium text-highlighted truncate">{{ tool.label }}</span>
+                        <span class="block text-[11px] text-muted truncate">{{ tool.description }}</span>
+                      </div>
+                      <div class="inline-flex shrink-0 rounded-md border border-muted bg-elevated p-0.5 text-[11px]">
+                        <button
+                          v-for="mode in (['allow', 'ask', 'off'] as const)"
+                          :key="mode"
+                          type="button"
+                          class="px-1.5 py-0.5 rounded capitalize transition-colors"
+                          :class="(builtinToolPolicies[tool.key] ?? 'off') === mode
+                            ? 'bg-primary text-inverted font-medium'
+                            : 'text-muted hover:text-default'"
+                          @click="setBuiltinToolPolicy(tool.key, mode)"
+                        >
+                          {{ mode === 'allow' ? 'Auto' : mode }}
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
                   <div class="border-t border-muted pt-2.5 space-y-1.5">
@@ -1577,6 +2042,26 @@ onMounted(async () => {
               label="Divided work"
               @click="dividedModalOpen = true"
             />
+            <!-- Context window usage meter -->
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-md border border-muted bg-default px-2 py-1 text-[11px] text-muted hover:text-highlighted hover:border-default transition-colors cursor-pointer"
+              :title="`Context usage: ${effectiveContextUsage.usedTokens.toLocaleString()} / ${effectiveContextUsage.limitTokens.toLocaleString()} tokens (${effectiveContextUsage.percent}% · ${effectiveContextUsage.source === 'ollama' ? 'model window' : 'estimated'}). Auto-compacts around ${effectiveContextUsage.autoCompactAt}%. Click to compact now.`"
+              :disabled="!activeConversationId || unsavedSession"
+              @click="openCompactPreview"
+            >
+              <span class="font-mono">
+                {{ formatCompactTokens(effectiveContextUsage.usedTokens) }}/{{ formatCompactTokens(effectiveContextUsage.limitTokens) }}
+              </span>
+              <span class="w-10 h-1.5 rounded-full bg-muted overflow-hidden inline-block">
+                <span
+                  class="block h-full rounded-full transition-all"
+                  :class="effectiveContextUsage.percent >= 80 ? 'bg-error' : effectiveContextUsage.percent >= 60 ? 'bg-warning' : 'bg-primary'"
+                  :style="{ width: `${Math.max(effectiveContextUsage.percent, effectiveContextUsage.usedTokens > 0 ? 4 : 0)}%` }"
+                />
+              </span>
+              <span>{{ effectiveContextUsage.percent }}%</span>
+            </button>
             <UButton
               size="xs"
               color="neutral"
@@ -1657,7 +2142,11 @@ onMounted(async () => {
       </div>
 
       <!-- Messages & Compaction timeline -->
-      <div class="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-5 py-4 space-y-4">
+      <div
+        ref="messagesContainerRef"
+        class="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-5 py-4 space-y-4"
+        @scroll="handleMessagesScroll"
+      >
         <div
           v-if="messages.length === 0"
           class="max-w-xl mx-auto my-10 text-center space-y-3 lma-panel p-6"
@@ -1676,19 +2165,21 @@ onMounted(async () => {
 
         <!-- Render messages -->
         <div
-          v-for="msg in messages"
+          v-for="(msg, msgIdx) in messages"
           :key="msg.id"
           class="max-w-3xl mx-auto flex"
           :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
         >
           <article
-            class="border space-y-2.5"
+            class="border space-y-2.5 transition-all"
             :class="msg.role === 'user'
               ? 'max-w-[88%] sm:max-w-[78%] rounded-2xl rounded-br-sm border-primary/30 bg-accented/40 px-4 py-3'
-              : 'w-full rounded-2xl rounded-bl-sm border-muted bg-elevated p-4'"
+              : (streaming && msgIdx === messages.length - 1 && !msg.content)
+                ? 'w-fit max-w-full rounded-2xl rounded-bl-sm border-muted bg-elevated px-4 py-3'
+                : 'w-full rounded-2xl rounded-bl-sm border-muted bg-elevated p-4'"
           >
             <div
-              class="flex items-center justify-between gap-2 text-xs"
+              class="flex items-center justify-between gap-3 text-xs"
               :class="{ 'flex-row-reverse': msg.role === 'user' }"
             >
               <span class="font-semibold text-highlighted capitalize flex items-center gap-1.5">
@@ -1722,10 +2213,36 @@ onMounted(async () => {
               </div>
             </div>
 
-            <MarkdownRenderer
-              :content="msg.content || (streaming && msg.role === 'assistant' ? '…' : '')"
-              :streaming="streaming && msg.id === messages[messages.length - 1]?.id"
+            <!-- Live status & tool activity inside the active assistant bubble (above streamed text, matching jpn-learning) -->
+            <ActivityTimeline
+              v-if="msg.role === 'assistant' && msgIdx === messages.length - 1"
+              :events="activityEvents"
+              :streaming="streaming"
+              :compact="!msg.content"
             />
+
+            <MarkdownRenderer
+              v-if="msg.content"
+              :content="msg.content"
+              :streaming="streaming && msgIdx === messages.length - 1"
+            />
+
+            <!-- Inline retry when a turn failed before any text arrived -->
+            <div
+              v-else-if="failedTurnPrompts[msg.id]"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-error/30 bg-error/10 px-3 py-2 text-xs text-error"
+            >
+              <span class="min-w-0 truncate">{{ failedTurnPrompts[msg.id]?.error || 'Response failed' }}</span>
+              <UButton
+                size="xs"
+                color="error"
+                variant="soft"
+                icon="i-lucide-rotate-cw"
+                label="Retry"
+                :disabled="streaming"
+                @click="retryFailedTurn(msg.id)"
+              />
+            </div>
 
             <!-- Attached file cards -->
             <div v-if="msg.attachments && msg.attachments.length > 0" class="space-y-2 pt-1">
@@ -1736,17 +2253,104 @@ onMounted(async () => {
               />
             </div>
 
-            <!-- Tool calls summary -->
-            <div v-if="msg.tool_calls && msg.tool_calls.length > 0" class="flex flex-wrap gap-1.5 pt-1">
-              <UBadge
-                v-for="(tc, idx) in msg.tool_calls"
-                :key="idx"
-                :color="tc.status === 'failed' ? 'error' : tc.status === 'finished' ? 'success' : 'primary'"
-                variant="soft"
-                size="xs"
+            <!-- Tool calls & memory activity summary -->
+            <div
+              v-if="(msg.tool_calls && msg.tool_calls.length > 0 && !(streaming && msgIdx === messages.length - 1)) || turnMemorySummary[msg.id]"
+              class="flex flex-wrap items-center gap-1.5 pt-1"
+            >
+              <template v-if="msg.tool_calls && msg.tool_calls.length > 0 && !(streaming && msgIdx === messages.length - 1)">
+                <UBadge
+                  v-for="(tc, idx) in msg.tool_calls"
+                  :key="idx"
+                  :color="tc.status === 'failed' ? 'error' : tc.status === 'finished' ? 'success' : 'primary'"
+                  variant="soft"
+                  size="xs"
+                >
+                  {{ tc.server_id }}/{{ tc.tool_name }} ({{ tc.status }})
+                </UBadge>
+              </template>
+              <NuxtLink
+                v-if="turnMemorySummary[msg.id]?.recalledCount"
+                to="/settings?tab=memory"
+                class="inline-flex"
+                title="View recalled memories in Settings"
               >
-                {{ tc.server_id }}/{{ tc.tool_name }} ({{ tc.status }})
-              </UBadge>
+                <UBadge color="neutral" variant="subtle" size="xs" icon="i-lucide-brain">
+                  Recalled {{ turnMemorySummary[msg.id]?.recalledCount }} {{ turnMemorySummary[msg.id]?.recalledCount === 1 ? 'memory' : 'memories' }}
+                </UBadge>
+              </NuxtLink>
+              <NuxtLink
+                v-if="turnMemorySummary[msg.id]?.savedCount"
+                to="/settings?tab=memory"
+                class="inline-flex"
+                :title="turnMemorySummary[msg.id]?.savedStatus === 'confirmed' ? 'View saved memories in Settings' : 'Review memory candidates in Settings'"
+              >
+                <UBadge
+                  :color="turnMemorySummary[msg.id]?.savedStatus === 'confirmed' ? 'success' : 'primary'"
+                  variant="soft"
+                  size="xs"
+                  icon="i-lucide-bookmark-check"
+                >
+                  {{ turnMemorySummary[msg.id]?.savedStatus === 'confirmed'
+                    ? `Saved ${turnMemorySummary[msg.id]?.savedCount} ${turnMemorySummary[msg.id]?.savedCount === 1 ? 'memory' : 'memories'}`
+                    : `${turnMemorySummary[msg.id]?.savedCount} memory ${turnMemorySummary[msg.id]?.savedCount === 1 ? 'candidate' : 'candidates'} · Review` }}
+                </UBadge>
+              </NuxtLink>
+            </div>
+
+            <!-- Inline edit box for user messages -->
+            <div v-if="editingUserMsgId === msg.id" class="pt-2 space-y-2">
+              <UTextarea v-model="editingUserText" :rows="2" size="xs" class="w-full" />
+              <div class="flex justify-end gap-1.5">
+                <UButton size="xs" color="neutral" variant="ghost" label="Cancel" @click="editingUserMsgId = null" />
+                <UButton size="xs" color="primary" label="Resend" @click="resendEditedUserMessage" />
+              </div>
+            </div>
+
+            <!-- One-click Continue when MaxToolRounds was reached -->
+            <div v-if="msg.tool_limit_reached && !streaming" class="pt-1">
+              <UButton
+                size="xs"
+                color="primary"
+                variant="soft"
+                icon="i-lucide-play"
+                label="Continue tool calls"
+                @click="sendMessage('Please continue from where you left off.')"
+              />
+            </div>
+
+            <!-- Compact message actions (Copy, Regenerate, Edit & Resend) -->
+            <div
+              v-if="msg.content && editingUserMsgId !== msg.id"
+              class="flex items-center gap-1 pt-1 opacity-75 hover:opacity-100 focus-within:opacity-100 transition-opacity"
+              :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
+            >
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                icon="i-lucide-copy"
+                label="Copy"
+                @click="copyMessageContent(msg.content)"
+              />
+              <UButton
+                v-if="msg.role === 'assistant' && !streaming"
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                icon="i-lucide-refresh-cw"
+                label="Regenerate"
+                @click="regenerateFromAssistant(msgIdx)"
+              />
+              <UButton
+                v-if="msg.role === 'user' && !streaming"
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                icon="i-lucide-pencil"
+                label="Edit & resend"
+                @click="startEditUserMessage(msg)"
+              />
             </div>
           </article>
         </div>
@@ -1759,16 +2363,61 @@ onMounted(async () => {
             :checkpoint="cp"
           />
         </div>
-
-        <!-- Live activity timeline -->
-        <div class="max-w-3xl mx-auto">
-          <ActivityTimeline :events="activityEvents" :streaming="streaming" />
-        </div>
       </div>
 
       <!-- Composer (pinned to bottom of dynamic viewport on mobile & desktop) -->
       <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-3 sm:px-5 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <div class="max-w-3xl mx-auto">
+        <div class="max-w-3xl mx-auto space-y-2">
+          <!-- Inline tool permission prompt when a tool is set to "Ask" -->
+          <div
+            v-if="pendingToolApproval"
+            class="rounded-xl border border-primary/50 bg-elevated p-3 shadow-sm space-y-2.5 text-xs"
+            role="alertdialog"
+            aria-label="Tool permission request"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="space-y-0.5 min-w-0">
+                <p class="font-semibold text-highlighted flex items-center gap-1.5">
+                  <UIcon name="i-lucide-shield-question" class="size-4 text-primary shrink-0" />
+                  Allow <code class="font-mono text-primary">{{ pendingToolApproval.tool_name }}</code>?
+                </p>
+                <p class="text-muted">
+                  The model is asking permission to run this tool.
+                </p>
+              </div>
+              <UBadge color="warning" variant="soft" size="xs">Approval required</UBadge>
+            </div>
+            <pre
+              v-if="pendingToolApproval.arguments && Object.keys(pendingToolApproval.arguments).length > 0"
+              class="rounded-md bg-muted/50 px-2.5 py-1.5 font-mono text-[11px] text-default overflow-x-auto max-h-24"
+            >{{ JSON.stringify(pendingToolApproval.arguments, null, 2) }}</pre>
+            <div class="flex flex-wrap items-center justify-end gap-2">
+              <UButton
+                size="xs"
+                color="error"
+                variant="soft"
+                :disabled="respondingApproval"
+                label="Deny"
+                @click="respondToolApproval('deny')"
+              />
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="outline"
+                :loading="respondingApproval"
+                label="Allow once"
+                @click="respondToolApproval('allow_once')"
+              />
+              <UButton
+                size="xs"
+                color="primary"
+                :loading="respondingApproval"
+                label="Allow for this chat"
+                @click="respondToolApproval('allow_chat')"
+              />
+            </div>
+          </div>
+
           <ChatComposer
             :streaming="streaming"
             :pending-follow-ups="pendingFollowUps"
@@ -1784,6 +2433,7 @@ onMounted(async () => {
             @resume-queue="resumeFollowUpQueue"
             @clear-queue="clearFollowUpQueue"
             @stop="stopGeneration"
+            @add-attachment="(att) => { if (!draftAttachments.some(a => a.file_id === att.file_id)) draftAttachments.push(att) }"
             @remove-attachment="(fid) => draftAttachments = draftAttachments.filter(a => a.file_id !== fid)"
             @open-attach="openAttachModal"
           />
