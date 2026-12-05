@@ -54,6 +54,9 @@ export default defineNuxtConfig({
     public: {
       apiBase: '',
       siteUrl: '',
+      appVersion: 'dev',
+      appCommit: 'none',
+      appBuildDate: 'unknown',
     },
   },
 

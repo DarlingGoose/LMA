@@ -6,7 +6,7 @@ LMA lets a signed-in owner expose one explicitly chosen local Git repository to 
 
 ```sh
 # 1. Sign in with the LMA CLI (once per machine)
-lma auth login --server https://lma.darlinggoose.com
+lma auth login
 
 # 2. Configure an explicit repository and isolation mode (default: execute=none)
 lma opencode setup --repo /absolute/path/to/my-repo --execute docker

@@ -5,6 +5,24 @@ import type { DeviceRecord, ModelPullPreflight, OllamaModelInfo } from '~/types/
 const api = useApi()
 const toast = useToast()
 const { connectors, refresh: refreshConnectors, loading } = useConnectors()
+const { latestCLIVersion, cliInstallCmd, isOutdatedClientVersion } = useAppVersionCheck()
+
+async function copyInstallCmd() {
+  try {
+    await navigator.clipboard.writeText(cliInstallCmd.value)
+    toast.add({
+      title: 'Copied upgrade command',
+      description: cliInstallCmd.value,
+      color: 'success',
+    })
+  } catch {
+    toast.add({
+      title: 'Upgrade command',
+      description: cliInstallCmd.value,
+      color: 'info',
+    })
+  }
+}
 const {
   preferredConnectorId,
   defaultModels,
@@ -232,10 +250,28 @@ onMounted(async () => {
                 </div>
                 <p class="text-xs text-muted">
                   Active {{ c.active_count }}/{{ c.capacity || 1 }}
+                  <span v-if="c.client_version"> · CLI {{ c.client_version }}</span>
                   <span v-if="c.capabilities?.files?.enabled"> · Files</span>
                   <span v-if="c.capabilities?.data?.enabled"> · Local data</span>
                   <span v-if="c.capabilities?.mcp?.servers?.length"> · {{ c.capabilities.mcp.servers.length }} MCP</span>
                 </p>
+                <div
+                  v-if="isOutdatedClientVersion(c.client_version)"
+                  class="mt-1.5 flex flex-wrap items-center gap-2 rounded-md border border-warning/40 bg-warning/10 px-2 py-1 text-[11px]"
+                >
+                  <span class="font-medium text-warning">
+                    New CLI {{ latestCLIVersion }} available
+                  </span>
+                  <code class="font-mono text-default truncate">{{ cliInstallCmd }}</code>
+                  <UButton
+                    size="xs"
+                    color="warning"
+                    variant="soft"
+                    icon="i-lucide-copy"
+                    label="Copy"
+                    @click="copyInstallCmd"
+                  />
+                </div>
               </div>
               <UBadge
                 :color="c.connected && c.healthy ? 'success' : 'neutral'"

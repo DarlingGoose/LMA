@@ -98,6 +98,7 @@ export interface ConnectorSummary {
   id: string
   owner_user_id?: string
   device_name: string
+  client_version?: string
   connected: boolean
   draining?: boolean
   healthy: boolean

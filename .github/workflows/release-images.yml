@@ -55,15 +55,21 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           PLAIN_TAG="${TAG#v}"
           SHORT_SHA="sha-$(echo "${GITHUB_SHA}" | cut -c1-12)"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "plain_tag=${PLAIN_TAG}" >> "$GITHUB_OUTPUT"
           echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
       - name: Build and push ghcr.io/darlinggoose/lma-api
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile.api
           push: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.tag }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
           tags: |
             ghcr.io/darlinggoose/lma-api:${{ steps.meta.outputs.tag }}
             ghcr.io/darlinggoose/lma-api:${{ steps.meta.outputs.plain_tag }}
@@ -75,6 +81,10 @@ jobs:
           context: .
           file: Dockerfile.ui
           push: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.tag }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
           tags: |
             ghcr.io/darlinggoose/lma:${{ steps.meta.outputs.tag }}
             ghcr.io/darlinggoose/lma:${{ steps.meta.outputs.plain_tag }}

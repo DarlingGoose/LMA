@@ -81,11 +81,14 @@ go install .
 ## 3. Authenticate Your Device
 
 \`\`\`sh
-# Desktop / laptop with a local browser
-lma auth login --server https://lma.darlinggoose.com
+# Desktop / laptop with a local browser (uses https://lma-api.darlinggoose.com by default)
+lma auth login
 
 # Headless GPU server, SSH host, or Kubernetes pod (RFC 8628 device code)
-lma auth login --device --server https://lma.darlinggoose.com
+lma auth login --device
+
+# Self-hosted instance override:
+# lma auth login --server https://lma-api.example.com
 \`\`\`
 
 Approve the prompt in your signed-in browser. Your device-scoped credential is saved locally with user-only \`0600\` permissions and bound strictly to that server origin.
@@ -123,7 +126,7 @@ When connected, \`lma connect\` prints the active services (for example, \`servi
 
 ## Quick Troubleshooting
 
-- **404 on \`/api/v1/auth/cli/authorize\`**: Pass \`--server https://lma.darlinggoose.com\` (or your dedicated API origin such as \`https://lma-api.example.com\`) to match your Ingress routing.
+- **404 or Cloudflare error on \`/v1/auth/cli/authorize\`**: Run plain \`lma auth login\` (which targets \`https://lma-api.darlinggoose.com\` by default). Only pass \`--server\` for a self-hosted API origin such as \`--server https://lma-api.example.com\`.
 - **\`services=[ollama]\` missing \`files\`**: Run \`lma files setup --dir /abs/path\` first so \`~/.config/lma/files.yaml\` exists, then restart \`lma connect\`.
 - **CLI seems outdated after local edits**: Run \`go install .\` from inside the repo root (not \`@latest\`), then check \`ls -la "$(which lma)"\`.`,
     relatedSlugs: ['ollama-connector', 'sandboxed-files', 'self-hosting'],
@@ -175,7 +178,7 @@ Open **Devices** in the top navigation bar to:
 For SSH hosts, headless Linux rigs, or Kubernetes GPU nodes with no local browser:
 
 \`\`\`sh
-lma auth login --device --server https://lma.darlinggoose.com --profile prod
+lma auth login --device --profile prod
 \`\`\`
 
 Open the printed verification URL on any signed-in device, review the requested connector name and origin, and click **Approve**. For Kubernetes deployments, mount a dedicated PVC or a read-only projected Secret (without \`subPath\`) via \`--credential-file\` — see \`deploy/k8s/headless-connector.yaml\`.`,

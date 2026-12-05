@@ -5,6 +5,6 @@ version: 1
 active_profile: default
 profiles:
   default:
-    server_url: https://lma.darlinggoose.com/api
+    server_url: https://lma-api.darlinggoose.com
   # A self-hosted profile can be created with:
   # lma auth login --server https://my-lma.example/api --profile home
