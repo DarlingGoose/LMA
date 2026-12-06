@@ -29,6 +29,20 @@ export function connectorStateLabel(state: ConnectorStatusState): string {
   }
 }
 
+function sortConnectorsStable(list: ConnectorSummary[]): ConnectorSummary[] {
+  return [...list].sort((a, b) => {
+    const sharedCmp = Number(Boolean(a.shared)) - Number(Boolean(b.shared))
+    if (sharedCmp !== 0) return sharedCmp
+    const onlineCmp = Number(Boolean(b.connected && b.healthy)) - Number(Boolean(a.connected && a.healthy))
+    if (onlineCmp !== 0) return onlineCmp
+    const connCmp = Number(Boolean(b.connected)) - Number(Boolean(a.connected))
+    if (connCmp !== 0) return connCmp
+    const nameCmp = (a.device_name || a.id).localeCompare(b.device_name || b.id, undefined, { sensitivity: 'base' })
+    if (nameCmp !== 0) return nameCmp
+    return a.id.localeCompare(b.id)
+  })
+}
+
 export function useConnectors() {
   const api = useApi()
   const connectors = useState<ConnectorSummary[]>('lma-connectors', () => [])
@@ -44,7 +58,7 @@ export function useConnectors() {
     loading.value = true
     try {
       const data = await api.request<{ items?: ConnectorSummary[]; connectors?: ConnectorSummary[] } | ConnectorSummary[]>('/v1/connectors')
-      const list = Array.isArray(data) ? data : (data.items ?? data.connectors ?? [])
+      const list = sortConnectorsStable(Array.isArray(data) ? data : (data.items ?? data.connectors ?? []))
       connectors.value = list
       stale.value = false
       lastUpdatedAt.value = new Date().toISOString()
@@ -69,14 +83,16 @@ export function useConnectors() {
             ? payload.connectors
             : null
         if (list) {
-          connectors.value = list
+          connectors.value = sortConnectorsStable(list)
         } else if (payload.connector) {
-          const idx = connectors.value.findIndex(c => c.id === payload.connector.id)
+          const next = [...connectors.value]
+          const idx = next.findIndex(c => c.id === payload.connector.id)
           if (idx >= 0) {
-            connectors.value[idx] = payload.connector
+            next[idx] = payload.connector
           } else {
-            connectors.value.push(payload.connector)
+            next.push(payload.connector)
           }
+          connectors.value = sortConnectorsStable(next)
         }
         stale.value = false
         lastUpdatedAt.value = new Date().toISOString()

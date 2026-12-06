@@ -354,6 +354,35 @@ func (s WorkspaceHTTPService) HandleCloseSession(w http.ResponseWriter, r *http.
 	s.invoke(w, r, actor, connID, RPCRequest{Op: "close_session", SessionID: mux.Vars(r)["sessionId"]})
 }
 
+func (s WorkspaceHTTPService) HandleListFiles(w http.ResponseWriter, r *http.Request) {
+	actor, connID, ok := s.requireOwner(w, r)
+	if !ok {
+		return
+	}
+	s.invoke(w, r, actor, connID, RPCRequest{
+		Op:        "list_files",
+		SessionID: mux.Vars(r)["sessionId"],
+		RelPath:   strings.TrimSpace(r.URL.Query().Get("path")),
+	})
+}
+
+func (s WorkspaceHTTPService) HandleReadFile(w http.ResponseWriter, r *http.Request) {
+	actor, connID, ok := s.requireOwner(w, r)
+	if !ok {
+		return
+	}
+	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if relPath == "" {
+		http.Error(w, "path query parameter is required", http.StatusBadRequest)
+		return
+	}
+	s.invoke(w, r, actor, connID, RPCRequest{
+		Op:        "read_file",
+		SessionID: mux.Vars(r)["sessionId"],
+		RelPath:   relPath,
+	})
+}
+
 func (s WorkspaceHTTPService) HandleProposeEdit(w http.ResponseWriter, r *http.Request) {
 	actor, connID, ok := s.requireOwner(w, r)
 	if !ok {

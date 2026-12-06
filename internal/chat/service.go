@@ -2286,11 +2286,15 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 			continue
 		}
 		emitted[alias] = true
+		effectivePolicy := spec.Policy
+		if best.tool.RequireConfirmation || best.tool.DestructiveHint {
+			effectivePolicy = "ask"
+		}
 		byName[alias] = allowedToolSpec{
 			ServerID:    best.server.ServerID,
 			ToolName:    best.tool.Name,
 			ConnectorID: best.server.ConnectorID,
-			Policy:      spec.Policy,
+			Policy:      effectivePolicy,
 		}
 		var params any = map[string]any{"type": "object"}
 		if len(best.tool.InputSchema) > 0 {

@@ -152,12 +152,12 @@ export function renderSafeMarkdown(source: string, options?: RenderMarkdownOptio
 }
 
 export interface ParsedContentSegment {
-  kind: 'markdown' | 'slides' | 'html' | 'mermaid' | 'doc'
+  kind: 'markdown' | 'slides' | 'html' | 'mermaid' | 'chart' | 'doc'
   content: string
   lang?: string
 }
 
-const SPECIAL_FENCE_LANGS = new Set(['slides', 'marp', 'presentation', 'mermaid', 'markdown', 'md', 'html', 'htm', 'svg'])
+const SPECIAL_FENCE_LANGS = new Set(['slides', 'marp', 'presentation', 'mermaid', 'chart', 'chartjs', 'graph', 'markdown', 'md', 'html', 'htm', 'svg'])
 
 /**
  * Nesting-aware line-by-line parser that splits out special fenced blocks
@@ -216,6 +216,8 @@ export function parseContentSegments(raw: string): ParsedContentSegment[] {
             activeKind = 'slides'
           } else if (lang === 'mermaid') {
             activeKind = 'mermaid'
+          } else if (lang === 'chart' || lang === 'chartjs' || lang === 'graph') {
+            activeKind = 'chart'
           } else if (lang === 'markdown' || lang === 'md') {
             activeKind = 'doc'
           } else {

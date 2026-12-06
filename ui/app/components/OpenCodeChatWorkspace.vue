@@ -67,6 +67,98 @@ const commandInput = ref('')
 const requestingCommand = ref(false)
 const userDisconnected = ref(false)
 
+// Active workspace tab & repo file browser state
+const activeTab = ref<'files' | 'edits' | 'commands'>('files')
+const repoFiles = ref<string[]>([])
+const loadingFiles = ref(false)
+const fileSearch = ref('')
+const currentDir = ref('')
+const previewPath = ref('')
+const previewContent = ref('')
+const loadingPreview = ref(false)
+
+const currentDirSegments = computed(() =>
+  currentDir.value ? currentDir.value.split('/').filter(Boolean) : [],
+)
+
+const visibleEntries = computed(() => {
+  const q = fileSearch.value.trim().toLowerCase()
+  if (q) {
+    return repoFiles.value
+      .filter(p => p.toLowerCase().includes(q))
+      .slice(0, 120)
+      .map(p => ({ name: p, path: p, isDir: false }))
+  }
+  const prefix = currentDir.value ? `${currentDir.value}/` : ''
+  const dirs = new Set<string>()
+  const files: Array<{ name: string; path: string; isDir: boolean }> = []
+  for (const full of repoFiles.value) {
+    if (prefix && !full.startsWith(prefix)) continue
+    const rest = prefix ? full.slice(prefix.length) : full
+    const slash = rest.indexOf('/')
+    if (slash > 0) {
+      dirs.add(rest.slice(0, slash))
+    } else if (rest) {
+      files.push({ name: rest, path: full, isDir: false })
+    }
+  }
+  const dirEntries = Array.from(dirs)
+    .sort((a, b) => a.localeCompare(b))
+    .map(name => ({ name, path: prefix ? `${prefix}${name}` : name, isDir: true }))
+  files.sort((a, b) => a.name.localeCompare(b.name))
+  return [...dirEntries, ...files]
+})
+
+async function loadRepoFiles() {
+  const connectorId = selectedConnectorId.value
+  const sessionId = session.value?.id
+  if (!connectorId || !sessionId) {
+    repoFiles.value = []
+    return
+  }
+  loadingFiles.value = true
+  try {
+    const res = await api.request<{ files?: string[] }>(
+      `/v1/connectors/${encodeURIComponent(connectorId)}/opencode/sessions/${encodeURIComponent(sessionId)}/files`,
+    )
+    if (selectedConnectorId.value === connectorId && session.value?.id === sessionId) {
+      repoFiles.value = res.files ?? []
+    }
+  } catch (error) {
+    toast.add({ title: 'Could not load repository files', description: String(error), color: 'error' })
+    repoFiles.value = []
+  } finally {
+    loadingFiles.value = false
+  }
+}
+
+async function openRepoFile(relPath: string) {
+  const connectorId = selectedConnectorId.value
+  const sessionId = session.value?.id
+  if (!connectorId || !sessionId || !relPath) return
+  previewPath.value = relPath
+  previewContent.value = ''
+  loadingPreview.value = true
+  try {
+    const res = await api.request<{ content?: string }>(
+      `/v1/connectors/${encodeURIComponent(connectorId)}/opencode/sessions/${encodeURIComponent(sessionId)}/file`,
+      { query: { path: relPath } },
+    )
+    if (previewPath.value === relPath) {
+      previewContent.value = res.content ?? ''
+    }
+  } catch (error) {
+    toast.add({ title: `Could not read ${relPath}`, description: String(error), color: 'error' })
+    previewPath.value = ''
+  } finally {
+    loadingPreview.value = false
+  }
+}
+
+function askAboutFile(relPath: string) {
+  emit('send', `Please inspect \`${relPath}\` in this repository and summarize what it does.`)
+}
+
 const codingConnectors = computed(() => props.connectors.filter(c =>
   c.connected && c.healthy && !c.shared && (c.capabilities?.opencode?.enabled || c.capabilities?.services?.includes('opencode')),
 ))
@@ -92,6 +184,15 @@ watch(() => session.value?.id, () => {
   emit('select', session.value && selectedConnectorId.value
     ? { connector_id: selectedConnectorId.value, session_id: session.value.id, repo_label: session.value.repo_label }
     : null)
+  currentDir.value = ''
+  previewPath.value = ''
+  previewContent.value = ''
+  fileSearch.value = ''
+  if (session.value) {
+    void loadRepoFiles()
+  } else {
+    repoFiles.value = []
+  }
 })
 
 async function loadSessions() {
@@ -375,17 +476,145 @@ function sendCommandOutput(command: CommandApproval) {
         />
       </div>
 
-      <p v-if="session" class="text-muted">Chat messages use the selected repository. Proposed edits and commands wait for your approval here.</p>
+      <p v-if="session" class="text-muted">Chat messages use the selected repository. Browse files, review proposed edits, and approve commands below.</p>
       <p v-else-if="sessions.length > 0" class="text-muted">Session disconnected. Select a session above or start a new one to reconnect.</p>
 
-      <div
-        v-if="session"
-        class="grid gap-3"
-        :class="placement === 'side' ? 'grid-cols-1' : 'lg:grid-cols-2'"
-      >
-        <div class="space-y-2">
-          <h3 class="font-semibold text-highlighted">Proposed edits</h3>
-          <p v-if="!Object.keys(session.edits || {}).length" class="text-muted">No proposed edits.</p>
+      <template v-if="session">
+        <!-- Workspace tabs -->
+        <div class="flex flex-wrap items-center gap-1.5 border-b border-muted/70 pb-2">
+          <UButton
+            size="xs"
+            :color="activeTab === 'files' ? 'primary' : 'neutral'"
+            :variant="activeTab === 'files' ? 'soft' : 'ghost'"
+            icon="i-lucide-folder-tree"
+            :label="`Files (${repoFiles.length})`"
+            @click="activeTab = 'files'"
+          />
+          <UButton
+            size="xs"
+            :color="activeTab === 'edits' ? 'primary' : 'neutral'"
+            :variant="activeTab === 'edits' ? 'soft' : 'ghost'"
+            icon="i-lucide-file-diff"
+            :label="`Proposed edits (${Object.keys(session.edits || {}).length})`"
+            @click="activeTab = 'edits'"
+          />
+          <UButton
+            size="xs"
+            :color="activeTab === 'commands' ? 'primary' : 'neutral'"
+            :variant="activeTab === 'commands' ? 'soft' : 'ghost'"
+            icon="i-lucide-terminal"
+            :label="`Commands (${Object.keys(session.commands || {}).length})`"
+            @click="activeTab = 'commands'"
+          />
+        </div>
+
+        <!-- Files browser & preview -->
+        <div v-if="activeTab === 'files'" class="space-y-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <UInput
+              v-model="fileSearch"
+              size="xs"
+              icon="i-lucide-search"
+              placeholder="Search repository files…"
+              class="flex-1 min-w-36"
+              aria-label="Search repository files"
+            />
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              icon="i-lucide-refresh-cw"
+              :loading="loadingFiles"
+              title="Refresh file list"
+              @click="loadRepoFiles"
+            />
+          </div>
+
+          <!-- Breadcrumbs when browsing directories -->
+          <div v-if="!fileSearch.trim()" class="flex flex-wrap items-center gap-1 text-[11px] text-muted">
+            <button
+              type="button"
+              class="hover:text-highlighted font-mono"
+              :class="!currentDir ? 'text-highlighted font-semibold' : ''"
+              @click="currentDir = ''"
+            >
+              {{ session.repo_label }}/
+            </button>
+            <template v-for="(seg, idx) in currentDirSegments" :key="idx">
+              <span>/</span>
+              <button
+                type="button"
+                class="hover:text-highlighted font-mono"
+                :class="idx === currentDirSegments.length - 1 ? 'text-highlighted font-semibold' : ''"
+                @click="currentDir = currentDirSegments.slice(0, idx + 1).join('/')"
+              >
+                {{ seg }}
+              </button>
+            </template>
+          </div>
+
+          <div v-if="loadingFiles && repoFiles.length === 0" class="text-muted py-3">Loading repository files…</div>
+          <div v-else-if="visibleEntries.length === 0" class="text-muted py-3">No files found.</div>
+          <div v-else class="grid gap-3" :class="previewPath && placement === 'inline' ? 'lg:grid-cols-2' : 'grid-cols-1'">
+            <ul class="max-h-56 overflow-y-auto rounded-lg border border-muted bg-default divide-y divide-muted/50">
+              <li v-if="currentDir && !fileSearch.trim()">
+                <button
+                  type="button"
+                  class="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-muted/40 text-muted font-mono"
+                  @click="currentDir = currentDirSegments.slice(0, -1).join('/')"
+                >
+                  <UIcon name="i-lucide-corner-left-up" class="size-3.5 shrink-0" />
+                  <span>..</span>
+                </button>
+              </li>
+              <li v-for="entry in visibleEntries" :key="entry.path">
+                <button
+                  type="button"
+                  class="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-muted/40 font-mono truncate"
+                  :class="previewPath === entry.path ? 'bg-primary/10 text-primary' : 'text-default'"
+                  @click="entry.isDir ? (currentDir = entry.path) : openRepoFile(entry.path)"
+                >
+                  <UIcon
+                    :name="entry.isDir ? 'i-lucide-folder' : 'i-lucide-file-code'"
+                    class="size-3.5 shrink-0"
+                    :class="entry.isDir ? 'text-warning' : 'text-muted'"
+                  />
+                  <span class="truncate">{{ entry.name }}{{ entry.isDir ? '/' : '' }}</span>
+                </button>
+              </li>
+            </ul>
+
+            <div v-if="previewPath" class="rounded-lg border border-muted bg-default overflow-hidden flex flex-col">
+              <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-muted bg-muted/30">
+                <code class="text-[11px] font-mono text-highlighted truncate">{{ previewPath }}</code>
+                <div class="flex items-center gap-1 shrink-0">
+                  <UButton
+                    size="xs"
+                    color="primary"
+                    variant="soft"
+                    icon="i-lucide-message-square"
+                    label="Ask in chat"
+                    @click="askAboutFile(previewPath)"
+                  />
+                  <UButton
+                    size="xs"
+                    color="neutral"
+                    variant="ghost"
+                    icon="i-lucide-x"
+                    title="Close preview"
+                    @click="previewPath = ''; previewContent = ''"
+                  />
+                </div>
+              </div>
+              <div v-if="loadingPreview" class="p-3 text-muted">Loading file…</div>
+              <pre v-else class="p-2.5 text-[11px] font-mono overflow-auto max-h-64 whitespace-pre">{{ previewContent || '(empty file)' }}</pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- Proposed edits -->
+        <div v-else-if="activeTab === 'edits'" class="space-y-2">
+          <p v-if="!Object.keys(session.edits || {}).length" class="text-muted">No proposed edits yet.</p>
           <div v-for="edit in Object.values(session.edits || {})" :key="edit.id" class="rounded-lg border border-muted bg-default p-2 space-y-2">
             <div class="flex justify-between gap-2"><code class="break-all">{{ edit.rel_path }}</code><UBadge size="xs" :color="edit.status === 'applied' ? 'success' : 'warning'" variant="soft">{{ edit.status }}</UBadge></div>
             <div class="grid gap-2" :class="placement === 'side' ? 'grid-cols-1' : 'sm:grid-cols-2'">
@@ -395,8 +624,9 @@ function sendCommandOutput(command: CommandApproval) {
             <UButton v-if="edit.status === 'proposed'" size="xs" label="Apply diff" @click="applyEdit(edit.id)" />
           </div>
         </div>
-        <div class="space-y-2">
-          <h3 class="font-semibold text-highlighted">Command approvals</h3>
+
+        <!-- Command approvals -->
+        <div v-else class="space-y-2">
           <form class="flex gap-2" @submit.prevent="requestCommand"><UInput v-model="commandInput" size="xs" placeholder="go test ./..." class="flex-1" /><UButton type="submit" size="xs" label="Request run" :loading="requestingCommand" /></form>
           <p v-if="!Object.keys(session.commands || {}).length" class="text-muted">No command requests.</p>
           <div v-for="command in Object.values(session.commands || {})" :key="command.id" class="rounded-lg border border-muted bg-default p-2 space-y-2">
@@ -407,7 +637,7 @@ function sendCommandOutput(command: CommandApproval) {
             <UButton v-if="command.status === 'executed'" size="xs" color="neutral" variant="outline" label="Send output to chat" @click="sendCommandOutput(command)" />
           </div>
         </div>
-      </div>
+      </template>
     </div>
   </div>
 </template>

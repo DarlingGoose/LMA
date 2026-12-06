@@ -584,7 +584,18 @@ func (s Store) ListGrantedServers(ctx context.Context, excludeOwnerID string, sc
 				if err != nil || len(tools) == 0 {
 					continue
 				}
-				srv.Tools = tools
+				// Never expose dangerous/destructive host tools (e.g. host-shell) to workspace members.
+				safeTools := make([]RegisteredTool, 0, len(tools))
+				for _, t := range tools {
+					if t.DestructiveHint {
+						continue
+					}
+					safeTools = append(safeTools, t)
+				}
+				if len(safeTools) == 0 {
+					continue
+				}
+				srv.Tools = safeTools
 				seen[k] = true
 				out = append(out, *srv)
 			}

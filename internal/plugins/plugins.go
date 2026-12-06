@@ -62,6 +62,13 @@ type CommandToolSpec struct {
 	TimeoutSeconds      int                  `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
 	ReadOnly            bool                 `yaml:"read_only,omitempty" json:"read_only,omitempty"`
 	RequireConfirmation bool                 `yaml:"require_confirmation,omitempty" json:"require_confirmation,omitempty"`
+	Dangerous           bool                 `yaml:"dangerous,omitempty" json:"dangerous,omitempty"`
+	ExecutionTarget     string               `yaml:"execution_target,omitempty" json:"execution_target,omitempty"` // "host" (default) | "sandbox"
+	SandboxImage        string               `yaml:"sandbox_image,omitempty" json:"sandbox_image,omitempty"`
+	SandboxNetwork      bool                 `yaml:"sandbox_network,omitempty" json:"sandbox_network,omitempty"`
+	AllowDynamicArgs    bool                 `yaml:"allow_dynamic_args,omitempty" json:"allow_dynamic_args,omitempty"`
+	AllowPatterns       []string             `yaml:"allow_patterns,omitempty" json:"allow_patterns,omitempty"`
+	DenyPatterns        []string             `yaml:"deny_patterns,omitempty" json:"deny_patterns,omitempty"`
 	Parameters          map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
 }
 
@@ -598,6 +605,23 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 					req = append(req, pname)
 				}
 			}
+			if t.AllowDynamicArgs {
+				if _, exists := props["args"]; !exists {
+					desc := fmt.Sprintf("Arguments passed directly to `%s` as an argv array (no shell interpretation).", t.Command)
+					if len(t.AllowPatterns) > 0 {
+						desc += " Allowed patterns: " + strings.Join(t.AllowPatterns, ", ") + "."
+					}
+					if len(t.DenyPatterns) > 0 {
+						desc += " Blocked patterns: " + strings.Join(t.DenyPatterns, ", ") + "."
+					}
+					props["args"] = map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": desc,
+					}
+					req = append(req, "args")
+				}
+			}
 			sort.Strings(req)
 			schemaObj := map[string]any{
 				"type":       "object",
@@ -611,8 +635,9 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 				Name:                t.Name,
 				Description:         t.Description,
 				InputSchema:         schemaRaw,
-				ReadOnlyHint:        t.ReadOnly,
-				RequireConfirmation: t.RequireConfirmation,
+				ReadOnlyHint:        t.ReadOnly && !t.Dangerous,
+				DestructiveHint:     t.Dangerous,
+				RequireConfirmation: t.RequireConfirmation || t.Dangerous,
 			})
 		}
 		out = append(out, tunnel.MCPServerSummary{
@@ -681,6 +706,21 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 		}
 		finalArgs = append(finalArgs, expanded)
 	}
+	if tool.AllowDynamicArgs {
+		dynArgs, derr := extractDynamicArgs(args["args"])
+		if derr != nil {
+			return mcp.CallResponse{}, derr
+		}
+		if verr := ValidateDynamicArgs(*tool, dynArgs); verr != nil {
+			return mcp.CallResponse{}, verr
+		}
+		finalArgs = append(finalArgs, dynArgs...)
+	} else if len(tool.DenyPatterns) > 0 || len(tool.AllowPatterns) > 0 {
+		// Also enforce allow_patterns / deny_patterns on parameterized commands (e.g. {{script}}).
+		if verr := ValidateCommandPatterns(*tool, finalArgs); verr != nil {
+			return mcp.CallResponse{}, verr
+		}
+	}
 
 	timeoutSec := tool.TimeoutSeconds
 	if timeoutSec <= 0 {
@@ -692,9 +732,36 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, tool.Command, finalArgs...)
-	if strings.TrimSpace(tool.Workdir) != "" {
-		cmd.Dir = tool.Workdir
+	var cmd *exec.Cmd
+	if strings.EqualFold(strings.TrimSpace(tool.ExecutionTarget), "sandbox") {
+		img := strings.TrimSpace(tool.SandboxImage)
+		if img == "" {
+			img = "alpine:3.20"
+		}
+		dockerArgs := []string{
+			"run", "--rm",
+			"--cap-drop=ALL",
+			"--security-opt=no-new-privileges",
+			"--pids-limit=128",
+			"--memory=512m",
+			"--cpus=1",
+			"--read-only",
+			"--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=128m",
+			"--user", "65534:65534",
+			"-e", "HOME=/tmp",
+			"-w", "/tmp",
+		}
+		if !tool.SandboxNetwork {
+			dockerArgs = append(dockerArgs, "--network=none")
+		}
+		dockerArgs = append(dockerArgs, img, tool.Command)
+		dockerArgs = append(dockerArgs, finalArgs...)
+		cmd = exec.CommandContext(runCtx, "docker", dockerArgs...)
+	} else {
+		cmd = exec.CommandContext(runCtx, tool.Command, finalArgs...)
+		if strings.TrimSpace(tool.Workdir) != "" {
+			cmd.Dir = tool.Workdir
+		}
 	}
 	// Resolve local OAuth token via TokenProvider if auth.type == "oauth2" and
 	// no ephemeral per-call token was provided.
@@ -873,6 +940,125 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 
 // BuiltinPresets returns curated starter plugin manifests that users can install
 // into ~/.config/lma/plugins/ with `lma plugin install <preset>`.
+// matchWildcard matches a case-insensitive glob pattern with '*' wildcards
+// against target (no regex compilation, linear-time matching).
+func matchWildcard(pattern, target string) bool {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	t := strings.ToLower(strings.TrimSpace(target))
+	if p == "" {
+		return false
+	}
+	if p == "*" {
+		return true
+	}
+	pi, ti, starIdx, matchIdx := 0, 0, -1, 0
+	for ti < len(t) {
+		if pi < len(p) && p[pi] == t[ti] {
+			pi++
+			ti++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = ti
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			ti = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+func extractDynamicArgs(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, errors.New("args is required")
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v, nil
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				s = fmt.Sprint(item)
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	case string:
+		fields := strings.Fields(v)
+		if len(fields) == 0 {
+			return nil, errors.New("args must not be empty")
+		}
+		return fields, nil
+	default:
+		return nil, errors.New("args must be an array of strings")
+	}
+}
+
+// ValidateCommandPatterns enforces deny_patterns (checked first — always wins)
+// and optional allow_patterns against any resolved argv slice.
+func ValidateCommandPatterns(tool CommandToolSpec, args []string) error {
+	joined := strings.Join(args, " ")
+
+	for _, pat := range tool.DenyPatterns {
+		p := strings.TrimSpace(pat)
+		if p == "" {
+			continue
+		}
+		if matchWildcard(p, joined) {
+			return fmt.Errorf("command blocked by plugin deny_patterns (%q)", pat)
+		}
+		if !strings.Contains(p, " ") {
+			for _, a := range args {
+				if matchWildcard(p, a) {
+					return fmt.Errorf("argument %q blocked by plugin deny_patterns (%q)", a, pat)
+				}
+			}
+		}
+	}
+
+	if len(tool.AllowPatterns) > 0 {
+		matched := false
+		for _, pat := range tool.AllowPatterns {
+			if matchWildcard(pat, joined) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("command %q is not matched by plugin allow_patterns", joined)
+		}
+	}
+	return nil
+}
+
+// ValidateDynamicArgs enforces argv safety, deny_patterns (checked first — always wins),
+// and optional allow_patterns on any command plugin tool with allow_dynamic_args: true.
+func ValidateDynamicArgs(tool CommandToolSpec, args []string) error {
+	if len(args) == 0 {
+		return errors.New("at least one argument is required")
+	}
+	if len(args) > 64 {
+		return errors.New("too many arguments (max 64)")
+	}
+	for _, a := range args {
+		if len(a) > 1024 {
+			return errors.New("argument exceeds maximum length (1024 chars)")
+		}
+		if strings.ContainsAny(a, "\x00\r\n") {
+			return errors.New("argument contains disallowed control characters")
+		}
+	}
+	return ValidateCommandPatterns(tool, args)
+}
+
 func BuiltinPresets() []Plugin {
 	return []Plugin{
 		{
@@ -1037,6 +1223,124 @@ func BuiltinPresets() []Plugin {
 						"input":  {Type: "string", Description: "Path to the input Marp Markdown file (e.g. ./deck.md)", Required: true},
 						"format": {Type: "string", Description: "Output format: pptx, pdf, or html", Required: true, Enum: []string{"pptx", "pdf", "html"}},
 						"output": {Type: "string", Description: "Output file path (e.g. ./deck.pptx)", Required: true},
+					},
+				},
+			},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "shell-sandbox",
+			Name:        "Sandboxed Shell (Docker)",
+			Description: "Run bash commands inside a fresh, hardened ephemeral Docker container (no host files, no network, read-only rootfs, non-root user) with per-call approval.",
+			Kind:        "command",
+			Enabled:     true,
+			Dependencies: []DependencySpec{
+				{Name: "docker", Description: "Docker Engine for isolated sandbox containers", InstallHint: "https://docs.docker.com/engine/install/"},
+			},
+			ExamplePrompts: []string{
+				"Use shell-sandbox to check the container OS and test a quick awk/jq one-liner.",
+				"Use shell-sandbox to generate 5 random UUIDs and sort them.",
+			},
+			Tools: []CommandToolSpec{
+				{
+					Name:                "run",
+					Description:         "Run a bash script inside an isolated offline Docker container (debian:bookworm-slim, non-root, ephemeral /tmp). Prompts the user for approval before running.",
+					Command:             "bash",
+					Args:                []string{"-c", "{{script}}"},
+					ExecutionTarget:     "sandbox",
+					SandboxImage:        "debian:bookworm-slim",
+					SandboxNetwork:      false,
+					RequireConfirmation: true,
+					TimeoutSeconds:      30,
+					Parameters: map[string]ParamSpec{
+						"script": {
+							Type:        "string",
+							Description: "Bash command or script to execute inside the isolated container.",
+							Required:    true,
+							MaxLength:   4096,
+						},
+					},
+				},
+			},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "host-shell",
+			Name:        "Local Host Shell (Dangerous)",
+			Description: "DANGEROUS: Run shell commands directly on your local machine with mandatory per-call approval and a built-in safety denylist. Owner-only (never shared to workspace members).",
+			Kind:        "command",
+			Enabled:     true,
+			ExamplePrompts: []string{
+				"Use host-shell to check disk usage (`df -h`) and uptime on my machine.",
+				"Use host-shell to list running systemd services related to ollama.",
+			},
+			Tools: []CommandToolSpec{
+				{
+					Name:                "run",
+					Description:         "DANGEROUS: Execute a shell command directly on the connector's local host OS. Always requires explicit per-call user approval and blocks catastrophic commands via deny_patterns.",
+					Command:             "sh",
+					Args:                []string{"-c", "{{script}}"},
+					ExecutionTarget:     "host",
+					Dangerous:           true,
+					RequireConfirmation: true,
+					TimeoutSeconds:      30,
+					DenyPatterns: []string{
+						"*rm -rf /*",
+						"*rm -rf ~*",
+						"*rm -fr /*",
+						"*mkfs*",
+						"*dd if=*",
+						"*shutdown*",
+						"*reboot*",
+						"*poweroff*",
+						"*chmod -R 777 /*",
+						"*:(){ :|:& };:*",
+					},
+					Parameters: map[string]ParamSpec{
+						"script": {
+							Type:        "string",
+							Description: "Shell command to execute on the local host (user will be prompted to inspect and approve before it runs).",
+							Required:    true,
+							MaxLength:   4096,
+						},
+					},
+				},
+			},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "kubectl-cli",
+			Name:        "Kubernetes CLI (kubectl with Approval & Denylist)",
+			Description: "Run kubectl subcommands with per-call user approval, wildcard allow_patterns, and a built-in denylist blocking destructive verbs (delete, drain, cordon, edit, --force).",
+			Kind:        "command",
+			Enabled:     true,
+			Dependencies: []DependencySpec{
+				{Name: "kubectl", Description: "Kubernetes CLI", InstallHint: "https://kubernetes.io/docs/tasks/tools/"},
+			},
+			ExamplePrompts: []string{
+				"Use kubectl-cli to list all pods and their status across every namespace.",
+				"Use kubectl-cli to check the rollout status of deployments in the default namespace.",
+				"Use kubectl-cli to inspect recent cluster warning events.",
+			},
+			Tools: []CommandToolSpec{
+				{
+					Name:                "run",
+					Description:         "Run a kubectl command (passed as an argv array, e.g. ['get', 'pods', '-A']). Always prompts the user for approval before running and blocks destructive verbs via deny_patterns.",
+					Command:             "kubectl",
+					AllowDynamicArgs:    true,
+					RequireConfirmation: true,
+					TimeoutSeconds:      25,
+					AllowPatterns:       []string{"*"},
+					DenyPatterns: []string{
+						"delete*",
+						"drain*",
+						"cordon*",
+						"taint*",
+						"edit*",
+						"proxy*",
+						"port-forward*",
+						"cp*",
+						"*--force*",
 					},
 				},
 			},
