@@ -2,6 +2,7 @@
 const api = useApi()
 const toast = useToast()
 const { user } = useAuth()
+const { connectors, refresh: refreshConnectors } = useConnectors()
 const {
   workspaces,
   pendingInvitations,
@@ -123,8 +124,104 @@ async function loadWorkspaceMembers() {
   }
 }
 
+interface WorkspaceDeviceShareUI {
+  workspace_id: string
+  connector_id: string
+  connector_name?: string
+  owner_user_id: string
+  owner_username?: string
+  allow_models: boolean
+  allowed_models?: string[]
+  allow_mcp: boolean
+  allowed_mcp_servers?: string[]
+  connected?: boolean
+  healthy?: boolean
+}
+
+const workspaceDevices = ref<WorkspaceDeviceShareUI[]>([])
+const loadingWorkspaceDevices = ref(false)
+const shareDeviceConnectorId = ref('')
+const shareDeviceAllowModels = ref(true)
+const shareDeviceAllowMCP = ref(true)
+const savingWorkspaceDevice = ref(false)
+const unsharingDeviceId = ref('')
+
+const ownedConnectors = computed(() =>
+  connectors.value.filter(c => !c.shared),
+)
+
+watch(ownedConnectors, (list) => {
+  if (!shareDeviceConnectorId.value && list.length > 0) {
+    shareDeviceConnectorId.value = list[0]!.id
+  }
+}, { immediate: true })
+
+async function loadWorkspaceDevices() {
+  if (!membersWorkspaceId.value) {
+    workspaceDevices.value = []
+    return
+  }
+  loadingWorkspaceDevices.value = true
+  try {
+    const res = await api.request<{ items?: WorkspaceDeviceShareUI[] }>(
+      `/v1/workspaces/${encodeURIComponent(membersWorkspaceId.value)}/devices`,
+    )
+    workspaceDevices.value = res.items ?? []
+  } catch {
+    workspaceDevices.value = []
+  } finally {
+    loadingWorkspaceDevices.value = false
+  }
+}
+
+async function shareDeviceWithWorkspace() {
+  if (!membersWorkspaceId.value || !shareDeviceConnectorId.value) return
+  if (!shareDeviceAllowModels.value && !shareDeviceAllowMCP.value) {
+    toast.add({ title: 'Enable at least GPU/Models or MCP servers', color: 'warning' })
+    return
+  }
+  savingWorkspaceDevice.value = true
+  try {
+    await api.request(
+      `/v1/workspaces/${encodeURIComponent(membersWorkspaceId.value)}/devices`,
+      {
+        method: 'POST',
+        body: {
+          connector_id: shareDeviceConnectorId.value,
+          allow_models: shareDeviceAllowModels.value,
+          allow_mcp: shareDeviceAllowMCP.value,
+        },
+      },
+    )
+    toast.add({ title: 'Device shared with workspace', color: 'success' })
+    await loadWorkspaceDevices()
+  } catch (e) {
+    toast.add({ title: 'Could not share device', description: String(e), color: 'error' })
+  } finally {
+    savingWorkspaceDevice.value = false
+  }
+}
+
+async function unshareDeviceFromWorkspace(connectorId: string) {
+  if (!membersWorkspaceId.value) return
+  unsharingDeviceId.value = connectorId
+  try {
+    await api.request(
+      `/v1/workspaces/${encodeURIComponent(membersWorkspaceId.value)}/devices/${encodeURIComponent(connectorId)}`,
+      { method: 'DELETE' },
+    )
+    toast.add({ title: 'Device unshared from workspace', color: 'neutral' })
+    await loadWorkspaceDevices()
+  } catch (e) {
+    toast.add({ title: 'Could not unshare device', description: String(e), color: 'error' })
+  } finally {
+    unsharingDeviceId.value = ''
+  }
+}
+
 watch(membersWorkspaceId, () => {
   loadWorkspaceMembers()
+  void loadWorkspaceDevices()
 })
 
 watch(
@@ -435,7 +532,10 @@ async function saveProjectPolicy(proj: typeof projects.value[number]) {
 }
 
 onMounted(async () => {
-  await Promise.allSettled([refreshAll(), loadPolicyCatalog()])
+  await Promise.allSettled([refreshAll(), loadPolicyCatalog(), refreshConnectors()])
+  if (membersWorkspaceId.value) {
+    void loadWorkspaceDevices()
+  }
 })
 </script>
 
@@ -878,6 +978,104 @@ onMounted(async () => {
                     />
                   </template>
                 </div>
+              </li>
+            </ul>
+          </div>
+        </UCard>
+
+        <UCard class="lma-panel">
+          <template #header>
+            <div class="flex items-center justify-between gap-2">
+              <h2 class="text-sm font-semibold text-highlighted">Shared Workspace Devices (GPU &amp; MCP)</h2>
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="ghost"
+                icon="i-lucide-refresh-cw"
+                :loading="loadingWorkspaceDevices"
+                :disabled="!membersWorkspaceId"
+                @click="loadWorkspaceDevices(); refreshConnectors()"
+              />
+            </div>
+          </template>
+
+          <div class="space-y-3 text-xs">
+            <p class="text-muted">
+              Share one of your devices so every member of the selected shared workspace can use its GPU models and/or MCP servers automatically (including with Auto routing).
+            </p>
+
+            <form
+              v-if="membersWorkspaceId && ownedConnectors.length > 0"
+              class="rounded-lg border border-muted bg-muted/20 p-2.5 space-y-2"
+              @submit.prevent="shareDeviceWithWorkspace"
+            >
+              <div class="flex flex-wrap items-center gap-2">
+                <select
+                  v-model="shareDeviceConnectorId"
+                  aria-label="Select your device to share"
+                  class="flex-1 min-w-44 rounded-md border border-default bg-default px-2 py-1 text-xs text-default"
+                >
+                  <option value="" disabled>Select your device…</option>
+                  <option v-for="c in ownedConnectors" :key="c.id" :value="c.id">
+                    {{ c.device_name || c.id.slice(0, 8) }} ({{ c.connected ? 'online' : 'offline' }})
+                  </option>
+                </select>
+                <UButton
+                  type="submit"
+                  size="xs"
+                  color="primary"
+                  icon="i-lucide-share-2"
+                  :loading="savingWorkspaceDevice"
+                  :disabled="!shareDeviceConnectorId"
+                  label="Share with workspace"
+                />
+              </div>
+              <div class="flex flex-wrap items-center gap-4 text-[11px] text-default">
+                <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input v-model="shareDeviceAllowModels" type="checkbox" class="rounded border-default">
+                  <span>Allow GPU / Models</span>
+                </label>
+                <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input v-model="shareDeviceAllowMCP" type="checkbox" class="rounded border-default">
+                  <span>Allow MCP Servers</span>
+                </label>
+              </div>
+            </form>
+
+            <p v-if="!membersWorkspaceId" class="text-muted">Select a shared workspace above to view or share devices.</p>
+            <p v-else-if="loadingWorkspaceDevices" class="text-muted py-2">Loading shared devices…</p>
+            <p v-else-if="workspaceDevices.length === 0" class="text-muted py-2">
+              No devices are shared with this workspace yet.
+            </p>
+            <ul v-else class="space-y-2">
+              <li
+                v-for="d in workspaceDevices"
+                :key="d.connector_id"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-muted bg-default p-2.5"
+              >
+                <div class="min-w-0 space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-medium text-highlighted">{{ d.connector_name || d.connector_id.slice(0, 8) }}</span>
+                    <UBadge :color="d.connected && d.healthy ? 'success' : 'neutral'" variant="soft" size="xs">
+                      {{ d.connected && d.healthy ? 'Online' : 'Offline' }}
+                    </UBadge>
+                    <UBadge v-if="d.allow_models" color="primary" variant="subtle" size="xs">GPU / Models</UBadge>
+                    <UBadge v-if="d.allow_mcp" color="info" variant="subtle" size="xs">MCP</UBadge>
+                  </div>
+                  <p class="text-[11px] text-muted">
+                    Owner: <span class="text-default">@{{ d.owner_username || d.owner_user_id }}</span>
+                  </p>
+                </div>
+                <UButton
+                  v-if="d.owner_user_id === user?.id || canManageSelectedWorkspace"
+                  size="xs"
+                  color="error"
+                  variant="ghost"
+                  icon="i-lucide-unlink"
+                  :loading="unsharingDeviceId === d.connector_id"
+                  label="Unshare"
+                  @click="unshareDeviceFromWorkspace(d.connector_id)"
+                />
               </li>
             </ul>
           </div>

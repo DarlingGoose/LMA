@@ -247,6 +247,29 @@ func (s Store) AllowedShare(ctx context.Context, recipientUserID, ownerUserID, c
 			return true, nil
 		}
 	}
+	if !viaApp {
+		if wsShares, werr := s.ListWorkspaceDeviceSharesForUserAndConnector(ctx, recipientUserID, connectorID); werr == nil {
+			for _, ws := range wsShares {
+				if ws.OwnerUserID != ownerUserID {
+					continue
+				}
+				switch action {
+				case authz.ConnectorRead:
+					if ws.AllowModels || ws.AllowMCP {
+						return true, nil
+					}
+				case authz.ModelUse:
+					if ws.AllowModels {
+						return true, nil
+					}
+				case authz.MCPRead, authz.MCPCall:
+					if ws.AllowMCP {
+						return true, nil
+					}
+				}
+			}
+		}
+	}
 	return false, nil
 }
 

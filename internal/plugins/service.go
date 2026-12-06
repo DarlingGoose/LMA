@@ -120,6 +120,26 @@ func (s StoreService) HandleGet(w http.ResponseWriter, r *http.Request) {
 	writePluginJSON(w, http.StatusOK, p)
 }
 
+// HandleVerify serves POST /v1/plugins/store/verify.
+// Runs pre-publish verification checks on a plugin/skill manifest and returns a structured pass/fail report.
+func (s StoreService) HandleVerify(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.resolveActor(r); !ok {
+		writePluginJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	var req struct {
+		Slug         string `json:"slug"`
+		Description  string `json:"description"`
+		YAMLManifest string `json:"yaml_manifest"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
+		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	report := VerifyManifest(req.Slug, req.Description, req.YAMLManifest)
+	writePluginJSON(w, http.StatusOK, report)
+}
+
 // HandlePublish serves POST /v1/plugins/store.
 func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 	userID, username, ok := s.resolveActor(r)
@@ -128,15 +148,36 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Slug         string   `json:"slug"`
-		Name         string   `json:"name"`
-		Description  string   `json:"description"`
-		Tags         []string `json:"tags"`
-		YAMLManifest string   `json:"yaml_manifest"`
-		TrustTier    string   `json:"trust_tier"`
+		Slug           string   `json:"slug"`
+		Name           string   `json:"name"`
+		Description    string   `json:"description"`
+		Tags           []string `json:"tags"`
+		YAMLManifest   string   `json:"yaml_manifest"`
+		TrustTier      string   `json:"trust_tier"`
+		VerifiedSHA256 string   `json:"verified_sha256"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	report := VerifyManifest(req.Slug, req.Description, req.YAMLManifest)
+	if !report.OK {
+		var failed []string
+		for _, c := range report.Checks {
+			if !c.Passed {
+				failed = append(failed, c.Name+": "+c.Message)
+			}
+		}
+		writePluginJSON(w, http.StatusBadRequest, map[string]any{
+			"error":  "verification failed: " + strings.Join(failed, "; "),
+			"report": report,
+		})
+		return
+	}
+	if req.VerifiedSHA256 != "" && !strings.EqualFold(strings.TrimSpace(req.VerifiedSHA256), report.ManifestSHA256) {
+		writePluginJSON(w, http.StatusConflict, map[string]string{
+			"error": "manifest changed after verification; please re-verify before publishing",
+		})
 		return
 	}
 	trust := TrustCommunity

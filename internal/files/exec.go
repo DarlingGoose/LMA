@@ -214,27 +214,68 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 		return ExecuteResult{}, err
 	}
 
-	for _, rel := range req.InputFiles {
-		data, entry, _, rerr := s.ReadBounded(req.Actor, rel, s.cfg.MaxFileBytes)
-		if rerr != nil {
-			return ExecuteResult{}, fmt.Errorf("stage input %q: %w", rel, rerr)
+	const (
+		maxStagedTotalFiles = 100
+		maxStagedTotalBytes = int64(32 << 20)
+	)
+	stagedCount := 0
+	var stagedBytes int64
+	stageSingleFile := func(entryPath string, data []byte) error {
+		if stagedCount >= maxStagedTotalFiles || stagedBytes+int64(len(data)) > maxStagedTotalBytes {
+			return nil
 		}
-		cleanRel, cerr := safeStageRelPath(entry.Path)
+		cleanRel, cerr := safeStageRelPath(entryPath)
 		if cerr != nil {
-			return ExecuteResult{}, cerr
+			return cerr
 		}
 		dstIn := filepath.Join(inputDir, filepath.FromSlash(cleanRel))
 		_ = os.MkdirAll(filepath.Dir(dstIn), 0o755)
 		if werr := os.WriteFile(dstIn, data, 0o444); werr != nil {
-			return ExecuteResult{}, werr
+			return werr
 		}
-		// For Go/Python runtimes, also stage a writable working copy inside /scratch so `go run` / `uv run` can operate on project layouts.
 		if strings.TrimSpace(req.Runtime) != "" {
 			dstScratch := filepath.Join(scratchDir, filepath.FromSlash(cleanRel))
 			_ = os.MkdirAll(filepath.Dir(dstScratch), 0o777)
 			if werr := os.WriteFile(dstScratch, data, 0o644); werr != nil {
-				return ExecuteResult{}, werr
+				return werr
 			}
+		}
+		stagedCount++
+		stagedBytes += int64(len(data))
+		return nil
+	}
+
+	for _, rel := range req.InputFiles {
+		data, entry, _, rerr := s.ReadBounded(req.Actor, rel, s.cfg.MaxFileBytes)
+		if rerr == nil {
+			if serr := stageSingleFile(entry.Path, data); serr != nil {
+				return ExecuteResult{}, serr
+			}
+			continue
+		}
+		entries, _, lerr := s.List(req.Actor, ListOptions{Dir: rel, Limit: maxStagedTotalFiles})
+		if lerr != nil || len(entries) == 0 {
+			return ExecuteResult{}, fmt.Errorf("stage input %q: %w", rel, rerr)
+		}
+		stagedFromDir := 0
+		for _, ent := range entries {
+			if ent.IsDir {
+				continue
+			}
+			if stagedCount >= maxStagedTotalFiles || stagedBytes >= maxStagedTotalBytes {
+				break
+			}
+			fdata, fentry, _, ferr := s.ReadBounded(req.Actor, ent.Path, s.cfg.MaxFileBytes)
+			if ferr != nil {
+				continue
+			}
+			if serr := stageSingleFile(fentry.Path, fdata); serr != nil {
+				return ExecuteResult{}, serr
+			}
+			stagedFromDir++
+		}
+		if stagedFromDir == 0 {
+			return ExecuteResult{}, fmt.Errorf("stage input %q: %w", rel, rerr)
 		}
 	}
 	for name, content := range spec.InlineFiles {

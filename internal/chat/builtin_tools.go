@@ -30,9 +30,12 @@ const (
 	BuiltinToolWebSearch    = "web_search"
 	BuiltinToolWebFetch     = "web_fetch"
 	BuiltinToolCurrentTime  = "current_time"
-	BuiltinToolChatSearch   = "chat_search"
-	BuiltinToolMemorySearch = "memory_search"
-	BuiltinToolLoadSkill    = "load_skill"
+	BuiltinToolChatSearch     = "chat_search"
+	BuiltinToolMemorySearch   = "memory_search"
+	BuiltinToolLoadSkill      = "load_skill"
+	BuiltinToolListModels     = "list_models"
+	BuiltinToolSetContextSize = "set_context_size"
+	BuiltinToolSwitchModel    = "switch_model"
 
 	defaultWebSearchURL = "https://html.duckduckgo.com/html/"
 	maxWebResponseBytes = 512 << 10
@@ -274,6 +277,85 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 							},
 						},
 						"required": []string{"query"},
+					},
+				},
+			})
+
+		case BuiltinToolListModels:
+			alias := BuiltinServerID + "__" + BuiltinToolListModels
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolListModels,
+				Policy:   spec.Policy,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "List all online connected devices (clients) and their available Ollama models, hardware VRAM/RAM, load, and recommended/max context sizes so you can recommend or switch to the best device and model.",
+					"parameters": map[string]any{
+						"type":       "object",
+						"properties": map[string]any{},
+					},
+				},
+			})
+
+		case BuiltinToolSetContextSize:
+			alias := BuiltinServerID + "__" + BuiltinToolSetContextSize
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolSetContextSize,
+				Policy:   spec.Policy,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Request adjusting the active model's context window (num_ctx) for this chat turn (e.g. increasing to 32768 or 65536 when analyzing large files or codebases).",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"context_tokens": map[string]any{"type": "integer", "description": "Desired context window size in tokens (e.g. 8192, 16384, 32768, 65536, 131072)."},
+							"reason":         map[string]any{"type": "string", "description": "Short explanation shown to the user for why this context size is recommended."},
+						},
+						"required": []string{"context_tokens"},
+					},
+				},
+			})
+
+		case BuiltinToolSwitchModel:
+			alias := BuiltinServerID + "__" + BuiltinToolSwitchModel
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolSwitchModel,
+				Policy:   spec.Policy,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Request switching this chat turn to a different model and/or connected device (e.g. moving to a larger coding/reasoning model on a stronger GPU device). Call lma_builtin__list_models first to see available devices and models.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"model":          map[string]any{"type": "string", "description": "Exact model name to switch to (from lma_builtin__list_models)."},
+							"device":         map[string]any{"type": "string", "description": "Optional target device name or connector_id (leave empty to auto-select the best online device with that model)."},
+							"context_tokens": map[string]any{"type": "integer", "description": "Optional context window size in tokens to use on the new model."},
+							"reason":         map[string]any{"type": "string", "description": "Short explanation shown to the user (e.g. 'Recommend archlinux with qwen3.5:32b for deeper code analysis')."},
+						},
+						"required": []string{"model"},
 					},
 				},
 			})

@@ -2,6 +2,7 @@
 import type { MemoryRecord, OAuthCredentialSummary, RegistrationInvite, RetentionPolicy, UserInstructions } from '~/types/api'
 
 const route = useRoute()
+const router = useRouter()
 const api = useApi()
 const toast = useToast()
 const { user, fetchUser } = useAuth()
@@ -533,12 +534,16 @@ async function runBulkPurge() {
 watch(
   () => route.query.tab,
   (tab) => {
-    if (typeof tab === 'string' && tabItems.value.some(t => t.id === tab)) {
-      activeTab.value = tab as SettingsTab
-    }
+    activeTab.value = typeof tab === 'string' && tabItems.value.some(t => t.id === tab)
+      ? tab as SettingsTab
+      : 'appearance'
   },
   { immediate: true },
 )
+
+function openSettingsTab(tab: SettingsTab) {
+  return router.push({ path: '/settings', query: { ...route.query, tab } })
+}
 
 // Sharing state (Task 13)
 interface ShareRecordUI {
@@ -1217,10 +1222,6 @@ async function disconnectOAuthIntegration(integrationKey: string) {
 
 onMounted(async () => {
   initNotifications()
-  const qTab = String(route.query.tab || '')
-  if (qTab === 'integrations' || qTab === 'sharing' || qTab === 'storage' || qTab === 'memory' || qTab === 'instructions' || qTab === 'appearance') {
-    activeTab.value = qTab as SettingsTab
-  }
   await Promise.allSettled([
     loadInstructions(),
     loadRetention(),
@@ -1248,18 +1249,17 @@ onMounted(async () => {
       </p>
     </div>
 
-    <!-- Section tabs -->
-    <div class="flex flex-wrap gap-1.5 border-b border-muted pb-3" role="tablist" aria-label="Settings sections">
+    <!-- Linkable settings sections -->
+    <nav class="flex flex-wrap gap-1.5 border-b border-muted pb-3" aria-label="Settings sections">
       <UButton
         v-for="tab in tabItems"
         :key="tab.id"
-        role="tab"
-        :aria-selected="activeTab === tab.id"
+        :to="{ path: '/settings', query: { ...route.query, tab: tab.id } }"
+        :aria-current="activeTab === tab.id ? 'page' : undefined"
         :icon="tab.icon"
         size="sm"
         :color="activeTab === tab.id ? 'primary' : 'neutral'"
         :variant="activeTab === tab.id ? 'soft' : 'ghost'"
-        @click="activeTab = tab.id"
       >
         <span>{{ tab.label }}</span>
         <UBadge
@@ -1271,7 +1271,7 @@ onMounted(async () => {
           {{ pendingMemoryCount }} to review
         </UBadge>
       </UButton>
-    </div>
+    </nav>
 
     <!-- 1. Appearance & Themes -->
     <section v-if="activeTab === 'appearance'" class="space-y-4">
@@ -2271,7 +2271,7 @@ onMounted(async () => {
               variant="outline"
               icon="i-lucide-settings-2"
               label="Configure in Admin"
-              @click="activeTab = 'invites'"
+              @click="openSettingsTab('invites')"
             />
           </div>
         </template>

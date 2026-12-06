@@ -186,6 +186,7 @@ const { effectiveTimezone } = useUserTimezone()
 // Sidebar & mobile drawer
 const mobileHistoryOpen = ref(false)
 const mobileControlsOpen = ref(false)
+const chatOptionsOpen = ref(false)
 const conversations = ref<ConversationSummary[]>([])
 const activeConversationId = ref<string>('')
 const messages = ref<ChatMessage[]>([])
@@ -196,6 +197,10 @@ const loadingConversations = ref(false)
 const searchQuery = ref('')
 const searchHits = ref<ChatSearchHit[]>([])
 const searching = ref(false)
+const searchedQuery = ref('')
+const conversationToDelete = ref<ConversationSummary | null>(null)
+const deleteConfirmationOpen = ref(false)
+const deletingConversation = ref(false)
 
 // Connector, model & MCP tool selection
 const selectedConnectorId = ref('auto')
@@ -244,6 +249,9 @@ const defaultBuiltinPolicies: Record<string, ToolPolicyMode> = {
   'builtin::lma_builtin::web_search': 'ask',
   'builtin::lma_builtin::web_fetch': 'ask',
   'builtin::lma_builtin::download_image': 'ask',
+  'builtin::lma_builtin::list_models': 'allow',
+  'builtin::lma_builtin::set_context_size': 'ask',
+  'builtin::lma_builtin::switch_model': 'ask',
 }
 const builtinToolPolicies = ref<Record<string, ToolPolicyMode>>({ ...defaultBuiltinPolicies })
 const chatSessionApprovedTools = ref<Record<string, boolean>>({})
@@ -804,6 +812,33 @@ const builtinTools = [
     connectorId: '',
     label: 'Download Image to Files',
     description: 'Download public web images (PNG/JPEG/WebP/GIF/SVG) into connected writable file storage',
+    builtin: true,
+  },
+  {
+    key: 'builtin::lma_builtin::list_models',
+    serverId: 'lma_builtin',
+    toolName: 'list_models',
+    connectorId: '',
+    label: 'Inspect Devices & Models',
+    description: 'Inspect connected devices, VRAM/RAM, and available models to recommend the best device/model',
+    builtin: true,
+  },
+  {
+    key: 'builtin::lma_builtin::set_context_size',
+    serverId: 'lma_builtin',
+    toolName: 'set_context_size',
+    connectorId: '',
+    label: 'Adjust Context Size',
+    description: 'Allow the model to request adjusting its active context window (num_ctx) mid-turn',
+    builtin: true,
+  },
+  {
+    key: 'builtin::lma_builtin::switch_model',
+    serverId: 'lma_builtin',
+    toolName: 'switch_model',
+    connectorId: '',
+    label: 'Switch Device / Model',
+    description: 'Allow the model to recommend and switch to another connected device or model mid-turn',
     builtin: true,
   },
   {
@@ -1483,7 +1518,12 @@ function startNewChat() {
   userScrolledUp.value = false
 }
 
-async function deleteConversation(conversationId: string) {
+function requestDeleteConversation(conversationId: string) {
+  conversationToDelete.value = conversations.value.find(conv => conv.id === conversationId) ?? null
+  deleteConfirmationOpen.value = Boolean(conversationToDelete.value)
+}
+
+async function deleteConversation(conversationId: string): Promise<boolean> {
   try {
     await api.request(`/v1/chat/conversations/${encodeURIComponent(conversationId)}`, {
       method: 'DELETE',
@@ -1494,8 +1534,23 @@ async function deleteConversation(conversationId: string) {
     }
     await loadConversations()
     toast.add({ title: 'Conversation deleted', color: 'success' })
+    return true
   } catch (e) {
     toast.add({ title: 'Delete failed', description: String(e), color: 'error' })
+    return false
+  }
+}
+
+async function confirmDeleteConversation() {
+  if (!conversationToDelete.value || deletingConversation.value) return
+  deletingConversation.value = true
+  try {
+    if (await deleteConversation(conversationToDelete.value.id)) {
+      deleteConfirmationOpen.value = false
+      conversationToDelete.value = null
+    }
+  } finally {
+    deletingConversation.value = false
   }
 }
 
@@ -1503,6 +1558,7 @@ async function runSearch() {
   const q = searchQuery.value.trim()
   if (!q) {
     searchHits.value = []
+    searchedQuery.value = ''
     return
   }
   searching.value = true
@@ -1510,13 +1566,22 @@ async function runSearch() {
     const res = await api.request<{ hits?: ChatSearchHit[] }>('/v1/chat/search', {
       query: { q, project_id: activeProjectId.value || undefined },
     })
-    searchHits.value = res.hits ?? []
+    if (searchQuery.value.trim() === q) {
+      searchHits.value = res.hits ?? []
+      searchedQuery.value = q
+    }
   } catch {
     searchHits.value = []
+    searchedQuery.value = ''
   } finally {
     searching.value = false
   }
 }
+
+watch(searchQuery, () => {
+  searchHits.value = []
+  searchedQuery.value = ''
+})
 
 async function refreshRoutePreview() {
   if (!selectedModel.value) {
@@ -2667,6 +2732,7 @@ onMounted(async () => {
           </p>
         </button>
       </div>
+      <p v-else-if="searchedQuery && !searching" class="text-xs text-muted px-2">No chats matched “{{ searchedQuery }}”.</p>
 
       <!-- Conversation list -->
       <div class="flex-1 overflow-y-auto space-y-1.5 pr-0.5" aria-label="Chat history">
@@ -2754,7 +2820,7 @@ onMounted(async () => {
             icon="i-lucide-trash-2"
             class="shrink-0 opacity-60 group-hover:opacity-100 focus:opacity-100"
             aria-label="Delete conversation"
-            @click.stop="deleteConversation(conv.id)"
+            @click.stop="requestDeleteConversation(conv.id)"
           />
         </div>
         <UButton
@@ -2777,6 +2843,46 @@ onMounted(async () => {
         <div class="space-y-3">
           <WorkspaceProjectSwitcher />
           <UButton color="primary" block icon="i-lucide-plus" label="New chat" @click="startNewChat" />
+          <form class="flex gap-1.5" @submit.prevent="runSearch">
+            <UInput
+              v-model="searchQuery"
+              size="sm"
+              icon="i-lucide-search"
+              placeholder="Search chats…"
+              class="flex-1"
+              aria-label="Search chat messages"
+            />
+            <UButton type="submit" size="sm" color="neutral" variant="outline" icon="i-lucide-search" :loading="searching" aria-label="Run chat search" />
+            <UButton
+              v-if="searchQuery"
+              type="button"
+              size="sm"
+              color="neutral"
+              variant="ghost"
+              icon="i-lucide-x"
+              aria-label="Clear chat search"
+              @click="searchQuery = ''; searchHits = []"
+            />
+          </form>
+          <div v-if="searchHits.length > 0" class="space-y-1.5 border-b border-muted pb-3">
+            <p class="text-[11px] font-semibold uppercase tracking-wide text-muted">Search hits ({{ searchHits.length }})</p>
+            <button
+              v-for="hit in searchHits"
+              :key="`${hit.conversation_id}-${hit.message_id}`"
+              type="button"
+              class="w-full text-left rounded-md p-2 text-xs hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary"
+              @click="openConversation(hit.conversation_id)"
+            >
+              <p class="font-medium text-highlighted truncate">{{ hit.conversation_title || 'Conversation' }}</p>
+              <p class="text-muted line-clamp-2 mt-0.5">
+                <template v-for="(seg, idx) in highlightSnippetParts(hit.snippet, searchQuery)" :key="idx">
+                  <mark v-if="seg.match" class="rounded bg-primary/20 text-highlighted px-0.5">{{ seg.text }}</mark>
+                  <span v-else>{{ seg.text }}</span>
+                </template>
+              </p>
+            </button>
+          </div>
+          <p v-else-if="searchedQuery && !searching" class="text-xs text-muted">No chats matched “{{ searchedQuery }}”.</p>
           <div class="space-y-1.5">
             <div
               v-for="conv in conversations"
@@ -2842,7 +2948,7 @@ onMounted(async () => {
                 icon="i-lucide-trash-2"
                 class="shrink-0"
                 aria-label="Delete conversation"
-                @click.stop="deleteConversation(conv.id)"
+                @click.stop="requestDeleteConversation(conv.id)"
               />
             </div>
             <UButton
@@ -2860,6 +2966,18 @@ onMounted(async () => {
         </div>
       </template>
     </USlideover>
+
+    <UModal
+      v-model:open="deleteConfirmationOpen"
+      title="Delete conversation?"
+      :description="`Delete ${conversationToDelete?.title || 'Untitled chat'}? This cannot be undone.`"
+      :ui="{ footer: 'justify-end' }"
+    >
+      <template #footer="{ close }">
+        <UButton label="Cancel" color="neutral" variant="outline" :disabled="deletingConversation" @click="close" />
+        <UButton label="Delete conversation" color="error" :loading="deletingConversation" @click="confirmDeleteConversation" />
+      </template>
+    </UModal>
 
     <!-- Main Chat Area -->
     <section class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
@@ -2941,6 +3059,53 @@ onMounted(async () => {
                 {{ m.name }}{{ isModelLoaded(m) ? ' (loaded)' : '' }}
               </option>
             </select>
+
+            <UButton
+              size="xs"
+              :color="chatOptionsOpen ? 'primary' : 'neutral'"
+              :variant="chatOptionsOpen ? 'soft' : 'outline'"
+              icon="i-lucide-sliders-horizontal"
+              :trailing-icon="chatOptionsOpen ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+              :label="`Tools & options${activeToolCount > 0 ? ` (${activeToolCount})` : ''}`"
+              :aria-expanded="chatOptionsOpen"
+              @click="chatOptionsOpen = !chatOptionsOpen"
+            />
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <UBadge v-if="unsavedSession || isLocalOffline" color="warning" variant="soft" size="xs" class="hidden sm:inline-flex">
+              Unsaved session
+            </UBadge>
+            <!-- Context window usage meter remains visible when options are collapsed. -->
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-md border border-muted bg-default px-2 py-1 text-[11px] text-muted hover:text-highlighted hover:border-default transition-colors cursor-pointer"
+              :title="`Context usage: ${effectiveContextUsage.usedTokens.toLocaleString()} / ${effectiveContextUsage.limitTokens.toLocaleString()} tokens (${effectiveContextUsage.percent}% · ${effectiveContextUsage.source === 'requested' ? 'requested allocation' : effectiveContextUsage.source === 'ollama' ? 'Ollama allocation' : 'estimated'}). Model supports ${effectiveContextUsage.supported ? effectiveContextUsage.supported.toLocaleString() : 'unknown'} tokens. Auto-compacts around ${effectiveContextUsage.autoCompactAt}%. Click to compact now.`"
+              :disabled="!activeConversationId || unsavedSession"
+              aria-label="Review context usage and compact conversation"
+              @click="openCompactPreview"
+            >
+              <span class="font-mono">
+                {{ formatCompactTokens(effectiveContextUsage.usedTokens) }}/{{ formatCompactTokens(effectiveContextUsage.limitTokens) }}
+              </span>
+              <span class="w-10 h-1.5 rounded-full bg-muted overflow-hidden inline-block">
+                <span
+                  class="block h-full rounded-full transition-all"
+                  :class="effectiveContextUsage.percent >= 80 ? 'bg-error' : effectiveContextUsage.percent >= 60 ? 'bg-warning' : 'bg-primary'"
+                  :style="{ width: `${Math.max(effectiveContextUsage.percent, effectiveContextUsage.usedTokens > 0 ? 4 : 0)}%` }"
+                />
+              </span>
+              <span>{{ effectiveContextUsage.percent }}%</span>
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="chatOptionsOpen"
+          id="chat-advanced-options"
+          class="flex-wrap items-center gap-2 border-t border-muted pt-2"
+          :class="mobileControlsOpen ? 'flex' : 'hidden sm:flex'"
+        >
 
             <UPopover :content="{ align: 'start', sideOffset: 6 }">
               <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-gauge" :label="`Context ${contextMode === 'default' ? 'Ollama' : contextMaxTokens === 0 && !contextRecommendation.known ? 'Auto (device)' : `${contextMode === 'auto' ? 'Auto ≤' : ''}${formatCompactTokens(effectiveContextUsage.capTokens)}`}`" />
@@ -3110,12 +3275,6 @@ onMounted(async () => {
                 </div>
               </template>
             </UPopover>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-2">
-            <UBadge v-if="unsavedSession || isLocalOffline" color="warning" variant="soft" size="xs" class="hidden sm:inline-flex">
-              Unsaved session
-            </UBadge>
             <UButton
               size="xs"
               :color="webPreviewsEnabled ? 'primary' : 'neutral'"
@@ -3151,26 +3310,6 @@ onMounted(async () => {
               label="Divided work"
               @click="dividedModalOpen = true"
             />
-            <!-- Context window usage meter -->
-            <button
-              type="button"
-              class="inline-flex items-center gap-1.5 rounded-md border border-muted bg-default px-2 py-1 text-[11px] text-muted hover:text-highlighted hover:border-default transition-colors cursor-pointer"
-              :title="`Context usage: ${effectiveContextUsage.usedTokens.toLocaleString()} / ${effectiveContextUsage.limitTokens.toLocaleString()} tokens (${effectiveContextUsage.percent}% · ${effectiveContextUsage.source === 'requested' ? 'requested allocation' : effectiveContextUsage.source === 'ollama' ? 'Ollama allocation' : 'estimated'}). Model supports ${effectiveContextUsage.supported ? effectiveContextUsage.supported.toLocaleString() : 'unknown'} tokens. Auto-compacts around ${effectiveContextUsage.autoCompactAt}%. Click to compact now.`"
-              :disabled="!activeConversationId || unsavedSession"
-              @click="openCompactPreview"
-            >
-              <span class="font-mono">
-                {{ formatCompactTokens(effectiveContextUsage.usedTokens) }}/{{ formatCompactTokens(effectiveContextUsage.limitTokens) }}
-              </span>
-              <span class="w-10 h-1.5 rounded-full bg-muted overflow-hidden inline-block">
-                <span
-                  class="block h-full rounded-full transition-all"
-                  :class="effectiveContextUsage.percent >= 80 ? 'bg-error' : effectiveContextUsage.percent >= 60 ? 'bg-warning' : 'bg-primary'"
-                  :style="{ width: `${Math.max(effectiveContextUsage.percent, effectiveContextUsage.usedTokens > 0 ? 4 : 0)}%` }"
-                />
-              </span>
-              <span>{{ effectiveContextUsage.percent }}%</span>
-            </button>
             <UButton
               size="xs"
               color="neutral"
@@ -3180,7 +3319,6 @@ onMounted(async () => {
               :disabled="!activeConversationId || unsavedSession"
               @click="openCompactPreview"
             />
-          </div>
         </div>
       </div>
 

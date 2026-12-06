@@ -104,6 +104,7 @@ type Agent struct {
 	activeSess *yamux.Session
 	activeGen  int64
 	runCancel  context.CancelFunc
+	hbNow      chan struct{}
 }
 
 func NewAgent(cfg AgentConfig) (*Agent, error) {
@@ -174,6 +175,7 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 		client:    &http.Client{},
 		probeHTTP: &http.Client{Timeout: 5 * time.Second},
 		tasks:     map[string]tunnel.TaskSummary{},
+		hbNow:     make(chan struct{}, 1),
 	}
 	if cfg.MCPManager != nil {
 		cfg.MCPManager.SetOnCatalogUpdated(func(_ *tunnel.MCPCapability) {
@@ -181,6 +183,65 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 		})
 	}
 	return a, nil
+}
+
+func (a *Agent) fileSandbox() *files.Sandbox {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg.FileSandbox
+}
+
+// SetFileSandbox hot-swaps the active file sandbox and triggers an immediate capability heartbeat.
+// Returns the previous sandbox (if any) so the caller can close it after in-flight requests drain.
+func (a *Agent) SetFileSandbox(sb *files.Sandbox) *files.Sandbox {
+	a.mu.Lock()
+	prev := a.cfg.FileSandbox
+	a.cfg.FileSandbox = sb
+	a.mu.Unlock()
+	a.TriggerHeartbeat()
+	return prev
+}
+
+func (a *Agent) openCodeWorkspace() *opencode.WorkspaceManager {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg.OpenCodeWorkspace
+}
+
+// SetOpenCodeWorkspace hot-swaps the active OpenCode workspace manager and triggers an immediate capability heartbeat.
+// Returns the previous manager (if any) so the caller can close it after in-flight requests drain.
+func (a *Agent) SetOpenCodeWorkspace(mgr *opencode.WorkspaceManager) *opencode.WorkspaceManager {
+	a.mu.Lock()
+	prev := a.cfg.OpenCodeWorkspace
+	a.cfg.OpenCodeWorkspace = mgr
+	a.mu.Unlock()
+	a.TriggerHeartbeat()
+	return prev
+}
+
+func (a *Agent) webMCP() *webmcp.Server {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg.WebMCP
+}
+
+// SetWebMCP hot-swaps the active WebMCP server and triggers an immediate capability heartbeat.
+func (a *Agent) SetWebMCP(srv *webmcp.Server) {
+	a.mu.Lock()
+	a.cfg.WebMCP = srv
+	a.mu.Unlock()
+	a.TriggerHeartbeat()
+}
+
+// TriggerHeartbeat nudges the active heartbeat loop to push updated capabilities immediately.
+func (a *Agent) TriggerHeartbeat() {
+	if a.hbNow == nil {
+		return
+	}
+	select {
+	case a.hbNow <- struct{}{}:
+	default:
+	}
 }
 
 // Run maintains the outbound tunnel with exponential backoff and jitter until ctx
@@ -267,7 +328,8 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 			healthy = false
 		}
 	}
-	if a.cfg.WebMCP != nil {
+	webSrv := a.webMCP()
+	if webSrv != nil {
 		if a.cfg.MCPManager == nil {
 			services = append(services, "mcp")
 		}
@@ -275,10 +337,10 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		if mcpCap == nil {
 			mcpCap = &tunnel.MCPCapability{}
 		}
-		mcpCap.Servers = append(mcpCap.Servers, a.cfg.WebMCP.MCPSummary())
+		mcpCap.Servers = append(mcpCap.Servers, webSrv.MCPSummary())
 	}
 	if a.cfg.PluginRunner != nil && a.cfg.PluginRunner.Count() > 0 {
-		if a.cfg.MCPManager == nil && a.cfg.WebMCP == nil {
+		if a.cfg.MCPManager == nil && webSrv == nil {
 			services = append(services, "mcp")
 		}
 		services = append(services, "plugins")
@@ -296,17 +358,17 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 			WriterGeneration: a.cfg.DataStore.WriterGeneration(),
 		}
 	}
-	if a.cfg.FileSandbox != nil {
+	if sb := a.fileSandbox(); sb != nil {
 		services = append(services, "files")
-		filesCap = a.cfg.FileSandbox.Capability()
+		filesCap = sb.Capability()
 	}
 	var openCodeCap *tunnel.OpenCodeCapability
-	if a.cfg.OpenCodeWorkspace != nil {
+	if ocMgr := a.openCodeWorkspace(); ocMgr != nil {
 		services = append(services, "opencode")
 		openCodeCap = &tunnel.OpenCodeCapability{
 			Enabled:     true,
-			Repos:       a.cfg.OpenCodeWorkspace.RepoLabels(),
-			ExecuteMode: a.cfg.OpenCodeWorkspace.ExecuteMode(),
+			Repos:       ocMgr.RepoLabels(),
+			ExecuteMode: ocMgr.ExecuteMode(),
 		}
 	}
 
@@ -478,23 +540,33 @@ func (a *Agent) connectOnce(ctx context.Context) (bool, error) {
 func (a *Agent) heartbeatLoop(ctx context.Context, ysess *yamux.Session, gen int64, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	sendOne := func() bool {
+		caps, healthy := a.snapshotCapabilities(ctx)
+		payload := tunnel.HeartbeatPayload{
+			ConnectorGeneration: gen,
+			Sequence:            a.seq.Add(1),
+			Timestamp:           time.Now().UTC(),
+			Healthy:             healthy,
+			ActiveCount:         int(a.active.Load()),
+			Tasks:               a.snapshotTasks(),
+			Capabilities:        &caps,
+		}
+		if err := sendControlStream(ysess, tunnel.StreamHeartbeat, gen, payload); err != nil {
+			_ = ysess.Close()
+			return false
+		}
+		return true
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			caps, healthy := a.snapshotCapabilities(ctx)
-			payload := tunnel.HeartbeatPayload{
-				ConnectorGeneration: gen,
-				Sequence:            a.seq.Add(1),
-				Timestamp:           time.Now().UTC(),
-				Healthy:             healthy,
-				ActiveCount:         int(a.active.Load()),
-				Tasks:               a.snapshotTasks(),
-				Capabilities:        &caps,
+			if !sendOne() {
+				return
 			}
-			if err := sendControlStream(ysess, tunnel.StreamHeartbeat, gen, payload); err != nil {
-				_ = ysess.Close()
+		case <-a.hbNow:
+			if !sendOne() {
 				return
 			}
 		}
@@ -605,7 +677,7 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 		}
 		a.handleOllamaStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamMCPCall:
-		if a.cfg.MCPManager == nil && a.cfg.WebMCP == nil && (a.cfg.PluginRunner == nil || a.cfg.PluginRunner.Count() == 0) {
+		if a.cfg.MCPManager == nil && a.webMCP() == nil && (a.cfg.PluginRunner == nil || a.cfg.PluginRunner.Count() == 0) {
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "mcp service is not enabled on this connector")
 			return
 		}
@@ -617,31 +689,34 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 		}
 		a.handleDataStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamFile:
-		if a.cfg.FileSandbox == nil {
+		sb := a.fileSandbox()
+		if sb == nil {
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "file connector service is not enabled on this connector")
 			return
 		}
 		reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
 		defer stop()
-		a.cfg.FileSandbox.HandleFileStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
+		sb.HandleFileStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamExecute:
 		if env.Service == "opencode" {
-			if a.cfg.OpenCodeWorkspace == nil {
+			ocMgr := a.openCodeWorkspace()
+			if ocMgr == nil {
 				writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "opencode workspace is not enabled on this connector")
 				return
 			}
 			reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
 			defer stop()
-			a.cfg.OpenCodeWorkspace.HandleTunnelStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
+			ocMgr.HandleTunnelStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
 			return
 		}
-		if a.cfg.FileSandbox == nil {
+		sb := a.fileSandbox()
+		if sb == nil {
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "file execution service is not enabled on this connector")
 			return
 		}
 		reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
 		defer stop()
-		a.cfg.FileSandbox.HandleExecuteStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
+		sb.HandleExecuteStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamPluginManage:
 		a.handlePluginManageStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamSelfUpdate:
@@ -799,8 +874,8 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 		callResp mcp.CallResponse
 		err      error
 	)
-	if callReq.ServerID == webmcp.MCPServerID && a.cfg.WebMCP != nil {
-		callResp, err = a.cfg.WebMCP.CallMCP(reqCtx, a.cfg.ConnectorID, callReq.ToolName, callReq.Arguments)
+	if webSrv := a.webMCP(); callReq.ServerID == webmcp.MCPServerID && webSrv != nil {
+		callResp, err = webSrv.CallMCP(reqCtx, a.cfg.ConnectorID, callReq.ToolName, callReq.Arguments)
 	} else if a.cfg.PluginRunner != nil && a.cfg.PluginRunner.Handles(callReq.ServerID) {
 		callResp, err = a.cfg.PluginRunner.CallMCPWithAuth(reqCtx, callReq.ServerID, callReq.ToolName, callReq.Arguments, callReq.Auth)
 	} else if a.cfg.MCPManager != nil {

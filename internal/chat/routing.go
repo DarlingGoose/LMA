@@ -20,6 +20,20 @@ func (s *Service) buildRoutingCandidates(ctx context.Context, actor authz.Princi
 	if err != nil {
 		return nil, err
 	}
+	seenID := make(map[string]bool, len(recs))
+	for _, r := range recs {
+		seenID[r.ID] = true
+	}
+	if s.Shares != nil {
+		if sharedRecs, serr := s.Shares.ListAccessibleSharedConnectors(ctx, actor.UserID); serr == nil {
+			for _, sr := range sharedRecs {
+				if !seenID[sr.ID] {
+					seenID[sr.ID] = true
+					recs = append(recs, sr)
+				}
+			}
+		}
+	}
 	candidates := make([]routing.Candidate, 0, len(recs))
 	for _, rec := range recs {
 		permitted := s.Policy.Check(ctx, actor, authz.Resource{
@@ -28,6 +42,12 @@ func (s *Service) buildRoutingCandidates(ctx context.Context, actor authz.Princi
 			ConnectorID: rec.ID,
 		}, authz.ModelUse) == nil
 
+		var shareAllowed map[string]bool
+		shareAll := true
+		if rec.OwnerUserID != actor.UserID && s.Shares != nil {
+			shareAllowed, shareAll = s.Shares.AllowedModelsForRecipient(ctx, actor.UserID, rec.ID)
+		}
+
 		loadedSet := make(map[string]bool)
 		modelsMap := make(map[string]routing.ModelSnapshot)
 		if rec.Capabilities.Ollama != nil {
@@ -35,6 +55,9 @@ func (s *Service) buildRoutingCandidates(ctx context.Context, actor authz.Princi
 				loadedSet[rm.Name] = true
 			}
 			for _, m := range rec.Capabilities.Ollama.Models {
+				if !shareAll && !shareAllowed[strings.ToLower(strings.TrimSpace(m.Name))] {
+					continue
+				}
 				modelsMap[m.Name] = routing.ModelSnapshot{
 					Name:   m.Name,
 					Digest: m.Digest,

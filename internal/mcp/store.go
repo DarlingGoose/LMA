@@ -536,6 +536,60 @@ func (s Store) ListGrantedServers(ctx context.Context, excludeOwnerID string, sc
 			out = append(out, *srv)
 		}
 	}
+
+	// Also include MCP servers from connectors shared with any shared workspace the user belongs to.
+	if excludeOwnerID != "" {
+		wsRows, werr := s.DB.QueryContext(ctx, `SELECT DISTINCT s.connector_id, s.server_id, d.allowed_mcp_servers_json
+			FROM lma_workspace_device_shares d
+			JOIN lma_workspace_members m ON m.workspace_id = d.workspace_id
+			JOIN lma_mcp_servers s ON s.connector_id = d.connector_id AND s.owner_user_id = d.owner_user_id
+			WHERE m.user_id = ? AND d.allow_mcp = 1 AND s.owner_user_id <> ? AND s.deleted_at IS NULL AND s.enabled = 1`,
+			excludeOwnerID, excludeOwnerID)
+		if werr == nil {
+			defer wsRows.Close()
+			seen := make(map[string]bool, len(out))
+			for _, existing := range out {
+				seen[existing.ConnectorID+"/"+existing.ServerID] = true
+			}
+			for wsRows.Next() {
+				var cid, sid string
+				var allowJSON sql.NullString
+				if err := wsRows.Scan(&cid, &sid, &allowJSON); err != nil {
+					continue
+				}
+				k := cid + "/" + sid
+				if seen[k] {
+					continue
+				}
+				if allowJSON.Valid && strings.TrimSpace(allowJSON.String) != "" {
+					var allowList []string
+					if err := json.Unmarshal([]byte(allowJSON.String), &allowList); err == nil && len(allowList) > 0 {
+						permitted := false
+						for _, a := range allowList {
+							if strings.EqualFold(strings.TrimSpace(a), sid) {
+								permitted = true
+								break
+							}
+						}
+						if !permitted {
+							continue
+						}
+					}
+				}
+				srv, err := s.GetServer(ctx, cid, sid)
+				if err != nil || srv == nil {
+					continue
+				}
+				tools, err := s.ListServerTools(ctx, cid, sid)
+				if err != nil || len(tools) == 0 {
+					continue
+				}
+				srv.Tools = tools
+				seen[k] = true
+				out = append(out, *srv)
+			}
+		}
+	}
 	return out, nil
 }
 
