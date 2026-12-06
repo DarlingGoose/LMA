@@ -922,7 +922,23 @@ onMounted(() => {
               {{ p.kind === 'mcp' ? 'MCP' : p.kind === 'skill' ? 'Skill' : 'Command' }}
             </UBadge>
             <UBadge
-              v-for="tag in p.tags.filter(t => t !== p.kind)"
+              v-if="p.tags.includes('dangerous')"
+              color="error"
+              variant="soft"
+              size="xs"
+            >
+              Dangerous · Local Host
+            </UBadge>
+            <UBadge
+              v-else-if="p.tags.includes('sandbox')"
+              color="info"
+              variant="soft"
+              size="xs"
+            >
+              Docker Sandbox
+            </UBadge>
+            <UBadge
+              v-for="tag in p.tags.filter(t => t !== p.kind && t !== 'dangerous' && t !== 'sandbox')"
               :key="tag"
               color="neutral"
               variant="outline"

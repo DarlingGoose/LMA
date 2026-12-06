@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -420,10 +421,41 @@ func (s *Service) HandleDeleteConversation(w http.ResponseWriter, r *http.Reques
 // --- Chat Streaming Turn & Activity ---
 
 type allowedToolSpec struct {
-	ServerID    string `json:"server_id"`
-	ToolName    string `json:"tool_name"`
-	ConnectorID string `json:"connector_id,omitempty"`
-	Policy      string `json:"policy,omitempty"` // "allow" (default) | "ask"
+	ServerID            string            `json:"server_id"`
+	ToolName            string            `json:"tool_name"`
+	ConnectorID         string            `json:"connector_id,omitempty"`
+	Policy              string            `json:"policy,omitempty"` // "allow" (default) | "ask"
+	DeviceTargets       map[string]string `json:"-"`                // lowercase device name / connector_id -> connector_id
+	DeviceNames         []string          `json:"-"`                // sorted online device names hosting this tool
+	InjectedDeviceParam bool              `json:"-"`                // true if we injected optional "device" param
+}
+
+func injectMultiDeviceParam(params any, deviceNames []string, defaultDevice string) (any, bool) {
+	if len(deviceNames) < 2 {
+		return params, false
+	}
+	obj, ok := params.(map[string]any)
+	if !ok || obj == nil {
+		obj = map[string]any{"type": "object"}
+	}
+	props, ok := obj["properties"].(map[string]any)
+	if !ok || props == nil {
+		props = map[string]any{}
+		obj["properties"] = props
+	}
+	if _, exists := props["device"]; exists {
+		return obj, false
+	}
+	desc := fmt.Sprintf("Optional target device name to run this tool on (available: %s).", strings.Join(deviceNames, ", "))
+	if defaultDevice != "" {
+		desc += fmt.Sprintf(" Defaults to %s.", defaultDevice)
+	}
+	props["device"] = map[string]any{
+		"type":        "string",
+		"enum":        deviceNames,
+		"description": desc,
+	}
+	return obj, true
 }
 
 type ephemeralMsg struct {
@@ -972,10 +1004,11 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_, hasListModels := builtinMap[BuiltinServerID+"__"+BuiltinToolListModels]
+		_, hasListDevices := builtinMap[BuiltinServerID+"__"+BuiltinToolListDevices]
 		_, hasSwitchModel := builtinMap[BuiltinServerID+"__"+BuiltinToolSwitchModel]
 		_, hasSetCtx := builtinMap[BuiltinServerID+"__"+BuiltinToolSetContextSize]
-		if (hasListModels || hasSwitchModel || hasSetCtx) && len(ollamaMessages) > 0 {
-			runtimeHint := "You can inspect all online connected devices and models (including VRAM/RAM, load, and recommended/max context sizes) with `lma_builtin__list_models`. If a task needs more context or a stronger/specialized model on a specific device, explain your recommendation clearly and call `lma_builtin__set_context_size` or `lma_builtin__switch_model` (passing `model`, optional `device`, optional `context_tokens`, and `reason`)."
+		if (hasListModels || hasListDevices || hasSwitchModel || hasSetCtx) && len(ollamaMessages) > 0 {
+			runtimeHint := "You can inspect all online connected devices and their active services (Ollama, Files, Sandboxed Execution, MCP/Plugins, OpenCode, Data) with `lma_builtin__list_devices`, and inspect available Ollama models (including VRAM/RAM, load, and recommended/max context sizes) with `lma_builtin__list_models`. If a task needs more context or a stronger/specialized model on a specific device, explain your recommendation clearly and call `lma_builtin__set_context_size` or `lma_builtin__switch_model` (passing `model`, optional `device`, optional `context_tokens`, and `reason`)."
 			if ollamaMessages[0]["role"] == "system" {
 				cur, _ := ollamaMessages[0]["content"].(string)
 				ollamaMessages[0]["content"] = cur + "\n\n" + runtimeHint
@@ -1043,6 +1076,53 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 							"path":         map[string]any{"type": "string", "description": "Optional relative subdirectory path (empty for root)"},
 							"search":       map[string]any{"type": "string", "description": "Optional filename substring filter"},
 							"limit":        map[string]any{"type": "integer", "description": "Max entries to return (default 50)"},
+							"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple file connectors are online"},
+						},
+					},
+				},
+			})
+
+			toolMap["lma_files__search"] = allowedToolSpec{
+				ServerID:    "lma_files",
+				ToolName:    "search",
+				ConnectorID: defaultFilesConnID,
+			}
+			ollamaTools = append(ollamaTools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "lma_files__search",
+					"description": "Grep/search inside text and code files in the user's connected sandboxed directory (returns matching file paths, line numbers, matched lines, and file sizes). Supports scoping to a specific directory or single file, optional non-recursive mode (just files in that directory), regex, and extension filters.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"query":          map[string]any{"type": "string", "description": "Text substring or regular expression to search for inside file contents"},
+							"dir":            map[string]any{"type": "string", "description": "Optional relative directory, mount label, or single file path to scope the search (empty for all mounts)"},
+							"regex":          map[string]any{"type": "boolean", "description": "Treat query as a regular expression instead of a literal substring (default false)"},
+							"case_sensitive": map[string]any{"type": "boolean", "description": "Match case sensitively (default false)"},
+							"ext":            map[string]any{"type": "string", "description": "Optional file extension filter, e.g. '.go' or '.md,.txt'"},
+							"recursive":      map[string]any{"type": "boolean", "description": "Descend into subdirectories (default true; set false to search only direct files in dir)"},
+							"max_matches":    map[string]any{"type": "integer", "description": "Maximum matching lines to return (default 50, max 200)"},
+							"connector_id":   map[string]any{"type": "string", "description": "Optional connector ID if multiple file connectors are online"},
+						},
+						"required": []string{"query"},
+					},
+				},
+			})
+
+			toolMap["lma_files__stat"] = allowedToolSpec{
+				ServerID:    "lma_files",
+				ToolName:    "stat",
+				ConnectorID: defaultFilesConnID,
+			}
+			ollamaTools = append(ollamaTools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "lma_files__stat",
+					"description": "Get metadata and size information for a file or directory in the user's connected sandboxed storage (exact size in bytes, modified timestamp, MIME type, line count for text files, or file/dir count and total size for directories).",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"path":         map[string]any{"type": "string", "description": "Relative file or directory path (omit or '.' for root summary)"},
 							"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple file connectors are online"},
 						},
 					},
@@ -1534,6 +1614,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				toolErr = fmt.Errorf("user denied permission to run tool %s", spec.ToolName)
 			} else if spec.ServerID == BuiltinServerID && spec.ToolName == BuiltinToolListModels {
 				toolOut, toolErr = s.runBuiltinListModels(turnCtx, actor, proj, activeConnectorID, activeModel, modelCtxTokens)
+			} else if spec.ServerID == BuiltinServerID && spec.ToolName == BuiltinToolListDevices {
+				toolOut, toolErr = s.runBuiltinListDevices(turnCtx, actor, activeConnectorID)
 			} else if spec.ServerID == BuiltinServerID && spec.ToolName == BuiltinToolSetContextSize {
 				desired := 0
 				if raw, ok := tc.Function.Arguments["context_tokens"]; ok {
@@ -1738,6 +1820,88 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 						fmt.Fprintf(&fb, "- %s (%s, %d bytes)\n", e.Path, kind, e.SizeBytes)
 					}
 					toolOut = strings.TrimSpace(fb.String())
+				}
+			} else if spec.ServerID == "lma_files" && spec.ToolName == "search" && s.Files != nil {
+				targetConnID := defaultFilesConnID
+				if reqConn, _ := tc.Function.Arguments["connector_id"].(string); strings.TrimSpace(reqConn) != "" {
+					for _, id := range filesConnIDs {
+						if id == strings.TrimSpace(reqConn) {
+							targetConnID = id
+							break
+						}
+					}
+				}
+				queryStr, _ := tc.Function.Arguments["query"].(string)
+				dirStr, _ := tc.Function.Arguments["dir"].(string)
+				extStr, _ := tc.Function.Arguments["ext"].(string)
+				useRegex, _ := tc.Function.Arguments["regex"].(bool)
+				caseSens, _ := tc.Function.Arguments["case_sensitive"].(bool)
+				var recPtr *bool
+				if rawRec, ok := tc.Function.Arguments["recursive"].(bool); ok {
+					recPtr = &rawRec
+				}
+				maxMatches := 50
+				if rawMax, ok := tc.Function.Arguments["max_matches"]; ok {
+					switch v := rawMax.(type) {
+					case float64:
+						maxMatches = int(v)
+					case int:
+						maxMatches = v
+					}
+				}
+				res, serr := s.Files.SearchFilesForTool(turnCtx, actor, targetConnID, files.SearchOptions{
+					Dir:           strings.TrimSpace(dirStr),
+					Query:         strings.TrimSpace(queryStr),
+					Regex:         useRegex,
+					CaseSensitive: caseSens,
+					Ext:           strings.TrimSpace(extStr),
+					Recursive:     recPtr,
+					MaxMatches:    maxMatches,
+				}, conv.ID)
+				if serr != nil {
+					toolErr = serr
+				} else if len(res.Matches) == 0 {
+					toolOut = fmt.Sprintf("No matches for %q across %d searched text file(s).", strings.TrimSpace(queryStr), res.FilesSearched)
+				} else {
+					var fb strings.Builder
+					fmt.Fprintf(&fb, "Found %d match(es) across %d file(s) (%d searched)%s:\n",
+						res.TotalMatches, res.FilesMatched, res.FilesSearched,
+						func() string {
+							if res.Truncated {
+								return " [truncated]"
+							}
+							return ""
+						}())
+					for _, m := range res.Matches {
+						fmt.Fprintf(&fb, "- %s:%d (%d bytes, modified %s): %s\n",
+							m.Path, m.LineNumber, m.SizeBytes, m.ModifiedAt.Format(time.RFC3339), m.Line)
+					}
+					toolOut = strings.TrimSpace(fb.String())
+				}
+			} else if spec.ServerID == "lma_files" && spec.ToolName == "stat" && s.Files != nil {
+				targetConnID := defaultFilesConnID
+				if reqConn, _ := tc.Function.Arguments["connector_id"].(string); strings.TrimSpace(reqConn) != "" {
+					for _, id := range filesConnIDs {
+						if id == strings.TrimSpace(reqConn) {
+							targetConnID = id
+							break
+						}
+					}
+				}
+				relPath, _ := tc.Function.Arguments["path"].(string)
+				st, serr := s.Files.StatFileForTool(turnCtx, actor, targetConnID, strings.TrimSpace(relPath), conv.ID)
+				if serr != nil {
+					toolErr = serr
+				} else if st.Entry.IsDir {
+					toolOut = fmt.Sprintf("Directory %q: %d file(s), %d subdirectory(ies), %d total bytes (modified %s).",
+						st.Entry.Path, st.FileCount, st.DirCount, st.TotalBytes, st.Entry.ModifiedAt.Format(time.RFC3339))
+				} else {
+					linePart := ""
+					if st.LineCount > 0 {
+						linePart = fmt.Sprintf(", %d lines", st.LineCount)
+					}
+					toolOut = fmt.Sprintf("File %q: %d bytes%s, mime=%s, modified=%s.",
+						st.Entry.Path, st.Entry.SizeBytes, linePart, st.Entry.ContentType, st.Entry.ModifiedAt.Format(time.RFC3339))
 				}
 			} else if spec.ServerID == "lma_files" && spec.ToolName == "read" && s.Files != nil {
 				fileKey, _ := tc.Function.Arguments["file"].(string)
@@ -2242,6 +2406,8 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 			continue
 		}
 		var best *mcpServerCandidate
+		deviceTargets := map[string]string{}
+		deviceNamesSet := map[string]string{} // connectorID -> display name
 		for _, entry := range servers {
 			srv := entry.srv
 			if srv.ServerID != spec.ServerID {
@@ -2260,9 +2426,18 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 				}
 				online := srv.Enabled && srv.Healthy && now.Before(srv.LeaseExpiresAt)
 				activeCount := 0
+				devName := srv.ConnectorID
 				if rec, ok := getConn(srv.ConnectorID); ok {
 					online = online && rec.IsRoutable(now)
 					activeCount = rec.ActiveCount
+					if strings.TrimSpace(rec.DeviceName) != "" {
+						devName = strings.TrimSpace(rec.DeviceName)
+					}
+				}
+				if online {
+					deviceTargets[strings.ToLower(srv.ConnectorID)] = srv.ConnectorID
+					deviceTargets[strings.ToLower(devName)] = srv.ConnectorID
+					deviceNamesSet[srv.ConnectorID] = devName
 				}
 				cand := mcpServerCandidate{
 					server:      srv,
@@ -2286,18 +2461,31 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 			continue
 		}
 		emitted[alias] = true
-		byName[alias] = allowedToolSpec{
-			ServerID:    best.server.ServerID,
-			ToolName:    best.tool.Name,
-			ConnectorID: best.server.ConnectorID,
-			Policy:      spec.Policy,
+		effectivePolicy := spec.Policy
+		if best.tool.RequireConfirmation || best.tool.DestructiveHint {
+			effectivePolicy = "ask"
 		}
+		devNames := make([]string, 0, len(deviceNamesSet))
+		for _, n := range deviceNamesSet {
+			devNames = append(devNames, n)
+		}
+		sort.Strings(devNames)
 		var params any = map[string]any{"type": "object"}
 		if len(best.tool.InputSchema) > 0 {
 			var parsed any
 			if err := json.Unmarshal(best.tool.InputSchema, &parsed); err == nil {
 				params = parsed
 			}
+		}
+		params, injectedDev := injectMultiDeviceParam(params, devNames, deviceNamesSet[best.server.ConnectorID])
+		byName[alias] = allowedToolSpec{
+			ServerID:            best.server.ServerID,
+			ToolName:            best.tool.Name,
+			ConnectorID:         best.server.ConnectorID,
+			Policy:              effectivePolicy,
+			DeviceTargets:       deviceTargets,
+			DeviceNames:         devNames,
+			InjectedDeviceParam: injectedDev,
 		}
 		defs = append(defs, map[string]any{
 			"type": "function",
@@ -2360,6 +2548,8 @@ func (s *Service) resolveDiscoverableMCPTools(
 	}
 
 	bestByAlias := make(map[string]mcpServerCandidate)
+	targetsByAlias := make(map[string]map[string]string)
+	namesByAlias := make(map[string]map[string]string)
 	for _, entry := range servers {
 		srv := entry.srv
 		if !projFilter.IsMCPServerAllowed(srv.ServerID) {
@@ -2367,9 +2557,13 @@ func (s *Service) resolveDiscoverableMCPTools(
 		}
 		online := srv.Enabled && srv.Healthy && now.Before(srv.LeaseExpiresAt)
 		activeCount := 0
+		devName := srv.ConnectorID
 		if rec, ok := getConn(srv.ConnectorID); ok {
 			online = online && rec.IsRoutable(now)
 			activeCount = rec.ActiveCount
+			if strings.TrimSpace(rec.DeviceName) != "" {
+				devName = strings.TrimSpace(rec.DeviceName)
+			}
 		}
 		if !online {
 			continue
@@ -2386,6 +2580,13 @@ func (s *Service) resolveDiscoverableMCPTools(
 			if denied[alias] {
 				continue
 			}
+			if targetsByAlias[alias] == nil {
+				targetsByAlias[alias] = map[string]string{}
+				namesByAlias[alias] = map[string]string{}
+			}
+			targetsByAlias[alias][strings.ToLower(srv.ConnectorID)] = srv.ConnectorID
+			targetsByAlias[alias][strings.ToLower(devName)] = srv.ConnectorID
+			namesByAlias[alias][srv.ConnectorID] = devName
 			cand := mcpServerCandidate{
 				server:      srv,
 				tool:        t,
@@ -2406,18 +2607,27 @@ func (s *Service) resolveDiscoverableMCPTools(
 	var defs []map[string]any
 	byName := make(map[string]allowedToolSpec, len(bestByAlias))
 	for alias, best := range bestByAlias {
-		byName[alias] = allowedToolSpec{
-			ServerID:    best.server.ServerID,
-			ToolName:    best.tool.Name,
-			ConnectorID: best.server.ConnectorID,
-			Policy:      "ask", // Always require explicit user approval for tools not pre-enabled in the chat!
+		devNames := make([]string, 0, len(namesByAlias[alias]))
+		for _, n := range namesByAlias[alias] {
+			devNames = append(devNames, n)
 		}
+		sort.Strings(devNames)
 		var params any = map[string]any{"type": "object"}
 		if len(best.tool.InputSchema) > 0 {
 			var parsed any
 			if err := json.Unmarshal(best.tool.InputSchema, &parsed); err == nil {
 				params = parsed
 			}
+		}
+		params, injectedDev := injectMultiDeviceParam(params, devNames, namesByAlias[alias][best.server.ConnectorID])
+		byName[alias] = allowedToolSpec{
+			ServerID:            best.server.ServerID,
+			ToolName:            best.tool.Name,
+			ConnectorID:         best.server.ConnectorID,
+			Policy:              "ask", // Always require explicit user approval for tools not pre-enabled in the chat!
+			DeviceTargets:       targetsByAlias[alias],
+			DeviceNames:         devNames,
+			InjectedDeviceParam: injectedDev,
 		}
 		defs = append(defs, map[string]any{
 			"type": "function",
@@ -2432,6 +2642,35 @@ func (s *Service) resolveDiscoverableMCPTools(
 }
 
 func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec allowedToolSpec, args map[string]any) (string, error) {
+	targetConnID := spec.ConnectorID
+	targetDeviceLabel := ""
+	forwardArgs := args
+	if len(spec.DeviceTargets) > 0 && args != nil {
+		requestedDev, _ := args["device"].(string)
+		if strings.TrimSpace(requestedDev) == "" {
+			requestedDev, _ = args["connector_id"].(string)
+		}
+		if q := strings.TrimSpace(requestedDev); q != "" {
+			resolved, ok := spec.DeviceTargets[strings.ToLower(q)]
+			if !ok {
+				return "", fmt.Errorf("device %q does not have %s/%s online (available: %s)", q, spec.ServerID, spec.ToolName, strings.Join(spec.DeviceNames, ", "))
+			}
+			targetConnID = resolved
+			targetDeviceLabel = q
+		}
+		if spec.InjectedDeviceParam {
+			cloned := make(map[string]any, len(args))
+			for k, v := range args {
+				if k == "device" {
+					continue
+				}
+				cloned[k] = v
+			}
+			forwardArgs = cloned
+		}
+	}
+	spec.ConnectorID = targetConnID
+
 	var callAuth *mcp.CallAuth
 	if s.MCPStore.DB != nil {
 		if srv, err := s.MCPStore.GetServer(ctx, spec.ConnectorID, spec.ServerID); err == nil && srv != nil && srv.Auth != nil && srv.Auth.Type == "oauth2" {
@@ -2468,7 +2707,7 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 	wireBody, err := json.Marshal(mcp.CallRequest{
 		ServerID:  spec.ServerID,
 		ToolName:  spec.ToolName,
-		Arguments: args,
+		Arguments: forwardArgs,
 		Auth:      callAuth,
 	})
 	if err != nil {
@@ -2498,6 +2737,9 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 	})
 	if err != nil {
 		return "", err
+	}
+	if targetDeviceLabel != "" {
+		return fmt.Sprintf("[device: %s]\n%s", targetDeviceLabel, out.String()), nil
 	}
 	return out.String(), nil
 }

@@ -259,3 +259,51 @@ func TestCommandPluginOAuthEnvInjectionAndRedaction(t *testing.T) {
 		t.Fatalf("expected redacted token marker confirming env var was injected, got %q", text)
 	}
 }
+
+func TestValidateDynamicArgsAndCommandPatterns(t *testing.T) {
+	k8sTool := CommandToolSpec{
+		Name:             "run",
+		Command:          "kubectl",
+		AllowDynamicArgs: true,
+		AllowPatterns:    []string{"*"},
+		DenyPatterns:     []string{"delete*", "drain*", "*--force*"},
+	}
+	if err := ValidateDynamicArgs(k8sTool, []string{"get", "pods", "-A"}); err != nil {
+		t.Fatalf("expected get pods -A to be allowed, got: %v", err)
+	}
+	if err := ValidateDynamicArgs(k8sTool, []string{"rollout", "restart", "deploy/api"}); err != nil {
+		t.Fatalf("expected rollout restart to be allowed, got: %v", err)
+	}
+	if err := ValidateDynamicArgs(k8sTool, []string{"delete", "pod", "nginx"}); err == nil {
+		t.Fatal("expected delete pod to be blocked by deny_patterns")
+	}
+	if err := ValidateDynamicArgs(k8sTool, []string{"get", "pods", "--force"}); err == nil {
+		t.Fatal("expected --force to be blocked by deny_patterns")
+	}
+
+	restrictedTool := CommandToolSpec{
+		Name:             "ro",
+		Command:          "kubectl",
+		AllowDynamicArgs: true,
+		AllowPatterns:    []string{"get *", "describe *"},
+	}
+	if err := ValidateDynamicArgs(restrictedTool, []string{"describe", "node", "n1"}); err != nil {
+		t.Fatalf("expected describe node to match allow_patterns: %v", err)
+	}
+	if err := ValidateDynamicArgs(restrictedTool, []string{"scale", "deploy/api", "--replicas=3"}); err == nil {
+		t.Fatal("expected scale to be rejected when not in allow_patterns")
+	}
+
+	hostShell := CommandToolSpec{
+		Name:         "run",
+		Command:      "sh",
+		Dangerous:    true,
+		DenyPatterns: []string{"*rm -rf /*", "*mkfs*"},
+	}
+	if err := ValidateCommandPatterns(hostShell, []string{"-c", "df -h"}); err != nil {
+		t.Fatalf("expected df -h to be allowed: %v", err)
+	}
+	if err := ValidateCommandPatterns(hostShell, []string{"-c", "rm -rf /"}); err == nil {
+		t.Fatal("expected rm -rf / to be blocked")
+	}
+}

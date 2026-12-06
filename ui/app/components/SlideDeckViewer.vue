@@ -371,6 +371,10 @@ onBeforeUnmount(() => {
               v-if="seg.kind === 'mermaid'"
               :code="seg.content"
             />
+            <ChartRenderer
+              v-else-if="seg.kind === 'chart'"
+              :source="seg.content"
+            />
             <!-- eslint-disable-next-line vue/no-v-html -->
             <div
               v-else

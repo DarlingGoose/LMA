@@ -34,6 +34,37 @@ async function handleRespondInvite(workspaceId: string, invitationId: string, de
 const newWorkspaceName = ref('')
 const newProjectName = ref('')
 const newProjectWorkspaceId = ref('')
+const selectedWorkspaceId = ref('')
+
+const workspaceNameById = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const ws of workspaces.value) {
+    map[ws.id] = ws.name
+  }
+  return map
+})
+
+const filteredProjects = computed(() => {
+  if (!selectedWorkspaceId.value) return projects.value
+  return projects.value.filter(p => p.workspace_id === selectedWorkspaceId.value)
+})
+
+async function selectWorkspace(ws: { id: string; name: string; kind: string }) {
+  selectedWorkspaceId.value = ws.id
+  newProjectWorkspaceId.value = ws.id
+  if (ws.kind === 'shared') {
+    membersWorkspaceId.value = ws.id
+    inviteWorkspaceId.value = ws.id
+  }
+  const wsProjects = projects.value.filter(p => p.workspace_id === ws.id)
+  const targetProj = wsProjects.find(p => p.is_default) ?? wsProjects[0]
+  if (targetProj) {
+    await selectProject(targetProj.id)
+    toast.add({ title: `Switched to ${ws.name} (${targetProj.name})`, color: 'success' })
+  } else {
+    toast.add({ title: `Selected workspace ${ws.name}`, description: 'Create a project in this workspace to start chatting.', color: 'info' })
+  }
+}
 const newProjectStorage = ref<'hosted' | 'local'>('hosted')
 const inviteUsername = ref('')
 const inviteWorkspaceId = ref('')
@@ -611,7 +642,22 @@ onMounted(async () => {
       <!-- Projects -->
       <UCard class="lma-panel">
         <template #header>
-          <h2 class="text-sm font-semibold text-highlighted">Projects</h2>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold text-highlighted">
+              Projects
+              <span v-if="selectedWorkspaceId && workspaceNameById[selectedWorkspaceId]" class="text-xs font-normal text-muted">
+                · {{ workspaceNameById[selectedWorkspaceId] }}
+              </span>
+            </h2>
+            <UButton
+              v-if="selectedWorkspaceId"
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              label="Show all workspaces"
+              @click="selectedWorkspaceId = ''"
+            />
+          </div>
         </template>
 
         <form class="grid gap-2 sm:grid-cols-3 mb-4" @submit.prevent="createProject">
@@ -629,13 +675,13 @@ onMounted(async () => {
           <UButton type="submit" color="primary" size="sm" label="Create project" />
         </form>
 
-        <div v-if="projects.length === 0" class="text-xs text-muted py-4">
-          Your personal Default project will appear once connected to the API.
+        <div v-if="filteredProjects.length === 0" class="text-xs text-muted py-4">
+          {{ selectedWorkspaceId ? 'No projects in this workspace yet. Create one above.' : 'Your personal Default project will appear once connected to the API.' }}
         </div>
 
         <ul v-else class="space-y-3">
           <li
-            v-for="proj in projects"
+            v-for="proj in filteredProjects"
             :key="proj.id"
             class="rounded-lg border p-3 text-xs space-y-2"
             :class="activeProject?.id === proj.id ? 'border-primary bg-accented/30' : 'border-muted bg-default'"
@@ -646,6 +692,9 @@ onMounted(async () => {
                   {{ proj.name }}
                   <UBadge v-if="proj.is_default" color="neutral" variant="subtle" size="xs" class="ml-1">
                     Default
+                  </UBadge>
+                  <UBadge v-if="workspaceNameById[proj.workspace_id]" color="info" variant="subtle" size="xs" class="ml-1">
+                    {{ workspaceNameById[proj.workspace_id] }}
                   </UBadge>
                 </p>
                 <p class="text-muted">
@@ -851,15 +900,28 @@ onMounted(async () => {
             <li
               v-for="ws in workspaces"
               :key="ws.id"
-              class="rounded-lg border border-muted bg-default p-3 text-xs flex items-center justify-between gap-2"
+              class="rounded-lg border p-3 text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors"
+              :class="selectedWorkspaceId === ws.id || (!selectedWorkspaceId && activeProject?.workspace_id === ws.id)
+                ? 'border-primary bg-accented/30'
+                : 'border-muted bg-default hover:border-default'"
+              @click="selectWorkspace(ws)"
             >
-              <div>
-                <p class="font-medium text-highlighted">{{ ws.name }}</p>
+              <div class="min-w-0">
+                <p class="font-medium text-highlighted truncate">{{ ws.name }}</p>
                 <p class="text-muted capitalize">{{ ws.kind }} · Role: {{ ws.role || 'owner' }}</p>
               </div>
-              <UBadge color="neutral" variant="soft" size="xs">
-                {{ ws.storage_mode || 'hosted' }}
-              </UBadge>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <UBadge color="neutral" variant="soft" size="xs">
+                  {{ ws.storage_mode || 'hosted' }}
+                </UBadge>
+                <UButton
+                  size="xs"
+                  :color="selectedWorkspaceId === ws.id || (!selectedWorkspaceId && activeProject?.workspace_id === ws.id) ? 'primary' : 'neutral'"
+                  :variant="selectedWorkspaceId === ws.id || (!selectedWorkspaceId && activeProject?.workspace_id === ws.id) ? 'soft' : 'outline'"
+                  :label="selectedWorkspaceId === ws.id || (!selectedWorkspaceId && activeProject?.workspace_id === ws.id) ? 'Selected' : 'Open'"
+                  @click.stop="selectWorkspace(ws)"
+                />
+              </div>
             </li>
           </ul>
         </UCard>

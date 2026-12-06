@@ -14,29 +14,35 @@ import (
 
 // FileStreamEnvelope is the JSON request metadata framed at the start of StreamFile (0x05) payload.
 type FileStreamEnvelope struct {
-	Op           string       `json:"op"` // list | read | upload | rename | delete | quota | audit
-	Actor        ActorContext `json:"actor"`
-	Path         string       `json:"path,omitempty"`
-	NewPath      string       `json:"new_path,omitempty"`
-	Search       string       `json:"search,omitempty"`
-	SortBy       string       `json:"sort_by,omitempty"`
-	Offset       int          `json:"offset,omitempty"`
-	Limit        int          `json:"limit,omitempty"`
-	MaxBytes     int64        `json:"max_bytes,omitempty"`
-	DeclaredSize int64        `json:"declared_size,omitempty"`
+	Op            string       `json:"op"` // list | read | upload | rename | delete | quota | audit | search | stat
+	Actor         ActorContext `json:"actor"`
+	Path          string       `json:"path,omitempty"`
+	NewPath       string       `json:"new_path,omitempty"`
+	Search        string       `json:"search,omitempty"`
+	Regex         bool         `json:"regex,omitempty"`
+	CaseSensitive bool         `json:"case_sensitive,omitempty"`
+	Ext           string       `json:"ext,omitempty"`
+	Recursive     *bool        `json:"recursive,omitempty"`
+	SortBy        string       `json:"sort_by,omitempty"`
+	Offset        int          `json:"offset,omitempty"`
+	Limit         int          `json:"limit,omitempty"`
+	MaxBytes      int64        `json:"max_bytes,omitempty"`
+	DeclaredSize  int64        `json:"declared_size,omitempty"`
 }
 
 type FileStreamResponse struct {
-	OK        bool           `json:"ok"`
-	ErrorCode string         `json:"error_code,omitempty"`
-	Error     string         `json:"error,omitempty"`
-	Entries   []FileEntry    `json:"entries,omitempty"`
-	Total     int            `json:"total,omitempty"`
-	Entry     *FileEntry     `json:"entry,omitempty"`
-	Truncated bool           `json:"truncated,omitempty"`
-	Quota     *QuotaStatus   `json:"quota,omitempty"`
-	Audit     []AuditEntry   `json:"audit,omitempty"`
-	Exec      *ExecuteResult `json:"exec,omitempty"`
+	OK           bool           `json:"ok"`
+	ErrorCode    string         `json:"error_code,omitempty"`
+	Error        string         `json:"error,omitempty"`
+	Entries      []FileEntry    `json:"entries,omitempty"`
+	Total        int            `json:"total,omitempty"`
+	Entry        *FileEntry     `json:"entry,omitempty"`
+	Truncated    bool           `json:"truncated,omitempty"`
+	Quota        *QuotaStatus   `json:"quota,omitempty"`
+	Audit        []AuditEntry   `json:"audit,omitempty"`
+	Exec         *ExecuteResult `json:"exec,omitempty"`
+	SearchResult *SearchResult  `json:"search_result,omitempty"`
+	Stat         *FileStat      `json:"stat,omitempty"`
 }
 
 // EncodeFramedPayload encodes [4-byte big-endian metaLen][metaJSON][rawBytes].
@@ -194,6 +200,30 @@ func (s *Sandbox) HandleFileStream(_ context.Context, stream io.Writer, reqEnv t
 			return
 		}
 		writeTunnelFileResponse(stream, tunnel.StreamFile, reqEnv.RequestID, gen, FileStreamResponse{OK: true, Audit: entries}, nil)
+
+	case "search":
+		res, err := s.SearchContent(env.Actor, SearchOptions{
+			Dir:           env.Path,
+			Query:         env.Search,
+			Regex:         env.Regex,
+			CaseSensitive: env.CaseSensitive,
+			Ext:           env.Ext,
+			Recursive:     env.Recursive,
+			MaxMatches:    env.Limit,
+		})
+		if err != nil {
+			writeTunnelFileResponse(stream, tunnel.StreamFile, reqEnv.RequestID, gen, FileStreamResponse{OK: false, ErrorCode: errCodeFor(err), Error: err.Error()}, nil)
+			return
+		}
+		writeTunnelFileResponse(stream, tunnel.StreamFile, reqEnv.RequestID, gen, FileStreamResponse{OK: true, SearchResult: &res}, nil)
+
+	case "stat":
+		st, err := s.Stat(env.Actor, env.Path)
+		if err != nil {
+			writeTunnelFileResponse(stream, tunnel.StreamFile, reqEnv.RequestID, gen, FileStreamResponse{OK: false, ErrorCode: errCodeFor(err), Error: err.Error()}, nil)
+			return
+		}
+		writeTunnelFileResponse(stream, tunnel.StreamFile, reqEnv.RequestID, gen, FileStreamResponse{OK: true, Stat: &st}, nil)
 
 	default:
 		writeTunnelFileResponse(stream, tunnel.StreamFile, reqEnv.RequestID, gen, FileStreamResponse{OK: false, ErrorCode: tunnel.ErrCodeUpstreamError, Error: fmt.Sprintf("unknown file op %q", env.Op)}, nil)

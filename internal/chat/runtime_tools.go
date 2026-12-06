@@ -71,6 +71,108 @@ func (s *Service) listOnlineModelConnectors(ctx context.Context, actor authz.Pri
 	return out, nil
 }
 
+func (s *Service) runBuiltinListDevices(
+	ctx context.Context,
+	actor authz.Principal,
+	activeConnectorID string,
+) (string, error) {
+	recs, err := s.Connectors.ListByOwner(ctx, actor.UserID)
+	if err != nil {
+		return "", err
+	}
+	seenID := make(map[string]bool, len(recs))
+	for _, r := range recs {
+		seenID[r.ID] = true
+	}
+	if s.Shares != nil {
+		if sharedRecs, serr := s.Shares.ListAccessibleSharedConnectors(ctx, actor.UserID); serr == nil {
+			for _, sr := range sharedRecs {
+				if !seenID[sr.ID] {
+					seenID[sr.ID] = true
+					recs = append(recs, sr)
+				}
+			}
+		}
+	}
+	now := time.Now().UTC()
+	var online []tunnel.ConnectorRecord
+	for _, rec := range recs {
+		if rec.IsRoutable(now) {
+			online = append(online, rec)
+		}
+	}
+	if len(online) == 0 {
+		return "No online connected devices were found.", nil
+	}
+	sort.Slice(online, func(i, j int) bool {
+		return strings.ToLower(online[i].DeviceName) < strings.ToLower(online[j].DeviceName)
+	})
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Online connected devices (%d):\n", len(online))
+	for _, rec := range online {
+		capVal := rec.Capacity
+		if capVal <= 0 {
+			capVal = 1
+		}
+		ownerTag := "owned"
+		if rec.OwnerUserID != actor.UserID {
+			ownerTag = "shared"
+		}
+		activeTag := ""
+		if rec.ID == activeConnectorID {
+			activeTag = " [CURRENT CHAT DEVICE]"
+		}
+		var hwParts []string
+		if hw := rec.Capabilities.Hardware; hw != nil {
+			if hw.VRAMTotalBytes != nil && *hw.VRAMTotalBytes > 0 {
+				hwParts = append(hwParts, fmt.Sprintf("%.1f GB VRAM", float64(*hw.VRAMTotalBytes)/(1024*1024*1024)))
+			}
+			if hw.RAMTotalBytes != nil && *hw.RAMTotalBytes > 0 {
+				hwParts = append(hwParts, fmt.Sprintf("%.1f GB RAM", float64(*hw.RAMTotalBytes)/(1024*1024*1024)))
+			}
+		}
+		hwStr := ""
+		if len(hwParts) > 0 {
+			hwStr = ", " + strings.Join(hwParts, ", ")
+		}
+
+		var svcs []string
+		if rec.Capabilities.Ollama != nil && len(rec.Capabilities.Ollama.Models) > 0 {
+			svcs = append(svcs, fmt.Sprintf("ollama(%d models, %d loaded)", len(rec.Capabilities.Ollama.Models), len(rec.Capabilities.Ollama.RunningModels)))
+		}
+		if rec.Capabilities.Files != nil && rec.Capabilities.Files.Enabled {
+			flags := []string{"read"}
+			if rec.Capabilities.Files.AllowWrite {
+				flags = append(flags, "write")
+			}
+			if rec.Capabilities.Files.AllowExecute {
+				flags = append(flags, "sandbox-exec")
+			}
+			svcs = append(svcs, fmt.Sprintf("files(%s)", strings.Join(flags, "/")))
+		}
+		if rec.Capabilities.OpenCode != nil && rec.Capabilities.OpenCode.Enabled {
+			if len(rec.Capabilities.OpenCode.Repos) > 0 {
+				svcs = append(svcs, fmt.Sprintf("opencode(%s)", strings.Join(rec.Capabilities.OpenCode.Repos, ", ")))
+			} else {
+				svcs = append(svcs, "opencode")
+			}
+		}
+		if rec.Capabilities.MCP != nil && len(rec.Capabilities.MCP.Servers) > 0 {
+			svcs = append(svcs, fmt.Sprintf("mcp/plugins(%d servers)", len(rec.Capabilities.MCP.Servers)))
+		}
+		if rec.Capabilities.Data != nil && rec.Capabilities.Data.Healthy {
+			svcs = append(svcs, "data")
+		}
+		if len(svcs) == 0 && len(rec.Capabilities.Services) > 0 {
+			svcs = append(svcs, rec.Capabilities.Services...)
+		}
+		fmt.Fprintf(&sb, "- %q (connector_id=%s, %s, load=%d/%d%s)%s — services: %s\n",
+			rec.DeviceName, rec.ID, ownerTag, rec.ActiveCount, capVal, hwStr, activeTag, strings.Join(svcs, "; "))
+	}
+	return strings.TrimSpace(sb.String()), nil
+}
+
 func formatTokensShort(tokens int) string {
 	if tokens <= 0 {
 		return "unknown"

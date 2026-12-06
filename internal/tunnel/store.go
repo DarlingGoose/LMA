@@ -400,7 +400,7 @@ func (s Store) GetConnector(ctx context.Context, connectorID string) (ConnectorR
 }
 
 func (s Store) ListByOwner(ctx context.Context, ownerUserID string) ([]ConnectorRecord, error) {
-	rows, err := s.DB.QueryContext(ctx, selectConnectorCols+` WHERE c.owner_user_id=? ORDER BY c.updated_at DESC`, ownerUserID)
+	rows, err := s.DB.QueryContext(ctx, selectConnectorCols+` WHERE c.owner_user_id=? ORDER BY c.connected DESC, LOWER(c.device_name) ASC, c.id ASC`, ownerUserID)
 	if err != nil {
 		return nil, err
 	}

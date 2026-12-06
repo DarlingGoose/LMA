@@ -192,6 +192,67 @@ func (s Service) ReadFileForTool(ctx context.Context, actor authz.Principal, con
 	return payload, *resp.Entry, resp.Truncated, nil
 }
 
+// SearchFilesForTool searches inside text files in a sandboxed directory through StreamFile (0x05).
+func (s Service) SearchFilesForTool(ctx context.Context, actor authz.Principal, connID string, opts SearchOptions, convID string) (SearchResult, error) {
+	if opts.Dir != "" {
+		if _, err := SanitizeRelPath(opts.Dir); err != nil {
+			return SearchResult{}, err
+		}
+	}
+	if opts.MaxMatches <= 0 || opts.MaxMatches > maxSearchLimits {
+		opts.MaxMatches = defaultSearchLimits
+	}
+	resp, _, err := s.invokeFileOp(ctx, actor, authz.FilesRead, connID, FileStreamEnvelope{
+		Op:            "search",
+		Path:          opts.Dir,
+		Search:        opts.Query,
+		Regex:         opts.Regex,
+		CaseSensitive: opts.CaseSensitive,
+		Ext:           opts.Ext,
+		Recursive:     opts.Recursive,
+		Limit:         opts.MaxMatches,
+		Actor: ActorContext{
+			UserID:         actor.UserID,
+			ConnectorID:    connID,
+			ConversationID: convID,
+			ToolName:       "lma_files__search",
+		},
+	}, nil)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	if !resp.OK || resp.SearchResult == nil {
+		return SearchResult{}, errors.New(resp.Error)
+	}
+	return *resp.SearchResult, nil
+}
+
+// StatFileForTool retrieves metadata and sizes for a file or directory through StreamFile (0x05).
+func (s Service) StatFileForTool(ctx context.Context, actor authz.Principal, connID, relPath, convID string) (FileStat, error) {
+	if relPath != "" {
+		if _, err := SanitizeRelPath(relPath); err != nil {
+			return FileStat{}, err
+		}
+	}
+	resp, _, err := s.invokeFileOp(ctx, actor, authz.FilesRead, connID, FileStreamEnvelope{
+		Op:   "stat",
+		Path: relPath,
+		Actor: ActorContext{
+			UserID:         actor.UserID,
+			ConnectorID:    connID,
+			ConversationID: convID,
+			ToolName:       "lma_files__stat",
+		},
+	}, nil)
+	if err != nil {
+		return FileStat{}, err
+	}
+	if !resp.OK || resp.Stat == nil {
+		return FileStat{}, errors.New(resp.Error)
+	}
+	return *resp.Stat, nil
+}
+
 func writeHTTPJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

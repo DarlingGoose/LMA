@@ -70,6 +70,11 @@ async function handleClick(event: MouseEvent) {
         :code="seg.content"
         :streaming="streaming"
       />
+      <ChartRenderer
+        v-else-if="seg.kind === 'chart'"
+        :source="seg.content"
+        :streaming="streaming"
+      />
       <div v-else-if="seg.kind === 'doc'" class="rounded-xl border border-muted bg-default/60 overflow-hidden">
         <div class="px-3 py-1.5 border-b border-muted bg-elevated/70 flex items-center justify-between gap-2 text-xs">
           <button

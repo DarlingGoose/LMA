@@ -34,6 +34,7 @@ const (
 	BuiltinToolMemorySearch   = "memory_search"
 	BuiltinToolLoadSkill      = "load_skill"
 	BuiltinToolListModels     = "list_models"
+	BuiltinToolListDevices    = "list_devices"
 	BuiltinToolSetContextSize = "set_context_size"
 	BuiltinToolSwitchModel    = "switch_model"
 
@@ -297,6 +298,29 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 				"function": map[string]any{
 					"name":        alias,
 					"description": "List all online connected devices (clients) and their available Ollama models, hardware VRAM/RAM, load, and recommended/max context sizes so you can recommend or switch to the best device and model.",
+					"parameters": map[string]any{
+						"type":       "object",
+						"properties": map[string]any{},
+					},
+				},
+			})
+
+		case BuiltinToolListDevices:
+			alias := BuiltinServerID + "__" + BuiltinToolListDevices
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolListDevices,
+				Policy:   spec.Policy,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "List all online connected devices (owned and shared) and their active capabilities/services (Ollama models, Files, Sandboxed Execution, MCP servers, Plugins, OpenCode repos, Web, Data, VRAM/RAM, and current load).",
 					"parameters": map[string]any{
 						"type":       "object",
 						"properties": map[string]any{},
