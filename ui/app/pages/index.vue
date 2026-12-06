@@ -289,12 +289,25 @@ const activeToolCount = computed(() => {
 })
 
 const {
+  pendingApprovals,
   init: initNotifications,
   registerPendingApproval,
   clearPendingApproval,
   clearConversationApprovals,
   notifyReplyFinished,
 } = useNotifications()
+
+const pendingApprovalsByConversation = computed<Record<string, typeof pendingApprovals.value>>(() => {
+  const map: Record<string, typeof pendingApprovals.value> = {}
+  for (const item of pendingApprovals.value) {
+    if (!item.conversation_id) continue
+    if (!map[item.conversation_id]) {
+      map[item.conversation_id] = []
+    }
+    map[item.conversation_id]!.push(item)
+  }
+  return map
+})
 
 async function respondToolApproval(decision: 'allow_once' | 'allow_chat' | 'deny') {
   const current = pendingToolApproval.value
@@ -2059,7 +2072,12 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             tool_name: toolName,
             arguments: payload.arguments && typeof payload.arguments === 'object' ? payload.arguments : undefined,
           }
-          const convId = activeConversationId.value || String(payload.conversation_id || '')
+          const convId = String(
+            payload.conversation_id
+            || (run.convKey && !run.convKey.startsWith('draft-') ? run.convKey : '')
+            || activeConversationId.value
+            || '',
+          )
           const convTitle = conversations.value.find(c => c.id === convId)?.title
           registerPendingApproval({
             call_id: callId,
@@ -2802,9 +2820,13 @@ onMounted(async () => {
           v-for="conv in conversations"
           :key="conv.id"
           class="group rounded-xl border px-2.5 py-2 text-xs transition-all flex items-start justify-between gap-2"
-          :class="activeConversationId === conv.id
-            ? 'border-primary/50 bg-accented/70 shadow-xs'
-            : 'border-muted/70 bg-default/70 hover:border-default hover:bg-default'"
+          :class="pendingApprovalsByConversation[conv.id]?.length
+            ? (activeConversationId === conv.id
+              ? 'border-warning bg-warning/10 shadow-xs'
+              : 'border-warning/70 bg-warning/5 hover:border-warning hover:bg-warning/10')
+            : (activeConversationId === conv.id
+              ? 'border-primary/50 bg-accented/70 shadow-xs'
+              : 'border-muted/70 bg-default/70 hover:border-default hover:bg-default')"
         >
           <button
             type="button"
@@ -2816,13 +2838,29 @@ onMounted(async () => {
               :class="activeConversationId === conv.id ? 'font-semibold text-highlighted' : 'font-medium text-default'"
             >
               <UIcon
-                v-if="activeRuns[conv.id]?.streaming"
+                v-if="pendingApprovalsByConversation[conv.id]?.length"
+                name="i-lucide-shield-alert"
+                class="size-3.5 shrink-0 text-warning animate-pulse"
+                aria-label="Needs approval"
+              />
+              <UIcon
+                v-else-if="activeRuns[conv.id]?.streaming"
                 name="i-lucide-loader-circle"
                 class="size-3 shrink-0 animate-spin text-primary"
                 aria-label="Generating response"
               />
               <span class="truncate">{{ conv.title || 'Untitled chat' }}</span>
             </p>
+            <div
+              v-if="pendingApprovalsByConversation[conv.id]?.length"
+              class="flex items-center gap-1 text-[10px] font-medium text-warning"
+              :title="pendingApprovalsByConversation[conv.id]!.map(a => `Waiting for approval: ${a.tool_name}`).join(', ')"
+            >
+              <span class="inline-block size-1.5 rounded-full bg-warning animate-pulse shrink-0" />
+              <span class="truncate">
+                Needs approval · {{ pendingApprovalsByConversation[conv.id]![0]!.tool_name }}
+              </span>
+            </div>
             <div class="flex items-center justify-between gap-1.5 text-[11px] text-muted">
               <div class="flex items-center gap-1.5 min-w-0">
                 <span :title="formatChatFullTimestamp(conv)" class="shrink-0">
@@ -2946,9 +2984,11 @@ onMounted(async () => {
               v-for="conv in conversations"
               :key="conv.id"
               class="rounded-xl border px-2.5 py-2 text-xs flex items-start justify-between gap-2 transition-all"
-              :class="activeConversationId === conv.id
-                ? 'border-primary/50 bg-accented/70'
-                : 'border-muted/70 bg-default/70'"
+              :class="pendingApprovalsByConversation[conv.id]?.length
+                ? 'border-warning/80 bg-warning/10'
+                : (activeConversationId === conv.id
+                  ? 'border-primary/50 bg-accented/70'
+                  : 'border-muted/70 bg-default/70')"
             >
               <button
                 type="button"
@@ -2956,11 +2996,25 @@ onMounted(async () => {
                 @click="openConversation(conv.id)"
               >
                 <p
-                  class="truncate"
+                  class="truncate flex items-center gap-1.5"
                   :class="activeConversationId === conv.id ? 'font-semibold text-highlighted' : 'font-medium text-default'"
                 >
-                  {{ conv.title || 'Untitled chat' }}
+                  <UIcon
+                    v-if="pendingApprovalsByConversation[conv.id]?.length"
+                    name="i-lucide-shield-alert"
+                    class="size-3.5 shrink-0 text-warning animate-pulse"
+                  />
+                  <span class="truncate">{{ conv.title || 'Untitled chat' }}</span>
                 </p>
+                <div
+                  v-if="pendingApprovalsByConversation[conv.id]?.length"
+                  class="flex items-center gap-1 text-[10px] font-medium text-warning"
+                >
+                  <span class="inline-block size-1.5 rounded-full bg-warning animate-pulse shrink-0" />
+                  <span class="truncate">
+                    Needs approval · {{ pendingApprovalsByConversation[conv.id]![0]!.tool_name }}
+                  </span>
+                </div>
                 <div class="flex items-center justify-between gap-1.5 text-[11px] text-muted">
                   <div class="flex items-center gap-1.5 min-w-0">
                     <span>{{ formatChatTimestamp(conv) || 'Saved' }}</span>
