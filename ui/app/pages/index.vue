@@ -203,11 +203,31 @@ const availableModels = ref<OllamaModelInfo[]>([])
 const selectedModel = ref('')
 const userPickedModel = ref(false)
 const codingWorkspaceOpen = ref(false)
+const codingWorkspaceMinimized = ref(false)
+const codingWorkspacePlacement = ref<'inline' | 'side'>('inline')
 const codingSession = ref<{ connector_id: string; session_id: string; repo_label: string } | null>(null)
 const codingRefreshKey = ref(0)
+function closeCodingWorkspace() {
+  codingWorkspaceOpen.value = false
+  codingWorkspaceMinimized.value = false
+  codingSession.value = null
+}
 function toggleCodingWorkspace() {
-  codingWorkspaceOpen.value = !codingWorkspaceOpen.value
-  if (!codingWorkspaceOpen.value) codingSession.value = null
+  if (codingWorkspaceOpen.value) {
+    closeCodingWorkspace()
+  } else {
+    codingWorkspaceOpen.value = true
+    codingWorkspaceMinimized.value = false
+  }
+}
+function setCodingWorkspacePlacement(next: 'inline' | 'side') {
+  codingWorkspacePlacement.value = next
+  if (next === 'side') {
+    codingWorkspaceMinimized.value = false
+    if (artifactPanelOpen.value) {
+      closeArtifactPanel()
+    }
+  }
 }
 const mcpServers = ref<MCPServerRecord[]>([])
 const selectedToolKeys = ref<string[]>([])
@@ -3620,11 +3640,16 @@ onMounted(async () => {
       <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-2 sm:px-5 pt-1.5 sm:pt-2.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
         <div class="w-full space-y-2">
           <OpenCodeChatWorkspace
-            v-if="codingWorkspaceOpen"
+            v-if="codingWorkspaceOpen && codingWorkspacePlacement === 'inline'"
+            v-model:minimized="codingWorkspaceMinimized"
+            placement="inline"
             :connectors="connectors"
             :refresh-key="codingRefreshKey"
+            :active-session="codingSession"
             @select="codingSession = $event"
             @send="sendMessage"
+            @update:placement="setCodingWorkspacePlacement"
+            @close="closeCodingWorkspace"
           />
           <!-- Inline tool permission prompt when a tool is set to "Ask" -->
           <div
@@ -3701,6 +3726,46 @@ onMounted(async () => {
         </div>
       </div>
     </section>
+
+    <!-- Docked Right-Hand Coding Workspace Panel (wide screens: xl+) -->
+    <aside
+      v-if="codingWorkspaceOpen && codingWorkspacePlacement === 'side'"
+      class="hidden xl:flex w-[38%] min-w-[360px] max-w-[640px] shrink-0 flex-col min-h-0 overflow-hidden border-l border-muted bg-elevated/60"
+      aria-label="Coding workspace side panel"
+    >
+      <OpenCodeChatWorkspace
+        placement="side"
+        :connectors="connectors"
+        :refresh-key="codingRefreshKey"
+        :active-session="codingSession"
+        @select="codingSession = $event"
+        @send="sendMessage"
+        @update:placement="setCodingWorkspacePlacement"
+        @close="closeCodingWorkspace"
+      />
+    </aside>
+
+    <!-- Slideover fallback for docked Coding Workspace on smaller screens (< xl) -->
+    <USlideover
+      v-if="codingWorkspaceOpen && codingWorkspacePlacement === 'side' && !isWideScreen"
+      :open="codingWorkspaceOpen && codingWorkspacePlacement === 'side' && !isWideScreen"
+      side="right"
+      title="Coding workspace"
+      @update:open="(v) => { if (!v) setCodingWorkspacePlacement('inline') }"
+    >
+      <template #body>
+        <OpenCodeChatWorkspace
+          placement="side"
+          :connectors="connectors"
+          :refresh-key="codingRefreshKey"
+          :active-session="codingSession"
+          @select="codingSession = $event"
+          @send="sendMessage"
+          @update:placement="setCodingWorkspacePlacement"
+          @close="closeCodingWorkspace"
+        />
+      </template>
+    </USlideover>
 
     <!-- Collapsible Right-Hand Artifact / Live Canvas Panel (wide screens: xl+) -->
     <aside

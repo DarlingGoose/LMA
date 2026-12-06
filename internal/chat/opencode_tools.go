@@ -17,6 +17,7 @@ const (
 	ToolOpenCodeReadFile   = "lma_opencode__read_file"
 	ToolOpenCodeSearch     = "lma_opencode__search_files"
 	ToolOpenCodePropose    = "lma_opencode__propose_edit"
+	ToolOpenCodeRunCmd     = "lma_opencode__run_command"
 	ToolOpenCodeRequestCmd = "lma_opencode__request_command"
 )
 
@@ -33,10 +34,10 @@ func formatOpenCodeSystemPrompt(ref openCodeSessionRef) string {
 	}
 	return fmt.Sprintf(
 		"You are acting as a remote coding agent connected to an isolated OpenCode session for repository %q (session %s). "+
-			"Use `lma_opencode__list_files`, `lma_opencode__search_files`, and `lma_opencode__read_file` to inspect the codebase before making changes. "+
+			"You have direct access to `lma_opencode__list_files`, `lma_opencode__search_files`, and `lma_opencode__read_file` to inspect the codebase. "+
 			"When you want to edit or create a file, call `lma_opencode__propose_edit` with the complete updated file content — this stages a reviewable diff for the user to approve and apply. "+
-			"When you want to run tests, builds, or checks, call `lma_opencode__request_command` (e.g. command \"go\", args [\"test\", \"./...\"]) — this queues a single-use sandboxed command for the user to approve. "+
-			"Never claim an edit is applied or a command ran until the user approves it.",
+			"When you want to run tests, builds, scripts, or shell commands in the sandbox, call `lma_opencode__run_command` (e.g. command \"go\", args [\"test\", \"./...\"] or command \"sh\", args [\"-c\", \"ls -la\"]) — LMA will prompt the user to approve the command inline and return its output directly to you. "+
+			"Never claim an edit is applied until the user applies the diff.",
 		label, ref.SessionID,
 	)
 }
@@ -48,15 +49,18 @@ func registerOpenCodeTools(tools []map[string]any, toolMap map[string]allowedToo
 	if toolMap == nil {
 		toolMap = make(map[string]allowedToolSpec)
 	}
-	add := func(alias, toolName, desc string, props map[string]any, required []string) {
+	add := func(alias, toolName, policy, desc string, props map[string]any, required []string) {
 		if _, exists := toolMap[alias]; exists {
 			return
+		}
+		if policy == "" {
+			policy = "allow"
 		}
 		toolMap[alias] = allowedToolSpec{
 			ServerID:    OpenCodeServerID,
 			ToolName:    toolName,
 			ConnectorID: ref.ConnectorID,
-			Policy:      "allow",
+			Policy:      policy,
 		}
 		params := map[string]any{
 			"type":       "object",
@@ -75,28 +79,28 @@ func registerOpenCodeTools(tools []map[string]any, toolMap map[string]allowedToo
 		})
 	}
 
-	add(ToolOpenCodeListFiles, "list_files",
+	add(ToolOpenCodeListFiles, "list_files", "allow",
 		"List non-ignored files in the active OpenCode repository (optionally under a relative subdirectory).",
 		map[string]any{
 			"path": map[string]any{"type": "string", "description": "Optional relative subdirectory path (leave empty for repo root)."},
 		},
 		nil,
 	)
-	add(ToolOpenCodeReadFile, "read_file",
+	add(ToolOpenCodeReadFile, "read_file", "allow",
 		"Read the contents of a file from the active OpenCode repository.",
 		map[string]any{
 			"rel_path": map[string]any{"type": "string", "description": "Relative path of the file inside the repository (e.g. 'cmd/root.go')."},
 		},
 		[]string{"rel_path"},
 	)
-	add(ToolOpenCodeSearch, "search_files",
+	add(ToolOpenCodeSearch, "search_files", "allow",
 		"Search for a substring or symbol across non-ignored text files in the active OpenCode repository.",
 		map[string]any{
 			"query": map[string]any{"type": "string", "description": "Case-insensitive substring to search for across repository files."},
 		},
 		[]string{"query"},
 	)
-	add(ToolOpenCodePropose, "propose_edit",
+	add(ToolOpenCodePropose, "propose_edit", "allow",
 		"Propose a reviewable file edit or new file in the active OpenCode session. The user must review and click Apply Diff before it is written to disk.",
 		map[string]any{
 			"rel_path":    map[string]any{"type": "string", "description": "Relative path of the file to edit or create."},
@@ -104,10 +108,10 @@ func registerOpenCodeTools(tools []map[string]any, toolMap map[string]allowedToo
 		},
 		[]string{"rel_path", "new_content"},
 	)
-	add(ToolOpenCodeRequestCmd, "request_command",
-		"Request a single-use sandboxed command (e.g. go test ./..., pytest, npm test) inside the active OpenCode session. The user must explicitly approve it before it runs.",
+	add(ToolOpenCodeRunCmd, "run_command", "ask",
+		"Run a sandboxed command (e.g. go test ./..., pytest, npm test, sh -c '...') inside the active OpenCode session. Prompts the user inline for approval and returns the command output.",
 		map[string]any{
-			"command": map[string]any{"type": "string", "description": "Executable name (e.g. 'go', 'python3', 'npm', 'pytest')."},
+			"command": map[string]any{"type": "string", "description": "Executable name (e.g. 'go', 'python3', 'npm', 'pytest', 'sh')."},
 			"args": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
@@ -222,6 +226,42 @@ func (s *Service) invokeOpenCodeTool(ctx context.Context, actor authz.Principal,
 			"message":  "Edit staged as a proposed diff in the OpenCode session. Ask the user to review and click Apply Diff.",
 		})
 		return string(b), nil
+
+	case "run_command":
+		cmd := strArg("command")
+		if cmd == "" {
+			return "", errors.New("command is required")
+		}
+		cmdArgs := strSliceArg("args")
+		reqResp, err := s.OpenCode.InvokeRPC(ctx, actor, ref.ConnectorID, opencode.RPCRequest{
+			Op:        "request_cmd",
+			SessionID: ref.SessionID,
+			Command:   cmd,
+			Args:      cmdArgs,
+		})
+		if err != nil {
+			return "", err
+		}
+		execResp, err := s.OpenCode.InvokeRPC(ctx, actor, ref.ConnectorID, opencode.RPCRequest{
+			Op:        "respond_cmd",
+			SessionID: ref.SessionID,
+			CmdID:     reqResp.Command.ID,
+			AllowOnce: true,
+		})
+		if err != nil {
+			if execResp.Command != nil && strings.TrimSpace(execResp.Command.Output) != "" {
+				return fmt.Sprintf("Command failed (%v):\n%s", err, execResp.Command.Output), nil
+			}
+			return "", err
+		}
+		out := ""
+		if execResp.Command != nil {
+			out = execResp.Command.Output
+		}
+		if strings.TrimSpace(out) == "" {
+			out = "(command completed with no output)"
+		}
+		return out, nil
 
 	case "request_command":
 		cmd := strArg("command")

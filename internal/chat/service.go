@@ -1048,7 +1048,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	if s.OpenCode != nil && req.OpenCodeSession != nil && strings.TrimSpace(req.OpenCodeSession.SessionID) != "" {
 		ollamaTools, toolMap = registerOpenCodeTools(ollamaTools, toolMap, *req.OpenCodeSession)
 		if lazyCatalog != nil {
-			for _, alias := range []string{ToolOpenCodeListFiles, ToolOpenCodeReadFile, ToolOpenCodeSearch, ToolOpenCodePropose, ToolOpenCodeRequestCmd} {
+			for _, alias := range []string{ToolOpenCodeListFiles, ToolOpenCodeReadFile, ToolOpenCodeSearch, ToolOpenCodePropose, ToolOpenCodeRunCmd, ToolOpenCodeRequestCmd} {
 				lazyCatalog.MarkLoaded(alias)
 			}
 		}

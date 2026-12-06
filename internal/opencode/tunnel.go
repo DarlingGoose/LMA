@@ -344,6 +344,14 @@ func (s WorkspaceHTTPService) HandleGetSession(w http.ResponseWriter, r *http.Re
 	s.invoke(w, r, actor, connID, RPCRequest{Op: "get_session", SessionID: mux.Vars(r)["sessionId"]})
 }
 
+func (s WorkspaceHTTPService) HandleCloseSession(w http.ResponseWriter, r *http.Request) {
+	actor, connID, ok := s.requireOwner(w, r)
+	if !ok {
+		return
+	}
+	s.invoke(w, r, actor, connID, RPCRequest{Op: "close_session", SessionID: mux.Vars(r)["sessionId"]})
+}
+
 func (s WorkspaceHTTPService) HandleProposeEdit(w http.ResponseWriter, r *http.Request) {
 	actor, connID, ok := s.requireOwner(w, r)
 	if !ok {
