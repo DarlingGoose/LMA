@@ -61,7 +61,7 @@ func registerSandboxExecTools(
 		"type": "function",
 		"function": map[string]any{
 			"name":        ToolSandboxRunPython,
-			"description": "Run Python code via `uv` inside an ephemeral hardened Docker container. Chat-attached files are automatically staged into /inputs and /scratch; you can also discover any previously uploaded or existing sandboxed files via `lma_files__list` and request attaching them via `input_files`. Requires per-run user approval.",
+			"description": "Run Python code via `uv` inside an ephemeral hardened Docker container. Chat-attached files are automatically staged into /inputs and /scratch; you can also discover any previously uploaded or existing sandboxed files via `lma_files__list` and request attaching them via `input_files`. For plots/charts (e.g. matplotlib), save to a file in /scratch like `plt.savefig('chart.png')` instead of `plt.show()` — newly generated images/files are automatically exported to sandboxed storage and returned so you can embed them in Markdown as `![caption](path)`. Requires per-run user approval.",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -165,6 +165,9 @@ func (s *Service) invokeSandboxExecTool(
 	fmt.Fprintf(&sb, "Ephemeral %s sandbox (job=%s, exit_code=%d, duration=%dms):\n", runtimeName, res.JobID[:8], res.ExitCode, res.DurationMs)
 	if len(stagedFiles) > 0 {
 		sb.WriteString("Staged files (/inputs & /scratch): " + strings.Join(stagedFiles, ", ") + "\n")
+	}
+	if len(res.SavedFiles) > 0 {
+		sb.WriteString("Saved output files (exported to sandboxed files; embed images in Markdown as ![description](path)): " + strings.Join(res.SavedFiles, ", ") + "\n")
 	}
 	if res.TimedOut {
 		sb.WriteString("[TIMED OUT]\n")

@@ -34,13 +34,14 @@ type ExecuteRequest struct {
 }
 
 type ExecuteResult struct {
-	JobID      string `json:"job_id"`
-	Runtime    string `json:"runtime"`
-	ExitCode   int    `json:"exit_code"`
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
-	TimedOut   bool   `json:"timed_out,omitempty"`
-	DurationMs int64  `json:"duration_ms"`
+	JobID      string   `json:"job_id"`
+	Runtime    string   `json:"runtime"`
+	ExitCode   int      `json:"exit_code"`
+	Stdout     string   `json:"stdout"`
+	Stderr     string   `json:"stderr"`
+	SavedFiles []string `json:"saved_files,omitempty"`
+	TimedOut   bool     `json:"timed_out,omitempty"`
+	DurationMs int64    `json:"duration_ms"`
 }
 
 // BuildDockerArgs builds a hardened, fail-closed Docker invocation with no host
@@ -319,6 +320,7 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 		if _, err := exec.LookPath("docker"); err != nil {
 			return ExecuteResult{}, fmt.Errorf("%w: docker binary not found", ErrRuntimeUnavailable)
 		}
+		beforeScratch := snapshotScratchFiles(scratchDir)
 		args := BuildDockerArgsWithOptions(s.cfg, jobID, inputDir, scratchDir, spec, effectiveNetwork)
 		cmd := exec.CommandContext(runCtx, "docker", args...)
 		var stdout, stderr bytes.Buffer
@@ -334,12 +336,17 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 				exitCode = -1
 			}
 		}
+		var savedFiles []string
+		if s.cfg.AllowWrite {
+			savedFiles = s.collectScratchArtifacts(req.Actor, jobID, scratchDir, beforeScratch)
+		}
 		return ExecuteResult{
 			JobID:      jobID,
 			Runtime:    "docker",
 			ExitCode:   exitCode,
 			Stdout:     stdout.String(),
 			Stderr:     stderr.String(),
+			SavedFiles: savedFiles,
 			TimedOut:   errors.Is(runCtx.Err(), context.DeadlineExceeded),
 			DurationMs: time.Since(start).Milliseconds(),
 		}, nil
@@ -386,4 +393,83 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return l.w.Write(p)
+}
+
+func snapshotScratchFiles(scratchDir string) map[string]bool {
+	out := make(map[string]bool)
+	_ = filepath.WalkDir(scratchDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if rel, rerr := filepath.Rel(scratchDir, p); rerr == nil {
+			out[filepath.ToSlash(rel)] = true
+		}
+		return nil
+	})
+	return out
+}
+
+func isExportableArtifactExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".pdf", ".csv", ".json", ".html", ".txt", ".md":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Sandbox) collectScratchArtifacts(actor ActorContext, jobID, scratchDir string, before map[string]bool) []string {
+	const (
+		maxExportFiles = 10
+		maxExportBytes = int64(10 << 20) // 10 MiB per artifact
+	)
+	shortID := jobID
+	if len(shortID) > 8 {
+		shortID = shortID[:8]
+	}
+	destPrefix := "sandbox-outputs/" + shortID
+	if s.multiMount && len(s.mounts) > 0 {
+		destPrefix = s.mounts[0].label + "/" + destPrefix
+	}
+	var saved []string
+	_ = filepath.WalkDir(scratchDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || len(saved) >= maxExportFiles {
+			return nil
+		}
+		if d.IsDir() {
+			if p != scratchDir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 || strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(scratchDir, p)
+		if rerr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if before[relSlash] {
+			return nil
+		}
+		if !isExportableArtifactExt(d.Name()) {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil || info.Size() <= 0 || info.Size() > maxExportBytes {
+			return nil
+		}
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil || len(raw) == 0 {
+			return nil
+		}
+		entry, uerr := s.Upload(actor, destPrefix+"/"+relSlash, int64(len(raw)), bytes.NewReader(raw))
+		if uerr != nil {
+			return nil
+		}
+		saved = append(saved, entry.Path)
+		return nil
+	})
+	return saved
 }

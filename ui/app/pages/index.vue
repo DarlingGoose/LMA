@@ -1329,8 +1329,31 @@ function formatChatFullTimestamp(conv: ConversationSummary): string {
 }
 
 const lastSyncedConvUpdatedAt = ref('')
+const LAST_CONVERSATION_STORAGE_KEY = 'lma-last-conversation-id'
 
-async function refreshConversationsQuietly() {
+function saveLastConversationId(conversationId: string) {
+  if (!import.meta.client) return
+  try {
+    if (conversationId) {
+      sessionStorage.setItem(LAST_CONVERSATION_STORAGE_KEY, conversationId)
+    } else {
+      sessionStorage.removeItem(LAST_CONVERSATION_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function getLastConversationId(): string {
+  if (!import.meta.client) return ''
+  try {
+    return (sessionStorage.getItem(LAST_CONVERSATION_STORAGE_KEY) || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+async function refreshConversationsQuietly(forceSyncActive = false) {
   if (isLocalOffline.value) return
   try {
     const res = await api.request<{ conversations?: ConversationSummary[] } | ConversationSummary[]>(
@@ -1347,19 +1370,36 @@ async function refreshConversationsQuietly() {
     conversations.value = list
     hasMoreConversations.value = list.length >= CONVERSATION_PAGE_SIZE
 
-    // If the currently open conversation was updated from another device (e.g. phone),
-    // quietly sync its messages without clobbering the user's composer draft.
+    // If the currently open conversation was updated (e.g. while away from the tab or from another device),
+    // quietly sync its messages and reattach if a server turn is still running.
     if (activeConversationId.value && !streaming.value && !unsavedSession.value) {
-      const currentMeta = list.find(c => c.id === activeConversationId.value)
-      if (currentMeta?.updated_at && currentMeta.updated_at !== lastSyncedConvUpdatedAt.value) {
+      const targetId = activeConversationId.value
+      const currentMeta = list.find(c => c.id === targetId)
+      const needsSync = forceSyncActive
+        || (currentMeta?.updated_at && currentMeta.updated_at !== lastSyncedConvUpdatedAt.value)
+      if (currentMeta && needsSync) {
         const detail = await api.request<ConversationDetail>(
-          `/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}`,
+          `/v1/chat/conversations/${encodeURIComponent(targetId)}`,
           { query: activeProjectId.value ? { project_id: activeProjectId.value } : undefined },
         )
-        if (!streaming.value && activeConversationId.value === currentMeta.id) {
+        if (!streaming.value && activeConversationId.value === targetId) {
           messages.value = detail.messages ?? []
           checkpoints.value = detail.checkpoints ?? []
-          lastSyncedConvUpdatedAt.value = currentMeta.updated_at
+          if (currentMeta.updated_at) {
+            lastSyncedConvUpdatedAt.value = currentMeta.updated_at
+          }
+        }
+      }
+      if (forceSyncActive && !streaming.value && activeConversationId.value === targetId) {
+        try {
+          const act = await api.request<{ active?: boolean }>(
+            `/v1/chat/conversations/${encodeURIComponent(targetId)}/active`,
+          )
+          if (act.active && !streaming.value && activeConversationId.value === targetId) {
+            void watchSharedConversation(targetId)
+          }
+        } catch {
+          // Ignore active-status check failures.
         }
       }
     }
@@ -1444,6 +1484,7 @@ async function loadPersistedQueue(conversationId: string) {
 
 async function openConversation(conversationId: string) {
   activeConversationId.value = conversationId
+  saveLastConversationId(conversationId)
   mobileHistoryOpen.value = false
   unsavedSession.value = false
   userScrolledUp.value = false
@@ -1512,6 +1553,7 @@ async function openConversation(conversationId: string) {
 function startNewChat() {
   draftKey.value = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
   activeConversationId.value = ''
+  saveLastConversationId('')
   messages.value = []
   checkpoints.value = []
   activityEvents.value = []
@@ -1971,6 +2013,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     }
     if (wasViewing) {
       activeConversationId.value = newConvId
+      saveLastConversationId(newConvId)
     }
   }
 
@@ -2420,6 +2463,7 @@ async function saveRecoveredUnsavedSession() {
       },
     })
     activeConversationId.value = created.id
+    saveLastConversationId(created.id)
     unsavedSession.value = false
     await loadConversations()
     toast.add({ title: 'Session saved to local data store', color: 'success' })
@@ -2557,7 +2601,7 @@ watch([activeConversationId, streaming, hideMyPresence], () => {
 function handleTabReturn() {
   if (document.visibilityState === 'visible') {
     markUserActive()
-    refreshConversationsQuietly()
+    void refreshConversationsQuietly(true)
     syncPresence()
   } else {
     // Immediately report idle when leaving the tab so shared workspace members see Inactive.
@@ -2615,7 +2659,6 @@ onMounted(async () => {
     selectedConnectorId.value = onlineConnectors.value[0]?.id ?? ''
   }
   await loadModelsForConnector(selectedConnectorId.value)
-  await loadModelsForConnector(selectedConnectorId.value)
 
   if (import.meta.client) {
     try {
@@ -2666,6 +2709,11 @@ onMounted(async () => {
       prefillPrompt.value = qPrompt
     }
     void router.replace({ query: {} })
+  } else {
+    const lastConvId = getLastConversationId()
+    if (lastConvId && conversations.value.some(c => c.id === lastConvId)) {
+      await openConversation(lastConvId)
+    }
   }
 
   // Pick up file attached from /files browser if present.

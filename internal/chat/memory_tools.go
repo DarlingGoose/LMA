@@ -244,7 +244,25 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 			if cat == "" {
 				cat = "general"
 			}
-			fmt.Fprintf(&sb, "%d. [memory_id=%s | %s] %s\n", i+1, m.ID, cat, m.Content)
+			ownerPart := ""
+			if m.OwnerUserID != "" {
+				uname := ""
+				if s.UsernameLookup != nil {
+					uname = strings.TrimSpace(s.UsernameLookup(ctx, m.OwnerUserID))
+				}
+				if m.OwnerUserID == userID {
+					if uname != "" {
+						ownerPart = " | owner=current_user (@" + uname + ")"
+					} else {
+						ownerPart = " | owner=current_user"
+					}
+				} else if uname != "" {
+					ownerPart = " | owner=@" + uname
+				} else {
+					ownerPart = " | owner=member:" + m.OwnerUserID
+				}
+			}
+			fmt.Fprintf(&sb, "%d. [memory_id=%s | %s%s] %s\n", i+1, m.ID, cat, ownerPart, m.Content)
 		}
 		return sb.String(), true, nil
 
@@ -277,7 +295,26 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if memoryAutoConfirm {
 			status = "confirmed"
 		}
+		// Deduplicate against existing memories for this user in the same project:
+		// if a near-duplicate already exists, update it in place instead of creating a duplicate row.
+		var existingID string
+		if existing, lerr := backend.ListMemories(ctx, projID, ""); lerr == nil {
+			for _, m := range existing {
+				if m.OwnerUserID != userID {
+					continue
+				}
+				if IsNearDuplicateMemory(m.Content, content) {
+					existingID = m.ID
+					// Keep confirmed status if already confirmed.
+					if m.Status == "confirmed" {
+						status = "confirmed"
+					}
+					break
+				}
+			}
+		}
 		saved, err := backend.UpsertMemory(ctx, datastore.MemoryRecord{
+			ID:                   existingID,
 			ProjectID:            projID,
 			OwnerUserID:          userID,
 			Status:               status,
@@ -288,6 +325,9 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		})
 		if err != nil {
 			return "", true, err
+		}
+		if existingID != "" {
+			return fmt.Sprintf("Updated existing similar memory (%s, category=%s, status=%s): %s", saved.ID, saved.Category, saved.Status, saved.Content), true, nil
 		}
 		return fmt.Sprintf("Saved memory (%s, category=%s, status=%s): %s", saved.ID, saved.Category, saved.Status, saved.Content), true, nil
 
@@ -428,18 +468,17 @@ func (s *Service) saveHeuristicMemoriesSync(
 		return nil, status
 	}
 	existing, _ := backend.ListMemories(ctx, projID, "")
-	existSet := make(map[string]bool, len(existing))
+	seenContents := make([]string, 0, len(existing)+len(candidates))
 	for _, m := range existing {
-		existSet[strings.ToLower(strings.TrimSpace(m.Content))] = true
+		seenContents = append(seenContents, m.Content)
 	}
 	var saved []string
 	for _, c := range candidates {
 		clean := strings.TrimSpace(c)
-		norm := strings.ToLower(clean)
-		if norm == "" || existSet[norm] {
+		if clean == "" || hasNearDuplicateMemory(seenContents, clean) {
 			continue
 		}
-		existSet[norm] = true
+		seenContents = append(seenContents, clean)
 		if _, err := backend.UpsertMemory(ctx, datastore.MemoryRecord{
 			ProjectID:            projID,
 			OwnerUserID:          userID,
@@ -499,9 +538,9 @@ func (s *Service) autoCaptureMemoryCandidates(
 
 	// Deduplicate against existing candidate/confirmed memories in this project.
 	existing, _ := backend.ListMemories(ctx, projID, "")
-	existSet := make(map[string]bool, len(existing))
+	seenContents := make([]string, 0, len(existing)+len(candidates))
 	for _, m := range existing {
-		existSet[strings.ToLower(strings.TrimSpace(m.Content))] = true
+		seenContents = append(seenContents, m.Content)
 	}
 
 	status := "candidate"
@@ -509,20 +548,115 @@ func (s *Service) autoCaptureMemoryCandidates(
 		status = "confirmed"
 	}
 	for _, c := range candidates {
-		norm := strings.ToLower(strings.TrimSpace(c))
-		if norm == "" || existSet[norm] {
+		clean := strings.TrimSpace(c)
+		if clean == "" || hasNearDuplicateMemory(seenContents, clean) {
 			continue
 		}
-		existSet[norm] = true
+		seenContents = append(seenContents, clean)
 		_, _ = backend.UpsertMemory(ctx, datastore.MemoryRecord{
 			ProjectID:            projID,
 			OwnerUserID:          userID,
 			Status:               status,
-			Content:              strings.TrimSpace(c),
+			Content:              clean,
 			SourceConversationID: convID,
 			SourceMessageID:      msgID,
 		})
 	}
+}
+
+var memoryStopWords = map[string]bool{
+	"a": true, "an": true, "and": true, "are": true, "as": true, "at": true,
+	"be": true, "by": true, "for": true, "from": true, "has": true, "have": true,
+	"i": true, "in": true, "is": true, "it": true, "me": true, "my": true,
+	"of": true, "on": true, "or": true, "that": true, "the": true, "this": true,
+	"to": true, "user": true, "using": true, "with": true,
+}
+
+func tokenizeMemoryForDedup(s string) []string {
+	var cleaned strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			cleaned.WriteRune(r)
+		} else {
+			cleaned.WriteByte(' ')
+		}
+	}
+	raw := strings.Fields(cleaned.String())
+	out := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		if len(tok) <= 1 || memoryStopWords[tok] {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+// IsNearDuplicateMemory returns true when two memory statements express essentially
+// the same fact (exact match, punctuation/prefix variants, or high token overlap).
+func IsNearDuplicateMemory(a, b string) bool {
+	na := strings.ToLower(strings.TrimSpace(a))
+	nb := strings.ToLower(strings.TrimSpace(b))
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	ta := tokenizeMemoryForDedup(na)
+	tb := tokenizeMemoryForDedup(nb)
+	if len(ta) == 0 || len(tb) == 0 {
+		return false
+	}
+	ja := strings.Join(ta, " ")
+	jb := strings.Join(tb, " ")
+	if ja == jb {
+		return true
+	}
+	minLen := len(ta)
+	if len(tb) < minLen {
+		minLen = len(tb)
+	}
+	if minLen >= 3 && (strings.Contains(ja, jb) || strings.Contains(jb, ja)) {
+		return true
+	}
+	setA := make(map[string]struct{}, len(ta))
+	for _, t := range ta {
+		setA[t] = struct{}{}
+	}
+	setB := make(map[string]struct{}, len(tb))
+	for _, t := range tb {
+		setB[t] = struct{}{}
+	}
+	inter := 0
+	for t := range setA {
+		if _, ok := setB[t]; ok {
+			inter++
+		}
+	}
+	if inter == 0 {
+		return false
+	}
+	minSet := len(setA)
+	if len(setB) < minSet {
+		minSet = len(setB)
+	}
+	union := len(setA) + len(setB) - inter
+	overlap := float64(inter) / float64(minSet)
+	jaccard := float64(inter) / float64(union)
+	if minSet >= 3 && overlap >= 0.80 && jaccard >= 0.60 {
+		return true
+	}
+	return false
+}
+
+func hasNearDuplicateMemory(existing []string, candidate string) bool {
+	for _, ex := range existing {
+		if IsNearDuplicateMemory(ex, candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) modelSupportsTools(ctx context.Context, actor authz.Principal, connID, modelName string) bool {

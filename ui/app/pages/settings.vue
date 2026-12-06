@@ -531,6 +531,37 @@ async function runBulkPurge() {
   }
 }
 
+const deduplicatingMemories = ref(false)
+
+async function deduplicateMemories() {
+  deduplicatingMemories.value = true
+  try {
+    const res = await api.request<{ scanned?: number; kept?: number; removed?: number }>(
+      '/v1/chat/memories/deduplicate',
+      {
+        method: 'POST',
+        query: { project_id: activeProjectId.value || undefined },
+      },
+    )
+    const removed = res?.removed ?? 0
+    toast.add({
+      title: removed > 0 ? `Removed ${removed} duplicate ${removed === 1 ? 'memory' : 'memories'}` : 'No duplicate memories found',
+      description: removed > 0
+        ? `Kept ${res?.kept ?? 0} unique memories out of ${res?.scanned ?? 0} scanned.`
+        : `Scanned ${res?.scanned ?? 0} memories — all look distinct.`,
+      color: removed > 0 ? 'success' : 'neutral',
+    })
+    if (removed > 0) {
+      memoryPage.value = 1
+      await loadMemories()
+    }
+  } catch (e) {
+    toast.add({ title: 'Could not deduplicate memories', description: extractApiError(e).message, color: 'error' })
+  } finally {
+    deduplicatingMemories.value = false
+  }
+}
+
 watch(
   () => route.query.tab,
   (tab) => {
@@ -1676,6 +1707,15 @@ onMounted(async () => {
                 :variant="memoryStatusFilter === 'candidate' ? 'soft' : 'ghost'"
                 :label="pendingMemoryCount > 0 ? `Pending (${pendingMemoryCount})` : 'Pending'"
                 @click="setMemoryStatusFilter('candidate')"
+              />
+              <UButton
+                size="xs"
+                color="neutral"
+                variant="outline"
+                icon="i-lucide-sparkles"
+                label="Clean up duplicates"
+                :loading="deduplicatingMemories"
+                @click="deduplicateMemories"
               />
             </div>
           </div>

@@ -58,6 +58,7 @@ type Service struct {
 	MemoryExtractorModel string
 	OnAudit              AuditCallback
 	OnItemDeleted        func(ctx context.Context, ownerID, itemKind, itemID string)
+	UsernameLookup       func(ctx context.Context, userID string) string
 	Skills               SkillProvider
 	RepoRoot             string
 	WebSearchURL         string
@@ -852,8 +853,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Resolve speaker & workspace member usernames so shared-workspace chats and memories
+	// clearly attribute who is currently speaking and who owns each shared memory.
+	speakerNames, workspaceMemberPrompt := s.resolveSpeakerContext(r.Context(), proj, userID, recalledMemories)
+
 	// Build prompt messages with caller's instructions (never connector owner's!), project instructions, memories, and checkpoint.
-	ollamaMessages, usedRevID := buildPromptMessages(proj, conv, userInst, recalledMemories, latestCP, history, req.EphemeralMessages, req.Content, unsaved)
+	ollamaMessages, usedRevID := buildPromptMessagesWithNames(proj, conv, userInst, recalledMemories, latestCP, history, req.EphemeralMessages, req.Content, unsaved, userID, speakerNames, workspaceMemberPrompt)
 	var userSkills []SkillSummary
 	if s.Skills != nil {
 		if list, serr := s.Skills.ListUserSkills(r.Context(), userID); serr == nil && len(list) > 0 {
@@ -2744,6 +2749,67 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 	return out.String(), nil
 }
 
+func (s *Service) resolveSpeakerContext(ctx context.Context, proj workspace.Project, currentUserID string, mems []datastore.MemoryRecord) (map[string]string, string) {
+	names := make(map[string]string)
+	lookup := func(uid string) string {
+		uid = strings.TrimSpace(uid)
+		if uid == "" {
+			return ""
+		}
+		if existing, ok := names[uid]; ok {
+			return existing
+		}
+		if s.UsernameLookup == nil {
+			return ""
+		}
+		uname := strings.TrimSpace(s.UsernameLookup(ctx, uid))
+		if uname != "" {
+			names[uid] = uname
+		}
+		return uname
+	}
+
+	curName := lookup(currentUserID)
+	for _, m := range mems {
+		lookup(m.OwnerUserID)
+	}
+
+	var otherMembers []string
+	if proj.WorkspaceKind == workspace.KindShared && proj.WorkspaceID != "" && s.Workspaces.DB != nil {
+		if members, err := s.Workspaces.ListWorkspaceMembers(ctx, proj.WorkspaceID, currentUserID); err == nil {
+			seen := make(map[string]bool)
+			for _, mem := range members {
+				uname := lookup(mem.UserID)
+				if mem.UserID == currentUserID || uname == "" || seen[uname] {
+					continue
+				}
+				seen[uname] = true
+				otherMembers = append(otherMembers, "@"+uname)
+			}
+		}
+	}
+
+	if proj.WorkspaceKind == workspace.KindShared {
+		if curName != "" {
+			if len(otherMembers) > 0 {
+				return names, fmt.Sprintf(
+					"Shared workspace context (%s): You are currently chatting with @%s (current_user). Other members in this shared workspace: %s. Memories in this workspace are shared across members and tagged by owner — pay attention to each memory's owner tag so you know whose preference or fact it is, and answer questions about either member when asked.",
+					proj.Name, curName, strings.Join(otherMembers, ", "),
+				)
+			}
+			return names, fmt.Sprintf(
+				"Shared workspace context (%s): You are currently chatting with @%s (current_user). Memories in this workspace are tagged by owner so you know whose preference or fact each memory belongs to.",
+				proj.Name, curName,
+			)
+		}
+		return names, ""
+	}
+	if curName != "" {
+		return names, fmt.Sprintf("Current user: @%s.", curName)
+	}
+	return names, ""
+}
+
 func buildPromptMessages(
 	proj workspace.Project,
 	conv datastore.Conversation,
@@ -2754,6 +2820,23 @@ func buildPromptMessages(
 	ephemeral []ephemeralMsg,
 	currentContent string,
 	unsaved bool,
+) ([]map[string]any, string) {
+	return buildPromptMessagesWithNames(proj, conv, userInst, recalledMemories, latestCP, history, ephemeral, currentContent, unsaved, userInst.UserID, nil, "")
+}
+
+func buildPromptMessagesWithNames(
+	proj workspace.Project,
+	conv datastore.Conversation,
+	userInst datastore.UserInstructions,
+	recalledMemories []datastore.MemoryRecord,
+	latestCP *datastore.CompactionCheckpoint,
+	history []datastore.Message,
+	ephemeral []ephemeralMsg,
+	currentContent string,
+	unsaved bool,
+	currentUserID string,
+	userNames map[string]string,
+	speakerContext string,
 ) ([]map[string]any, string) {
 	var msgs []map[string]any
 	usedRevID := ""
@@ -2788,10 +2871,18 @@ func buildPromptMessages(
 			sysParts = append(sysParts, layer.Content)
 		}
 	}
+	if strings.TrimSpace(speakerContext) != "" {
+		sysParts = append(sysParts, strings.TrimSpace(speakerContext))
+	}
 	if !unsaved {
 		sysParts = append(sysParts, "You have access to `lma_chat__search_history` and `lma_chat__read_conversation` to search and read the user's earlier conversations in this project when they ask about past discussions. If long-term memory tools (`lma_memory__search`, `lma_memory__remember`) are available, use them to recall or save durable preferences.")
 	}
-	if memBlock := FormatUntrustedMemoriesForUser(recalledMemories, userInst.UserID); memBlock != "" {
+	sysParts = append(sysParts, `Rich visual outputs supported natively in this chat UI: When the user asks for a chart or graph (bar, line, area, pie, donut, or scatter), render it directly inline using a fenced `+"```chart"+` JSON block (e.g. {"type":"line","title":"Tokyo Population","xLabel":"Year","yLabel":"Population","labels":["1950","1960"],"datasets":[{"label":"Population","data":[11275000,16679000]}]}) rather than only giving Excel or Matplotlib instructions. You can also render diagrams with `+"```mermaid"+` blocks and interactive presentations with `+"```slides"+` blocks (slides separated by ---).`)
+	effectiveUID := currentUserID
+	if effectiveUID == "" {
+		effectiveUID = userInst.UserID
+	}
+	if memBlock := FormatUntrustedMemoriesWithNames(recalledMemories, effectiveUID, userNames); memBlock != "" {
 		sysParts = append(sysParts, memBlock)
 	}
 	if latestCP != nil && strings.TrimSpace(latestCP.Summary) != "" {
@@ -3315,6 +3406,79 @@ func (s *Service) HandleForgetMemory(w http.ResponseWriter, r *http.Request) {
 		s.OnItemDeleted(r.Context(), userID, "memory", memID)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleDeduplicateMemories handles POST /v1/chat/memories/deduplicate.
+// It scans the current user's memories in the active project and forgets near-duplicates,
+// keeping confirmed and more detailed entries over shorter/candidate duplicates.
+func (s *Service) HandleDeduplicateMemories(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	projID, _, err := s.resolveProjectID(r.Context(), userID, r.URL.Query().Get("project_id"))
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	backend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, projID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	all, err := backend.ListMemories(r.Context(), projID, "")
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	owned := make([]datastore.MemoryRecord, 0, len(all))
+	for _, m := range all {
+		if m.OwnerUserID == userID {
+			owned = append(owned, m)
+		}
+	}
+	// Prefer confirmed memories first, then richer (longer) content, then newest updated_at.
+	sort.Slice(owned, func(i, j int) bool {
+		ci := owned[i].Status == "confirmed"
+		cj := owned[j].Status == "confirmed"
+		if ci != cj {
+			return ci
+		}
+		li := len(strings.TrimSpace(owned[i].Content))
+		lj := len(strings.TrimSpace(owned[j].Content))
+		if li != lj {
+			return li > lj
+		}
+		return owned[i].UpdatedAt.After(owned[j].UpdatedAt)
+	})
+
+	kept := make([]datastore.MemoryRecord, 0, len(owned))
+	removed := 0
+	for _, m := range owned {
+		dup := false
+		for _, k := range kept {
+			if IsNearDuplicateMemory(k.Content, m.Content) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			if ferr := backend.ForgetMemory(r.Context(), projID, m.ID); ferr == nil {
+				removed++
+				if s.OnItemDeleted != nil {
+					s.OnItemDeleted(r.Context(), userID, "memory", m.ID)
+				}
+			}
+			continue
+		}
+		kept = append(kept, m)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scanned": len(owned),
+		"kept":    len(kept),
+		"removed": removed,
+	})
 }
 
 // HandleSearchMemories handles GET /v1/chat/memories/search.

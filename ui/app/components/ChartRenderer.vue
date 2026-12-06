@@ -268,6 +268,15 @@ function truncateLabel(s: string, max = 12): string {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s
 }
 
+function shouldShowXLabel(index: number, total: number): boolean {
+  if (total <= 10) return true
+  if (index === 0 || index === total - 1) return true
+  const step = Math.ceil(total / 8)
+  if (index % step !== 0) return false
+  // Avoid crowding the final label
+  return total - 1 - index >= Math.max(1, Math.floor(step / 2))
+}
+
 // Line / area paths
 const lineSeries = computed(() => {
   const c = chart.value
@@ -501,6 +510,7 @@ function downloadSVG() {
               </rect>
             </template>
             <text
+              v-if="shouldShowXLabel(i, chart.labels.length)"
               :x="PAD.left + ((i + 0.5) * plotW) / chart.labels.length"
               :y="H - PAD.bottom + 16"
               text-anchor="middle"
@@ -535,28 +545,29 @@ function downloadSVG() {
               :key="pIdx"
               :cx="pt.x"
               :cy="pt.y"
-              r="4"
+              :r="chart.labels.length > 35 ? 2.5 : 4"
               :fill="s.color"
               stroke="var(--ui-bg)"
-              stroke-width="1.5"
+              :stroke-width="chart.labels.length > 35 ? 0.8 : 1.5"
               class="cursor-pointer"
               @mouseenter="hoveredInfo = { series: chart.datasets.length > 1 ? s.label : undefined, label: pt.label, value: formatNum(pt.val) }"
             >
               <title>{{ s.label }} · {{ pt.label }}: {{ formatNum(pt.val) }}</title>
             </circle>
           </g>
-          <text
-            v-for="(lbl, i) in chart.labels"
-            :key="i"
-            :x="chart.labels.length > 1 ? PAD.left + (i * plotW) / (chart.labels.length - 1) : PAD.left + plotW / 2"
-            :y="H - PAD.bottom + 16"
-            text-anchor="middle"
-            font-size="10"
-            fill="currentColor"
-            opacity="0.75"
-          >
-            {{ truncateLabel(lbl, chart.labels.length > 8 ? 7 : 12) }}
-          </text>
+          <template v-for="(lbl, i) in chart.labels" :key="i">
+            <text
+              v-if="shouldShowXLabel(i, chart.labels.length)"
+              :x="chart.labels.length > 1 ? PAD.left + (i * plotW) / (chart.labels.length - 1) : PAD.left + plotW / 2"
+              :y="H - PAD.bottom + 16"
+              text-anchor="middle"
+              font-size="10"
+              fill="currentColor"
+              opacity="0.75"
+            >
+              {{ truncateLabel(lbl, chart.labels.length > 8 ? 7 : 12) }}
+            </text>
+          </template>
         </template>
 
         <!-- SCATTER CHART -->

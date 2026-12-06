@@ -670,6 +670,12 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		OnItemDeleted: func(ctx context.Context, ownerID, itemKind, itemID string) {
 			_ = itemShareStore.CloseForDeletedItem(ctx, ownerID, itemKind, itemID)
 		},
+		UsernameLookup: func(ctx context.Context, userID string) string {
+			if u, err := store.GetUserByID(ctx, userID); err == nil && u != nil && u.Username != "" {
+				return u.Username
+			}
+			return ""
+		},
 	}
 
 	s := mserve.NewServer("lma", manager, nil, sessions, mserve.SSLConfig{Port: cfg.Port, DefaultHostName: cfg.PublicURL.Hostname()})
@@ -936,6 +942,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/memories", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleListMemories},
 		&mserve.Endpoint{Path: "/v1/chat/memories", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCreateMemory},
 		&mserve.Endpoint{Path: "/v1/chat/memories/search", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSearchMemories},
+		&mserve.Endpoint{Path: "/v1/chat/memories/deduplicate", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDeduplicateMemories},
 		&mserve.Endpoint{Path: "/v1/chat/memories/{memoryId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUpdateMemory},
 		&mserve.Endpoint{Path: "/v1/chat/memories/{memoryId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleForgetMemory},
 		&mserve.Endpoint{Path: "/v1/chat/retention", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetRetention},

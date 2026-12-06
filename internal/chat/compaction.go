@@ -145,6 +145,12 @@ func FormatUntrustedMemories(mems []datastore.MemoryRecord) string {
 // FormatUntrustedMemoriesForUser wraps recalled memories with explicit speaker/owner
 // attribution so shared-project memories are never confused across different users.
 func FormatUntrustedMemoriesForUser(mems []datastore.MemoryRecord, currentUserID string) string {
+	return FormatUntrustedMemoriesWithNames(mems, currentUserID, nil)
+}
+
+// FormatUntrustedMemoriesWithNames wraps recalled memories with human-readable @username
+// speaker attribution when userNames are available, falling back to member IDs.
+func FormatUntrustedMemoriesWithNames(mems []datastore.MemoryRecord, currentUserID string, userNames map[string]string) string {
 	if len(mems) == 0 {
 		return ""
 	}
@@ -153,10 +159,19 @@ func FormatUntrustedMemoriesForUser(mems []datastore.MemoryRecord, currentUserID
 	for _, m := range mems {
 		ownerTag := ""
 		if currentUserID != "" && m.OwnerUserID != "" {
+			uname := strings.TrimSpace(userNames[m.OwnerUserID])
 			if m.OwnerUserID == currentUserID {
-				ownerTag = " owner=current_user"
+				if uname != "" {
+					ownerTag = " owner=current_user (@" + uname + ")"
+				} else {
+					ownerTag = " owner=current_user"
+				}
 			} else {
-				ownerTag = " owner=member:" + m.OwnerUserID
+				if uname != "" {
+					ownerTag = " owner=@" + uname
+				} else {
+					ownerTag = " owner=member:" + m.OwnerUserID
+				}
 			}
 		}
 		fmt.Fprintf(&b, "- (memory_id=%s source_chat=%s%s): %s\n", m.ID, m.SourceConversationID, ownerTag, strings.TrimSpace(m.Content))
