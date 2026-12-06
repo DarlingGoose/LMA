@@ -404,6 +404,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	hub.OnSweepStale = func(ctx context.Context) {
 		_ = mcpStore.ExpireStaleServers(ctx)
 	}
+	hub.TargetCLIVersion = func() string {
+		return buildinfo.CurrentInfo().CLI.Latest
+	}
 	hub.StartSweeper(ctx, cfg.HeartbeatInterval)
 
 	shareSvc := shares.Service{
@@ -786,6 +789,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleListConnectors},
 		&mserve.Endpoint{Path: "/v1/connectors/events", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleConnectorEvents},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleGetConnector},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/update", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleRemoteUpdate},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/prefer", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetPreferred},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/default-model", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetDefaultModel},
 		&mserve.Endpoint{Path: "/v1/models/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleGetPreferences},

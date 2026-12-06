@@ -43,11 +43,43 @@ func ProbeHardware(ctx context.Context) *tunnel.HardwareSummary {
 	if vTotal, vAvail, ok := probeNvidiaVRAMBytes(ctx); ok {
 		summary.VRAMTotalBytes = &vTotal
 		summary.VRAMAvailableBytes = &vAvail
+	} else if vTotal, vAvail, ok := probeAMDSysfsVRAMBytes("/sys/class/drm"); ok {
+		summary.VRAMTotalBytes = &vTotal
+		summary.VRAMAvailableBytes = &vAvail
 	} else {
 		summary.VRAMUnknown = true
 	}
 
 	return summary
+}
+
+// probeAMDSysfsVRAMBytes reads the amdgpu driver's byte counters. It is used
+// when nvidia-smi is unavailable, including on headless ROCm hosts.
+func probeAMDSysfsVRAMBytes(drmRoot string) (total, avail int64, ok bool) {
+	devices, err := filepath.Glob(filepath.Join(drmRoot, "card*", "device"))
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, device := range devices {
+		vendor, err := os.ReadFile(filepath.Join(device, "vendor"))
+		if err != nil || !strings.EqualFold(strings.TrimSpace(string(vendor)), "0x1002") {
+			continue
+		}
+		totalRaw, errTotal := os.ReadFile(filepath.Join(device, "mem_info_vram_total"))
+		usedRaw, errUsed := os.ReadFile(filepath.Join(device, "mem_info_vram_used"))
+		if errTotal != nil || errUsed != nil {
+			continue
+		}
+		cardTotal, errTotal := strconv.ParseInt(strings.TrimSpace(string(totalRaw)), 10, 64)
+		cardUsed, errUsed := strconv.ParseInt(strings.TrimSpace(string(usedRaw)), 10, 64)
+		if errTotal != nil || errUsed != nil || cardTotal <= 0 || cardUsed < 0 || cardUsed > cardTotal {
+			continue
+		}
+		total += cardTotal
+		avail += cardTotal - cardUsed
+		ok = true
+	}
+	return total, avail, ok
 }
 
 // resolveOllamaModelsPath returns the existing directory backing Ollama's model

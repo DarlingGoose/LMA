@@ -13,22 +13,29 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/contextsize"
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/plugins"
+	"github.com/DarlingGoose/lma/internal/selfupdate"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/DarlingGoose/lma/internal/webmcp"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 )
+
+// ErrRestartRequested is returned by Agent.Run when a remote self-update has
+// installed a new binary and requested an in-place restart of the CLI command.
+var ErrRestartRequested = errors.New("connector restart requested after self-update")
 
 // AgentConfig configures a multi-service connector agent that can advertise
 // Ollama, local MCP servers, or both over one outbound WebSocket+yamux tunnel.
@@ -74,6 +81,7 @@ type AgentConfig struct {
 	PluginsDir               string
 	SkillsDir                string
 	AllowRemotePluginInstall bool
+	DisableRemoteUpdate      bool
 }
 
 // Agent maintains one outbound tunnel to LMA and multiplexes configured local
@@ -86,13 +94,16 @@ type Agent struct {
 	client    *http.Client
 	probeHTTP *http.Client
 
-	active atomic.Int64
-	seq    atomic.Uint64
+	active           atomic.Int64
+	seq              atomic.Uint64
+	updating         atomic.Bool
+	restartRequested atomic.Bool
 
 	mu         sync.RWMutex
 	tasks      map[string]tunnel.TaskSummary
 	activeSess *yamux.Session
 	activeGen  int64
+	runCancel  context.CancelFunc
 }
 
 func NewAgent(cfg AgentConfig) (*Agent, error) {
@@ -150,6 +161,11 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	if cfg.HardwareProbe == nil {
 		cfg.HardwareProbe = ProbeHardware
 	}
+	if !cfg.DisableRemoteUpdate {
+		if v := strings.TrimSpace(os.Getenv("LMA_DISABLE_REMOTE_UPDATE")); strings.EqualFold(v, "1") || strings.EqualFold(v, "true") {
+			cfg.DisableRemoteUpdate = true
+		}
+	}
 	a := &Agent{
 		cfg:       cfg,
 		ollamaURL: ollamaURL,
@@ -168,15 +184,36 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 }
 
 // Run maintains the outbound tunnel with exponential backoff and jitter until ctx
-// is canceled or the server permanently rejects authentication/protocol.
+// is canceled, the server permanently rejects authentication/protocol, or a
+// remote self-update requests an in-place process restart (ErrRestartRequested).
 func (a *Agent) Run(ctx context.Context) error {
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	a.mu.Lock()
+	a.runCancel = runCancel
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.runCancel = nil
+		a.mu.Unlock()
+	}()
+
 	backoff := a.cfg.ReconnectMin
 	for {
-		if ctx.Err() != nil {
+		if a.restartRequested.Load() {
+			return ErrRestartRequested
+		}
+		if runCtx.Err() != nil {
+			if a.restartRequested.Load() {
+				return ErrRestartRequested
+			}
 			return nil
 		}
-		connected, err := a.connectOnce(ctx)
-		if ctx.Err() != nil {
+		connected, err := a.connectOnce(runCtx)
+		if a.restartRequested.Load() {
+			return ErrRestartRequested
+		}
+		if runCtx.Err() != nil {
 			return nil
 		}
 		if errors.Is(err, ErrAuthRejected) || errors.Is(err, ErrUnsupported) {
@@ -189,7 +226,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		wait := backoff + jitter
 		a.log.Warn("connector disconnected; scheduling reconnect", "retry_in", wait.String(), "reason", err)
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
+			if a.restartRequested.Load() {
+				return ErrRestartRequested
+			}
 			return nil
 		case <-time.After(wait):
 		}
@@ -284,6 +324,7 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	if a.cfg.EnableOllama {
 		hw = a.cfg.HardwareProbe(ctx)
 	}
+	contextsize.AnnotateModels(ollamaCap, hw)
 	return tunnel.Capabilities{
 		Services: services,
 		Ollama:   ollamaCap,
@@ -292,6 +333,12 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		Data:     dataCap,
 		Plugins:  pluginsCap,
 		OpenCode: openCodeCap,
+		RemoteUpdate: &tunnel.RemoteUpdateCapability{
+			Supported: true,
+			Enabled:   !a.cfg.DisableRemoteUpdate,
+			OS:        runtime.GOOS,
+			Arch:      runtime.GOARCH,
+		},
 		Hardware: hw,
 	}, healthy
 }
@@ -597,6 +644,8 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 		a.cfg.FileSandbox.HandleExecuteStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamPluginManage:
 		a.handlePluginManageStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+	case tunnel.StreamSelfUpdate:
+		a.handleSelfUpdateStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	default:
 		writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, fmt.Sprintf("unsupported stream type 0x%02x", streamType))
 	}
@@ -943,4 +992,88 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		return
 	}
 	_ = tunnel.StreamBodyToChunks(stream, bytes.NewReader(raw), 16*1024)
+}
+
+func (a *Agent) handleSelfUpdateStream(parentCtx context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
+	reqID := env.RequestID
+	if a.cfg.DisableRemoteUpdate {
+		writeStreamErr(stream, tunnel.StreamSelfUpdate, reqID, gen, tunnel.ErrCodeForbidden, "remote self-update is disabled on this connector")
+		return
+	}
+	if !a.updating.CompareAndSwap(false, true) {
+		writeStreamErr(stream, tunnel.StreamSelfUpdate, reqID, gen, tunnel.ErrCodeConnectorBusy, "a self-update is already in progress on this connector")
+		return
+	}
+	defer a.updating.Store(false)
+
+	var req tunnel.RemoteUpdateRequest
+	if len(body) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeStreamErr(stream, tunnel.StreamSelfUpdate, reqID, gen, tunnel.ErrCodeUpstreamError, "invalid self-update request payload")
+			return
+		}
+	}
+
+	reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+	defer stop()
+	if !env.Deadline.IsZero() {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithDeadline(reqCtx, env.Deadline)
+		defer cancel()
+	}
+
+	a.log.Info("starting remote self-update", "target_version", req.TargetVersion, "current_version", a.cfg.ClientVersion, "restart", req.Restart)
+	res, err := selfupdate.Update(reqCtx, selfupdate.Options{
+		TargetVersion:  req.TargetVersion,
+		CurrentVersion: a.cfg.ClientVersion,
+	})
+	resp := tunnel.RemoteUpdateResponse{
+		OK:              err == nil,
+		PreviousVersion: a.cfg.ClientVersion,
+		TargetVersion:   res.TargetVersion,
+		Method:          res.Method,
+		Restarting:      err == nil && req.Restart,
+		Message:         res.Message,
+	}
+	if err != nil {
+		a.log.Error("remote self-update failed", "error", err)
+		resp.Error = err.Error()
+	} else {
+		a.log.Info("remote self-update installed", "method", res.Method, "target_version", res.TargetVersion, "executable", res.ExecutablePath, "restarting", req.Restart)
+	}
+
+	raw, _ := json.Marshal(resp)
+	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamSelfUpdate, tunnel.StreamEnvelope{
+		RequestID:           reqID,
+		ConnectorGeneration: gen,
+		Service:             "selfupdate",
+		StatusCode:          http.StatusOK,
+		ContentType:         "application/json",
+	}); err != nil {
+		return
+	}
+	_ = tunnel.StreamBodyToChunks(stream, bytes.NewReader(raw), 16*1024)
+
+	if err == nil && req.Restart {
+		go func() {
+			// Allow the yamux response frames to flush to the API server before
+			// tearing down the tunnel and exec'ing the updated binary.
+			time.Sleep(350 * time.Millisecond)
+			a.triggerRestart()
+		}()
+	}
+}
+
+func (a *Agent) triggerRestart() {
+	a.restartRequested.Store(true)
+	a.mu.RLock()
+	cancel := a.runCancel
+	ysess := a.activeSess
+	a.mu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
+	if ysess != nil {
+		_ = ysess.Close()
+	}
 }

@@ -99,6 +99,22 @@ export interface ConnectorCapabilities {
     repos?: string[]
     execute_mode?: string
   }
+  remote_update?: {
+    supported: boolean
+    enabled: boolean
+    os?: string
+    arch?: string
+  }
+}
+
+export interface RemoteUpdateResponse {
+  ok: boolean
+  previous_version?: string
+  target_version?: string
+  method?: string
+  restarting?: boolean
+  message?: string
+  error?: string
 }
 
 export type ConnectorStatusState = 'available' | 'working' | 'at_capacity' | 'queued' | 'offline'
@@ -147,6 +163,7 @@ export interface OllamaModelInfo {
   loaded?: boolean
   context_length?: number
   max_context_length?: number
+  recommended_context_length?: number
   capabilities?: string[]
   capability_source?: string
 }

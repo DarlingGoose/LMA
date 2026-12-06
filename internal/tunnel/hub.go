@@ -188,6 +188,7 @@ type Hub struct {
 	OnCapabilitiesSync func(ctx context.Context, connectorID, ownerUserID string, caps Capabilities, leaseExpiresAt time.Time)
 	OnConnectorOffline func(ctx context.Context, connectorID string)
 	OnSweepStale       func(ctx context.Context)
+	TargetCLIVersion   func() string
 
 	upgrader websocket.Upgrader
 }
@@ -960,6 +961,144 @@ func (h *Hub) HandleGetConnector(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(rec.Sanitize())
+}
+
+// HandleRemoteUpdate serves POST /v1/connectors/{connectorId}/update.
+// Strictly owner-only (browser session required): instructs the connected `lma`
+// CLI to self-update to the server's advertised CLI version (or a validated
+// target semver tag) and optionally restart in-place with its original command.
+func (h *Hub) HandleRemoteUpdate(w http.ResponseWriter, r *http.Request) {
+	userID, ok := h.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	connectorID := strings.TrimSpace(mux.Vars(r)["connectorId"])
+	if _, err := uuid.Parse(connectorID); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid connector id"})
+		return
+	}
+	rec, err := h.store.GetConnector(r.Context(), connectorID)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "connector not found"})
+		return
+	}
+	// Strictly owner-only: shared recipients or apps can never update a device.
+	if rec.OwnerUserID != userID {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "only the connector owner can update this device"})
+		return
+	}
+
+	var bodyReq struct {
+		TargetVersion string `json:"target_version"`
+		Restart       *bool  `json:"restart"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&bodyReq); err != nil && !errors.Is(err, io.EOF) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid JSON body"})
+			return
+		}
+	}
+	restart := true
+	if bodyReq.Restart != nil {
+		restart = *bodyReq.Restart
+	}
+	targetVersion := strings.TrimSpace(bodyReq.TargetVersion)
+	if targetVersion == "" && h.TargetCLIVersion != nil {
+		targetVersion = strings.TrimSpace(h.TargetCLIVersion())
+	}
+
+	wireReq := RemoteUpdateRequest{
+		TargetVersion: targetVersion,
+		Restart:       restart,
+	}
+	wireBody, err := json.Marshal(wireReq)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "encode request failed"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+
+	var respBuf bytes.Buffer
+	var hdrErrCode, hdrErrMsg string
+	actor := authz.Principal{Kind: authz.BrowserPrincipal, UserID: userID}
+	routeErr := h.RouteStream(ctx, RouteRequest{
+		ConnectorID: connectorID,
+		Actor:       actor,
+		Action:      authz.ConnectorRevoke,
+		StreamType:  StreamSelfUpdate,
+		Envelope: StreamEnvelope{
+			RequestID:   uuid.NewString(),
+			Service:     "selfupdate",
+			Method:      "update",
+			ContentType: "application/json",
+			Deadline:    time.Now().Add(3 * time.Minute),
+		},
+		Body: wireBody,
+	}, func(hdr StreamEnvelope) error {
+		hdrErrCode = hdr.ErrorCode
+		hdrErrMsg = hdr.ErrorMessage
+		return nil
+	}, func(chunk []byte) error {
+		if respBuf.Len()+len(chunk) <= 256<<10 {
+			respBuf.Write(chunk)
+		}
+		return nil
+	})
+	if routeErr != nil {
+		status := http.StatusBadGateway
+		switch {
+		case IsCode(routeErr, ErrCodeForbidden):
+			status = http.StatusForbidden
+		case IsCode(routeErr, ErrCodeConnectorOffline):
+			status = http.StatusServiceUnavailable
+		case IsCode(routeErr, ErrCodeProtocolUnsupported):
+			status = http.StatusNotImplemented
+		case IsCode(routeErr, ErrCodeDeadlineExceeded):
+			status = http.StatusGatewayTimeout
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": routeErr.Error()})
+		return
+	}
+	if hdrErrCode != "" {
+		status := http.StatusBadGateway
+		switch hdrErrCode {
+		case ErrCodeForbidden:
+			status = http.StatusForbidden
+		case ErrCodeProtocolUnsupported:
+			status = http.StatusNotImplemented
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": hdrErrMsg})
+		return
+	}
+
+	var updateResp RemoteUpdateResponse
+	if err := json.Unmarshal(respBuf.Bytes(), &updateResp); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid response from connector"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if !updateResp.OK {
+		w.WriteHeader(http.StatusBadRequest)
+	}
+	_ = json.NewEncoder(w).Encode(updateResp)
 }
 
 // HandleConnectorEvents serves GET /v1/connectors/events as an SSE stream of

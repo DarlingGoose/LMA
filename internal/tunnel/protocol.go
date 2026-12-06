@@ -23,6 +23,7 @@ const (
 	StreamExecute      byte = 0x06
 	StreamData         byte = 0x07
 	StreamPluginManage byte = 0x09
+	StreamSelfUpdate   byte = 0x0A
 
 	MaxEnvelopeBytes uint32 = 1 << 20 // 1 MiB
 	MaxChunkBytes    uint32 = 4 << 20 // 4 MiB
@@ -112,14 +113,41 @@ func NegotiateVersion(req RegisterRequest, serverSupported []int) (int, bool) {
 }
 
 type Capabilities struct {
-	Services []string            `json:"services,omitempty"`
-	Ollama   *OllamaCapability   `json:"ollama,omitempty"`
-	MCP      *MCPCapability      `json:"mcp,omitempty"`
-	Files    *FilesCapability    `json:"files,omitempty"`
-	Data     *DataCapability     `json:"data,omitempty"`
-	Plugins  *PluginsCapability  `json:"plugins,omitempty"`
-	OpenCode *OpenCodeCapability `json:"opencode,omitempty"`
-	Hardware *HardwareSummary    `json:"hardware,omitempty"`
+	Services     []string                `json:"services,omitempty"`
+	Ollama       *OllamaCapability       `json:"ollama,omitempty"`
+	MCP          *MCPCapability          `json:"mcp,omitempty"`
+	Files        *FilesCapability        `json:"files,omitempty"`
+	Data         *DataCapability         `json:"data,omitempty"`
+	Plugins      *PluginsCapability      `json:"plugins,omitempty"`
+	OpenCode     *OpenCodeCapability     `json:"opencode,omitempty"`
+	RemoteUpdate *RemoteUpdateCapability `json:"remote_update,omitempty"`
+	Hardware     *HardwareSummary        `json:"hardware,omitempty"`
+}
+
+// RemoteUpdateCapability advertises whether the connector supports owner-triggered
+// remote CLI self-update and in-place process restart.
+type RemoteUpdateCapability struct {
+	Supported bool   `json:"supported"`
+	Enabled   bool   `json:"enabled"`
+	OS        string `json:"os,omitempty"`
+	Arch      string `json:"arch,omitempty"`
+}
+
+// RemoteUpdateRequest is sent over StreamSelfUpdate (0x0A) by the connector owner.
+type RemoteUpdateRequest struct {
+	TargetVersion string `json:"target_version,omitempty"` // semver tag or "latest"
+	Restart       bool   `json:"restart"`                  // restart running connector command after update
+}
+
+// RemoteUpdateResponse is returned over StreamSelfUpdate (0x0A).
+type RemoteUpdateResponse struct {
+	OK              bool   `json:"ok"`
+	PreviousVersion string `json:"previous_version,omitempty"`
+	TargetVersion   string `json:"target_version,omitempty"`
+	Method          string `json:"method,omitempty"`
+	Restarting      bool   `json:"restarting,omitempty"`
+	Message         string `json:"message,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 type InstalledPluginSummary struct {
@@ -169,15 +197,16 @@ type HardwareSummary struct {
 }
 
 type ModelInfo struct {
-	Name             string    `json:"name"`
-	Digest           string    `json:"digest,omitempty"`
-	Size             int64     `json:"size,omitempty"`
-	ModifiedAt       time.Time `json:"modified_at,omitempty"`
-	Family           string    `json:"family,omitempty"`
-	ParameterSize    string    `json:"parameter_size,omitempty"`
-	Quantization     string    `json:"quantization,omitempty"`
-	ContextLength    int       `json:"context_length,omitempty"`
-	MaxContextLength int       `json:"max_context_length,omitempty"`
+	Name                     string    `json:"name"`
+	Digest                   string    `json:"digest,omitempty"`
+	Size                     int64     `json:"size,omitempty"`
+	ModifiedAt               time.Time `json:"modified_at,omitempty"`
+	Family                   string    `json:"family,omitempty"`
+	ParameterSize            string    `json:"parameter_size,omitempty"`
+	Quantization             string    `json:"quantization,omitempty"`
+	ContextLength            int       `json:"context_length,omitempty"`
+	MaxContextLength         int       `json:"max_context_length,omitempty"`
+	RecommendedContextLength int       `json:"recommended_context_length,omitempty"`
 }
 
 type RunningModel struct {

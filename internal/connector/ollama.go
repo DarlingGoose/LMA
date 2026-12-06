@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/contextsize"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -393,6 +394,7 @@ func (a *OllamaAgent) snapshotCapabilities(ctx context.Context) (tunnel.Capabili
 		ollamaCap = &tunnel.OllamaCapability{Healthy: false, Capacity: a.cfg.Capacity}
 	}
 	hw := a.cfg.HardwareProbe(ctx)
+	contextsize.AnnotateModels(ollamaCap, hw)
 	return tunnel.Capabilities{
 		Services: []string{"ollama"},
 		Ollama:   ollamaCap,

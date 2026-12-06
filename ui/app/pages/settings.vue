@@ -87,8 +87,16 @@ const savingInstructions = ref(false)
 const memories = ref<MemoryRecord[]>([])
 const memorySearch = ref('')
 const memoryLoading = ref(false)
+const memoryStatusFilter = ref<'all' | 'confirmed' | 'candidate'>('all')
 const memoryCategoryFilter = ref('all')
 const memoryCategories = ['general', 'preference', 'fact', 'project', 'workflow'] as const
+const memoryPage = ref(1)
+const memoryPageSize = ref(15)
+const memoryPageSizeOptions = [10, 15, 25, 50] as const
+const memoryTotal = ref(0)
+const memoryServerPaginated = ref(false)
+const memoryPendingCount = ref<number | null>(null)
+const memoryListEl = ref<HTMLElement | null>(null)
 const newMemoryContent = ref('')
 const newMemoryCategory = ref('preference')
 const addingMemory = ref(false)
@@ -97,8 +105,88 @@ const editingMemoryContent = ref('')
 const editingMemoryCategory = ref('general')
 
 const filteredMemories = computed(() => {
-  if (memoryCategoryFilter.value === 'all') return memories.value
-  return memories.value.filter(m => (m.category || 'general') === memoryCategoryFilter.value)
+  if (memoryServerPaginated.value) return memories.value
+  return memories.value.filter((m) => {
+    if (memoryStatusFilter.value !== 'all' && m.status !== memoryStatusFilter.value) {
+      return false
+    }
+    if (memoryCategoryFilter.value !== 'all' && (m.category || 'general') !== memoryCategoryFilter.value) {
+      return false
+    }
+    return true
+  })
+})
+
+const effectiveMemoryTotal = computed(() =>
+  memoryServerPaginated.value ? memoryTotal.value : filteredMemories.value.length,
+)
+
+const memoryTotalPages = computed(() =>
+  Math.max(1, Math.ceil(effectiveMemoryTotal.value / memoryPageSize.value)),
+)
+
+const displayedMemories = computed(() => {
+  if (memoryServerPaginated.value) return memories.value
+  const start = (memoryPage.value - 1) * memoryPageSize.value
+  return filteredMemories.value.slice(start, start + memoryPageSize.value)
+})
+
+const memoryPageStart = computed(() =>
+  effectiveMemoryTotal.value === 0 ? 0 : (memoryPage.value - 1) * memoryPageSize.value + 1,
+)
+
+const memoryPageEnd = computed(() =>
+  Math.min(effectiveMemoryTotal.value, (memoryPage.value - 1) * memoryPageSize.value + displayedMemories.value.length),
+)
+
+function scrollMemoryListToTop() {
+  memoryListEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+async function goToMemoryPage(page: number) {
+  const clamped = Math.min(Math.max(1, page), memoryTotalPages.value)
+  if (clamped === memoryPage.value) return
+  memoryPage.value = clamped
+  if (memoryServerPaginated.value) {
+    await loadMemories()
+  }
+  scrollMemoryListToTop()
+}
+
+function setMemoryStatusFilter(status: 'all' | 'confirmed' | 'candidate') {
+  if (memoryStatusFilter.value === status) return
+  memoryStatusFilter.value = status
+  memoryPage.value = 1
+  void loadMemories()
+}
+
+function setMemoryCategoryFilter(cat: string) {
+  if (memoryCategoryFilter.value === cat) return
+  memoryCategoryFilter.value = cat
+  memoryPage.value = 1
+  void loadMemories()
+}
+
+function handleMemorySearchSubmit() {
+  memoryPage.value = 1
+  void loadMemories()
+}
+
+function clearMemorySearch() {
+  if (!memorySearch.value) return
+  memorySearch.value = ''
+  memoryPage.value = 1
+  void loadMemories()
+}
+
+watch(memoryPageSize, () => {
+  memoryPage.value = 1
+  void loadMemories()
+})
+
+watch(activeProjectId, () => {
+  memoryPage.value = 1
+  void loadMemories()
 })
 
 async function createManualMemory() {
@@ -158,7 +246,9 @@ const retention = ref<RetentionPolicy>({
   memory_extractor_model: '',
 })
 const pendingMemoryCount = computed(() =>
-  memories.value.filter(m => m.status === 'candidate').length,
+  memoryPendingCount.value !== null
+    ? memoryPendingCount.value
+    : memories.value.filter(m => m.status === 'candidate').length,
 )
 const extractorPrimaryMode = computed({
   get(): string {
@@ -289,16 +379,57 @@ async function saveRetention() {
 async function loadMemories() {
   memoryLoading.value = true
   try {
-    const endpoint = memorySearch.value.trim() ? '/v1/chat/memories/search' : '/v1/chat/memories'
-    const res = await api.request<{ memories?: MemoryRecord[]; hits?: MemoryRecord[] } | MemoryRecord[]>(endpoint, {
+    const queryText = memorySearch.value.trim()
+    const endpoint = queryText ? '/v1/chat/memories/search' : '/v1/chat/memories'
+    const offset = (memoryPage.value - 1) * memoryPageSize.value
+    const res = await api.request<{
+      memories?: MemoryRecord[]
+      hits?: MemoryRecord[]
+      total?: number
+      pending_count?: number
+    } | MemoryRecord[]>(endpoint, {
       query: {
         project_id: activeProjectId.value || undefined,
-        q: memorySearch.value.trim() || undefined,
+        q: queryText || undefined,
+        status: memoryStatusFilter.value === 'all' ? undefined : memoryStatusFilter.value,
+        category: memoryCategoryFilter.value === 'all' ? undefined : memoryCategoryFilter.value,
+        limit: memoryPageSize.value,
+        offset,
       },
     })
-    memories.value = Array.isArray(res) ? res : (res.memories ?? res.hits ?? [])
+    if (Array.isArray(res)) {
+      memories.value = res
+      memoryServerPaginated.value = false
+      memoryTotal.value = res.length
+      memoryPendingCount.value = null
+    } else {
+      const list = res.memories ?? res.hits ?? []
+      memories.value = list
+      if (typeof res.total === 'number') {
+        memoryServerPaginated.value = true
+        memoryTotal.value = res.total
+      } else {
+        memoryServerPaginated.value = false
+        memoryTotal.value = list.length
+      }
+      if (typeof res.pending_count === 'number') {
+        memoryPendingCount.value = res.pending_count
+      } else if (!queryText) {
+        memoryPendingCount.value = null
+      }
+      // If deletions/filters pushed current page past the end, jump back to last valid page.
+      const maxPage = Math.max(1, Math.ceil(memoryTotal.value / memoryPageSize.value))
+      if (memoryPage.value > maxPage) {
+        memoryPage.value = maxPage
+        if (memoryServerPaginated.value) {
+          await loadMemories()
+          return
+        }
+      }
+    }
   } catch {
     memories.value = []
+    memoryTotal.value = 0
   } finally {
     memoryLoading.value = false
   }
@@ -1509,27 +1640,62 @@ onMounted(async () => {
             <UButton type="submit" size="sm" color="primary" icon="i-lucide-plus" :loading="addingMemory" label="Add memory" />
           </form>
 
-          <!-- Category filter chips -->
-          <div v-if="retention.memory_opt_in" class="flex flex-wrap items-center gap-1.5">
-            <UButton
-              v-for="cat in (['all', ...memoryCategories] as const)"
-              :key="cat"
-              size="xs"
-              :color="memoryCategoryFilter === cat ? 'primary' : 'neutral'"
-              :variant="memoryCategoryFilter === cat ? 'soft' : 'ghost'"
-              :label="cat === 'all' ? 'All categories' : cat"
-              class="capitalize"
-              @click="memoryCategoryFilter = cat"
-            />
+          <!-- Status & category filter chips -->
+          <div v-if="retention.memory_opt_in" class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <UButton
+                v-for="cat in (['all', ...memoryCategories] as const)"
+                :key="cat"
+                size="xs"
+                :color="memoryCategoryFilter === cat ? 'primary' : 'neutral'"
+                :variant="memoryCategoryFilter === cat ? 'soft' : 'ghost'"
+                :label="cat === 'all' ? 'All categories' : cat"
+                class="capitalize"
+                @click="setMemoryCategoryFilter(cat)"
+              />
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1">
+              <UButton
+                size="xs"
+                :color="memoryStatusFilter === 'all' ? 'primary' : 'neutral'"
+                :variant="memoryStatusFilter === 'all' ? 'soft' : 'ghost'"
+                label="All status"
+                @click="setMemoryStatusFilter('all')"
+              />
+              <UButton
+                size="xs"
+                :color="memoryStatusFilter === 'confirmed' ? 'primary' : 'neutral'"
+                :variant="memoryStatusFilter === 'confirmed' ? 'soft' : 'ghost'"
+                label="Confirmed"
+                @click="setMemoryStatusFilter('confirmed')"
+              />
+              <UButton
+                size="xs"
+                :color="memoryStatusFilter === 'candidate' ? 'warning' : 'neutral'"
+                :variant="memoryStatusFilter === 'candidate' ? 'soft' : 'ghost'"
+                :label="pendingMemoryCount > 0 ? `Pending (${pendingMemoryCount})` : 'Pending'"
+                @click="setMemoryStatusFilter('candidate')"
+              />
+            </div>
           </div>
 
-          <form class="flex gap-2" @submit.prevent="loadMemories">
+          <form class="flex gap-2" @submit.prevent="handleMemorySearchSubmit">
             <UInput
               v-model="memorySearch"
               placeholder="Search memories…"
               icon="i-lucide-search"
               class="flex-1"
               aria-label="Search memories"
+            />
+            <UButton
+              v-if="memorySearch.trim()"
+              type="button"
+              color="neutral"
+              variant="ghost"
+              icon="i-lucide-x"
+              aria-label="Clear memory search"
+              @click="clearMemorySearch"
             />
             <UButton type="submit" color="neutral" variant="outline" label="Search" :loading="memoryLoading" />
           </form>
@@ -1538,83 +1704,135 @@ onMounted(async () => {
             Memory is currently turned off. Toggle <strong>Enable memory</strong> and click <strong>Apply</strong> to allow memory candidates and recall.
           </div>
 
-          <div v-else-if="filteredMemories.length === 0" class="py-6 text-center text-xs text-muted">
-            No memories found for this project and category.
+          <div v-else-if="displayedMemories.length === 0" class="py-6 text-center text-xs text-muted">
+            No memories found for this project and filter.
           </div>
 
-          <ul v-else class="space-y-2.5">
-            <li
-              v-for="mem in filteredMemories"
-              :key="mem.id"
-              class="rounded-lg border border-muted bg-default p-3 text-xs space-y-2"
+          <div v-else class="space-y-3">
+            <div
+              ref="memoryListEl"
+              class="max-h-[30rem] overflow-y-auto rounded-lg border border-muted/70 bg-muted/15 p-2.5"
             >
-              <div v-if="editingMemoryId === mem.id" class="space-y-2">
-                <div class="flex gap-2">
-                  <select
-                    v-model="editingMemoryCategory"
-                    aria-label="Edit memory category"
-                    class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default capitalize"
-                  >
-                    <option v-for="cat in memoryCategories" :key="cat" :value="cat">{{ cat }}</option>
-                  </select>
-                  <UInput v-model="editingMemoryContent" size="xs" class="flex-1" aria-label="Edit memory content" />
-                </div>
-                <div class="flex justify-end gap-1.5">
-                  <UButton size="xs" color="neutral" variant="ghost" label="Cancel" @click="editingMemoryId = null" />
-                  <UButton size="xs" color="primary" label="Save" @click="saveEditedMemory(mem.id)" />
-                </div>
-              </div>
+              <ul class="space-y-2.5">
+                <li
+                  v-for="mem in displayedMemories"
+                  :key="mem.id"
+                  class="rounded-lg border border-muted bg-default p-3 text-xs space-y-2"
+                >
+                  <div v-if="editingMemoryId === mem.id" class="space-y-2">
+                    <div class="flex gap-2">
+                      <select
+                        v-model="editingMemoryCategory"
+                        aria-label="Edit memory category"
+                        class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default capitalize"
+                      >
+                        <option v-for="cat in memoryCategories" :key="cat" :value="cat">{{ cat }}</option>
+                      </select>
+                      <UInput v-model="editingMemoryContent" size="xs" class="flex-1" aria-label="Edit memory content" />
+                    </div>
+                    <div class="flex justify-end gap-1.5">
+                      <UButton size="xs" color="neutral" variant="ghost" label="Cancel" @click="editingMemoryId = null" />
+                      <UButton size="xs" color="primary" label="Save" @click="saveEditedMemory(mem.id)" />
+                    </div>
+                  </div>
 
-              <div v-else class="flex items-start justify-between gap-2">
-                <p class="text-default flex-1">{{ mem.content }}</p>
-                <div class="flex items-center gap-1 shrink-0">
-                  <UBadge color="neutral" variant="subtle" size="xs" class="capitalize">
-                    {{ mem.category || 'general' }}
-                  </UBadge>
-                  <UBadge
-                    :color="mem.status === 'confirmed' ? 'success' : mem.status === 'candidate' ? 'warning' : 'neutral'"
-                    variant="soft"
-                    size="xs"
-                  >
-                    {{ mem.status }}
-                  </UBadge>
-                </div>
-              </div>
-              <div class="flex flex-wrap items-center justify-between gap-2 text-muted">
-                <span>
-                  Created {{ mem.created_at }}
-                  <template v-if="mem.source_conversation_id"> · Source chat {{ mem.source_conversation_id.slice(0, 8) }}</template>
-                  <template v-if="mem.expires_at"> · Expires {{ mem.expires_at }}</template>
-                </span>
-                <div class="flex items-center gap-1.5">
+                  <div v-else class="flex items-start justify-between gap-2">
+                    <p class="text-default flex-1">{{ mem.content }}</p>
+                    <div class="flex items-center gap-1 shrink-0">
+                      <UBadge color="neutral" variant="subtle" size="xs" class="capitalize">
+                        {{ mem.category || 'general' }}
+                      </UBadge>
+                      <UBadge
+                        :color="mem.status === 'confirmed' ? 'success' : mem.status === 'candidate' ? 'warning' : 'neutral'"
+                        variant="soft"
+                        size="xs"
+                      >
+                        {{ mem.status }}
+                      </UBadge>
+                    </div>
+                  </div>
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-muted">
+                    <span>
+                      Created {{ mem.created_at }}
+                      <template v-if="mem.source_conversation_id"> · Source chat {{ mem.source_conversation_id.slice(0, 8) }}</template>
+                      <template v-if="mem.expires_at"> · Expires {{ mem.expires_at }}</template>
+                    </span>
+                    <div class="flex items-center gap-1.5">
+                      <UButton
+                        v-if="editingMemoryId !== mem.id"
+                        size="xs"
+                        color="neutral"
+                        variant="ghost"
+                        icon="i-lucide-pencil"
+                        label="Edit"
+                        @click="startEditMemory(mem)"
+                      />
+                      <UButton
+                        v-if="mem.status === 'candidate'"
+                        size="xs"
+                        color="success"
+                        variant="soft"
+                        label="Confirm"
+                        @click="updateMemoryStatus(mem.id, 'confirmed')"
+                      />
+                      <UButton
+                        size="xs"
+                        color="error"
+                        variant="ghost"
+                        label="Forget"
+                        @click="forgetMemory(mem.id)"
+                      />
+                    </div>
+                  </div>
+                </li>
+              </ul>
+            </div>
+
+            <!-- Pagination footer -->
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+              <span>
+                Showing <strong class="text-highlighted">{{ memoryPageStart }}–{{ memoryPageEnd }}</strong> of
+                <strong class="text-highlighted">{{ effectiveMemoryTotal }}</strong>
+                {{ effectiveMemoryTotal === 1 ? 'memory' : 'memories' }}
+              </span>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <select
+                  v-model.number="memoryPageSize"
+                  aria-label="Memories per page"
+                  class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default"
+                >
+                  <option v-for="size in memoryPageSizeOptions" :key="size" :value="size">
+                    {{ size }} / page
+                  </option>
+                </select>
+
+                <div v-if="memoryTotalPages > 1" class="flex items-center gap-1.5">
                   <UButton
-                    v-if="editingMemoryId !== mem.id"
                     size="xs"
                     color="neutral"
-                    variant="ghost"
-                    icon="i-lucide-pencil"
-                    label="Edit"
-                    @click="startEditMemory(mem)"
+                    variant="outline"
+                    icon="i-lucide-chevron-left"
+                    label="Prev"
+                    :disabled="memoryPage <= 1 || memoryLoading"
+                    @click="goToMemoryPage(memoryPage - 1)"
                   />
-                  <UButton
-                    v-if="mem.status === 'candidate'"
-                    size="xs"
-                    color="success"
-                    variant="soft"
-                    label="Confirm"
-                    @click="updateMemoryStatus(mem.id, 'confirmed')"
-                  />
+                  <span class="px-1.5 text-default font-medium">
+                    Page {{ memoryPage }} / {{ memoryTotalPages }}
+                  </span>
                   <UButton
                     size="xs"
-                    color="error"
-                    variant="ghost"
-                    label="Forget"
-                    @click="forgetMemory(mem.id)"
+                    color="neutral"
+                    variant="outline"
+                    trailing-icon="i-lucide-chevron-right"
+                    label="Next"
+                    :disabled="memoryPage >= memoryTotalPages || memoryLoading"
+                    @click="goToMemoryPage(memoryPage + 1)"
                   />
                 </div>
               </div>
-            </li>
-          </ul>
+            </div>
+          </div>
         </div>
       </UCard>
     </section>
