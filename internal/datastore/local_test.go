@@ -271,3 +271,66 @@ func TestLocalStoreOAuthCredentialsEncryptedAndCAS(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
+
+func TestLocalStoreReliabilityMetadataBoundary(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(t.TempDir(), "data.key")
+	key, err := GenerateKeyFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenLocalStore(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	conv, err := store.CreateConversation(ctx, Conversation{
+		ProjectID:   "proj-a",
+		OwnerUserID: "user-1",
+		Title:       "Verified Chat",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = store.AppendMessage(ctx, Message{
+		ConversationID: conv.ID,
+		ProjectID:      "proj-a",
+		TurnID:         "turn-rel-1",
+		Role:           "assistant",
+		Content:        "Grounded answer.",
+		Reliability: &ReliabilityRecord{
+			PolicyVersion: "1",
+			Mode:          "fast",
+			Outcome:       "accepted",
+			Evidence: []EvidenceMetadata{
+				{
+					ID:          "ev-1",
+					Kind:        "file",
+					Origin:      "tool",
+					SourcePath:  "docs/RELIABILITY.md",
+					ContentHash: "abc123",
+				},
+			},
+			FailedToolCalls: 1,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, err := store.ListMessages(ctx, "proj-a", conv.ID)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("ListMessages(proj-a) got %d err=%v", len(msgs), err)
+	}
+	if msgs[0].Reliability == nil || len(msgs[0].Reliability.Evidence) != 1 || msgs[0].Reliability.Evidence[0].ID != "ev-1" {
+		t.Fatalf("expected persisted reliability metadata, got %+v", msgs[0].Reliability)
+	}
+
+	// Cross-project lookup must fail with ErrNotFound (no cross-project leakage).
+	if _, err := store.ListMessages(ctx, "proj-b", conv.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-project ListMessages, got %v", err)
+	}
+}

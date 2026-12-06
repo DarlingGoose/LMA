@@ -425,6 +425,102 @@ export interface DividedSubtaskResult {
   duration_ms?: number
 }
 
+export type ReliabilityMode = 'off' | 'fast' | 'balanced' | 'strict'
+export type ReliabilityDelivery = 'live' | 'provisional' | 'verified_only'
+export type ReliabilityVerifierStrategy = 'auto' | 'same' | 'independent' | 'exact'
+
+export interface ReliabilityEvidenceMetadata {
+  id: string
+  kind: string
+  origin?: string
+  source_uri?: string
+  source_path?: string
+  title?: string
+  tool_call_id?: string
+  content_hash?: string
+  content_bytes?: number
+  model_visible_bytes?: number
+  truncated?: boolean
+  model_truncated?: boolean
+  retrieved_at?: string
+}
+
+export interface ReliabilityRecord {
+  policy_version: string
+  mode: ReliabilityMode | string
+  profile?: string
+  outcome?: string
+  failure_action?: string
+  checked_scope?: string[]
+  unchecked_scope?: string[]
+  evidence?: ReliabilityEvidenceMetadata[]
+  failed_tool_calls?: number
+  claim_count?: number
+  issue_count?: number
+  duration_ms?: number
+  error_code?: string
+  recorded_at?: string
+}
+
+export interface TurnReliabilityOverride {
+  mode?: ReliabilityMode
+  delivery?: ReliabilityDelivery
+}
+
+export interface ReliabilityBudget {
+  max_model_calls: number
+  max_repairs: number
+  max_tokens: number
+  max_evidence_bytes: number
+  max_duration: number
+  max_concurrency: number
+}
+
+export interface ReliabilityPolicy {
+  version: string
+  mode: ReliabilityMode
+  profile: string
+  delivery: string
+  on_failure: string
+  on_unverifiable: string
+  allow_model_verification: boolean
+  require_independent_verifier: boolean
+  allow_cross_device_transfer: boolean
+  allow_same_model_fallback: boolean
+  budget: ReliabilityBudget
+}
+
+export interface ScopedReliabilityPreference {
+  scope_kind: 'user' | 'project' | 'conversation'
+  scope_id: string
+  override?: {
+    mode?: ReliabilityMode
+    allow_cross_device_transfer?: boolean
+    budget?: Partial<ReliabilityBudget>
+  }
+  verifier_strategy?: ReliabilityVerifierStrategy | ''
+  verifier_model?: string
+  delivery?: ReliabilityDelivery | ''
+  allow_repair?: boolean
+  updated_at?: string
+}
+
+export interface ReliabilityPreferencesResponse {
+  user?: ScopedReliabilityPreference
+  project?: ScopedReliabilityPreference
+  conversation?: ScopedReliabilityPreference
+  effective: ReliabilityPolicy
+  effective_delivery: ReliabilityDelivery
+  verifier_strategy: ReliabilityVerifierStrategy | string
+  verifier_model?: string
+  server_caps?: {
+    max_mode?: ReliabilityMode
+    allow_model_verification?: boolean
+    allow_cross_device_transfer?: boolean
+    max_budget?: Partial<ReliabilityBudget>
+  }
+}
+
 export interface ChatMessage {
   id: string
   conversation_id?: string
@@ -439,6 +535,8 @@ export interface ChatMessage {
   tool_limit_reached?: boolean
   metrics?: TurnSpeedMetrics
   actual_route?: ActualRouteInfo
+  reliability?: ReliabilityRecord
+  provisional?: boolean
   created_at?: string
 }
 
@@ -519,7 +617,7 @@ export interface PendingFollowUp {
 
 export interface ActivityEventItem {
   id: string
-  kind: 'connection' | 'status' | 'tool' | 'compaction' | 'error' | 'cancelled'
+  kind: 'connection' | 'status' | 'tool' | 'compaction' | 'verification' | 'repair' | 'error' | 'cancelled'
   label: string
   detail?: string
   status?: 'running' | 'completed' | 'failed'

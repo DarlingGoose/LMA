@@ -21,6 +21,13 @@ LMA exposes a dedicated OAuth 2.0 + PKCE (RFC 9700) delegated access flow and pu
 
 - `GET /v1/ext/connectors` (`Authorization: Bearer lma_app_...`): Returns only the connector(s) and intersected `allowed_models` permitted by the app grant and (when shared) the owner's `allow_app_use` share.
 - `POST /v1/ext/inference/stream` (`Authorization: Bearer lma_app_...`): Streams NDJSON Ollama chat completions for an allowed model on the granted connector. Charges BOTH the app grant's daily runtime budget and (for shared connectors) the underlying share's daily runtime budget.
+- `POST /v1/ext/inference/managed` (`Authorization: Bearer lma_app_...`): Opt-in buffered (`verified_only`) managed inference with bounded JSON schema validation, caller-provided reference provenance, and typed reliability reports. Does not alter `/v1/ext/inference/stream` or `/v1/inference/stream`, never creates chat history, never expands permissions or accesses user chat/project data, and never returns rejected draft content (`422` on reject/abstain, `503` on fallback unavailable). V1 managed calls are tool-free (no external side effects).
+
+### Managed Inference Examples
+
+- **Structured Extraction** (e.g., vocabulary extraction in `jpn-learning`): pass `schema`, `references`, and `reliability: { mode: "fast", profile: "extraction", delivery: "verified_only" }`.
+- **Source-Grounded Summarization**: pass `references` (bounded documents/snippets) and `reliability: { mode: "balanced", profile: "summary", verifier_model: "<permitted-model>" }`.
+- **Translation Fidelity**: pass source text in `references` and `reliability: { mode: "strict", profile: "translation", verifier_model: "<permitted-independent-model>" }`.
 
 ## Staged `jpn-learning` Migration & Rollback Plan
 

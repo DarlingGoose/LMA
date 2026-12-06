@@ -293,6 +293,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := chat.MigrateReliabilityPreferences(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := pluginoauth.Migrate(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -671,9 +675,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			}
 			return rec.ContextMode, rec.ContextMaxTokens, true
 		},
-		Shares:     &shareSvc,
-		FollowUps:  followUpStore,
-		Hub:        hub,
+		Shares:           &shareSvc,
+		FollowUps:        followUpStore,
+		ReliabilityPrefs: &chat.ReliabilityPreferencesStore{DB: db},
+		Hub:              hub,
 		Policy:     policy,
 		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
@@ -863,6 +868,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/oauth/token", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleToken},
 		&mserve.Endpoint{Path: "/v1/ext/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleExternalConnectors},
 		&mserve.Endpoint{Path: "/v1/ext/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleExternalInferenceStream},
+		&mserve.Endpoint{Path: "/v1/ext/inference/managed", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: appSvc.HandleExternalManagedInference},
 		&mserve.Endpoint{Path: "/v1/openai/v1/chat/completions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openAISvc.HandleChatCompletions},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleListSessions},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleCreateSession},
@@ -968,6 +974,8 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/retention", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetRetention},
 		&mserve.Endpoint{Path: "/v1/chat/retention", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveRetention},
 		&mserve.Endpoint{Path: "/v1/chat/retention/purge", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleBulkPurge},
+		&mserve.Endpoint{Path: "/v1/chat/reliability/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetReliabilityPreferences},
+		&mserve.Endpoint{Path: "/v1/chat/reliability/preferences", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveReliabilityPreferences},
 		&mserve.Endpoint{Path: tunnel.PeerForwardPath, Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Internal: true, Handler: hub.HandlePeerForward},
 		&mserve.Endpoint{Path: "/v1/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: auditStore.ListHandler(policy, keys)},
 		&mserve.Endpoint{Path: "/v1/info/version", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: buildinfo.Handler},

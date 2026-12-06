@@ -1420,6 +1420,27 @@ paths:
       operationId: streamExternalAppInference
       responses:
         '200': { description: Streamed NDJSON inference through LMA for an authorized external app }
+  /v1/ext/inference/managed:
+    post:
+      operationId: managedExternalAppInference
+      description: Opt-in buffered managed inference with reliability policy validation, typed report, and zero rejected draft leakage. Does not alter native Ollama proxy endpoints or create chat history.
+      responses:
+        '200': { description: Policy-accepted managed inference response with typed reliability report and usage }
+        '400': { description: Invalid reliability config, schema, or request payload }
+        '401': { description: Invalid or expired app token }
+        '403': { description: Connector, model, verifier, or cross-device transfer denied by app/share grant }
+        '408': { description: Request canceled or deadline exceeded }
+        '422': { description: Output rejected or abstained by reliability policy (no rejected draft content returned) }
+        '503': { description: Connector offline or fallback/verifier unavailable }
+  /v1/chat/reliability/preferences:
+    get:
+      operationId: getReliabilityPreferences
+      responses:
+        '200': { description: Scoped user/project/conversation reliability preferences, effective policy, and server ceilings }
+    put:
+      operationId: saveReliabilityPreferences
+      responses:
+        '200': { description: Updated scoped reliability preference and newly resolved effective policy }
   /v1/item-shares:
     get:
       operationId: listItemShares

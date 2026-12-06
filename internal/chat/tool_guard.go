@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/DarlingGoose/lma/internal/reliability"
 )
 
 const (
@@ -56,6 +58,46 @@ func (b *ToolCallBudget) ClampOutput(raw string) string {
 	}
 	b.totalBytes += len(raw)
 	return raw
+}
+
+// ValidateToolArguments is a pre-execution deterministic hook that validates
+// tool call arguments against the tool's declared JSON schema before approval
+// or dispatch. Invalid arguments are rejected before any tool executes.
+func ValidateToolArguments(def map[string]any, args map[string]any) error {
+	if def == nil {
+		return nil
+	}
+	fn, _ := def["function"].(map[string]any)
+	if fn == nil {
+		return nil
+	}
+	params, _ := fn["parameters"].(map[string]any)
+	if len(params) == 0 {
+		return nil
+	}
+	issues := reliability.ValidateMapAgainstSchema(params, args, reliability.SchemaOptions{})
+	if len(issues) == 0 {
+		return nil
+	}
+	msgs := make([]string, 0, len(issues))
+	for _, iss := range issues {
+		if iss.Path != "" && iss.Path != "$" {
+			msgs = append(msgs, fmt.Sprintf("%s: %s", iss.Path, iss.Message))
+		} else {
+			msgs = append(msgs, iss.Message)
+		}
+	}
+	return fmt.Errorf("invalid tool arguments: %s", strings.Join(msgs, "; "))
+}
+
+func findToolDefinition(defs []map[string]any, alias string) map[string]any {
+	for _, def := range defs {
+		fn, _ := def["function"].(map[string]any)
+		if name, _ := fn["name"].(string); name == alias {
+			return def
+		}
+	}
+	return nil
 }
 
 // IsReadOnlyBuiltInTool returns true for side-effect-free built-in read tools

@@ -11,11 +11,11 @@ const expanded = ref(false)
 
 const latestEvent = computed(() => props.events[props.events.length - 1] ?? null)
 const hasError = computed(() => props.events.some(e => e.kind === 'error' || e.status === 'failed'))
-const hasRunningTool = computed(() => props.events.some(e => (e.kind === 'tool' || e.kind === 'compaction') && e.status === 'running'))
+const hasRunningTool = computed(() => props.events.some(e => (e.kind === 'tool' || e.kind === 'compaction' || e.kind === 'verification' || e.kind === 'repair') && e.status === 'running'))
 
 // Meaningful steps to show when expanded (skip noisy duplicate status transitions)
 const detailSteps = computed(() =>
-  props.events.filter(e => e.kind === 'tool' || e.kind === 'compaction' || e.kind === 'connection' || e.kind === 'error' || e.kind === 'cancelled'),
+  props.events.filter(e => e.kind === 'tool' || e.kind === 'compaction' || e.kind === 'verification' || e.kind === 'repair' || e.kind === 'connection' || e.kind === 'error' || e.kind === 'cancelled'),
 )
 
 const headlineLabel = computed(() => {
@@ -25,10 +25,15 @@ const headlineLabel = computed(() => {
   if (last.kind === 'cancelled') return 'Stopped'
   if (!props.streaming) {
     const toolCount = props.events.filter(e => e.kind === 'tool').length
+    const verCount = props.events.filter(e => e.kind === 'verification' || e.kind === 'repair').length
+    if (toolCount > 0 && verCount > 0) return `Used ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'} · verified`
     if (toolCount > 0) return `Used ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}`
+    if (verCount > 0) return `Checked (${verCount} ${verCount === 1 ? 'step' : 'steps'})`
     return `${detailSteps.value.length || props.events.length} ${(detailSteps.value.length || props.events.length) === 1 ? 'step' : 'steps'}`
   }
   const lower = last.label.toLowerCase()
+  if (lower.includes('verif')) return 'Verifying…'
+  if (lower.includes('repair')) return 'Repairing…'
   if (lower.includes('generating')) return 'Streaming…'
   if (lower.includes('waiting')) return 'Thinking…'
   if (lower.includes('finalizing')) return 'Finishing…'
@@ -56,6 +61,8 @@ function iconFor(ev: ActivityEventItem): string {
   if (ev.kind === 'cancelled') return 'i-lucide-square'
   if (ev.kind === 'tool') return 'i-lucide-wrench'
   if (ev.kind === 'compaction') return 'i-lucide-layers'
+  if (ev.kind === 'verification') return 'i-lucide-shield-check'
+  if (ev.kind === 'repair') return 'i-lucide-sparkles'
   if (ev.kind === 'connection') return 'i-lucide-route'
   return 'i-lucide-check-circle-2'
 }

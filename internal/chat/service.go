@@ -23,6 +23,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/pluginoauth"
+	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/routing"
 	"github.com/DarlingGoose/lma/internal/shares"
 	"github.com/DarlingGoose/lma/internal/tunnel"
@@ -47,9 +48,11 @@ type Service struct {
 	Files                *files.Service
 	OpenCode             *opencode.WorkspaceHTTPService
 	ModelContextLookup   func(ctx context.Context, connectorID, modelName string) (mode string, maxTokens int, ok bool)
-	Shares               *shares.Service
-	FollowUps            FollowUpQueueStore
-	Hub                  *tunnel.Hub
+	Shares                *shares.Service
+	FollowUps             FollowUpQueueStore
+	ReliabilityPrefs      *ReliabilityPreferencesStore
+	ReliabilityServerCaps *reliability.ServerConstraints
+	Hub                   *tunnel.Hub
 	Policy               authz.Policy
 	SessionUser          func(*http.Request) (*session.UserSessionData, error)
 	Speed                *SpeedTracker
@@ -621,10 +624,16 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			FilePath string `json:"file_path"`
 			Content  string `json:"content"`
 		} `json:"active_document"`
-		OpenCodeSession *openCodeSessionRef `json:"opencode_session"`
+		OpenCodeSession *openCodeSessionRef     `json:"opencode_session"`
+		Reliability     *TurnReliabilityRequest `json:"reliability,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	relPolicy, relDelivery, relErr := ResolveTurnReliability(req.Reliability, s.ReliabilityServerCaps)
+	if relErr != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_reliability_config", relErr.Error())
 		return
 	}
 	if convPathID := pathVar(r, "conversationId"); convPathID != "" && req.ConversationID == "" {
@@ -647,6 +656,15 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	if !proj.IsModelAllowed(req.Model) {
 		writeErr(w, http.StatusForbidden, "project_model_forbidden", fmt.Sprintf("model %q is not allowed in project %q", req.Model, proj.Name))
 		return
+	}
+	if s.ReliabilityPrefs != nil {
+		if resolvedPrefs, prefErr := s.resolveScopedPreferences(r.Context(), userID, projID, req.ConversationID, req.Reliability); prefErr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_reliability_config", prefErr.Error())
+			return
+		} else {
+			relPolicy = resolvedPrefs.Effective
+			relDelivery = resolvedPrefs.EffectiveDeliv
+		}
 	}
 
 	// Resolve explicit pin or Auto connector selection with digest/capability & authorization checks.
@@ -1475,6 +1493,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	var (
 		assistantText     strings.Builder
 		sourceRefs        []sourceRef
+		evidenceLedger    = reliability.NewEvidenceLedger(projID, reliability.DefaultEvidenceLimits())
 		toolRecords       []datastore.ToolCallRecord
 		finalUsage        *datastore.TurnUsage
 		interrupted       bool
@@ -1487,6 +1506,29 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		triedConnectors   = []string{activeConnectorID}
 		activeModel       = req.Model
 	)
+
+	emitAssistantDelta := func(delta string) {
+		if !emittedOutput {
+			emittedOutput = true
+			sendEvent("status", map[string]any{"state": "generating"})
+		}
+		if relDelivery == DeliveryModeVerifiedOnly {
+			// Bound buffered candidate text in verified_only mode and withhold
+			// text_delta emission until reliability policy accepts the output.
+			if assistantText.Len() < MaxVerifiedBufferBytes {
+				remaining := MaxVerifiedBufferBytes - assistantText.Len()
+				chunk, _ := reliability.TruncateUTF8(delta, remaining)
+				assistantText.WriteString(chunk)
+			}
+			return
+		}
+		assistantText.WriteString(delta)
+		if relDelivery == DeliveryModeProvisional {
+			sendEvent("text_delta", map[string]any{"delta": delta, "provisional": true})
+			return
+		}
+		sendEvent("text_delta", map[string]any{"delta": delta})
+	}
 
 	for round := 0; round <= MaxToolRounds; round++ {
 		sendEvent("status", map[string]any{"state": "waiting_for_model"})
@@ -1508,14 +1550,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		roundText, roundThinking, roundToolCalls, roundUsage, streamErr := s.streamOllamaRound(
 			turnCtx, actor, activeConnectorID, activeModel, ollamaMessages, toolsForRound,
-			func(delta string) {
-				if !emittedOutput {
-					emittedOutput = true
-					sendEvent("status", map[string]any{"state": "generating"})
-				}
-				assistantText.WriteString(delta)
-				sendEvent("text_delta", map[string]any{"delta": delta})
-			},
+			emitAssistantDelta,
 			notifyThinking, requestedContextTokens,
 		)
 		// If the selected model does not support tool calling and no output was emitted yet,
@@ -1525,14 +1560,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			ollamaTools = nil
 			roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
 				turnCtx, actor, activeConnectorID, activeModel, ollamaMessages, nil,
-				func(delta string) {
-					if !emittedOutput {
-						emittedOutput = true
-						sendEvent("status", map[string]any{"state": "generating"})
-					}
-					assistantText.WriteString(delta)
-					sendEvent("text_delta", map[string]any{"delta": delta})
-				},
+				emitAssistantDelta,
 				notifyThinking, requestedContextTokens,
 			)
 		}
@@ -1562,14 +1590,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				})
 				roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
 					turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, toolsForRound,
-					func(delta string) {
-						if !emittedOutput {
-							emittedOutput = true
-							sendEvent("status", map[string]any{"state": "generating"})
-						}
-						assistantText.WriteString(delta)
-						sendEvent("text_delta", map[string]any{"delta": delta})
-					},
+					emitAssistantDelta,
 					notifyThinking, requestedContextTokens,
 				)
 			}
@@ -1586,10 +1607,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			)
 			continuedText, _, _, continueUsage, continueErr := s.streamOllamaRound(
 				turnCtx, actor, activeConnectorID, req.Model, continueMessages, nil,
-				func(delta string) {
-					assistantText.WriteString(delta)
-					sendEvent("text_delta", map[string]any{"delta": delta})
-				}, nil, requestedContextTokens,
+				emitAssistantDelta, nil, requestedContextTokens,
 			)
 			if continueUsage != nil {
 				finalUsage = continueUsage
@@ -1670,6 +1688,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				if !exists || !IsReadOnlyBuiltInTool(spec) || spec.ServerID == "lma_files" {
 					continue
 				}
+				if ValidateToolArguments(findToolDefinition(ollamaTools, tc.Function.Name), tc.Function.Arguments) != nil {
+					continue
+				}
 				pwg.Add(1)
 				go func(i int, sp allowedToolSpec, callArgs map[string]any) {
 					defer pwg.Done()
@@ -1724,6 +1745,39 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
 					"content": fmt.Sprintf("You already called %s with identical arguments in this turn. Use the previous result above or try different parameters.", fnName),
+				})
+				continue
+			}
+
+			// Pre-dispatch argument validation against the tool's declared JSON schema.
+			// Invalid arguments never execute or trigger approval prompts.
+			if argErr := ValidateToolArguments(findToolDefinition(ollamaTools, fnName), tc.Function.Arguments); argErr != nil {
+				evidenceLedger.RecordFailedCall(reliability.FailedToolCall{
+					CallID:      callID,
+					ServerID:    spec.ServerID,
+					ToolName:    spec.ToolName,
+					ConnectorID: spec.ConnectorID,
+					Error:       argErr.Error(),
+				})
+				rec := datastore.ToolCallRecord{
+					CallID:      callID,
+					ServerID:    spec.ServerID,
+					ToolName:    spec.ToolName,
+					ConnectorID: spec.ConnectorID,
+					Status:      "failed",
+					Error:       argErr.Error(),
+				}
+				toolRecords = append(toolRecords, rec)
+				sendEvent("tool_failed", map[string]any{
+					"call_id":      callID,
+					"server_id":    spec.ServerID,
+					"tool_name":    spec.ToolName,
+					"connector_id": spec.ConnectorID,
+					"error":        argErr.Error(),
+				})
+				ollamaMessages = append(ollamaMessages, map[string]any{
+					"role":    "tool",
+					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, "error: "+argErr.Error()),
 				})
 				continue
 			}
@@ -2142,6 +2196,13 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			}
 			durMS := time.Since(start).Milliseconds()
 			if toolErr != nil {
+				evidenceLedger.RecordFailedCall(reliability.FailedToolCall{
+					CallID:      callID,
+					ServerID:    spec.ServerID,
+					ToolName:    spec.ToolName,
+					ConnectorID: spec.ConnectorID,
+					Error:       toolErr.Error(),
+				})
 				rec := datastore.ToolCallRecord{
 					CallID:      callID,
 					ServerID:    spec.ServerID,
@@ -2167,6 +2228,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			} else {
 				boundedToolOut := toolBudget.ClampOutput(toolOut)
 				sourceRefs = append(sourceRefs, sourceRefsFromTool(spec.ServerID, spec.ToolName, tc.Function.Arguments, boundedToolOut)...)
+				recordToolEvidence(evidenceLedger, callID, spec.ServerID, spec.ToolName, spec.ConnectorID, tc.Function.Arguments, toolOut, boundedToolOut)
 				summaryPreview := strings.TrimSpace(toolOut)
 				if len(summaryPreview) > 280 {
 					summaryPreview = summaryPreview[:280] + "…"
@@ -2207,14 +2269,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		})
 		_, _, _, synthUsage, synthErr := s.streamOllamaRound(
 			turnCtx, actor, activeConnectorID, req.Model, synthMessages, nil,
-			func(delta string) {
-				if !emittedOutput {
-					emittedOutput = true
-					sendEvent("status", map[string]any{"state": "generating"})
-				}
-				assistantText.WriteString(delta)
-				sendEvent("text_delta", map[string]any{"delta": delta})
-			},
+			emitAssistantDelta,
 			nil, requestedContextTokens,
 		)
 		if synthUsage != nil {
@@ -2232,11 +2287,39 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sendEvent("status", map[string]any{"state": "finalizing"})
-	if sourced := appendSources(assistantText.String(), sourceRefs); sourced != assistantText.String() {
-		suffix := strings.TrimPrefix(sourced, assistantText.String())
-		assistantText.WriteString(suffix)
-		sendEvent("text_delta", map[string]any{"delta": suffix})
+	var relSchema json.RawMessage
+	var persistRelPolicy datastore.ReliabilityPersistencePolicy
+	if req.Reliability != nil {
+		relSchema = req.Reliability.Schema
+		persistRelPolicy.StoreContent = req.Reliability.StoreEvidenceContent
 	}
+	coordinator := NewDefaultFinalizationCoordinator(
+		chatModelResolver{svc: s, originConnectorID: activeConnectorID, originModel: req.Model},
+		chatModelExecutor{svc: s},
+		nil,
+	)
+	fin := coordinator.Finalize(turnCtx, FinalizeTurnInput{
+		TurnID:          turnID,
+		ProjectID:       projID,
+		Prompt:          req.Content,
+		DraftContent:    assistantText.String(),
+		Model:           req.Model,
+		ConnectorID:     activeConnectorID,
+		Policy:          relPolicy,
+		Delivery:        relDelivery,
+		Schema:          relSchema,
+		Ledger:          evidenceLedger,
+		LegacyRefs:      sourceRefs,
+		ToolRecords:     toolRecords,
+		GenerationUsage: finalUsage,
+		Interrupted:     interrupted,
+		InterruptReason: interruptWhy,
+		PersistPolicy:   persistRelPolicy,
+		Auth:            chatAuthContext{actor: actor, projectID: projID, allowCrossDevice: relPolicy.AllowCrossDeviceTransfer},
+		SendEvent:       sendEvent,
+		ActiveStream:    activeStream,
+	})
+	finalUsage = fin.FinalUsage
 
 	assistantMsg := datastore.Message{
 		ID:                    uuid.NewString(),
@@ -2244,12 +2327,13 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		ProjectID:             projID,
 		TurnID:                turnID,
 		Role:                  "assistant",
-		Content:               assistantText.String(),
+		Content:               fin.FinalContent,
 		Model:                 req.Model,
 		ConnectorID:           req.ConnectorID,
 		InstructionRevisionID: instRevID,
 		ToolCalls:             toolRecords,
 		Usage:                 finalUsage,
+		Reliability:           fin.ReliabilityRecord,
 		Interrupted:           interrupted,
 		InterruptReason:       interruptWhy,
 		CreatedAt:             time.Now().UTC(),
@@ -2273,10 +2357,10 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		if saved, err := backend.AppendMessage(saveCtx, assistantMsg); err == nil {
 			assistantMsg = saved
 		}
-		if interrupted && s.FollowUps.DB != nil && conv.ID != "" {
-			_ = s.FollowUps.PauseAll(saveCtx, conv.ID, userID, "previous turn "+interruptWhy)
+		if fin.PauseFollowUpReason != "" && s.FollowUps.DB != nil && conv.ID != "" {
+			_ = s.FollowUps.PauseAll(saveCtx, conv.ID, userID, fin.PauseFollowUpReason)
 		}
-		if !interrupted && memoryOptIn && strings.TrimSpace(assistantMsg.Content) != "" {
+		if fin.AllowAssistantMemory && memoryOptIn && strings.TrimSpace(assistantMsg.Content) != "" {
 			if savedItems, st := s.saveHeuristicMemoriesSync(saveCtx, backend, projID, userID, conv.ID, assistantMsg.ID, req.Content, memoryAutoConfirm); len(savedItems) > 0 {
 				savedMemoryCount += len(savedItems)
 				savedMemoryStatus = st
@@ -2322,6 +2406,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			"saved_count":    savedMemoryCount,
 			"saved_status":   savedMemoryStatus,
 		}
+	}
+	if fin.ReliabilityRecord != nil {
+		finalPayload["reliability"] = fin.ReliabilityRecord
 	}
 	limitTokens := modelCtxTokens
 	ctxSource := "ollama"
@@ -2401,6 +2488,23 @@ func (s *Service) streamOllamaRound(
 	onThinkingStart func(),
 	numCtx ...int,
 ) (string, string, []ollamaToolCall, *datastore.TurnUsage, error) {
+	opts := ollamaRoundOptions{}
+	if len(numCtx) > 0 && numCtx[0] > 0 {
+		opts.NumCtx = numCtx[0]
+	}
+	return s.streamOllamaRoundWithOptions(ctx, actor, connectorID, model, messages, tools, onDelta, onThinkingStart, opts)
+}
+
+func (s *Service) streamOllamaRoundWithOptions(
+	ctx context.Context,
+	actor authz.Principal,
+	connectorID, model string,
+	messages []map[string]any,
+	tools []map[string]any,
+	onDelta func(string),
+	onThinkingStart func(),
+	opts ollamaRoundOptions,
+) (string, string, []ollamaToolCall, *datastore.TurnUsage, error) {
 	reqBody := map[string]any{
 		"model":    model,
 		"messages": messages,
@@ -2409,8 +2513,21 @@ func (s *Service) streamOllamaRound(
 	if len(tools) > 0 {
 		reqBody["tools"] = tools
 	}
-	if len(numCtx) > 0 && numCtx[0] > 0 {
-		reqBody["options"] = map[string]any{"num_ctx": numCtx[0]}
+	if len(bytes.TrimSpace(opts.Format)) > 0 {
+		reqBody["format"] = json.RawMessage(opts.Format)
+	}
+	ollamaOpts := map[string]any{}
+	if opts.NumCtx > 0 {
+		ollamaOpts["num_ctx"] = opts.NumCtx
+	}
+	if opts.Temperature != nil {
+		ollamaOpts["temperature"] = *opts.Temperature
+	}
+	if opts.MaxTokens > 0 {
+		ollamaOpts["num_predict"] = opts.MaxTokens
+	}
+	if len(ollamaOpts) > 0 {
+		reqBody["options"] = ollamaOpts
 	}
 	wireBody, err := json.Marshal(reqBody)
 	if err != nil {

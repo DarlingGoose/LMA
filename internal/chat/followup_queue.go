@@ -80,6 +80,21 @@ func (a *ActiveTurnStream) Publish(event string, payload any) {
 	a.mu.Unlock()
 }
 
+// ReplaceProvisionalText removes previously buffered provisional text_delta
+// events so reconnecting clients receive only the authoritative replacement.
+func (a *ActiveTurnStream) ReplaceProvisionalText(_ string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	filtered := make([]ReplayEvent, 0, len(a.Events))
+	for _, ev := range a.Events {
+		if ev.Event == "text_delta" {
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	a.Events = filtered
+}
+
 func (a *ActiveTurnStream) Finish() {
 	a.mu.Lock()
 	a.Running = false

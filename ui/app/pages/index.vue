@@ -18,11 +18,14 @@ import type {
   PendingFollowUp,
   ProjectPresenceMember,
   RoutePreviewResponse,
+  TurnReliabilityOverride,
   UserInstructions,
 } from '~/types/api'
 
 const api = useApi()
 const toast = useToast()
+const { prefs: reliabilityPrefs, fetchPreferences: fetchReliabilityPrefs } = useReliabilityPreferences()
+const turnReliabilityOverride = ref<TurnReliabilityOverride>({})
 const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
 const { workspaces, projects, activeProject, activeProjectId, isLocalOffline, selectProject, refreshAll: refreshWorkspaces } = useWorkspaceContext()
 const {
@@ -737,20 +740,68 @@ async function watchSharedConversation(conversationId: string, skipOpen = false)
 // Smart auto-scroll for the message list
 const messagesContainerRef = ref<HTMLElement | null>(null)
 const userScrolledUp = ref(false)
+let lastScrollTop = 0
+let lastTouchY: number | null = null
+let programmaticScroll = false
+
+function handleMessagesWheel(e: WheelEvent) {
+  if (e.deltaY < 0) {
+    userScrolledUp.value = true
+  }
+}
+
+function handleMessagesTouchStart(e: TouchEvent) {
+  lastTouchY = e.touches[0]?.clientY ?? null
+}
+
+function handleMessagesTouchMove(e: TouchEvent) {
+  const y = e.touches[0]?.clientY
+  if (y == null) return
+  if (lastTouchY != null && y > lastTouchY + 2) {
+    // Finger dragging downward scrolls the viewport upward toward earlier messages.
+    userScrolledUp.value = true
+  }
+  lastTouchY = y
+}
 
 function handleMessagesScroll() {
   const el = messagesContainerRef.value
   if (!el) return
-  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-  userScrolledUp.value = distFromBottom > 120
+  const currentTop = el.scrollTop
+  const distFromBottom = el.scrollHeight - currentTop - el.clientHeight
+  if (programmaticScroll) {
+    lastScrollTop = currentTop
+    return
+  }
+  if (currentTop < lastScrollTop - 2) {
+    // Any intentional upward scroll immediately pauses auto-scroll.
+    userScrolledUp.value = true
+  } else if (distFromBottom <= 24) {
+    // Re-engage auto-scroll only when the user returns to the bottom.
+    userScrolledUp.value = false
+  }
+  lastScrollTop = currentTop
 }
 
 function scrollToBottom(force = false) {
-  if (!force && userScrolledUp.value) return
+  if (force) {
+    userScrolledUp.value = false
+  } else if (userScrolledUp.value) {
+    return
+  }
   nextTick(() => {
+    if (!force && userScrolledUp.value) return
     const el = messagesContainerRef.value
-    if (el) {
-      el.scrollTop = el.scrollHeight
+    if (!el) return
+    programmaticScroll = true
+    el.scrollTop = el.scrollHeight
+    lastScrollTop = el.scrollTop
+    if (import.meta.client) {
+      requestAnimationFrame(() => {
+        programmaticScroll = false
+      })
+    } else {
+      programmaticScroll = false
     }
   })
 }
@@ -1247,11 +1298,25 @@ const slashCommands = computed<SlashCommandItem[]>(() => {
       icon: 'i-lucide-link',
     },
     {
+      command: 'remember',
+      usage: 'remember [fact | chat]',
+      description: 'Save a fact immediately, or run with no args to extract memories from this chat',
+      category: 'Tools',
+      icon: 'i-lucide-bookmark-plus',
+    },
+    {
       command: 'memory',
       usage: 'memory <query>',
       description: 'Search your opt-in project memories',
       category: 'Tools',
       icon: 'i-lucide-brain',
+    },
+    {
+      command: 'forget',
+      usage: 'forget <topic>',
+      description: 'Find and delete a saved memory',
+      category: 'Tools',
+      icon: 'i-lucide-eraser',
     },
     {
       command: 'time',
@@ -1370,7 +1435,9 @@ function handleSlashCommand(command: string, args: string) {
       lines.push('- `/fetch <url>` — Fetch and summarize a web page (`web_fetch`)')
       lines.push('- `/slides <topic>` — Generate an interactive Markdown slide presentation in chat')
       lines.push('- `/files [question]` — Attach/upload files or ask about your sandboxed directory')
+      lines.push('- `/remember [fact]` — Save a fact immediately, or omit the fact (`/remember` or `/remember chat`) to extract durable memories from this conversation')
       lines.push('- `/memory <query>` — Search opt-in project memories')
+      lines.push('- `/forget <topic>` — Find and delete a saved memory')
       lines.push('- `/compact`, `/divided`, `/new` — Compact chat, open Divided Work, or start a new chat')
       if (mcpAvailableTools.value.length > 0) {
         lines.push(`- **Connected MCP tools**: ${mcpAvailableTools.value.map(t => `\`/${t.toolName}\``).join(', ')}`)
@@ -1461,9 +1528,63 @@ function handleSlashCommand(command: string, args: string) {
     sendMessage(q ? `Use docs_search to answer this about Local Model Anywhere: ${q}` : 'Use docs_search to summarize Local Model Anywhere features.')
     return
   }
+  if (cmd === 'remember') {
+    const lowerQ = q.toLowerCase()
+    if (!q || lowerQ === 'this' || lowerQ === 'chat' || lowerQ === 'conversation' || lowerQ === 'this chat') {
+      ensureBuiltinEnabled('builtin::lma_builtin::memory_search')
+      sendMessage(
+        'Review this conversation and extract any durable facts, user preferences, goals, tools/workflows, or important decisions worth remembering long-term. '
+        + 'First check existing memories with lma_memory__search to avoid duplicates, then save each new durable item using lma_memory__remember (with concise, self-contained statements). '
+        + 'Finally, list the exact memories you saved (or tell me if nothing new needed saving).',
+      )
+      return
+    }
+    void (async () => {
+      try {
+        const saved = await api.request<{ id: string; content: string; category?: string; status?: string }>('/v1/chat/memories', {
+          method: 'POST',
+          body: {
+            project_id: activeProjectId.value || undefined,
+            status: 'confirmed',
+            category: 'fact',
+            content: q,
+            source_conversation_id: activeConversationId.value || '',
+            retain_on_chat_delete: true,
+          },
+        })
+        toast.add({
+          title: 'Saved to memory',
+          description: saved.content || q,
+          color: 'success',
+        })
+        messages.value.push({
+          id: `mem-saved-${Date.now()}`,
+          role: 'assistant',
+          content: `Saved to long-term memory: **${saved.content || q}** *(Manage in [Settings → Memory](/settings?tab=memory))*`,
+        })
+        scrollToBottom(true)
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        const disabled = /memory_disabled|memory_opt_in/i.test(msg)
+        toast.add({
+          title: disabled ? 'Long-term memory is turned off' : 'Could not save memory',
+          description: disabled
+            ? 'Enable opt-in memory in Settings → Memory first.'
+            : msg,
+          color: 'warning',
+        })
+      }
+    })()
+    return
+  }
   if (cmd === 'memory') {
     ensureBuiltinEnabled('builtin::lma_builtin::memory_search')
     sendMessage(q ? `Use memory_search to check my saved memories about: ${q}` : 'Search my saved memories.')
+    return
+  }
+  if (cmd === 'forget') {
+    ensureBuiltinEnabled('builtin::lma_builtin::memory_search')
+    sendMessage(q ? `Use lma_memory__search to find my saved memories about "${q}" and use lma_memory__forget to remove the matching one.` : 'Search my saved memories and ask me which one to forget.')
     return
   }
   if (cmd === 'time') {
@@ -2321,6 +2442,12 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
   if (codingWorkspaceOpen.value && codingSession.value) {
     body.opencode_session = codingSession.value
   }
+  if (turnReliabilityOverride.value.mode || turnReliabilityOverride.value.delivery) {
+    body.reliability = {
+      ...(turnReliabilityOverride.value.mode ? { mode: turnReliabilityOverride.value.mode } : {}),
+      ...(turnReliabilityOverride.value.delivery ? { delivery: turnReliabilityOverride.value.delivery } : {}),
+    }
+  }
 
   if (
     activeArtifact.value
@@ -2388,10 +2515,30 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
         } else if (ev.event === 'status') {
           pushRunActivity('status', String(payload.state || 'working').replace(/_/g, ' '), payload.detail, 'running')
         } else if (ev.event === 'text_delta') {
+          if (payload.provisional) {
+            assistantMsg.provisional = true
+          }
           assistantMsg.content += String(payload.delta ?? payload.content ?? '')
           if (isViewingRun()) {
             scrollToBottom()
           }
+        } else if (ev.event === 'verification_started') {
+          pushRunActivity('verification', `Verifying response (${payload.mode || 'managed'})`, undefined, 'running')
+        } else if (ev.event === 'verification_check') {
+          const checkStatus = payload.status === 'failed' || payload.status === 'error' ? 'failed' : 'completed'
+          pushRunActivity('verification', `Check ${payload.validator || 'validator'}: ${payload.status || 'done'}`, payload.error_code ? String(payload.error_code) : undefined, checkStatus)
+        } else if (ev.event === 'repair_started') {
+          pushRunActivity('repair', `Repairing response (attempt ${payload.attempt || 1})`, payload.model ? String(payload.model) : undefined, 'running')
+        } else if (ev.event === 'response_replaced') {
+          assistantMsg.provisional = false
+          assistantMsg.content = String(payload.content ?? '')
+          pushRunActivity('verification', 'Response updated after verification', payload.reason ? String(payload.reason) : undefined, 'completed')
+          if (isViewingRun()) {
+            scrollToBottom()
+          }
+        } else if (ev.event === 'verification_finished') {
+          const finStatus = payload.outcome === 'rejected' || payload.outcome === 'error' ? 'failed' : 'completed'
+          pushRunActivity('verification', `Verification ${payload.outcome || 'finished'}`, payload.error_code ? String(payload.error_code) : undefined, finStatus)
         } else if (ev.event === 'tool_approval_required') {
           const callId = String(payload.call_id || '')
           const serverId = String(payload.server_id || '')
@@ -2500,6 +2647,10 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           if (codingWorkspaceOpen.value) codingRefreshKey.value++
           if (payload.message?.content !== undefined) {
             assistantMsg.content = String(payload.message.content)
+          }
+          assistantMsg.provisional = false
+          if (payload.reliability || payload.message?.reliability) {
+            assistantMsg.reliability = payload.reliability || payload.message.reliability
           }
           assistantMsg.interrupted = Boolean(payload.interrupted)
           assistantMsg.interrupt_reason = String(payload.message?.interrupt_reason || '')
@@ -3025,7 +3176,7 @@ onMounted(async () => {
       // Ignore malformed stored policies.
     }
   }
-  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata(), refreshPreferences(), loadUserFilePrefs()])
+  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata(), refreshPreferences(), loadUserFilePrefs(), fetchReliabilityPrefs(activeProjectId.value || undefined)])
   await loadConversations()
   void reconcileStalePendingApprovals()
   await syncPresence()
@@ -4021,6 +4172,9 @@ onMounted(async () => {
         ref="messagesContainerRef"
         class="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-5 py-4 space-y-4"
         @scroll="handleMessagesScroll"
+        @wheel.passive="handleMessagesWheel"
+        @touchstart.passive="handleMessagesTouchStart"
+        @touchmove.passive="handleMessagesTouchMove"
       >
         <div
           v-if="messages.length === 0"
@@ -4102,10 +4256,24 @@ onMounted(async () => {
               :compact="!msg.content"
             />
 
+            <div
+              v-if="msg.provisional"
+              class="mb-1.5 inline-flex items-center gap-1.5 rounded-full bg-warning/15 px-2.5 py-0.5 text-[11px] font-medium text-warning"
+            >
+              <UIcon name="i-lucide-shield-alert" class="size-3" />
+              Provisional draft — verifying…
+            </div>
+
             <MarkdownRenderer
               v-if="msg.content"
               :content="msg.content"
               :streaming="streaming && msgIdx === messages.length - 1"
+            />
+            <ReliabilityReportCard
+              v-if="msg.role === 'assistant' && msg.reliability"
+              :record="msg.reliability"
+              :can-retry="!streaming && msgIdx === messages.length - 1 && msgIdx > 0 && messages[msgIdx - 1]?.role === 'user'"
+              @retry="() => { const prev = messages[msgIdx - 1]; if (prev?.content) sendMessage(prev.content) }"
             />
             <p v-if="msg.interrupted && msg.content" class="mt-2 text-xs text-warning">
               {{ msg.interrupt_reason === 'output_limit'
@@ -4329,6 +4497,22 @@ onMounted(async () => {
             :checkpoint="cp"
           />
         </div>
+
+        <!-- Floating Jump to Latest button when user scrolls up -->
+        <div
+          v-if="userScrolledUp && messages.length > 0"
+          class="sticky bottom-2 flex justify-center pointer-events-none z-10"
+        >
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="solid"
+            icon="i-lucide-arrow-down"
+            :label="streaming ? 'Jump to live output' : 'Jump to bottom'"
+            class="pointer-events-auto shadow-md rounded-full"
+            @click="scrollToBottom(true)"
+          />
+        </div>
       </div>
 
       <!-- Composer (pinned to bottom of dynamic viewport on mobile & desktop) -->
@@ -4404,7 +4588,10 @@ onMounted(async () => {
             :effective-instructions-preview="effectiveInstructionsPreview"
             :prefill-prompt="prefillPrompt"
             :slash-commands="slashCommands"
+            :reliability-override="turnReliabilityOverride"
+            :effective-reliability-mode="reliabilityPrefs?.effective?.mode ?? 'off'"
             @send="sendMessage"
+            @update-reliability-override="(v) => { turnReliabilityOverride = v }"
             @slash-command="handleSlashCommand"
             @queue-follow-up="queueFollowUp"
             @update-follow-up="updateFollowUp"

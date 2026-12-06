@@ -151,6 +151,37 @@ func (s *Service) resolveChatRoute(
 	return dec, &connRec, nil
 }
 
+// ResolveReliabilityRoute resolves an authorized connector and model for a
+// reliability workload role (verification, claim extraction, repair,
+// classification) by re-evaluating actor grants, connector inventory,
+// residency, pins, and cross-device policy on every call.
+func (s *Service) ResolveReliabilityRoute(
+	ctx context.Context,
+	actor authz.Principal,
+	req routing.WorkloadRouteRequest,
+) (routing.WorkloadRouteDecision, *tunnel.ConnectorRecord, error) {
+	candidates, err := s.buildRoutingCandidates(ctx, actor)
+	if err != nil {
+		return routing.WorkloadRouteDecision{Role: req.Role, FallbackUnavailable: true, Reason: err.Error()}, nil, err
+	}
+	dec, routeErr := routing.SelectForWorkload(req, candidates)
+	if routeErr != nil || dec.Selected == nil {
+		return dec, nil, routeErr
+	}
+	connRec, err := s.Connectors.GetConnector(ctx, dec.Selected.ConnectorID)
+	if err != nil {
+		return dec, nil, err
+	}
+	if err := s.Policy.Check(ctx, actor, authz.Resource{
+		ScopeKind:   authz.UserScope,
+		ScopeID:     connRec.OwnerUserID,
+		ConnectorID: connRec.ID,
+	}, authz.ModelUse); err != nil {
+		return routing.WorkloadRouteDecision{Role: req.Role, Reason: "forbidden"}, nil, authz.ErrForbidden
+	}
+	return dec, &connRec, nil
+}
+
 // HandleRoutePreview serves POST /v1/routing/preview.
 func (s *Service) HandleRoutePreview(w http.ResponseWriter, r *http.Request) {
 	userID, ok := s.requireBrowserUser(w, r)

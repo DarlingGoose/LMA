@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AttachmentRef, ConnectorFileEntry, PendingFollowUp } from '~/types/api'
+import type { AttachmentRef, ConnectorFileEntry, PendingFollowUp, ReliabilityDelivery, ReliabilityMode, TurnReliabilityOverride } from '~/types/api'
 
 export interface SlashCommandItem {
   command: string
@@ -19,6 +19,8 @@ const props = defineProps<{
   effectiveInstructionsPreview?: string
   prefillPrompt?: string
   slashCommands?: SlashCommandItem[]
+  reliabilityOverride?: TurnReliabilityOverride
+  effectiveReliabilityMode?: ReliabilityMode
 }>()
 
 const emit = defineEmits<{
@@ -35,7 +37,29 @@ const emit = defineEmits<{
   addAttachment: [att: AttachmentRef]
   removeAttachment: [fileId: string]
   openAttach: []
+  updateReliabilityOverride: [override: TurnReliabilityOverride]
 }>()
+
+const reliabilityMenuOpen = ref(false)
+const activeRelLabel = computed(() => {
+  const mode = props.reliabilityOverride?.mode
+  if (!mode) return `Reliability: ${props.effectiveReliabilityMode || 'off'}`
+  return `Reliability: ${mode} (override)`
+})
+
+function setRelMode(mode: ReliabilityMode | undefined) {
+  emit('updateReliabilityOverride', {
+    ...props.reliabilityOverride,
+    mode,
+  })
+}
+
+function setRelDelivery(delivery: ReliabilityDelivery | undefined) {
+  emit('updateReliabilityOverride', {
+    ...props.reliabilityOverride,
+    delivery,
+  })
+}
 
 const api = useApi()
 const draft = ref(props.prefillPrompt || '')
@@ -773,7 +797,7 @@ defineExpose({
 
       <!-- Desktop toolbar row (hidden on mobile to keep the 1-row pill compact) -->
       <div class="hidden sm:flex mt-2 items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1.5 relative">
           <UButton
             type="button"
             :color="attachTrayOpen ? 'primary' : 'neutral'"
@@ -784,6 +808,68 @@ defineExpose({
             :aria-expanded="attachTrayOpen"
             @click="toggleAttachTray"
           />
+          <UButton
+            type="button"
+            :color="reliabilityOverride?.mode && reliabilityOverride.mode !== 'off' ? 'primary' : 'neutral'"
+            :variant="reliabilityMenuOpen || (reliabilityOverride?.mode && reliabilityOverride.mode !== 'off') ? 'soft' : 'ghost'"
+            size="xs"
+            icon="i-lucide-shield-check"
+            :label="activeRelLabel"
+            :aria-expanded="reliabilityMenuOpen"
+            aria-label="Per-turn reliability override"
+            @click="reliabilityMenuOpen = !reliabilityMenuOpen"
+          />
+          <div
+            v-if="reliabilityMenuOpen"
+            role="dialog"
+            aria-label="Per-turn reliability settings"
+            class="absolute left-0 bottom-full mb-2 z-50 w-72 rounded-xl border border-default bg-elevated p-3 shadow-xl text-xs space-y-2.5"
+          >
+            <div class="flex items-center justify-between">
+              <span class="font-medium text-highlighted">Turn reliability override</span>
+              <button
+                type="button"
+                class="text-muted hover:text-highlighted cursor-pointer"
+                aria-label="Close reliability override"
+                @click="reliabilityMenuOpen = false"
+              >
+                <UIcon name="i-lucide-x" class="size-3.5" />
+              </button>
+            </div>
+            <p class="text-[11px] text-muted">
+              Fast adds deterministic checks (0 extra model calls). Balanced and Strict add verification/repair latency and use only your authorized connectors.
+            </p>
+            <div class="space-y-1">
+              <div class="text-[11px] font-medium text-toned">Mode</div>
+              <div class="grid grid-cols-5 gap-1">
+                <button
+                  v-for="opt in [undefined, 'off', 'fast', 'balanced', 'strict'] as Array<ReliabilityMode | undefined>"
+                  :key="opt ?? 'inherit'"
+                  type="button"
+                  class="rounded px-1.5 py-1 text-[11px] border transition cursor-pointer"
+                  :class="reliabilityOverride?.mode === opt ? 'border-primary bg-primary/15 text-primary font-medium' : 'border-default/60 text-muted hover:text-highlighted'"
+                  @click="setRelMode(opt)"
+                >
+                  {{ opt ?? 'Auto' }}
+                </button>
+              </div>
+            </div>
+            <div class="space-y-1">
+              <div class="text-[11px] font-medium text-toned">Delivery</div>
+              <div class="grid grid-cols-4 gap-1">
+                <button
+                  v-for="opt in [undefined, 'live', 'provisional', 'verified_only'] as Array<ReliabilityDelivery | undefined>"
+                  :key="opt ?? 'inherit'"
+                  type="button"
+                  class="rounded px-1.5 py-1 text-[10px] border transition cursor-pointer"
+                  :class="reliabilityOverride?.delivery === opt ? 'border-primary bg-primary/15 text-primary font-medium' : 'border-default/60 text-muted hover:text-highlighted'"
+                  @click="setRelDelivery(opt)"
+                >
+                  {{ opt === 'verified_only' ? 'Verified' : (opt ?? 'Auto') }}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="flex items-center gap-2">

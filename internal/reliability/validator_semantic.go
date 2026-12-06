@@ -1,0 +1,438 @@
+package reliability
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// CriticOptions bounds batching and prompt sizes for LLMCriticVerifier.
+type CriticOptions struct {
+	MaxClaimsPerBatch int
+	MaxTotalClaims    int
+	MaxPromptBytes    int
+	MaxEvidenceBytes  int
+	MaxResponseTokens int
+	Temperature       *float64
+}
+
+func (o CriticOptions) withDefaults() CriticOptions {
+	if o.MaxClaimsPerBatch <= 0 {
+		o.MaxClaimsPerBatch = 8
+	}
+	if o.MaxTotalClaims <= 0 {
+		o.MaxTotalClaims = 32
+	}
+	if o.MaxPromptBytes <= 0 {
+		o.MaxPromptBytes = 2048
+	}
+	if o.MaxEvidenceBytes <= 0 {
+		o.MaxEvidenceBytes = 12 * 1024
+	}
+	if o.MaxResponseTokens <= 0 {
+		o.MaxResponseTokens = 1024
+	}
+	if o.Temperature == nil {
+		zero := 0.0
+		o.Temperature = &zero
+	}
+	return o
+}
+
+// LLMCriticVerifier performs bounded, tool-free semantic claim verification
+// using an injected authorized ModelResolver and ModelExecutor.
+type LLMCriticVerifier struct {
+	Options CriticOptions
+}
+
+// NewLLMCriticVerifier constructs an LLMCriticVerifier with conservative defaults.
+func NewLLMCriticVerifier(opts CriticOptions) *LLMCriticVerifier {
+	return &LLMCriticVerifier{Options: opts.withDefaults()}
+}
+
+// Verify evaluates bounded batches of claims against untrusted evidence.
+// Open-domain claims with no evidence (for non-creative profiles) report unknown
+// without invoking an LLM so model agreement is never mistaken for proof.
+func (v *LLMCriticVerifier) Verify(ctx context.Context, vctx ValidatorContext, req SemanticRequest) (SemanticResult, error) {
+	opts := v.Options.withDefaults()
+	result := SemanticResult{
+		PromptVersion: SemanticPromptVersion,
+		Profile:       req.Profile,
+	}
+
+	if err := ctx.Err(); err != nil {
+		return result, wrapContextError(err)
+	}
+	if len(req.Claims) == 0 {
+		result.CoverageLimitations = append(result.CoverageLimitations, "no_claims_to_verify")
+		return result, nil
+	}
+
+	// For open-domain claims with no evidence (outside creative instruction compliance),
+	// report unknown instead of mistaking model agreement for factual proof.
+	if len(req.Evidence) == 0 && req.Profile != ProfileCreative {
+		result.CoverageLimitations = append(result.CoverageLimitations, "no_evidence_for_open_domain_claims")
+		for _, cl := range req.Claims {
+			result.Verdicts = append(result.Verdicts, ClaimVerification{
+				ClaimID: cl.ID,
+				Verdict: VerdictUnknown,
+				Reason:  "no evidence provided for open-domain claim",
+			})
+			result.CheckedClaims++
+		}
+		return result, nil
+	}
+
+	if vctx.Executor == nil || vctx.Resolver == nil {
+		return result, NewError(ErrCodeModelUnavailable, "semantic verifier requires configured model resolver and executor")
+	}
+
+	// Enforce cross-device privacy opt-in from both policy and AuthContext.
+	allowCrossDevice := vctx.Policy.AllowCrossDeviceTransfer && vctx.Auth != nil && vctx.Auth.AllowCrossDevice()
+
+	resolved, err := vctx.Resolver.Resolve(ctx, vctx.Auth, ModelResolveRequest{
+		Role:                   RoleVerification,
+		AvoidModel:             &req.GeneratorModel,
+		RequireIndependent:     vctx.Policy.RequireIndependentVerifier,
+		AllowCrossDevice:       allowCrossDevice,
+		AllowSameModelFallback: vctx.Policy.AllowSameModelFallback,
+	})
+	if err != nil {
+		return result, err
+	}
+	if resolved.CrossDevice && !allowCrossDevice {
+		return result, NewError(ErrCodeCrossDeviceDenied, "cross-device verification transfer is not permitted")
+	}
+
+	independent := isIndependentModel(req.GeneratorModel, resolved)
+	if vctx.Policy.RequireIndependentVerifier && !independent {
+		return result, NewError(ErrCodeModelUnavailable, "independent verifier model required by policy but unavailable")
+	}
+
+	result.ModelUsed = resolved.Model
+	result.Independent = independent
+	if !independent {
+		result.CoverageLimitations = append(result.CoverageLimitations, "self_check_verifier")
+	}
+
+	// Cap total claims to preserve context and budget bounds.
+	claimsToCheck := req.Claims
+	if len(claimsToCheck) > opts.MaxTotalClaims {
+		result.OmittedClaims = len(claimsToCheck) - opts.MaxTotalClaims
+		claimsToCheck = claimsToCheck[:opts.MaxTotalClaims]
+		result.CoverageLimitations = append(result.CoverageLimitations, fmt.Sprintf("claims_truncated_omitted:%d", result.OmittedClaims))
+	}
+
+	evidenceIndex := make(map[string]EvidenceItem, len(req.Evidence))
+	for _, ev := range req.Evidence {
+		evidenceIndex[ev.ID] = ev
+	}
+
+	for start := 0; start < len(claimsToCheck); start += opts.MaxClaimsPerBatch {
+		if err := ctx.Err(); err != nil {
+			return result, wrapContextError(err)
+		}
+		end := min(start+opts.MaxClaimsPerBatch, len(claimsToCheck))
+		batch := claimsToCheck[start:end]
+
+		if vctx.Budget != nil {
+			if err := vctx.Budget.CheckDuration(); err != nil {
+				result.OmittedClaims += len(claimsToCheck) - start
+				return result, err
+			}
+			if err := vctx.Budget.ConsumeModelCalls(1); err != nil {
+				result.OmittedClaims += len(claimsToCheck) - start
+				return result, err
+			}
+		}
+
+		batchReq := req
+		batchReq.Claims = batch
+		sysPrompt, userPrompt := buildSemanticPrompt(batchReq, opts.MaxPromptBytes, opts.MaxEvidenceBytes)
+
+		resp, err := vctx.Executor.Execute(ctx, vctx.Auth, ModelRequest{
+			Role:               RoleVerification,
+			Target:             resolved.Model,
+			SystemPrompt:       sysPrompt,
+			Prompt:             userPrompt,
+			MaxTokens:          opts.MaxResponseTokens,
+			Temperature:        opts.Temperature,
+			JSONSchema:         SemanticVerifierOutputSchema,
+			AllowTools:         false, // Strictly no tools or side effects during verification.
+			RequireIndependent: vctx.Policy.RequireIndependentVerifier,
+			Grant:              resolved.Grant,
+		})
+		if err != nil {
+			return result, err
+		}
+
+		result.Usage.ModelCalls++
+		tokens := resp.TotalTokens()
+		if tokens > 0 {
+			result.Usage.Tokens += tokens
+			if vctx.Budget != nil {
+				if err := vctx.Budget.ConsumeTokens(tokens); err != nil {
+					return result, err
+				}
+			}
+		}
+		if resp.Model.Model != "" {
+			result.ModelUsed = resp.Model
+		}
+
+		batchVerdicts, batchLimitations := parseAndValidateCriticOutput(resp.Content, batch, evidenceIndex)
+		result.Verdicts = append(result.Verdicts, batchVerdicts...)
+		result.CheckedClaims += len(batch)
+		for _, lim := range batchLimitations {
+			result.CoverageLimitations = appendUniqueString(result.CoverageLimitations, lim)
+		}
+	}
+
+	return result, nil
+}
+
+type rawCriticOutput struct {
+	Verdicts []ClaimVerification `json:"verdicts"`
+}
+
+func parseAndValidateCriticOutput(raw string, batch []Claim, evidenceIndex map[string]EvidenceItem) ([]ClaimVerification, []string) {
+	var limitations []string
+
+	schemaCheck, err := ValidateJSONAgainstSchema(SemanticVerifierOutputSchema, []byte(raw), SchemaOptions{})
+	if err != nil || schemaCheck.Status != StatusPassed {
+		limitations = append(limitations, "malformed_verifier_output")
+		return markBatchUnverifiable(batch, "verifier returned malformed or schema-invalid output"), limitations
+	}
+
+	var parsed rawCriticOutput
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		limitations = append(limitations, "malformed_verifier_output")
+		return markBatchUnverifiable(batch, "failed to decode verifier JSON"), limitations
+	}
+
+	byClaimID := make(map[string]ClaimVerification, len(parsed.Verdicts))
+	for _, v := range parsed.Verdicts {
+		id := strings.TrimSpace(v.ClaimID)
+		if id == "" {
+			continue
+		}
+		if _, dup := byClaimID[id]; dup {
+			// Conflicting duplicate verdict for the same claim -> unverifiable.
+			byClaimID[id] = ClaimVerification{
+				ClaimID: id,
+				Verdict: VerdictUnverifiable,
+				Reason:  "verifier returned duplicate verdicts for claim",
+			}
+			limitations = appendUniqueString(limitations, "duplicate_verifier_verdict")
+			continue
+		}
+		byClaimID[id] = v
+	}
+
+	out := make([]ClaimVerification, 0, len(batch))
+	for _, cl := range batch {
+		v, ok := byClaimID[cl.ID]
+		if !ok || !v.Verdict.Valid() {
+			limitations = appendUniqueString(limitations, "incomplete_verifier_verdicts")
+			out = append(out, ClaimVerification{
+				ClaimID: cl.ID,
+				Verdict: VerdictUnverifiable,
+				Reason:  "verifier omitted or returned invalid verdict for claim",
+			})
+			continue
+		}
+
+		// Independently verify that every evidence_id cited by the critic exists in the ledger.
+		if len(evidenceIndex) > 0 {
+			badRef := false
+			for _, evID := range v.EvidenceIDs {
+				if _, exists := evidenceIndex[evID]; !exists {
+					badRef = true
+					break
+				}
+			}
+			for _, ex := range v.Excerpts {
+				if _, exists := evidenceIndex[ex.EvidenceID]; !exists {
+					badRef = true
+					break
+				}
+			}
+			if badRef {
+				limitations = appendUniqueString(limitations, "verifier_cited_unknown_evidence")
+				v.Verdict = VerdictUnverifiable
+				v.Reason = "verifier cited unknown evidence ID"
+			}
+		}
+
+		out = append(out, v)
+	}
+	return out, limitations
+}
+
+func markBatchUnverifiable(batch []Claim, reason string) []ClaimVerification {
+	out := make([]ClaimVerification, 0, len(batch))
+	for _, cl := range batch {
+		out = append(out, ClaimVerification{
+			ClaimID: cl.ID,
+			Verdict: VerdictUnverifiable,
+			Reason:  reason,
+		})
+	}
+	return out
+}
+
+func isIndependentModel(generator ModelRef, resolved ResolvedModel) bool {
+	if resolved.Independent {
+		return true
+	}
+	if generator.Family != "" && resolved.Model.Family != "" {
+		return !strings.EqualFold(generator.Family, resolved.Model.Family)
+	}
+	if generator.Model != "" && resolved.Model.Model != "" {
+		return !strings.EqualFold(generator.Model, resolved.Model.Model)
+	}
+	return false
+}
+
+// SemanticValidator integrates SemanticVerifier, optional ClaimExtractor, and
+// optional ProfileClassifier into the reliability Engine as a non-deterministic Validator.
+type SemanticValidator struct {
+	Verifier   SemanticVerifier
+	Extractor  ClaimExtractor
+	Classifier ProfileClassifier
+}
+
+// NewSemanticValidator constructs a SemanticValidator.
+func NewSemanticValidator(verifier SemanticVerifier, extractor ClaimExtractor, classifier ProfileClassifier) *SemanticValidator {
+	if verifier == nil {
+		verifier = NewLLMCriticVerifier(CriticOptions{})
+	}
+	return &SemanticValidator{
+		Verifier:   verifier,
+		Extractor:  extractor,
+		Classifier: classifier,
+	}
+}
+
+func (v *SemanticValidator) Name() string        { return ValidatorNameSemantic }
+func (v *SemanticValidator) Deterministic() bool { return false }
+
+func (v *SemanticValidator) Validate(ctx context.Context, vctx ValidatorContext, in Input) (CheckResult, error) {
+	if err := ctx.Err(); err != nil {
+		return CheckResult{}, wrapContextError(err)
+	}
+
+	profile := ResolveEffectiveProfile(ctx, vctx.Policy, in, v.Classifier)
+	res := CheckResult{
+		Validator: ValidatorNameSemantic,
+		CheckedScope: []string{
+			"semantic_claim_verification",
+			"profile:" + string(profile),
+			"prompt_version:" + SemanticPromptVersion,
+		},
+	}
+
+	claims := in.Claims
+	var extractionLimitations []string
+	if len(claims) == 0 && v.Extractor != nil {
+		extracted, err := v.Extractor.Extract(ctx, in.Response, in.Ledger)
+		if err != nil {
+			return CheckResult{}, err
+		}
+		validated, _ := ValidateClaims(in.Response, extracted, in.Ledger)
+		claims = validated.Claims
+		extractionLimitations = validated.CoverageLimitations
+	}
+
+	var evidence []EvidenceItem
+	if in.Ledger != nil {
+		evidence = in.Ledger.Items()
+	} else {
+		evidence = in.Evidence
+	}
+
+	semRes, err := v.Verifier.Verify(ctx, vctx, SemanticRequest{
+		Prompt:         in.Prompt,
+		Response:       in.Response,
+		Profile:        profile,
+		Claims:         claims,
+		Evidence:       evidence,
+		GeneratorModel: in.Model,
+	})
+	if err != nil {
+		return CheckResult{}, err
+	}
+
+	if semRes.ModelUsed.Model != "" {
+		m := semRes.ModelUsed
+		res.ModelUsed = &m
+	}
+	res.Independent = semRes.Independent
+	res.Usage = semRes.Usage
+	res.UncheckedScope = append(res.UncheckedScope, extractionLimitations...)
+	res.UncheckedScope = append(res.UncheckedScope, semRes.CoverageLimitations...)
+	if semRes.OmittedClaims > 0 {
+		res.UncheckedScope = appendUniqueString(res.UncheckedScope, fmt.Sprintf("omitted_claims:%d", semRes.OmittedClaims))
+	}
+
+	var contradicted int
+	var unverifiable int
+	for _, vd := range semRes.Verdicts {
+		switch vd.Verdict {
+		case VerdictSupported:
+			// Supported claim; no issue.
+		case VerdictContradicted:
+			contradicted++
+			res.Issues = append(res.Issues, Issue{
+				Code:        "semantic_contradiction",
+				Severity:    SeverityError,
+				Validator:   ValidatorNameSemantic,
+				ClaimID:     vd.ClaimID,
+				EvidenceIDs: vd.EvidenceIDs,
+				Message:     nonEmptyOr(vd.Reason, fmt.Sprintf("claim %s contradicted by evidence", vd.ClaimID)),
+			})
+		case VerdictUnknown:
+			unverifiable++
+			res.Issues = append(res.Issues, Issue{
+				Code:      "open_domain_unknown",
+				Severity:  SeverityWarning,
+				Validator: ValidatorNameSemantic,
+				ClaimID:   vd.ClaimID,
+				Message:   nonEmptyOr(vd.Reason, fmt.Sprintf("claim %s cannot be verified without evidence", vd.ClaimID)),
+			})
+		default:
+			unverifiable++
+			res.Issues = append(res.Issues, Issue{
+				Code:        "semantic_unverifiable",
+				Severity:    SeverityWarning,
+				Validator:   ValidatorNameSemantic,
+				ClaimID:     vd.ClaimID,
+				EvidenceIDs: vd.EvidenceIDs,
+				Message:     nonEmptyOr(vd.Reason, fmt.Sprintf("claim %s verdict is %s", vd.ClaimID, vd.Verdict)),
+			})
+		}
+	}
+
+	if contradicted > 0 {
+		res.Status = StatusFailed
+		res.Summary = fmt.Sprintf("%d claim(s) contradicted by evidence", contradicted)
+		return res, nil
+	}
+	if unverifiable > 0 || semRes.OmittedClaims > 0 || len(semRes.Verdicts) == 0 {
+		res.Status = StatusUnverifiable
+		res.Summary = fmt.Sprintf("%d claim(s) unverifiable/unknown (%d omitted)", unverifiable, semRes.OmittedClaims)
+		return res, nil
+	}
+
+	res.Status = StatusPassed
+	res.Summary = fmt.Sprintf("all %d checked claim(s) supported by evidence", semRes.CheckedClaims)
+	return res, nil
+}
+
+func nonEmptyOr(s, fallback string) string {
+	if strings.TrimSpace(s) != "" {
+		return s
+	}
+	return fallback
+}
