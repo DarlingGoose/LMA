@@ -651,6 +651,13 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		OAuthResolver: pluginOAuthResolver,
 		Files:         &filesSvc,
 		OpenCode:      &openCodeWS,
+		ModelContextLookup: func(ctx context.Context, connectorID, modelName string) (string, int, bool) {
+			rec, ok, err := modelSvc.Store.GetModelContextSetting(ctx, connectorID, modelName)
+			if err != nil || !ok {
+				return "", 0, false
+			}
+			return rec.ContextMode, rec.ContextMaxTokens, true
+		},
 		Shares:     &shareSvc,
 		FollowUps:  followUpStore,
 		Hub:        hub,
@@ -794,6 +801,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/default-model", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetDefaultModel},
 		&mserve.Endpoint{Path: "/v1/models/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleGetPreferences},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleListModels},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/context", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetModelContext},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull/preflight", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePreflight},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/pull", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandlePullModel},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/{modelName}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleDeleteModel},

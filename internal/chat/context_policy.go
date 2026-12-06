@@ -10,8 +10,8 @@ func ContextTargetTokens(mode string, maxTokens, allocated, supported, estimated
 	if maxTokens < 4096 {
 		maxTokens = 8192
 	}
-	if maxTokens > 131072 {
-		maxTokens = 131072
+	if maxTokens > 262144 {
+		maxTokens = 262144
 	}
 	if supported > 0 && maxTokens > supported {
 		maxTokens = supported

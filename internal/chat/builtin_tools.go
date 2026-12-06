@@ -968,6 +968,96 @@ func (s *Service) validatePublicWebURL(rawURL string) (*url.URL, error) {
 	return u, nil
 }
 
+const maxDownloadImageBytes = 15 << 20 // 15 MiB
+
+func imageExtForMIME(mimeType string) (string, bool) {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	switch base {
+	case "image/png":
+		return ".png", true
+	case "image/jpeg", "image/jpg":
+		return ".jpg", true
+	case "image/webp":
+		return ".webp", true
+	case "image/gif":
+		return ".gif", true
+	case "image/svg+xml":
+		return ".svg", true
+	case "image/avif":
+		return ".avif", true
+	case "image/bmp":
+		return ".bmp", true
+	case "image/x-icon", "image/vnd.microsoft.icon":
+		return ".ico", true
+	default:
+		return "", false
+	}
+}
+
+func (s *Service) downloadImageFromPublicURL(ctx context.Context, rawURL string) ([]byte, string, string, error) {
+	parsed, err := s.validatePublicWebURL(rawURL)
+	if err != nil {
+		return nil, "", "", err
+	}
+	var transport http.RoundTripper
+	if s.WebHTTPClient != nil {
+		transport = s.WebHTTPClient.Transport
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   25 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			_, verr := s.validatePublicWebURL(req.URL.String())
+			return verr
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		return nil, "", "", err
+	}
+	req.Header.Set("User-Agent", "LMA-ImageFetch/1.0")
+	req.Header.Set("Accept", "image/*,*/*;q=0.5")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("download image: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", "", fmt.Errorf("download image failed with HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadImageBytes+1))
+	if err != nil {
+		return nil, "", "", fmt.Errorf("read image response: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, "", "", errors.New("downloaded image is empty")
+	}
+	if len(data) > maxDownloadImageBytes {
+		return nil, "", "", fmt.Errorf("image exceeds maximum allowed size (%d MiB)", maxDownloadImageBytes>>20)
+	}
+
+	ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	ext, ok := imageExtForMIME(ct)
+	if !ok {
+		detected := http.DetectContentType(data)
+		ext, ok = imageExtForMIME(detected)
+		if ok {
+			ct = detected
+		} else if strings.Contains(strings.ToLower(string(data[:min(len(data), 512)])), "<svg") {
+			ct = "image/svg+xml"
+			ext = ".svg"
+			ok = true
+		}
+	}
+	if !ok {
+		return nil, "", "", fmt.Errorf("URL did not return a supported image (content-type: %q)", ct)
+	}
+	return data, strings.Split(ct, ";")[0], ext, nil
+}
+
 func (s *Service) runBuiltinWebFetch(ctx context.Context, args map[string]any) (string, error) {
 	rawURL, _ := args["url"].(string)
 	rawURL = strings.TrimSpace(rawURL)

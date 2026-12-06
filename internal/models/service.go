@@ -29,6 +29,8 @@ type ModelView struct {
 	ContextLength            int        `json:"context_length,omitempty"`
 	MaxContextLength         int        `json:"max_context_length,omitempty"`
 	RecommendedContextLength int        `json:"recommended_context_length,omitempty"`
+	ConfiguredContextMode    string     `json:"configured_context_mode,omitempty"`
+	ConfiguredContextLength  int        `json:"configured_context_length,omitempty"`
 	Loaded                   bool       `json:"loaded"`
 	Capabilities             []string   `json:"capabilities,omitempty"`
 	CapabilitySource         string     `json:"capability_source"`
@@ -135,6 +137,7 @@ func (s Service) HandleListModels(w http.ResponseWriter, r *http.Request) {
 	inspectBudgetCtx, cancelInspect := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancelInspect()
 	inspectedCount := 0
+	ctxSettings, _ := s.Store.ListModelContextSettings(r.Context(), connectorID)
 
 	items := make([]ModelView, 0, len(models))
 	for _, m := range models {
@@ -189,10 +192,89 @@ func (s Service) HandleListModels(w http.ResponseWriter, r *http.Request) {
 		if mv.MaxContextLength > 0 && mv.RecommendedContextLength > mv.MaxContextLength {
 			mv.RecommendedContextLength = mv.MaxContextLength
 		}
+		if cs, ok := ctxSettings[m.Name]; ok && cs.ContextMaxTokens > 0 {
+			mv.ConfiguredContextMode = cs.ContextMode
+			mv.ConfiguredContextLength = cs.ContextMaxTokens
+		}
 		items = append(items, mv)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+}
+
+// HandleSetModelContext serves PUT /v1/connectors/{connectorId}/models/context.
+// Strictly owner-only: saves or clears a per-model context window override for a connector.
+func (s Service) HandleSetModelContext(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireBrowserPrincipal(w, r)
+	if !ok {
+		return
+	}
+	connectorID := mux.Vars(r)["connectorId"]
+	if _, err := uuid.Parse(connectorID); err != nil {
+		http.Error(w, "invalid connector id", http.StatusBadRequest)
+		return
+	}
+	rec, err := s.Connectors.GetConnector(r.Context(), connectorID)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if rec.OwnerUserID != principal.UserID {
+		http.Error(w, "only the connector owner can configure model context size", http.StatusForbidden)
+		return
+	}
+	if err := s.Policy.Check(r.Context(), principal, authz.Resource{ScopeKind: authz.UserScope, ScopeID: rec.OwnerUserID, ConnectorID: rec.ID}, authz.ModelManage); err != nil {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	var req struct {
+		Model     string `json:"model"`
+		Name      string `json:"name"`
+		Mode      string `json:"mode"`       // "recommended" | "auto" | "fixed"
+		MaxTokens int    `json:"max_tokens"` // 0 = device recommended
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	modelName := strings.TrimSpace(req.Model)
+	if modelName == "" {
+		modelName = strings.TrimSpace(req.Name)
+	}
+	if modelName == "" {
+		http.Error(w, "model name is required", http.StatusBadRequest)
+		return
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	maxTokens := req.MaxTokens
+	if mode == "recommended" || maxTokens <= 0 {
+		mode = ""
+		maxTokens = 0
+	} else {
+		if mode != "fixed" {
+			mode = "auto"
+		}
+		if maxTokens < 2048 {
+			maxTokens = 2048
+		}
+		if maxTokens > 262144 {
+			maxTokens = 262144
+		}
+	}
+
+	if err := s.Store.SetModelContextSetting(r.Context(), connectorID, modelName, mode, maxTokens); err != nil {
+		http.Error(w, "could not save model context setting", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"connector_id":              connectorID,
+		"model":                     modelName,
+		"configured_context_mode":   mode,
+		"configured_context_length": maxTokens,
+	})
 }
 
 // HandleSetPreferred serves PUT /v1/connectors/{connectorId}/prefer.

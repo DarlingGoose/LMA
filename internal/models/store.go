@@ -96,6 +96,14 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			updated_at DATETIME(6) NOT NULL,
 			PRIMARY KEY (user_id, connector_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_connector_model_context_settings (
+			connector_id CHAR(36) NOT NULL,
+			model_name VARCHAR(255) NOT NULL,
+			context_mode VARCHAR(16) NOT NULL DEFAULT 'auto',
+			context_max_tokens INT NOT NULL DEFAULT 0,
+			updated_at DATETIME(6) NOT NULL,
+			PRIMARY KEY (connector_id, model_name)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS lma_inference_usage (
 			id CHAR(36) PRIMARY KEY,
 			connector_id CHAR(36) NOT NULL,
@@ -330,6 +338,82 @@ func (s Store) GetPreferredConnector(ctx context.Context, userID string) (string
 		return "", nil
 	}
 	return id, err
+}
+
+// ModelContextSetting stores an owner-configured per-connector, per-model
+// context window override. ContextMaxTokens <= 0 means use the device-recommended cap.
+type ModelContextSetting struct {
+	ConnectorID      string
+	ModelName        string
+	ContextMode      string // "auto" | "fixed"
+	ContextMaxTokens int
+}
+
+func (s Store) SetModelContextSetting(ctx context.Context, connectorID, modelName, mode string, maxTokens int) error {
+	if s.DB == nil {
+		return nil
+	}
+	if maxTokens <= 0 || mode == "" || mode == "recommended" {
+		_, err := s.DB.ExecContext(ctx,
+			`DELETE FROM lma_connector_model_context_settings WHERE connector_id=? AND model_name=?`,
+			connectorID, modelName,
+		)
+		return err
+	}
+	if mode != "fixed" {
+		mode = "auto"
+	}
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO lma_connector_model_context_settings (connector_id, model_name, context_mode, context_max_tokens, updated_at)
+		 VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))
+		 ON DUPLICATE KEY UPDATE context_mode=VALUES(context_mode), context_max_tokens=VALUES(context_max_tokens), updated_at=UTC_TIMESTAMP(6)`,
+		connectorID, modelName, mode, maxTokens,
+	)
+	return err
+}
+
+func (s Store) GetModelContextSetting(ctx context.Context, connectorID, modelName string) (ModelContextSetting, bool, error) {
+	if s.DB == nil {
+		return ModelContextSetting{}, false, nil
+	}
+	var out ModelContextSetting
+	out.ConnectorID = connectorID
+	out.ModelName = modelName
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT context_mode, context_max_tokens FROM lma_connector_model_context_settings WHERE connector_id=? AND model_name=?`,
+		connectorID, modelName,
+	).Scan(&out.ContextMode, &out.ContextMaxTokens)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ModelContextSetting{}, false, nil
+	}
+	if err != nil {
+		return ModelContextSetting{}, false, err
+	}
+	return out, true, nil
+}
+
+func (s Store) ListModelContextSettings(ctx context.Context, connectorID string) (map[string]ModelContextSetting, error) {
+	if s.DB == nil {
+		return map[string]ModelContextSetting{}, nil
+	}
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT model_name, context_mode, context_max_tokens FROM lma_connector_model_context_settings WHERE connector_id=?`,
+		connectorID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]ModelContextSetting{}
+	for rows.Next() {
+		var rec ModelContextSetting
+		rec.ConnectorID = connectorID
+		if err := rows.Scan(&rec.ModelName, &rec.ContextMode, &rec.ContextMaxTokens); err != nil {
+			return nil, err
+		}
+		out[rec.ModelName] = rec
+	}
+	return out, rows.Err()
 }
 
 func (s Store) RecordUsage(ctx context.Context, connectorID, modelName, actorKind, actorID, operation string, statusCode int) {
