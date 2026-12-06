@@ -382,6 +382,37 @@ func newConnectCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			watchFilesPath := filesCfgPath
+			if watchFilesPath == "" && (!filesExplicit || enableFiles) {
+				if defPath, err := files.DefaultConfigPath(); err == nil {
+					watchFilesPath = defPath
+				}
+			}
+			watchOpenCodePath := opencodeCfgPath
+			if watchOpenCodePath == "" && (!opencodeExplicit || enableOpenCode) {
+				if defPath, err := opencode.DefaultConfigPath(); err == nil {
+					watchOpenCodePath = defPath
+				}
+			}
+			watchWebPath := webCfgPath
+			if watchWebPath == "" && (!webExplicit || enableWeb) {
+				if defPath, err := webmcp.DefaultConfigPath(); err == nil {
+					watchWebPath = defPath
+				}
+			}
+			watchPluginsDir := ""
+			if enablePlugins {
+				watchPluginsDir = pluginsDir
+			}
+			newConfigHotReloader(agent, hotReloadOpts{
+				FilesPath:    watchFilesPath,
+				OpenCodePath: watchOpenCodePath,
+				WebPath:      watchWebPath,
+				PluginsDir:   watchPluginsDir,
+				PluginRunner: pluginRunner,
+				Logger:       logger,
+			}).start(runCtx)
+
 			fmt.Fprintf(
 				cmd.OutOrStdout(),
 				"Connecting device %s (profile %s) to %s [services: %s]...\n",

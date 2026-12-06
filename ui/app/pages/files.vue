@@ -33,9 +33,119 @@ const entries = ref<ConnectorFileEntry[]>([])
 const quota = ref<QuotaInfo | null>(null)
 const auditEntries = ref<FileAuditEntry[]>([])
 const loading = ref(false)
+const refreshing = ref(false)
 const uploading = ref(false)
 const errorNotice = ref('')
 const showAudit = ref(false)
+
+// Explorer sidebar folder tree state
+const sidebarOpen = ref(true)
+const treeExpanded = ref<Record<string, boolean>>({})
+const treeChildren = ref<Record<string, Array<{ name: string; path: string }>>>({})
+const treeLoading = ref<Record<string, boolean>>({})
+let browseSeq = 0
+
+function treeKey(connectorId: string, path: string): string {
+  return `${connectorId}::${path}`
+}
+
+async function loadTreeChildren(connectorId: string, path: string, force = false) {
+  if (!connectorId) return
+  const key = treeKey(connectorId, path)
+  if (!force && Object.prototype.hasOwnProperty.call(treeChildren.value, key)) {
+    return
+  }
+  if (treeLoading.value[key]) return
+  treeLoading.value = { ...treeLoading.value, [key]: true }
+  try {
+    const res = await api.request<{ entries?: ConnectorFileEntry[] }>(
+      `/v1/connectors/${encodeURIComponent(connectorId)}/files`,
+      {
+        query: {
+          path: path || undefined,
+          sort: 'name',
+          limit: 200,
+          offset: 0,
+        },
+      },
+    )
+    const dirs = (res.entries ?? [])
+      .filter(e => e.is_dir)
+      .map(e => ({ name: e.name, path: e.path }))
+    treeChildren.value = { ...treeChildren.value, [key]: dirs }
+  } catch {
+    if (!Object.prototype.hasOwnProperty.call(treeChildren.value, key)) {
+      treeChildren.value = { ...treeChildren.value, [key]: [] }
+    }
+  } finally {
+    const next = { ...treeLoading.value }
+    delete next[key]
+    treeLoading.value = next
+  }
+}
+
+async function toggleTreeNode(connectorId: string, path: string) {
+  const key = treeKey(connectorId, path)
+  const nextExpanded = !treeExpanded.value[key]
+  treeExpanded.value = { ...treeExpanded.value, [key]: nextExpanded }
+  if (nextExpanded) {
+    await loadTreeChildren(connectorId, path)
+  }
+}
+
+async function selectTreeNode(connectorId: string, path: string) {
+  const switchedConnector = selectedConnectorId.value !== connectorId
+  selectedConnectorId.value = connectorId
+  const key = treeKey(connectorId, path)
+  if (!treeExpanded.value[key]) {
+    treeExpanded.value = { ...treeExpanded.value, [key]: true }
+  }
+  await browse(path, true, { silent: false })
+  if (switchedConnector || !Object.prototype.hasOwnProperty.call(treeChildren.value, key)) {
+    void loadTreeChildren(connectorId, path)
+  }
+}
+
+function expandAncestors(connectorId: string, path: string) {
+  if (!connectorId) return
+  const updates: Record<string, boolean> = { [treeKey(connectorId, '')]: true }
+  const parts = path.split('/').filter(Boolean)
+  let acc = ''
+  for (const part of parts) {
+    acc = acc ? `${acc}/${part}` : part
+    updates[treeKey(connectorId, acc)] = true
+  }
+  treeExpanded.value = { ...treeExpanded.value, ...updates }
+}
+
+async function refreshTree() {
+  const expandedKeys = Object.keys(treeExpanded.value).filter(k => treeExpanded.value[k])
+  await Promise.all(
+    expandedKeys.map((k) => {
+      const idx = k.indexOf('::')
+      if (idx === -1) return Promise.resolve()
+      return loadTreeChildren(k.slice(0, idx), k.slice(idx + 2), true)
+    }),
+  )
+}
+
+function toggleSidebar() {
+  sidebarOpen.value = !sidebarOpen.value
+  if (import.meta.client) {
+    try {
+      localStorage.setItem('lma-files-sidebar-open', sidebarOpen.value ? '1' : '0')
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+}
+
+const parentPath = computed<string | null>(() => {
+  const parts = currentPath.value.split('/').filter(Boolean)
+  if (parts.length === 0) return null
+  parts.pop()
+  return parts.join('/')
+})
 
 // Preview modal
 const previewOpen = ref(false)
@@ -70,14 +180,16 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`
 }
 
-async function loadQuota() {
+async function loadQuota(silent = false) {
   if (!selectedConnectorId.value) return
   try {
     quota.value = await api.request<QuotaInfo>(
       `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files/quota`,
     )
   } catch {
-    quota.value = null
+    if (!silent) {
+      quota.value = null
+    }
   }
 }
 
@@ -102,18 +214,28 @@ const totalPages = computed(() => Math.max(1, Math.ceil(totalEntries.value / pag
 const pageStart = computed(() => (totalEntries.value === 0 ? 0 : (currentPage.value - 1) * pageSize.value + 1))
 const pageEnd = computed(() => Math.min(totalEntries.value, (currentPage.value - 1) * pageSize.value + entries.value.length))
 
-async function browse(path = currentPath.value, resetPage = false) {
+async function browse(path = currentPath.value, resetPage = false, opts?: { silent?: boolean }) {
   if (!selectedConnectorId.value) return
+  const silent = Boolean(opts?.silent)
   if (resetPage || path !== currentPath.value) {
     currentPage.value = 1
   }
-  loading.value = true
-  errorNotice.value = ''
+  const seq = ++browseSeq
+  const connectorId = selectedConnectorId.value
+  if (silent) {
+    refreshing.value = true
+  } else {
+    loading.value = true
+    errorNotice.value = ''
+  }
   currentPath.value = path
+  if (!silent) {
+    expandAncestors(connectorId, path)
+  }
   try {
     const offset = (currentPage.value - 1) * pageSize.value
     const res = await api.request<{ entries?: ConnectorFileEntry[]; total?: number }>(
-      `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/files`,
+      `/v1/connectors/${encodeURIComponent(connectorId)}/files`,
       {
         query: {
           path: path || undefined,
@@ -124,25 +246,43 @@ async function browse(path = currentPath.value, resetPage = false) {
         },
       },
     )
-    entries.value = (res.entries ?? []).map(e => ({
+    if (seq !== browseSeq) return
+    const nextEntries = (res.entries ?? []).map(e => ({
       ...e,
-      connector_id: selectedConnectorId.value,
+      connector_id: connectorId,
     }))
-    totalEntries.value = typeof res.total === 'number' ? res.total : entries.value.length
+    entries.value = nextEntries
+    totalEntries.value = typeof res.total === 'number' ? res.total : nextEntries.length
+    errorNotice.value = ''
+
+    // Keep the Explorer sidebar folder cache in sync when browsing page 1 without search
+    if (!searchQuery.value.trim() && currentPage.value === 1 && totalEntries.value <= pageSize.value) {
+      const dirs = nextEntries
+        .filter(e => e.is_dir)
+        .map(e => ({ name: e.name, path: e.path }))
+      treeChildren.value = { ...treeChildren.value, [treeKey(connectorId, path)]: dirs }
+    }
+
     if (currentPage.value > 1 && entries.value.length === 0 && totalEntries.value > 0) {
       currentPage.value = Math.max(1, Math.ceil(totalEntries.value / pageSize.value))
-      await browse(path, false)
+      await browse(path, false, { silent })
       return
     }
-    await loadQuota()
+    await loadQuota(silent)
   } catch (e) {
-    entries.value = []
-    totalEntries.value = 0
-    errorNotice.value = e instanceof Error
-      ? e.message
-      : 'File connector is offline or unavailable. Run `lma connect` on your machine.'
+    if (seq !== browseSeq) return
+    if (!silent) {
+      entries.value = []
+      totalEntries.value = 0
+      errorNotice.value = e instanceof Error
+        ? e.message
+        : 'File connector is offline or unavailable. Run `lma connect` on your machine.'
+    }
   } finally {
-    loading.value = false
+    if (seq === browseSeq) {
+      loading.value = false
+      refreshing.value = false
+    }
   }
 }
 
@@ -286,8 +426,14 @@ function attachToChat(entry: ConnectorFileEntry) {
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 function refreshCurrentDirIfVisible() {
-  if (import.meta.client && document.visibilityState === 'visible' && selectedConnectorId.value && !loading.value) {
-    browse(currentPath.value)
+  if (
+    import.meta.client
+    && document.visibilityState === 'visible'
+    && selectedConnectorId.value
+    && !loading.value
+    && !refreshing.value
+  ) {
+    browse(currentPath.value, false, { silent: true })
   }
 }
 
@@ -296,7 +442,9 @@ watch(
   () => {
     if (!selectedConnectorId.value && fileConnectors.value[0]) {
       selectedConnectorId.value = fileConnectors.value[0].id
+      expandAncestors(fileConnectors.value[0].id, '')
       browse('')
+      void loadTreeChildren(fileConnectors.value[0].id, '')
     }
   },
 )
@@ -308,6 +456,12 @@ onMounted(async () => {
       if (saved === 'grid' || saved === 'list') {
         viewMode.value = saved
       }
+      const savedSidebar = localStorage.getItem('lma-files-sidebar-open')
+      if (savedSidebar === '0') {
+        sidebarOpen.value = false
+      } else if (window.innerWidth < 1024 && savedSidebar === null) {
+        sidebarOpen.value = false
+      }
     } catch {
       // Ignore storage failures.
     }
@@ -316,7 +470,9 @@ onMounted(async () => {
   const first = fileConnectors.value[0]
   if (first) {
     selectedConnectorId.value = first.id
+    expandAncestors(first.id, '')
     await browse('')
+    void loadTreeChildren(first.id, '')
   }
   if (import.meta.client) {
     window.addEventListener('focus', refreshCurrentDirIfVisible)
@@ -338,21 +494,33 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="max-w-6xl w-full mx-auto p-4 sm:p-6 space-y-5">
+  <div class="w-full max-w-7xl mx-auto p-4 sm:p-6 space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h1 class="text-xl font-semibold text-highlighted">Sandboxed Files</h1>
-        <p class="text-sm text-muted">
-          Browse, upload, preview, and attach files from your CLI-approved local directory. Host absolute paths are never exposed.
-        </p>
+      <div class="flex items-start gap-2.5">
+        <UButton
+          color="neutral"
+          variant="outline"
+          size="sm"
+          :icon="sidebarOpen ? 'i-lucide-panel-left-close' : 'i-lucide-panel-left-open'"
+          :aria-label="sidebarOpen ? 'Hide folder sidebar' : 'Show folder sidebar'"
+          class="mt-0.5 shrink-0"
+          @click="toggleSidebar"
+        />
+        <div>
+          <h1 class="text-xl font-semibold text-highlighted">Sandboxed Files</h1>
+          <p class="text-sm text-muted">
+            Browse, upload, preview, and attach files from your CLI-approved local directories. Host absolute paths are never exposed.
+          </p>
+        </div>
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
         <select
+          v-if="!sidebarOpen"
           v-model="selectedConnectorId"
           aria-label="Select file connector"
           class="rounded-md border border-default bg-elevated px-2.5 py-1.5 text-xs text-default"
-          @change="browse('')"
+          @change="selectTreeNode(selectedConnectorId, '')"
         >
           <option value="" disabled>Select connector…</option>
           <option v-for="c in fileConnectors" :key="c.id" :value="c.id">
@@ -389,51 +557,109 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Quota summary -->
-    <div v-if="quota" class="rounded-lg border border-muted bg-elevated px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="font-medium text-highlighted">
-          Root: {{ quota.friendly_root_name }}
-        </span>
-        <UBadge
-          v-if="selectedFileConnector?.capabilities?.files?.allow_execute"
-          color="success"
-          variant="subtle"
-          size="xs"
-        >
-          Go &amp; Python sandbox ready
-        </UBadge>
-        <UBadge
-          v-else
-          color="neutral"
-          variant="subtle"
-          size="xs"
-          title="Enable with: lma files init --execute docker"
-        >
-          Code sandbox: off
-        </UBadge>
-      </div>
-      <span class="text-muted">
-        Used {{ formatBytes(quota.used_bytes) }} / {{ formatBytes(quota.max_total_bytes) }}
-        ({{ formatBytes(quota.remaining_bytes) }} remaining · {{ quota.file_count }}/{{ quota.max_file_count }} files)
-      </span>
-    </div>
+    <div class="flex flex-col lg:flex-row items-start gap-4">
+      <!-- Finder-style Explorer Sidebar -->
+      <aside
+        v-if="sidebarOpen"
+        class="w-full lg:w-64 shrink-0 rounded-xl border border-default bg-elevated/70 overflow-hidden"
+        aria-label="Folder explorer"
+      >
+        <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-muted">
+          <span class="text-[11px] font-semibold uppercase tracking-wider text-muted">
+            Explorer
+          </span>
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="ghost"
+            icon="i-lucide-refresh-cw"
+            aria-label="Refresh folder tree"
+            @click="refreshTree"
+          />
+        </div>
 
-    <UCard class="lma-panel">
-      <template #header>
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <nav class="flex flex-wrap items-center gap-1 text-xs" aria-label="Folder breadcrumb">
-            <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
-              <span v-if="idx > 0" class="text-muted">/</span>
-              <button
-                type="button"
-                class="rounded px-1.5 py-0.5 hover:bg-muted text-default font-medium focus-visible:outline-2 focus-visible:outline-primary"
-                @click="browse(crumb.path)"
-              >
-                {{ crumb.label }}
-              </button>
-            </template>
-          </nav>
+        <div class="p-1.5 max-h-[60vh] lg:max-h-[calc(100vh-14rem)] overflow-y-auto space-y-0.5">
+          <div v-if="fileConnectors.length === 0" class="px-2 py-4 text-xs text-muted text-center">
+            No file connectors online. Run <code class="font-mono">lma connect</code>.
+          </div>
+          <FileTreeNode
+            v-for="c in fileConnectors"
+            :key="c.id"
+            :connector-id="c.id"
+            path=""
+            :label="c.device_name || c.id"
+            :depth="0"
+            :is-root="true"
+            :online="c.connected"
+            :active-connector-id="selectedConnectorId"
+            :active-path="currentPath"
+            :expanded-map="treeExpanded"
+            :children-map="treeChildren"
+            :loading-map="treeLoading"
+            @select="selectTreeNode"
+            @toggle="toggleTreeNode"
+          />
+        </div>
+      </aside>
+
+      <!-- Main Files Workspace -->
+      <div class="min-w-0 flex-1 w-full space-y-4">
+        <!-- Quota summary -->
+        <div v-if="quota" class="rounded-lg border border-muted bg-elevated px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-medium text-highlighted">
+              Root: {{ quota.friendly_root_name }}
+            </span>
+            <UBadge
+              v-if="selectedFileConnector?.capabilities?.files?.allow_execute"
+              color="success"
+              variant="subtle"
+              size="xs"
+            >
+              Go &amp; Python sandbox ready
+            </UBadge>
+            <UBadge
+              v-else
+              color="neutral"
+              variant="subtle"
+              size="xs"
+              title="Enable with: lma files setup"
+            >
+              Code sandbox: off
+            </UBadge>
+          </div>
+          <span class="text-muted">
+            Used {{ formatBytes(quota.used_bytes) }} / {{ formatBytes(quota.max_total_bytes) }}
+            ({{ formatBytes(quota.remaining_bytes) }} remaining · {{ quota.file_count }}/{{ quota.max_file_count }} files)
+          </span>
+        </div>
+
+        <UCard class="lma-panel">
+          <template #header>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-1 min-w-0">
+                <UButton
+                  v-if="parentPath !== null"
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  icon="i-lucide-arrow-up"
+                  aria-label="Parent folder"
+                  @click="browse(parentPath)"
+                />
+                <nav class="flex flex-wrap items-center gap-1 text-xs" aria-label="Folder breadcrumb">
+                  <template v-for="(crumb, idx) in breadcrumbs" :key="crumb.path">
+                    <span v-if="idx > 0" class="text-muted">/</span>
+                    <button
+                      type="button"
+                      class="rounded px-1.5 py-0.5 hover:bg-muted text-default font-medium focus-visible:outline-2 focus-visible:outline-primary"
+                      @click="browse(crumb.path)"
+                    >
+                      {{ crumb.label }}
+                    </button>
+                  </template>
+                </nav>
+              </div>
 
           <form class="flex items-center gap-1.5" @submit.prevent="browse(currentPath, true)">
             <UInput
@@ -695,6 +921,8 @@ onBeforeUnmount(() => {
         </li>
       </ul>
     </UCard>
+      </div>
+    </div>
 
     <!-- Bounded Preview Modal -->
     <UModal v-model:open="previewOpen" :title="previewTitle || 'File Preview'" :ui="{ content: previewAsSlides ? 'sm:max-w-4xl' : undefined }">
