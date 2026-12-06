@@ -137,7 +137,7 @@ async function runPreflight() {
       `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/models/pull/preflight`,
       {
         method: 'POST',
-        body: { model: pullModelName.value.trim() },
+        body: { name: pullModelName.value.trim() },
       },
     )
   } catch (e) {
@@ -146,14 +146,21 @@ async function runPreflight() {
 }
 
 async function confirmPull() {
-  if (!selectedConnectorId.value || !pullModelName.value.trim()) return
+  if (!selectedConnectorId.value || !preflight.value) return
+  const modelName = (preflight.value.name || pullModelName.value).trim()
+  if (!modelName) return
   pulling.value = true
   try {
     await api.request(`/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/models/pull`, {
       method: 'POST',
-      body: { model: pullModelName.value.trim() },
+      body: {
+        name: modelName,
+        preflight_token: preflight.value.preflight_token || '',
+        confirmed: true,
+        acknowledge_memory_warning: Boolean(preflight.value.requires_memory_ack),
+      },
     })
-    toast.add({ title: `Pulled ${pullModelName.value.trim()}`, color: 'success' })
+    toast.add({ title: `Pulled ${modelName}`, color: 'success' })
     pullModelName.value = ''
     preflight.value = null
     await loadModels(selectedConnectorId.value)
@@ -438,17 +445,17 @@ onMounted(async () => {
 
           <UAlert
             v-if="preflight"
-            :color="preflight.allowed ? 'info' : 'error'"
+            :color="preflight.disk_fit === 'insufficient' ? 'error' : preflight.requires_memory_ack || preflight.disk_fit === 'tight' ? 'warning' : 'info'"
             variant="soft"
-            :title="preflight.allowed ? `Ready to pull ${preflight.model}` : `Cannot pull ${preflight.model}`"
-            :description="preflight.reason || (preflight.already_present ? 'Model is already installed.' : 'Disk and policy checks passed.')"
+            :title="preflight.disk_fit === 'insufficient' ? `Cannot pull ${preflight.name}` : `Ready to pull ${preflight.name}`"
+            :description="preflight.assessment_reason || (preflight.estimated_download_bytes === 0 ? 'Model is already installed.' : preflight.estimated_download_bytes ? `Estimated download: ${(preflight.estimated_download_bytes / (1024 ** 3)).toFixed(2)} GB` : 'Disk and memory checks complete.')"
           >
-            <template v-if="preflight.allowed" #actions>
+            <template v-if="preflight.disk_fit !== 'insufficient'" #actions>
               <UButton
                 size="xs"
                 color="primary"
                 :loading="pulling"
-                label="Confirm pull"
+                :label="preflight.requires_memory_ack ? 'Pull anyway' : 'Confirm pull'"
                 @click="confirmPull"
               />
             </template>

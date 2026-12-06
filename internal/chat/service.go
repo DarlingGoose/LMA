@@ -1052,7 +1052,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				lazyCatalog.MarkLoaded(alias)
 			}
 		}
-		ocPrompt := formatOpenCodeSystemPrompt(*req.OpenCodeSession)
+		ocSnapshot := s.buildOpenCodeProjectContext(r.Context(), actor, *req.OpenCodeSession)
+		ocPrompt := formatOpenCodeSystemPrompt(*req.OpenCodeSession, ocSnapshot)
 		if len(ollamaMessages) > 0 && ollamaMessages[0]["role"] == "system" {
 			cur, _ := ollamaMessages[0]["content"].(string)
 			ollamaMessages[0]["content"] = cur + "\n\n" + ocPrompt

@@ -169,12 +169,19 @@ export interface OllamaModelInfo {
 }
 
 export interface ModelPullPreflight {
-  model: string
-  estimated_bytes?: number
-  available_bytes?: number
-  already_present?: boolean
-  allowed: boolean
-  reason?: string
+  name: string
+  connector_id?: string
+  estimated_total_bytes?: number | null
+  estimated_download_bytes?: number | null
+  free_disk_bytes?: number | null
+  disk_headroom_bytes?: number | null
+  disk_fit: 'fits' | 'tight' | 'insufficient' | 'unknown' | string
+  memory_fit?: string
+  memory_confidence?: string
+  assessment_reason?: string
+  requires_memory_ack?: boolean
+  preflight_token?: string
+  expires_at?: string
 }
 
 export interface MCPToolRecord {

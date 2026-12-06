@@ -304,13 +304,21 @@ func (s Service) HandlePreflight(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Name string `json:"name"`
+		Name  string `json:"name"`
+		Model string `json:"model"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "model name is required", http.StatusBadRequest)
 		return
 	}
 	modelName := strings.TrimSpace(req.Name)
+	if modelName == "" {
+		modelName = strings.TrimSpace(req.Model)
+	}
+	if modelName == "" {
+		http.Error(w, "model name is required", http.StatusBadRequest)
+		return
+	}
 
 	est, _ := s.estimator().Estimate(r.Context(), modelName)
 	var downloadBytes *int64
@@ -411,12 +419,20 @@ func (s Service) HandlePullModel(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		Name                     string `json:"name"`
+		Model                    string `json:"model"`
 		PreflightToken           string `json:"preflight_token"`
 		Confirmed                bool   `json:"confirmed"`
 		AcknowledgeMemoryWarning bool   `json:"acknowledge_memory_warning"`
 		OverrideStoragePolicy    bool   `json:"override_storage_policy"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" || !req.Confirmed {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "name, preflight_token, and explicit confirmed=true are required", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		req.Name = strings.TrimSpace(req.Model)
+	}
+	if strings.TrimSpace(req.Name) == "" || !req.Confirmed {
 		http.Error(w, "name, preflight_token, and explicit confirmed=true are required", http.StatusBadRequest)
 		return
 	}
