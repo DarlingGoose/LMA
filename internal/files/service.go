@@ -135,10 +135,18 @@ func (s Service) ListFilesForTool(ctx context.Context, actor authz.Principal, co
 // WriteFileForTool allows the chat engine to write a bounded text file into an
 // authorized sandboxed directory (when AllowWrite is enabled in files.yaml).
 func (s Service) WriteFileForTool(ctx context.Context, actor authz.Principal, connID, relPath, content, convID string) (FileEntry, error) {
+	return s.WriteBytesForTool(ctx, actor, connID, relPath, []byte(content), convID, "lma_files__write")
+}
+
+// WriteBytesForTool allows the chat engine to write bounded binary bytes (such as
+// a downloaded image) into an authorized writable sandboxed directory.
+func (s Service) WriteBytesForTool(ctx context.Context, actor authz.Principal, connID, relPath string, raw []byte, convID, toolName string) (FileEntry, error) {
 	if _, err := SanitizeRelPath(relPath); err != nil {
 		return FileEntry{}, err
 	}
-	raw := []byte(content)
+	if strings.TrimSpace(toolName) == "" {
+		toolName = "lma_files__write"
+	}
 	resp, _, err := s.invokeFileOp(ctx, actor, authz.FilesWrite, connID, FileStreamEnvelope{
 		Op:           "upload",
 		Path:         relPath,
@@ -147,7 +155,7 @@ func (s Service) WriteFileForTool(ctx context.Context, actor authz.Principal, co
 			UserID:         actor.UserID,
 			ConnectorID:    connID,
 			ConversationID: convID,
-			ToolName:       "lma_files__write",
+			ToolName:       toolName,
 		},
 	}, bytes.NewReader(raw))
 	if err != nil {

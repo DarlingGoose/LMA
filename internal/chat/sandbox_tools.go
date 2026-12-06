@@ -37,13 +37,13 @@ func registerSandboxExecTools(
 		"type": "function",
 		"function": map[string]any{
 			"name":        ToolSandboxRunGo,
-			"description": "Run Go code or commands (e.g. `go run`, `go test`, `go mod vendor`) inside an ephemeral hardened Docker container with copies of selected sandboxed files. Requires per-run user approval.",
+			"description": "Run Go code or commands (e.g. `go run`, `go test`, `go mod vendor`) inside an ephemeral hardened Docker container. Chat-attached files are automatically staged into /inputs and /scratch; you can also discover any previously uploaded or existing sandboxed files via `lma_files__list` and request attaching them via `input_files`. Requires per-run user approval.",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code":          map[string]any{"type": "string", "description": "Optional inline Go main.go source to run in /scratch"},
 					"command":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional command args (default: ['go','run','main.go'] or ['go','test','./...'])"},
-					"input_files":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Relative paths of sandboxed files to copy into /scratch and /inputs"},
+					"input_files":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Relative paths of any previously uploaded or existing sandboxed files (from `lma_files__list`) to request attaching into /inputs (read-only) and /scratch (writable). Chat-attached files are included automatically."},
 					"packages":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional Go modules to `go get` (requires allow_network=true)"},
 					"allow_network": map[string]any{"type": "boolean", "description": "Set true only when downloading Go modules; defaults to false (offline)"},
 				},
@@ -61,13 +61,13 @@ func registerSandboxExecTools(
 		"type": "function",
 		"function": map[string]any{
 			"name":        ToolSandboxRunPython,
-			"description": "Run Python code via `uv` inside an ephemeral hardened Docker container with copies of selected sandboxed files. Requires per-run user approval.",
+			"description": "Run Python code via `uv` inside an ephemeral hardened Docker container. Chat-attached files are automatically staged into /inputs and /scratch; you can also discover any previously uploaded or existing sandboxed files via `lma_files__list` and request attaching them via `input_files`. Requires per-run user approval.",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"code":          map[string]any{"type": "string", "description": "Optional inline Python script.py source to run in /scratch"},
 					"command":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional command passed to `uv run` (e.g. ['python','script.py'])"},
-					"input_files":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Relative paths of sandboxed files to copy into /scratch and /inputs"},
+					"input_files":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Relative paths of any previously uploaded or existing sandboxed files (from `lma_files__list`) to request attaching into /inputs (read-only) and /scratch (writable). Chat-attached files are included automatically."},
 					"packages":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional PyPI packages passed via `uv run --with` (requires allow_network=true)"},
 					"allow_network": map[string]any{"type": "boolean", "description": "Set true only when downloading Python packages via uv; defaults to false (offline)"},
 				},
@@ -92,12 +92,35 @@ func stringSliceArg(args map[string]any, key string) []string {
 	return out
 }
 
+func mergeSandboxInputFiles(autoFiles, requestedFiles []string) []string {
+	const maxStaged = 24
+	seen := make(map[string]bool, len(autoFiles)+len(requestedFiles))
+	out := make([]string, 0, len(autoFiles)+len(requestedFiles))
+	add := func(list []string) {
+		for _, raw := range list {
+			p := strings.TrimSpace(raw)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+			if len(out) >= maxStaged {
+				return
+			}
+		}
+	}
+	add(autoFiles)
+	add(requestedFiles)
+	return out
+}
+
 func (s *Service) invokeSandboxExecTool(
 	ctx context.Context,
 	actor authz.Principal,
 	convID string,
 	spec allowedToolSpec,
 	args map[string]any,
+	autoInputFiles []string,
 ) (string, bool, error) {
 	if spec.ServerID != "lma_sandbox" {
 		return "", false, nil
@@ -117,12 +140,13 @@ func (s *Service) invokeSandboxExecTool(
 
 	code, _ := args["code"].(string)
 	allowNet, _ := args["allow_network"].(bool)
+	stagedFiles := mergeSandboxInputFiles(autoInputFiles, stringSliceArg(args, "input_files"))
 	req := files.ExecuteRequest{
 		ApprovalToken: "chat-approved-" + uuid.NewString(),
 		Runtime:       runtimeName,
 		Code:          code,
 		Command:       stringSliceArg(args, "command"),
-		InputFiles:    stringSliceArg(args, "input_files"),
+		InputFiles:    stagedFiles,
 		Packages:      stringSliceArg(args, "packages"),
 		AllowNetwork:  allowNet,
 		Actor: files.ActorContext{
@@ -139,6 +163,9 @@ func (s *Service) invokeSandboxExecTool(
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Ephemeral %s sandbox (job=%s, exit_code=%d, duration=%dms):\n", runtimeName, res.JobID[:8], res.ExitCode, res.DurationMs)
+	if len(stagedFiles) > 0 {
+		sb.WriteString("Staged files (/inputs & /scratch): " + strings.Join(stagedFiles, ", ") + "\n")
+	}
 	if res.TimedOut {
 		sb.WriteString("[TIMED OUT]\n")
 	}

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -39,10 +40,15 @@ func NewRootCommand() *cobra.Command {
 }
 
 // Execute runs the command tree and returns errors to the caller.
-// If a connected agent completed a remote self-update and requested a restart,
-// Execute replaces the current process in-place with the updated binary.
 func Execute() error {
-	err := NewRootCommand().Execute()
+	return ExecuteContext(context.Background())
+}
+
+// ExecuteContext runs the command tree with ctx. If a connected agent completed
+// a remote self-update and requested a restart, it replaces the current process
+// in-place with the updated binary and original arguments.
+func ExecuteContext(ctx context.Context) error {
+	err := NewRootCommand().ExecuteContext(ctx)
 	if errors.Is(err, connector.ErrRestartRequested) {
 		fmt.Fprintln(os.Stderr, "Self-update installed; restarting lma with original arguments...")
 		return selfupdate.RestartCurrentProcess()

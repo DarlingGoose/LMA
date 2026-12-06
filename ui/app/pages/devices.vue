@@ -41,6 +41,142 @@ const pulling = ref(false)
 const updatingConnectorId = ref('')
 const savingContextModel = ref('')
 
+// Model list filter & sort controls
+type ModelSortKey = 'name' | 'size' | 'weights' | 'quantization' | 'context' | 'recommended_context' | 'loaded'
+const modelSearch = ref('')
+const modelQuantFilter = ref('all')
+const modelMinContextFilter = ref(0)
+const modelMaxSizeGBFilter = ref(0)
+const modelSortBy = ref<ModelSortKey>('name')
+const modelSortDir = ref<'asc' | 'desc'>('asc')
+
+watch(modelSortBy, (next) => {
+  modelSortDir.value = next === 'name' ? 'asc' : 'desc'
+})
+
+function parseWeightsBillions(raw?: string): number {
+  const s = (raw || '').trim().toUpperCase()
+  if (!s) return 0
+  // Support MoE formats like "8x7B" or "16x17B"
+  const moe = s.match(/^(\d+(?:\.\d+)?)\s*X\s*(\d+(?:\.\d+)?)\s*([BMK])?/)
+  if (moe) {
+    const mult = Number.parseFloat(moe[1]!) || 0
+    const val = Number.parseFloat(moe[2]!) || 0
+    const unit = moe[3] || 'B'
+    const base = unit === 'M' ? val / 1000 : unit === 'K' ? val / 1_000_000 : val
+    return mult * base
+  }
+  const m = s.match(/(\d+(?:\.\d+)?)\s*([TBMK])/)
+  if (!m) return Number.parseFloat(s) || 0
+  const val = Number.parseFloat(m[1]!) || 0
+  switch (m[2]) {
+    case 'T': return val * 1000
+    case 'B': return val
+    case 'M': return val / 1000
+    case 'K': return val / 1_000_000
+    default: return val
+  }
+}
+
+function quantizationRank(raw?: string): number {
+  const s = (raw || '').trim().toUpperCase()
+  if (!s) return 0
+  if (s.includes('F32') || s.includes('FP32')) return 320
+  if (s.includes('BF16') || s.includes('F16') || s.includes('FP16')) return 160
+  const m = s.match(/(I?Q|FP|MXFP)(\d+)/)
+  if (!m) return 1
+  const bits = Number.parseInt(m[2]!, 10) || 0
+  let score = bits * 10
+  if (m[1] === 'IQ') score -= 2
+  if (s.endsWith('_L')) score += 3
+  else if (s.endsWith('_M')) score += 2
+  else if (s.endsWith('_S')) score += 1
+  else if (s.endsWith('_XS')) score -= 1
+  return score
+}
+
+function effectiveModelContext(m: OllamaModelInfo): number {
+  return m.max_context_length || m.configured_context_length || m.recommended_context_length || m.context_length || 0
+}
+
+const availableQuantizations = computed(() => {
+  const set = new Set<string>()
+  for (const m of models.value) {
+    const q = (m.quantization || '').trim()
+    if (q) set.add(q)
+  }
+  return Array.from(set).sort((a, b) => quantizationRank(b) - quantizationRank(a) || a.localeCompare(b))
+})
+
+const hasActiveModelFilters = computed(() =>
+  Boolean(modelSearch.value.trim())
+  || modelQuantFilter.value !== 'all'
+  || modelMinContextFilter.value > 0
+  || modelMaxSizeGBFilter.value > 0,
+)
+
+function resetModelFilters() {
+  modelSearch.value = ''
+  modelQuantFilter.value = 'all'
+  modelMinContextFilter.value = 0
+  modelMaxSizeGBFilter.value = 0
+}
+
+const filteredAndSortedModels = computed(() => {
+  const q = modelSearch.value.trim().toLowerCase()
+  const quant = modelQuantFilter.value
+  const minCtx = modelMinContextFilter.value
+  const maxBytes = modelMaxSizeGBFilter.value > 0 ? modelMaxSizeGBFilter.value * (1024 ** 3) : 0
+
+  const filtered = models.value.filter((m) => {
+    if (q) {
+      const hay = `${m.name} ${m.family || ''} ${m.parameter_size || ''} ${m.quantization || ''}`.toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    if (quant !== 'all' && (m.quantization || '').trim() !== quant) {
+      return false
+    }
+    if (minCtx > 0 && effectiveModelContext(m) < minCtx) {
+      return false
+    }
+    if (maxBytes > 0 && (m.size || 0) > maxBytes) {
+      return false
+    }
+    return true
+  })
+
+  const dir = modelSortDir.value === 'asc' ? 1 : -1
+  const key = modelSortBy.value
+  return [...filtered].sort((a, b) => {
+    let cmp = 0
+    switch (key) {
+      case 'size':
+        cmp = (a.size || 0) - (b.size || 0)
+        break
+      case 'weights':
+        cmp = parseWeightsBillions(a.parameter_size) - parseWeightsBillions(b.parameter_size)
+        break
+      case 'quantization':
+        cmp = quantizationRank(a.quantization) - quantizationRank(b.quantization)
+        if (cmp === 0) cmp = (a.quantization || '').localeCompare(b.quantization || '')
+        break
+      case 'context':
+        cmp = effectiveModelContext(a) - effectiveModelContext(b)
+        break
+      case 'recommended_context':
+        cmp = (a.recommended_context_length || 0) - (b.recommended_context_length || 0)
+        break
+      case 'loaded':
+        cmp = Number(Boolean(a.loaded || a.running)) - Number(Boolean(b.loaded || b.running))
+        break
+      default:
+        cmp = a.name.localeCompare(b.name)
+    }
+    if (cmp !== 0) return cmp * dir
+    return a.name.localeCompare(b.name)
+  })
+})
+
 const selectedConnector = computed(() =>
   connectors.value.find(c => c.id === selectedConnectorId.value) ?? null,
 )
@@ -537,12 +673,101 @@ onMounted(async () => {
           <div v-else-if="models.length === 0" class="text-xs text-muted py-4">
             No models reported on this connector.
           </div>
-          <ul v-else class="space-y-2 max-h-[24rem] overflow-y-auto pr-1">
-            <li
-              v-for="m in models"
-              :key="m.name"
-              class="flex items-center justify-between gap-2 rounded-lg border border-muted bg-default px-3 py-2 text-xs"
-            >
+          <template v-else>
+            <!-- Filter & Sort toolbar -->
+            <div class="rounded-lg border border-muted/70 bg-muted/20 p-2 space-y-2 text-xs">
+              <div class="flex flex-wrap items-center gap-2">
+                <UInput
+                  v-model="modelSearch"
+                  size="xs"
+                  icon="i-lucide-search"
+                  placeholder="Filter models…"
+                  class="flex-1 min-w-36"
+                  aria-label="Filter models"
+                />
+                <div class="flex items-center gap-1">
+                  <select
+                    v-model="modelSortBy"
+                    aria-label="Sort models by"
+                    class="rounded border border-default bg-default px-2 py-1 text-[11px] text-default"
+                  >
+                    <option value="name">Sort: Name</option>
+                    <option value="size">Sort: Disk size</option>
+                    <option value="weights">Sort: Weights (params)</option>
+                    <option value="quantization">Sort: Quantization</option>
+                    <option value="context">Sort: Max context</option>
+                    <option value="recommended_context">Sort: Recommended ctx</option>
+                    <option value="loaded">Sort: Loaded</option>
+                  </select>
+                  <UButton
+                    size="xs"
+                    color="neutral"
+                    variant="outline"
+                    :icon="modelSortDir === 'asc' ? 'i-lucide-arrow-up-narrow-wide' : 'i-lucide-arrow-down-wide-short'"
+                    :title="modelSortDir === 'asc' ? 'Ascending (click to reverse)' : 'Descending (click to reverse)'"
+                    @click="modelSortDir = modelSortDir === 'asc' ? 'desc' : 'asc'"
+                  />
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <select
+                    v-if="availableQuantizations.length > 0"
+                    v-model="modelQuantFilter"
+                    aria-label="Filter by quantization"
+                    class="rounded border border-default bg-default px-2 py-0.5 text-[11px] text-default"
+                  >
+                    <option value="all">Quant: All</option>
+                    <option v-for="q in availableQuantizations" :key="q" :value="q">{{ q }}</option>
+                  </select>
+                  <select
+                    v-model.number="modelMaxSizeGBFilter"
+                    aria-label="Filter by max disk size"
+                    class="rounded border border-default bg-default px-2 py-0.5 text-[11px] text-default"
+                  >
+                    <option :value="0">Size: Any</option>
+                    <option :value="4">≤ 4 GB</option>
+                    <option :value="8">≤ 8 GB</option>
+                    <option :value="16">≤ 16 GB</option>
+                    <option :value="32">≤ 32 GB</option>
+                    <option :value="64">≤ 64 GB</option>
+                  </select>
+                  <select
+                    v-model.number="modelMinContextFilter"
+                    aria-label="Filter by minimum context"
+                    class="rounded border border-default bg-default px-2 py-0.5 text-[11px] text-default"
+                  >
+                    <option :value="0">Context: Any</option>
+                    <option :value="8192">≥ 8k ctx</option>
+                    <option :value="16384">≥ 16k ctx</option>
+                    <option :value="32768">≥ 32k ctx</option>
+                    <option :value="65536">≥ 64k ctx</option>
+                    <option :value="131072">≥ 128k ctx</option>
+                  </select>
+                </div>
+                <div class="flex items-center gap-2 text-[11px] text-muted">
+                  <span>{{ filteredAndSortedModels.length }}/{{ models.length }}</span>
+                  <UButton
+                    v-if="hasActiveModelFilters"
+                    size="xs"
+                    color="neutral"
+                    variant="ghost"
+                    label="Reset"
+                    @click="resetModelFilters"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div v-if="filteredAndSortedModels.length === 0" class="text-xs text-muted py-4 text-center">
+              No models match the active filters.
+            </div>
+            <ul v-else class="space-y-2 max-h-[24rem] overflow-y-auto pr-1">
+              <li
+                v-for="m in filteredAndSortedModels"
+                :key="m.name"
+                class="flex items-center justify-between gap-2 rounded-lg border border-muted bg-default px-3 py-2 text-xs"
+              >
               <div class="min-w-0 space-y-1">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <p class="font-mono font-medium text-highlighted truncate">{{ m.name }}</p>
@@ -621,6 +846,7 @@ onMounted(async () => {
               </div>
             </li>
           </ul>
+          </template>
         </div>
       </UCard>
     </div>

@@ -243,6 +243,7 @@ const defaultBuiltinPolicies: Record<string, ToolPolicyMode> = {
   'builtin::lma_builtin::memory_search': 'allow',
   'builtin::lma_builtin::web_search': 'ask',
   'builtin::lma_builtin::web_fetch': 'ask',
+  'builtin::lma_builtin::download_image': 'ask',
 }
 const builtinToolPolicies = ref<Record<string, ToolPolicyMode>>({ ...defaultBuiltinPolicies })
 const chatSessionApprovedTools = ref<Record<string, boolean>>({})
@@ -794,6 +795,15 @@ const builtinTools = [
     connectorId: '',
     label: 'Web Page Fetch',
     description: 'Open and extract clean text from public http(s) URLs',
+    builtin: true,
+  },
+  {
+    key: 'builtin::lma_builtin::download_image',
+    serverId: 'lma_builtin',
+    toolName: 'download_image',
+    connectorId: '',
+    label: 'Download Image to Files',
+    description: 'Download public web images (PNG/JPEG/WebP/GIF/SVG) into connected writable file storage',
     builtin: true,
   },
   {

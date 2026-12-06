@@ -904,6 +904,43 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	if len(filesConnIDs) > 0 {
 		canvasHints = append(canvasHints, "Connected sandboxed files are available. When creating Markdown documents or slide decks, you can discover user images (.png, .jpg, .jpeg, .webp) with lma_files__list and embed them directly using standard Markdown image syntax like ![caption](relative/path/to/image.png).")
 	}
+
+	var sandboxAttachedFiles []string
+	if s.Files != nil && len(execFilesConnIDs) > 0 {
+		execConnID := execFilesConnIDs[0]
+		seenAtt := make(map[string]bool)
+		addAtt := func(atts []datastore.AttachmentRef) {
+			for _, att := range atts {
+				if att.ConnectorID != execConnID {
+					continue
+				}
+				p := strings.TrimSpace(att.Path)
+				if p == "" {
+					p = strings.TrimSpace(att.Name)
+				}
+				if p == "" || seenAtt[p] {
+					continue
+				}
+				seenAtt[p] = true
+				sandboxAttachedFiles = append(sandboxAttachedFiles, p)
+				if len(sandboxAttachedFiles) >= 16 {
+					return
+				}
+			}
+		}
+		addAtt(req.Attachments)
+		for i := len(history) - 1; i >= 0 && len(sandboxAttachedFiles) < 16; i-- {
+			addAtt(history[i].Attachments)
+		}
+		if len(sandboxAttachedFiles) > 0 {
+			canvasHints = append(canvasHints, fmt.Sprintf(
+				"Go/Python Docker sandbox execution (`lma_sandbox__run_go`, `lma_sandbox__run_python`) is enabled. Files attached to this chat are automatically staged into `/inputs/<path>` (read-only) and `/scratch/<path>` (writable): %s. You can also discover any other previously uploaded or existing files with `lma_files__list` and request attaching them via `input_files`.",
+				strings.Join(sandboxAttachedFiles, ", "),
+			))
+		} else {
+			canvasHints = append(canvasHints, "Go/Python Docker sandbox execution (`lma_sandbox__run_go`, `lma_sandbox__run_python`) is enabled. You can discover previously uploaded or existing files in the user's sandboxed storage via `lma_files__list` and request attaching them into `/inputs/<path>` and `/scratch/<path>` via `input_files`.")
+		}
+	}
 	if len(canvasHints) > 0 && len(ollamaMessages) > 0 {
 		hintMsg := map[string]any{
 			"role":    "system",
@@ -1053,6 +1090,46 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					},
 				},
 			})
+
+			// Register lma_files__download_image when writable file storage is connected
+			// and the user enabled it as Auto ("allow") or Ask ("ask") in chat settings.
+			dlImagePolicy := ""
+			for _, spec := range req.AllowedTools {
+				if (spec.ServerID == BuiltinServerID || spec.ServerID == "lma_files") && spec.ToolName == "download_image" {
+					switch strings.ToLower(strings.TrimSpace(spec.Policy)) {
+					case "allow":
+						dlImagePolicy = "allow"
+					case "ask":
+						dlImagePolicy = "ask"
+					case "deny", "off":
+						dlImagePolicy = ""
+					}
+				}
+			}
+			if dlImagePolicy != "" && !deniedTools["lma_files__download_image"] && !deniedTools["lma_builtin__download_image"] {
+				toolMap["lma_files__download_image"] = allowedToolSpec{
+					ServerID:    "lma_files",
+					ToolName:    "download_image",
+					ConnectorID: defaultWriteConnID,
+					Policy:      dlImagePolicy,
+				}
+				ollamaTools = append(ollamaTools, map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":        "lma_files__download_image",
+						"description": "Download an image (PNG, JPEG, WebP, GIF, SVG, AVIF) from a public http(s) URL and save it into the user's connected writable file storage.",
+						"parameters": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"url":          map[string]any{"type": "string", "description": "Public http:// or https:// URL of the image to download"},
+								"file":         map[string]any{"type": "string", "description": "Destination relative path inside the sandbox (e.g. 'images/diagram.png'). Extension is added automatically if omitted."},
+								"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple writable file connectors are online"},
+							},
+							"required": []string{"url", "file"},
+						},
+					},
+				})
+			}
 		}
 	}
 	// Keep the prompt small even when a chat enables many built-in or MCP tools.
@@ -1403,12 +1480,22 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			approvalKey := spec.ServerID + "::" + spec.ToolName
 			approvalDenied := false
 			if strings.EqualFold(spec.Policy, "ask") && !turnApprovedTools[approvalKey] {
+				approvalArgs := tc.Function.Arguments
+				if spec.ServerID == "lma_sandbox" && len(sandboxAttachedFiles) > 0 {
+					merged := mergeSandboxInputFiles(sandboxAttachedFiles, stringSliceArg(tc.Function.Arguments, "input_files"))
+					cloned := make(map[string]any, len(tc.Function.Arguments)+1)
+					for k, v := range tc.Function.Arguments {
+						cloned[k] = v
+					}
+					cloned["input_files"] = merged
+					approvalArgs = cloned
+				}
 				sendEvent("status", map[string]any{"state": "awaiting_approval", "tool_name": spec.ToolName, "server_id": spec.ServerID})
 				sendEvent("tool_approval_required", map[string]any{
 					"call_id":   callID,
 					"server_id": spec.ServerID,
 					"tool_name": spec.ToolName,
-					"arguments": tc.Function.Arguments,
+					"arguments": approvalArgs,
 				})
 				decision, waitErr := s.waitForToolApproval(turnCtx, userID, callID)
 				if waitErr != nil || (decision != "allow_once" && decision != "allow_chat") {
@@ -1440,6 +1527,49 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					unsaved:      unsaved,
 					userTimezone: req.Timezone,
 				}, spec, tc.Function.Arguments)
+			} else if spec.ServerID == "lma_files" && spec.ToolName == "download_image" && s.Files != nil {
+				imgURL, _ := tc.Function.Arguments["url"].(string)
+				fileKey, _ := tc.Function.Arguments["file"].(string)
+				imgURL = strings.TrimSpace(imgURL)
+				fileKey = strings.TrimSpace(fileKey)
+				targetConnID := spec.ConnectorID
+				if reqConn, _ := tc.Function.Arguments["connector_id"].(string); strings.TrimSpace(reqConn) != "" {
+					if writableFilesConns[strings.TrimSpace(reqConn)] {
+						targetConnID = strings.TrimSpace(reqConn)
+					}
+				}
+				if imgURL == "" {
+					toolErr = errors.New("url is required")
+				} else if targetConnID == "" || !writableFilesConns[targetConnID] {
+					toolErr = errors.New("write access is not enabled for the selected file connector")
+				} else {
+					imgData, imgCT, imgExt, derr := s.downloadImageFromPublicURL(turnCtx, imgURL)
+					if derr != nil {
+						toolErr = derr
+					} else {
+						if fileKey == "" {
+							fileKey = fmt.Sprintf("images/downloaded-%d%s", time.Now().Unix(), imgExt)
+						} else {
+							lower := strings.ToLower(fileKey)
+							hasImgExt := false
+							for _, e := range []string{".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".avif", ".bmp", ".ico"} {
+								if strings.HasSuffix(lower, e) {
+									hasImgExt = true
+									break
+								}
+							}
+							if !hasImgExt {
+								fileKey += imgExt
+							}
+						}
+						writtenEntry, ferr := s.Files.WriteBytesForTool(turnCtx, actor, targetConnID, fileKey, imgData, conv.ID, "lma_files__download_image")
+						if ferr != nil {
+							toolErr = ferr
+						} else {
+							toolOut = fmt.Sprintf("Saved image to %s (%d bytes, %s). You can embed it in Markdown as ![image](%s).", writtenEntry.Path, writtenEntry.SizeBytes, imgCT, writtenEntry.Path)
+						}
+					}
+				}
 			} else if spec.ServerID == "lma_files" && spec.ToolName == "write" && s.Files != nil {
 				fileKey, _ := tc.Function.Arguments["file"].(string)
 				fileContent, _ := tc.Function.Arguments["content"].(string)
@@ -1536,7 +1666,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				toolOut, toolErr = s.invokeOpenCodeTool(turnCtx, actor, req.OpenCodeSession, spec, tc.Function.Arguments)
 			} else if prefetched[tcIdx].ok {
 				toolOut, toolErr = prefetched[tcIdx].out, prefetched[tcIdx].err
-			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments); handled {
+			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments, sandboxAttachedFiles); handled {
 				toolOut, toolErr = out, serr
 			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments); handled {
 				toolOut, toolErr = out, berr
