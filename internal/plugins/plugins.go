@@ -452,21 +452,25 @@ func LoadDir(dir string, logger *slog.Logger) LoadResult {
 	return res
 }
 
-// RemoteManageRequest is sent over StreamPluginManage (0x09) when the connector owner
-// opts into remote plugin management (`lma connect --allow-remote-plugin-install`).
+// RemoteManageRequest is sent over StreamPluginManage (0x09) for owner-only
+// remote plugin & config management.
 type RemoteManageRequest struct {
-	Action         string `json:"action"` // install | enable | disable | uninstall
+	Action         string `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
 	ID             string `json:"id"`
+	ConfigKind     string `json:"config_kind,omitempty"` // web | files | opencode
 	YAMLManifest   string `json:"yaml_manifest,omitempty"`
 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
 }
 
 type RemoteManageResponse struct {
-	OK        bool                            `json:"ok"`
-	Error     string                          `json:"error,omitempty"`
-	PluginID  string                          `json:"plugin_id,omitempty"`
-	Action    string                          `json:"action,omitempty"`
-	Installed []tunnel.InstalledPluginSummary `json:"installed,omitempty"`
+	OK           bool                            `json:"ok"`
+	Error        string                          `json:"error,omitempty"`
+	PluginID     string                          `json:"plugin_id,omitempty"`
+	ConfigKind   string                          `json:"config_kind,omitempty"`
+	ConfigName   string                          `json:"config_name,omitempty"`
+	YAMLManifest string                          `json:"yaml_manifest,omitempty"`
+	Action       string                          `json:"action,omitempty"`
+	Installed    []tunnel.InstalledPluginSummary `json:"installed,omitempty"`
 }
 
 // ListInstalledSummaries inspects dir and returns all valid plugin files (enabled & disabled).

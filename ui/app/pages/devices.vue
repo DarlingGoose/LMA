@@ -252,6 +252,123 @@ function canRemoteUpdate(c: ConnectorSummary): boolean {
   return Boolean(c.connected && !c.shared && c.capabilities?.remote_update?.enabled)
 }
 
+// Remote Device Config Editor (opt-in per device via allow_remote_config_edit)
+type RemoteConfigKind = 'web' | 'files' | 'opencode'
+interface RemoteConfigValidation {
+  ok: boolean
+  kind: string
+  errors?: string[]
+  summary?: string
+}
+
+const configModalOpen = ref(false)
+const configModalConnector = ref<ConnectorSummary | null>(null)
+const activeConfigKind = ref<RemoteConfigKind>('web')
+const configYAML = ref('')
+const loadingConfigYAML = ref(false)
+const validatingConfigYAML = ref(false)
+const savingConfigYAML = ref(false)
+const configValidation = ref<RemoteConfigValidation | null>(null)
+
+watch(configYAML, () => {
+  if (configValidation.value) {
+    configValidation.value = null
+  }
+})
+
+function openRemoteConfigModal(c: ConnectorSummary) {
+  configModalConnector.value = c
+  activeConfigKind.value = 'web'
+  configYAML.value = ''
+  configValidation.value = null
+  configModalOpen.value = true
+  if (c.capabilities?.plugins?.allow_remote_config_edit) {
+    void loadRemoteConfigFile('web')
+  }
+}
+
+async function loadRemoteConfigFile(kind: RemoteConfigKind) {
+  const c = configModalConnector.value
+  if (!c) return
+  activeConfigKind.value = kind
+  configValidation.value = null
+  if (!c.capabilities?.plugins?.allow_remote_config_edit) {
+    configYAML.value = ''
+    return
+  }
+  loadingConfigYAML.value = true
+  try {
+    const res = await api.request<{ yaml_manifest?: string }>(
+      `/v1/connectors/${encodeURIComponent(c.id)}/plugins/manage`,
+      {
+        method: 'POST',
+        body: { action: 'get_config', config_kind: kind },
+      },
+    )
+    configYAML.value = res.yaml_manifest ?? ''
+  } catch (e) {
+    toast.add({ title: `Could not load ${kind}.yaml`, description: String(e), color: 'error' })
+    configYAML.value = ''
+  } finally {
+    loadingConfigYAML.value = false
+  }
+}
+
+async function validateRemoteConfigYAML() {
+  const c = configModalConnector.value
+  if (!c || !configYAML.value.trim()) return
+  validatingConfigYAML.value = true
+  try {
+    configValidation.value = await api.request<RemoteConfigValidation>(
+      `/v1/connectors/${encodeURIComponent(c.id)}/configs/validate`,
+      {
+        method: 'POST',
+        body: {
+          kind: activeConfigKind.value,
+          yaml_manifest: configYAML.value,
+        },
+      },
+    )
+  } catch (e) {
+    configValidation.value = { ok: false, kind: activeConfigKind.value, errors: [String(e)] }
+  } finally {
+    validatingConfigYAML.value = false
+  }
+}
+
+async function saveRemoteConfigYAML() {
+  const c = configModalConnector.value
+  if (!c) return
+  if (!configValidation.value?.ok) {
+    await validateRemoteConfigYAML()
+    if (!configValidation.value?.ok) return
+  }
+  savingConfigYAML.value = true
+  try {
+    await api.request(
+      `/v1/connectors/${encodeURIComponent(c.id)}/plugins/manage`,
+      {
+        method: 'POST',
+        body: {
+          action: 'save_config',
+          config_kind: activeConfigKind.value,
+          yaml_manifest: configYAML.value,
+        },
+      },
+    )
+    await refreshConnectors()
+    toast.add({
+      title: `Saved & hot-reloaded ${activeConfigKind.value}.yaml`,
+      description: `Updated on ${c.device_name || c.id.slice(0, 8)}`,
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({ title: `Save ${activeConfigKind.value}.yaml failed`, description: String(e), color: 'error' })
+  } finally {
+    savingConfigYAML.value = false
+  }
+}
+
 async function remoteUpdateConnector(c: ConnectorSummary) {
   if (!canRemoteUpdate(c) || updatingConnectorId.value) return
   const target = latestCLIVersion.value.trim() || 'latest'
@@ -601,6 +718,15 @@ onMounted(async () => {
                   @click="setPreferred(c.id)"
                 />
                 <UButton
+                  v-if="c.connected && !c.shared"
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  icon="i-lucide-file-sliders"
+                  label="Configs"
+                  @click="openRemoteConfigModal(c)"
+                />
+                <UButton
                   v-if="canRemoteUpdate(c) && !isOutdatedClientVersion(c.client_version)"
                   size="xs"
                   color="neutral"
@@ -850,6 +976,99 @@ onMounted(async () => {
         </div>
       </UCard>
     </div>
+
+    <!-- Remote Device Config Editor Modal (opt-in per device) -->
+    <UModal
+      v-model:open="configModalOpen"
+      :title="`Remote Configs — ${configModalConnector?.device_name || configModalConnector?.id?.slice(0, 8) || ''}`"
+      :ui="{ content: 'max-w-2xl' }"
+    >
+      <template #body>
+        <div v-if="configModalConnector" class="space-y-3 text-xs">
+          <UAlert
+            v-if="!configModalConnector.capabilities?.plugins?.allow_remote_config_edit"
+            color="warning"
+            variant="soft"
+            icon="i-lucide-lock"
+            title="Remote config editing is opt-in per device"
+            description="To allow editing web.yaml, files.yaml, and opencode.yaml from the browser on this machine, add 'allow_remote_config_edit: true' to ~/.config/lma/config.yaml or start with 'lma connect --allow-remote-config-edit'."
+          />
+
+          <template v-else>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <UButton
+                  v-for="k in (['web', 'files', 'opencode'] as const)"
+                  :key="k"
+                  size="xs"
+                  :color="activeConfigKind === k ? 'primary' : 'neutral'"
+                  :variant="activeConfigKind === k ? 'soft' : 'outline'"
+                  :label="`${k}.yaml`"
+                  @click="loadRemoteConfigFile(k)"
+                />
+              </div>
+              <span class="text-[11px] text-muted">
+                Validated on server &amp; device before atomic save + hot-reload
+              </span>
+            </div>
+
+            <div v-if="loadingConfigYAML" class="py-8 text-center text-muted">
+              Loading {{ activeConfigKind }}.yaml from device…
+            </div>
+
+            <template v-else>
+              <UTextarea
+                v-model="configYAML"
+                :rows="14"
+                class="w-full font-mono text-[11px]"
+                :placeholder="`No ${activeConfigKind}.yaml exists on this device yet. Paste valid YAML to create it.`"
+                :aria-label="`${activeConfigKind}.yaml editor`"
+              />
+
+              <div
+                v-if="configValidation"
+                class="rounded-lg border p-2.5 text-[11px] space-y-1"
+                :class="configValidation.ok ? 'border-success/50 bg-success/10 text-success' : 'border-error/50 bg-error/10 text-error'"
+              >
+                <p class="font-semibold flex items-center gap-1.5">
+                  <UIcon :name="configValidation.ok ? 'i-lucide-check-circle-2' : 'i-lucide-x-circle'" class="size-3.5 shrink-0" />
+                  {{ configValidation.ok ? (configValidation.summary || 'Valid YAML — ready to save') : 'Validation failed' }}
+                </p>
+                <ul v-if="configValidation.errors?.length" class="list-disc pl-5 space-y-0.5 text-default">
+                  <li v-for="(errMsg, idx) in configValidation.errors" :key="idx">{{ errMsg }}</li>
+                </ul>
+              </div>
+
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-muted">
+                <UButton
+                  type="button"
+                  size="xs"
+                  :color="configValidation?.ok ? 'success' : 'neutral'"
+                  variant="outline"
+                  icon="i-lucide-shield-check"
+                  :loading="validatingConfigYAML"
+                  :label="configValidation?.ok ? 'Validated' : 'Validate YAML'"
+                  @click="validateRemoteConfigYAML"
+                />
+                <div class="flex items-center gap-2">
+                  <UButton type="button" size="xs" color="neutral" variant="ghost" label="Close" @click="configModalOpen = false" />
+                  <UButton
+                    type="button"
+                    size="xs"
+                    color="primary"
+                    icon="i-lucide-save"
+                    :loading="savingConfigYAML"
+                    :disabled="!configValidation?.ok"
+                    :label="`Save ${activeConfigKind}.yaml & Hot-Reload`"
+                    @click="saveRemoteConfigYAML"
+                  />
+                </div>
+              </div>
+            </template>
+          </template>
+        </div>
+      </template>
+    </UModal>
 
     <!-- Registered CLI Devices -->
     <UCard class="lma-panel">

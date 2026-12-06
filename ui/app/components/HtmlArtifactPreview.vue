@@ -3,13 +3,41 @@ const props = withDefaults(defineProps<{
   code: string
   language: 'html' | 'svg'
   title?: string
+  defaultMode?: 'code' | 'preview'
 }>(), {
   title: '',
+  defaultMode: undefined,
 })
 
-const mode = ref<'code' | 'preview'>('code')
+const mode = ref<'code' | 'preview'>(props.defaultMode ?? (props.language === 'svg' ? 'preview' : 'code'))
+const userToggled = ref(false)
 const expanded = ref(false)
 const copied = ref(false)
+
+watch(
+  () => props.defaultMode,
+  (next) => {
+    if (next && !userToggled.value) {
+      mode.value = next
+    }
+  },
+)
+
+function setMode(next: 'code' | 'preview') {
+  userToggled.value = true
+  mode.value = next
+}
+
+function downloadSvg() {
+  if (!import.meta.client || props.language !== 'svg') return
+  const blob = new Blob([props.code], { type: 'image/svg+xml;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${(props.title || 'graphic').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'graphic'}.svg`
+  a.click()
+  URL.revokeObjectURL(url)
+}
 
 const CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;">`
 
@@ -65,15 +93,25 @@ async function copyCode() {
           :variant="mode === 'code' ? 'soft' : 'ghost'"
           icon="i-lucide-code"
           label="Code"
-          @click="mode = 'code'"
+          @click="setMode('code')"
         />
         <UButton
           size="xs"
           :color="mode === 'preview' ? 'primary' : 'neutral'"
           :variant="mode === 'preview' ? 'soft' : 'ghost'"
           icon="i-lucide-eye"
-          label="Preview UI"
-          @click="mode = 'preview'"
+          :label="language === 'svg' ? 'Preview' : 'Preview UI'"
+          @click="setMode('preview')"
+        />
+        <UButton
+          v-if="language === 'svg'"
+          size="xs"
+          color="neutral"
+          variant="ghost"
+          icon="i-lucide-download"
+          label=".svg"
+          aria-label="Download SVG"
+          @click="downloadSvg"
         />
         <UButton
           v-if="mode === 'preview'"
@@ -101,11 +139,11 @@ async function copyCode() {
       class="p-3 overflow-x-auto max-h-80 overflow-y-auto font-mono text-[11px] text-default bg-default"
     ><code>{{ code }}</code></pre>
 
-    <!-- Sandboxed iframe preview (strictly NO allow-same-origin!) -->
+    <!-- Sandboxed iframe preview (strictly NO allow-same-origin; SVGs also disable scripts!) -->
     <iframe
       v-else
       :srcdoc="safeSrcDoc"
-      sandbox="allow-scripts"
+      :sandbox="language === 'svg' ? '' : 'allow-scripts'"
       referrerpolicy="no-referrer"
       :title="title || `${language.toUpperCase()} preview`"
       class="w-full h-80 bg-white border-0 block"
@@ -116,7 +154,7 @@ async function copyCode() {
       <template #body>
         <iframe
           :srcdoc="safeSrcDoc"
-          sandbox="allow-scripts"
+          :sandbox="language === 'svg' ? '' : 'allow-scripts'"
           referrerpolicy="no-referrer"
           :title="title || `${language.toUpperCase()} preview`"
           class="w-full h-[70vh] bg-white rounded-lg border border-muted block"

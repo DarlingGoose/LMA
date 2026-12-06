@@ -1,6 +1,7 @@
 export interface ChatArtifact {
   id: string
-  kind: 'slides' | 'html' | 'url' | 'markdown'
+  kind: 'slides' | 'html' | 'url' | 'markdown' | 'code'
+  language?: string
   title: string
   content: string
   filePath?: string

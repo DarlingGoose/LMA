@@ -41,6 +41,30 @@ function previewHtmlInPanel(seg: ParsedContentSegment) {
 
 async function handleClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null
+  const canvasBtn = target?.closest<HTMLButtonElement>('button[data-open-canvas-code]')
+  if (canvasBtn) {
+    const encoded = canvasBtn.getAttribute('data-open-canvas-code') || ''
+    const rawLang = (canvasBtn.getAttribute('data-open-canvas-lang') || 'text').toLowerCase()
+    const normLang = rawLang === 'py' ? 'python' : rawLang === 'golang' ? 'go' : rawLang
+    const extMap: Record<string, string> = {
+      go: '.go', python: '.py', javascript: '.js', js: '.js', typescript: '.ts', ts: '.ts',
+      bash: '.sh', sh: '.sh', sql: '.sql', yaml: '.yaml', yml: '.yaml', json: '.json', css: '.css', rust: '.rs', rs: '.rs', vue: '.vue',
+    }
+    const defaultName = `script${extMap[normLang] || '.txt'}`
+    try {
+      openArtifact({
+        id: `code-${Date.now()}`,
+        kind: 'code',
+        language: normLang,
+        title: defaultName,
+        content: decodeURIComponent(encoded),
+        dirty: true,
+      })
+    } catch {
+      // Ignore malformed URI component
+    }
+    return
+  }
   const btn = target?.closest<HTMLButtonElement>('button[data-copy-code]')
   if (!btn) return
 
@@ -125,12 +149,25 @@ async function handleClick(event: MouseEvent) {
             @click="previewHtmlInPanel(seg)"
           />
         </div>
+        <HtmlArtifactPreview
+          v-if="seg.lang === 'svg'"
+          :code="seg.content"
+          language="svg"
+          title="SVG Graphic"
+          :default-mode="props.streaming ? 'code' : 'preview'"
+        />
         <!-- eslint-disable-next-line vue/no-v-html -->
         <div
+          v-else
           class="lma-markdown"
           v-html="renderSafeMarkdown('```' + (seg.lang || 'html') + '\n' + seg.content + '\n```', { streaming: props.streaming })"
         />
       </div>
+      <XmlTreeViewer
+        v-else-if="seg.kind === 'xml'"
+        :code="seg.content"
+        :streaming="props.streaming"
+      />
       <!-- Safe: renderSafeMarkdown escapes all raw HTML and restricts URL protocols -->
       <!-- eslint-disable-next-line vue/no-v-html -->
       <div

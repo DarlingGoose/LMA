@@ -30,6 +30,7 @@ type ExecuteRequest struct {
 	Packages      []string     `json:"packages,omitempty"`      // optional go get / uv --with packages (requires allow_network)
 	AllowNetwork  bool         `json:"allow_network,omitempty"` // per-run opt-in; honored only if connector config also allows network
 	InputFiles    []string     `json:"input_files,omitempty"`
+	OutputDir     string       `json:"output_dir,omitempty"` // optional default save folder prefix for exported artifacts
 	Actor         ActorContext `json:"actor"`
 }
 
@@ -338,7 +339,7 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 		}
 		var savedFiles []string
 		if s.cfg.AllowWrite {
-			savedFiles = s.collectScratchArtifacts(req.Actor, jobID, scratchDir, beforeScratch)
+			savedFiles = s.collectScratchArtifacts(req.Actor, jobID, scratchDir, req.OutputDir, beforeScratch)
 		}
 		return ExecuteResult{
 			JobID:      jobID,
@@ -418,7 +419,7 @@ func isExportableArtifactExt(name string) bool {
 	}
 }
 
-func (s *Sandbox) collectScratchArtifacts(actor ActorContext, jobID, scratchDir string, before map[string]bool) []string {
+func (s *Sandbox) collectScratchArtifacts(actor ActorContext, jobID, scratchDir, outputDir string, before map[string]bool) []string {
 	const (
 		maxExportFiles = 10
 		maxExportBytes = int64(10 << 20) // 10 MiB per artifact
@@ -427,8 +428,33 @@ func (s *Sandbox) collectScratchArtifacts(actor ActorContext, jobID, scratchDir 
 	if len(shortID) > 8 {
 		shortID = shortID[:8]
 	}
+	baseOut := strings.Trim(strings.TrimSpace(outputDir), "/")
+	if baseOut != "" && baseOut != "." {
+		if clean, err := SanitizeRelPath(baseOut); err == nil {
+			baseOut = clean
+		} else {
+			baseOut = ""
+		}
+	} else {
+		baseOut = ""
+	}
 	destPrefix := "sandbox-outputs/" + shortID
-	if s.multiMount && len(s.mounts) > 0 {
+	if baseOut != "" {
+		destPrefix = baseOut + "/" + shortID
+		if s.multiMount && len(s.mounts) > 0 {
+			hasMountPrefix := false
+			for i := range s.mounts {
+				lbl := s.mounts[i].label
+				if baseOut == lbl || strings.HasPrefix(baseOut, lbl+"/") {
+					hasMountPrefix = true
+					break
+				}
+			}
+			if !hasMountPrefix {
+				destPrefix = s.mounts[0].label + "/" + destPrefix
+			}
+		}
+	} else if s.multiMount && len(s.mounts) > 0 {
 		destPrefix = s.mounts[0].label + "/" + destPrefix
 	}
 	var saved []string

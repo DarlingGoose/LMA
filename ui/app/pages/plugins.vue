@@ -138,6 +138,129 @@ const selectedKind = ref('')
 const selectedTrust = ref('')
 const sortBy = ref<'popular' | 'new'>('popular')
 
+// Remote plugin YAML editor (enabled by default on connectors unless --allow-remote-plugin-edit=false)
+interface RemoteValidationResult {
+  ok: boolean
+  kind: string
+  errors?: string[]
+  summary?: string
+}
+
+const editPluginOpen = ref(false)
+const editPluginId = ref('')
+const editPluginConnectorId = ref('')
+const editPluginConnectorName = ref('')
+const editPluginYAML = ref('')
+const loadingPluginYAML = ref(false)
+const validatingPluginYAML = ref(false)
+const savingPluginYAML = ref(false)
+const editPluginValidation = ref<RemoteValidationResult | null>(null)
+
+watch(editPluginYAML, () => {
+  if (editPluginValidation.value) {
+    editPluginValidation.value = null
+  }
+})
+
+function findEditableConnectorForPlugin(slug: string) {
+  const target = selectedTargetConnector.value
+  if (target && target.capabilities?.plugins?.allow_remote_edit !== false) {
+    const hit = (target.capabilities?.plugins?.installed ?? []).find(i => i.id.toLowerCase() === slug.toLowerCase())
+    if (hit) return target
+  }
+  for (const c of ownedOnlineConnectors.value) {
+    if (c.capabilities?.plugins?.allow_remote_edit === false) continue
+    const hit = (c.capabilities?.plugins?.installed ?? []).find(i => i.id.toLowerCase() === slug.toLowerCase())
+    if (hit) return c
+  }
+  return null
+}
+
+async function openEditPluginYAML(slug: string) {
+  const conn = findEditableConnectorForPlugin(slug)
+  if (!conn) {
+    toast.add({ title: 'No online editable connector found for this plugin', color: 'warning' })
+    return
+  }
+  editPluginId.value = slug
+  editPluginConnectorId.value = conn.id
+  editPluginConnectorName.value = conn.device_name || conn.id.slice(0, 8)
+  editPluginYAML.value = ''
+  editPluginValidation.value = null
+  editPluginOpen.value = true
+  loadingPluginYAML.value = true
+  try {
+    const res = await api.request<{ yaml_manifest?: string }>(
+      `/v1/connectors/${encodeURIComponent(conn.id)}/plugins/manage`,
+      {
+        method: 'POST',
+        body: { action: 'get_plugin', plugin_id: slug },
+      },
+    )
+    editPluginYAML.value = res.yaml_manifest ?? ''
+  } catch (e) {
+    toast.add({ title: 'Could not load plugin YAML', description: String(e), color: 'error' })
+    editPluginOpen.value = false
+  } finally {
+    loadingPluginYAML.value = false
+  }
+}
+
+async function validateEditPluginYAML() {
+  if (!editPluginConnectorId.value || !editPluginYAML.value.trim()) return
+  validatingPluginYAML.value = true
+  try {
+    editPluginValidation.value = await api.request<RemoteValidationResult>(
+      `/v1/connectors/${encodeURIComponent(editPluginConnectorId.value)}/configs/validate`,
+      {
+        method: 'POST',
+        body: {
+          kind: 'plugin',
+          id: editPluginId.value,
+          yaml_manifest: editPluginYAML.value,
+        },
+      },
+    )
+  } catch (e) {
+    editPluginValidation.value = { ok: false, kind: 'plugin', errors: [String(e)] }
+  } finally {
+    validatingPluginYAML.value = false
+  }
+}
+
+async function saveEditPluginYAML() {
+  if (!editPluginConnectorId.value || !editPluginId.value) return
+  if (!editPluginValidation.value?.ok) {
+    await validateEditPluginYAML()
+    if (!editPluginValidation.value?.ok) return
+  }
+  savingPluginYAML.value = true
+  try {
+    await api.request(
+      `/v1/connectors/${encodeURIComponent(editPluginConnectorId.value)}/plugins/manage`,
+      {
+        method: 'POST',
+        body: {
+          action: 'save_plugin',
+          plugin_id: editPluginId.value,
+          yaml_manifest: editPluginYAML.value,
+        },
+      },
+    )
+    await refreshConnectors()
+    toast.add({
+      title: `Saved & hot-reloaded ${editPluginId.value}.yaml`,
+      description: `Updated on ${editPluginConnectorName.value}`,
+      color: 'success',
+    })
+    editPluginOpen.value = false
+  } catch (e) {
+    toast.add({ title: 'Save failed', description: String(e), color: 'error' })
+  } finally {
+    savingPluginYAML.value = false
+  }
+}
+
 // Inspect & install review modal
 const inspectOpen = ref(false)
 const inspectLoading = ref(false)
@@ -1123,6 +1246,15 @@ onMounted(() => {
               <div class="flex flex-wrap items-center gap-2">
                 <template v-if="getInstalledOnTarget(inspectedPlugin.slug)">
                   <UButton
+                    v-if="findEditableConnectorForPlugin(inspectedPlugin.slug)"
+                    size="xs"
+                    color="neutral"
+                    variant="outline"
+                    icon="i-lucide-file-code-2"
+                    label="Edit YAML"
+                    @click="openEditPluginYAML(inspectedPlugin.slug)"
+                  />
+                  <UButton
                     v-if="getInstalledOnTarget(inspectedPlugin.slug)?.enabled"
                     size="xs"
                     color="warning"
@@ -1164,8 +1296,17 @@ onMounted(() => {
                 />
               </div>
             </div>
-            <p v-else class="text-[11px] text-muted">
-              Want 1-click install/disable/uninstall from this page? Run <code class="font-mono text-default">lma connect --allow-remote-plugin-install</code> on your machine, or use the CLI/YAML options below.
+            <p v-else class="text-[11px] text-muted flex flex-wrap items-center justify-between gap-2">
+              <span>Want 1-click install/disable/uninstall from this page? Run <code class="font-mono text-default">lma connect --allow-remote-plugin-install</code> on your machine, or use the CLI/YAML options below.</span>
+              <UButton
+                v-if="findEditableConnectorForPlugin(inspectedPlugin.slug)"
+                size="xs"
+                color="neutral"
+                variant="outline"
+                icon="i-lucide-file-code-2"
+                label="Edit installed YAML"
+                @click="openEditPluginYAML(inspectedPlugin.slug)"
+              />
             </p>
           </div>
 
@@ -1290,6 +1431,67 @@ onMounted(() => {
             />
           </div>
         </form>
+      </template>
+    </UModal>
+
+    <!-- Remote Edit Plugin YAML Modal -->
+    <UModal v-model:open="editPluginOpen" :title="`Edit ${editPluginId}.yaml on ${editPluginConnectorName}`" :ui="{ content: 'max-w-2xl' }">
+      <template #body>
+        <div v-if="loadingPluginYAML" class="py-8 text-center text-xs text-muted">
+          Loading local plugin YAML from {{ editPluginConnectorName }}…
+        </div>
+        <div v-else class="space-y-3 text-xs">
+          <p class="text-muted">
+            Changes are validated for YAML syntax, schema, and command safety before being written atomically to <code class="font-mono">~/.config/lma/plugins/{{ editPluginId }}.yaml</code> and hot-reloaded.
+          </p>
+
+          <UTextarea
+            v-model="editPluginYAML"
+            :rows="15"
+            class="w-full font-mono text-[11px]"
+            aria-label="Local plugin YAML"
+          />
+
+          <div
+            v-if="editPluginValidation"
+            class="rounded-lg border p-2.5 text-[11px] space-y-1"
+            :class="editPluginValidation.ok ? 'border-success/50 bg-success/10 text-success' : 'border-error/50 bg-error/10 text-error'"
+          >
+            <p class="font-semibold flex items-center gap-1.5">
+              <UIcon :name="editPluginValidation.ok ? 'i-lucide-check-circle-2' : 'i-lucide-x-circle'" class="size-3.5 shrink-0" />
+              {{ editPluginValidation.ok ? (editPluginValidation.summary || 'Valid YAML — ready to save') : 'Validation failed' }}
+            </p>
+            <ul v-if="editPluginValidation.errors?.length" class="list-disc pl-5 space-y-0.5 text-default">
+              <li v-for="(errMsg, idx) in editPluginValidation.errors" :key="idx">{{ errMsg }}</li>
+            </ul>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-muted">
+            <UButton
+              type="button"
+              size="xs"
+              :color="editPluginValidation?.ok ? 'success' : 'neutral'"
+              variant="outline"
+              icon="i-lucide-shield-check"
+              :loading="validatingPluginYAML"
+              :label="editPluginValidation?.ok ? 'Validated' : 'Validate YAML'"
+              @click="validateEditPluginYAML"
+            />
+            <div class="flex items-center gap-2">
+              <UButton type="button" size="xs" color="neutral" variant="ghost" label="Cancel" @click="editPluginOpen = false" />
+              <UButton
+                type="button"
+                size="xs"
+                color="primary"
+                icon="i-lucide-save"
+                :loading="savingPluginYAML"
+                :disabled="!editPluginValidation?.ok"
+                label="Save & Hot-Reload"
+                @click="saveEditPluginYAML"
+              />
+            </div>
+          </div>
+        </div>
       </template>
     </UModal>
 

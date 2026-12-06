@@ -165,10 +165,12 @@ type LocalSkillSummary struct {
 }
 
 type PluginsCapability struct {
-	Enabled            bool                     `json:"enabled"`
-	AllowRemoteInstall bool                     `json:"allow_remote_install"`
-	Installed          []InstalledPluginSummary `json:"installed,omitempty"`
-	Skills             []LocalSkillSummary      `json:"skills,omitempty"`
+	Enabled               bool                     `json:"enabled"`
+	AllowRemoteInstall    bool                     `json:"allow_remote_install"`
+	AllowRemoteEdit       bool                     `json:"allow_remote_edit"`
+	AllowRemoteConfigEdit bool                     `json:"allow_remote_config_edit"`
+	Installed             []InstalledPluginSummary `json:"installed,omitempty"`
+	Skills                []LocalSkillSummary      `json:"skills,omitempty"`
 }
 
 // DataCapability advertises a user-owned local private data connector without

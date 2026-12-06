@@ -121,6 +121,7 @@ func (s *Service) invokeSandboxExecTool(
 	spec allowedToolSpec,
 	args map[string]any,
 	autoInputFiles []string,
+	defaultOutputDir string,
 ) (string, bool, error) {
 	if spec.ServerID != "lma_sandbox" {
 		return "", false, nil
@@ -147,6 +148,7 @@ func (s *Service) invokeSandboxExecTool(
 		Code:          code,
 		Command:       stringSliceArg(args, "command"),
 		InputFiles:    stagedFiles,
+		OutputDir:     strings.TrimSpace(defaultOutputDir),
 		Packages:      stringSliceArg(args, "packages"),
 		AllowNetwork:  allowNet,
 		Actor: files.ActorContext{
