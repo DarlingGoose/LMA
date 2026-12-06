@@ -144,6 +144,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_embedding_model VARCHAR(255) NOT NULL DEFAULT ''`,
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS category VARCHAR(32) NOT NULL DEFAULT 'general'`,
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS embedding_json LONGTEXT NULL`,
+		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS reliability_json MEDIUMTEXT NULL`,
 		`CREATE TABLE IF NOT EXISTS lma_user_oauth_credentials (
 			user_id VARCHAR(36) NOT NULL,
 			integration_key VARCHAR(128) NOT NULL,
@@ -357,12 +358,13 @@ func (s HostedStore) AppendMessage(ctx context.Context, msg Message) (Message, e
 	attJSON := marshalNullable(msg.Attachments)
 	tcJSON := marshalNullable(msg.ToolCalls)
 	usageJSON := marshalNullable(msg.Usage)
+	relJSON := marshalNullable(msg.Reliability)
 
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT IGNORE INTO lma_chat_messages (id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, interrupted, interrupt_reason, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT IGNORE INTO lma_chat_messages (id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		msg.ID, msg.ConversationID, msg.ProjectID, msg.TurnID, msg.Role, msg.Content,
-		attJSON, msg.Model, msg.ConnectorID, msg.InstructionRevisionID, tcJSON, usageJSON,
+		attJSON, msg.Model, msg.ConnectorID, msg.InstructionRevisionID, tcJSON, usageJSON, relJSON,
 		boolToInt(msg.Interrupted), msg.InterruptReason, msg.CreatedAt,
 	)
 	if err != nil {
@@ -373,7 +375,7 @@ func (s HostedStore) AppendMessage(ctx context.Context, msg Message) (Message, e
 		msg.CreatedAt, msg.CreatedAt, msg.ConversationID,
 	)
 	row := s.DB.QueryRowContext(ctx,
-		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, interrupted, interrupt_reason, created_at
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at
 		 FROM lma_chat_messages WHERE conversation_id=? AND turn_id=? AND role=?`,
 		msg.ConversationID, msg.TurnID, msg.Role,
 	)
@@ -385,7 +387,7 @@ func (s HostedStore) ListMessages(ctx context.Context, projectID, convID string)
 		return nil, err
 	}
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, interrupted, interrupt_reason, created_at
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at
 		 FROM lma_chat_messages WHERE conversation_id=? ORDER BY created_at ASC`,
 		convID,
 	)
@@ -1096,11 +1098,11 @@ func scanHostedConversation(r scanner) (Conversation, error) {
 
 func scanHostedMessage(r scanner) (Message, error) {
 	var m Message
-	var attJSON, tcJSON, usageJSON sql.NullString
+	var attJSON, tcJSON, usageJSON, relJSON sql.NullString
 	var interrupted int
 	err := r.Scan(
 		&m.ID, &m.ConversationID, &m.ProjectID, &m.TurnID, &m.Role, &m.Content,
-		&attJSON, &m.Model, &m.ConnectorID, &m.InstructionRevisionID, &tcJSON, &usageJSON,
+		&attJSON, &m.Model, &m.ConnectorID, &m.InstructionRevisionID, &tcJSON, &usageJSON, &relJSON,
 		&interrupted, &m.InterruptReason, &m.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1120,6 +1122,12 @@ func scanHostedMessage(r scanner) (Message, error) {
 		var u TurnUsage
 		if err := json.Unmarshal([]byte(usageJSON.String), &u); err == nil {
 			m.Usage = &u
+		}
+	}
+	if relJSON.Valid && relJSON.String != "" {
+		var rel ReliabilityRecord
+		if err := json.Unmarshal([]byte(relJSON.String), &rel); err == nil {
+			m.Reliability = &rel
 		}
 	}
 	return m, nil

@@ -40,6 +40,52 @@ type ToolCallRecord struct {
 	Error       string `json:"error,omitempty"`
 }
 
+// ReliabilityPersistencePolicy controls how much reliability/evidence detail
+// is persisted with a saved assistant message. By default (StoreContent=false),
+// only minimal metadata is persisted; bounded content is stored only under an
+// explicit retention policy.
+type ReliabilityPersistencePolicy struct {
+	StoreContent bool `json:"store_content"`
+}
+
+// EvidenceMetadata is the datastore-persisted summary of a single per-turn
+// evidence entry. Content is omitted unless explicitly enabled by retention policy.
+type EvidenceMetadata struct {
+	ID                string    `json:"id"`
+	Kind              string    `json:"kind"`
+	Origin            string    `json:"origin,omitempty"`
+	SourceURI         string    `json:"source_uri,omitempty"`
+	SourcePath        string    `json:"source_path,omitempty"`
+	Title             string    `json:"title,omitempty"`
+	ToolCallID        string    `json:"tool_call_id,omitempty"`
+	ContentHash       string    `json:"content_hash,omitempty"`
+	ContentBytes      int       `json:"content_bytes,omitempty"`
+	ModelVisibleBytes int       `json:"model_visible_bytes,omitempty"`
+	Truncated         bool      `json:"truncated,omitempty"`
+	ModelTruncated    bool      `json:"model_truncated,omitempty"`
+	RetrievedAt       time.Time `json:"retrieved_at,omitempty"`
+	Content           string    `json:"content,omitempty"`
+}
+
+// ReliabilityRecord stores per-turn reliability metadata within the conversation's
+// selected hosted or local datastore boundary.
+type ReliabilityRecord struct {
+	PolicyVersion   string             `json:"policy_version"`
+	Mode            string             `json:"mode"`
+	Profile         string             `json:"profile,omitempty"`
+	Outcome         string             `json:"outcome,omitempty"`
+	FailureAction   string             `json:"failure_action,omitempty"`
+	CheckedScope    []string           `json:"checked_scope,omitempty"`
+	UncheckedScope  []string           `json:"unchecked_scope,omitempty"`
+	Evidence        []EvidenceMetadata `json:"evidence,omitempty"`
+	FailedToolCalls int                `json:"failed_tool_calls,omitempty"`
+	ClaimCount      int                `json:"claim_count,omitempty"`
+	IssueCount      int                `json:"issue_count,omitempty"`
+	DurationMS      int64              `json:"duration_ms,omitempty"`
+	ErrorCode       string             `json:"error_code,omitempty"`
+	RecordedAt      time.Time          `json:"recorded_at,omitempty"`
+}
+
 type TurnUsage struct {
 	PromptTokens    int64 `json:"prompt_tokens,omitempty"`
 	EvalCount       int64 `json:"eval_count,omitempty"`
@@ -75,21 +121,22 @@ type Conversation struct {
 }
 
 type Message struct {
-	ID                    string           `json:"id"`
-	ConversationID        string           `json:"conversation_id"`
-	ProjectID             string           `json:"project_id"`
-	TurnID                string           `json:"turn_id"`
-	Role                  string           `json:"role"`
-	Content               string           `json:"content"`
-	Attachments           []AttachmentRef  `json:"attachments,omitempty"`
-	Model                 string           `json:"model,omitempty"`
-	ConnectorID           string           `json:"connector_id,omitempty"`
-	InstructionRevisionID string           `json:"instruction_revision_id,omitempty"`
-	ToolCalls             []ToolCallRecord `json:"tool_calls,omitempty"`
-	Usage                 *TurnUsage       `json:"usage,omitempty"`
-	Interrupted           bool             `json:"interrupted,omitempty"`
-	InterruptReason       string           `json:"interrupt_reason,omitempty"`
-	CreatedAt             time.Time        `json:"created_at"`
+	ID                    string             `json:"id"`
+	ConversationID        string             `json:"conversation_id"`
+	ProjectID             string             `json:"project_id"`
+	TurnID                string             `json:"turn_id"`
+	Role                  string             `json:"role"`
+	Content               string             `json:"content"`
+	Attachments           []AttachmentRef    `json:"attachments,omitempty"`
+	Model                 string             `json:"model,omitempty"`
+	ConnectorID           string             `json:"connector_id,omitempty"`
+	InstructionRevisionID string             `json:"instruction_revision_id,omitempty"`
+	ToolCalls             []ToolCallRecord   `json:"tool_calls,omitempty"`
+	Usage                 *TurnUsage         `json:"usage,omitempty"`
+	Reliability           *ReliabilityRecord `json:"reliability,omitempty"`
+	Interrupted           bool               `json:"interrupted,omitempty"`
+	InterruptReason       string             `json:"interrupt_reason,omitempty"`
+	CreatedAt             time.Time          `json:"created_at"`
 }
 
 type CompactionCheckpoint struct {

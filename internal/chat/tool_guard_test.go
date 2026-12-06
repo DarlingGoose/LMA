@@ -138,3 +138,35 @@ func TestPrepareToolCatalogAlwaysExposesDiscovery(t *testing.T) {
 		t.Fatalf("direct Lookup should find deferred MCP tool with ask policy: ok=%v entry=%+v", ok, entry)
 	}
 }
+
+func TestValidateToolArgumentsPreDispatchHook(t *testing.T) {
+	def := map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name": "lma_files__read",
+			"parameters": map[string]any{
+				"type":                 "object",
+				"required":             []string{"file"},
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"file":         map[string]any{"type": "string", "minLength": 1},
+					"max_bytes":    map[string]any{"type": "integer", "minimum": 1, "maximum": 10000},
+					"connector_id": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}
+
+	if err := ValidateToolArguments(def, map[string]any{"file": "notes.txt", "max_bytes": 512}); err != nil {
+		t.Fatalf("valid arguments rejected: %v", err)
+	}
+	if err := ValidateToolArguments(def, map[string]any{}); err == nil || !strings.Contains(err.Error(), "missing required field") {
+		t.Fatalf("expected missing required field error, got %v", err)
+	}
+	if err := ValidateToolArguments(def, map[string]any{"file": "notes.txt", "max_bytes": "512"}); err == nil || !strings.Contains(err.Error(), "expected type") {
+		t.Fatalf("expected type mismatch error, got %v", err)
+	}
+	if err := ValidateToolArguments(def, map[string]any{"file": "notes.txt", "unexpected": true}); err == nil || !strings.Contains(err.Error(), "additional property") {
+		t.Fatalf("expected additional property error, got %v", err)
+	}
+}
