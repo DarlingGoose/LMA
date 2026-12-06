@@ -65,3 +65,15 @@ func TestMCPCandidateDedupeRanking(t *testing.T) {
 		t.Fatal("expected lower active_count to win tie-break")
 	}
 }
+
+func TestIsNearDuplicateMemory(t *testing.T) {
+	if !IsNearDuplicateMemory("User prefers Go and MariaDB for backend projects", "Prefers Go and MariaDB for backend projects.") {
+		t.Fatal("expected prefix/punctuation variant to match as near-duplicate")
+	}
+	if !IsNearDuplicateMemory("The user prefers open-source local AI tools and data control", "Prefers open-source local AI tools and full data control") {
+		t.Fatal("expected high token overlap to match as near-duplicate")
+	}
+	if IsNearDuplicateMemory("Prefers Go for backend projects", "Lives in Seattle and enjoys hiking") {
+		t.Fatal("expected unrelated memories not to match as duplicates")
+	}
+}

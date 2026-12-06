@@ -70,3 +70,21 @@ func TestWebMCPDisabledSSRFAllowlistAndFlareSolverr(t *testing.T) {
 		t.Fatalf("expected ErrSearchDisabled when search_endpoint empty, got %v", err)
 	}
 }
+
+func TestWildcardAllowedDomainsStillBlocksPrivateIPs(t *testing.T) {
+	publicIP := func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("93.184.216.34")}, nil }
+	privateIP := func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("192.168.1.50")}, nil }
+
+	if _, err := ValidateTargetURL("https://duckduckgo.com/?q=lma", []string{"*"}, publicIP); err != nil {
+		t.Fatalf("expected wildcard '*' to allow public domain, got %v", err)
+	}
+	if _, err := ValidateTargetURL("https://sub.example.org/page", []string{"*.example.org"}, publicIP); err != nil {
+		t.Fatalf("expected '*.example.org' to allow subdomain, got %v", err)
+	}
+	if _, err := ValidateTargetURL("http://127.0.0.1:8080/secret", []string{"*"}, publicIP); !errors.Is(err, ErrPrivateTarget) {
+		t.Fatalf("expected wildcard '*' to still block loopback IP, got %v", err)
+	}
+	if _, err := ValidateTargetURL("https://internal.local/admin", []string{"*"}, privateIP); !errors.Is(err, ErrPrivateTarget) {
+		t.Fatalf("expected wildcard '*' to still block private resolved IP, got %v", err)
+	}
+}

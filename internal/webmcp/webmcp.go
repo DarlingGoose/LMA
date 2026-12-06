@@ -141,6 +141,12 @@ func domainAllowed(host string, allowed []string) bool {
 		if p == "" {
 			continue
 		}
+		if p == "*" {
+			return true
+		}
+		if strings.HasPrefix(p, "*.") {
+			p = strings.TrimPrefix(p, "*.")
+		}
 		if h == p || strings.HasSuffix(h, "."+p) {
 			return true
 		}
@@ -460,11 +466,18 @@ func (s *Server) MCPSummary() tunnel.MCPServerSummary {
 	if strings.EqualFold(s.cfg.Mode, "flaresolverr") {
 		modeLabel = "FlareSolverr"
 	}
+	domainsDesc := strings.Join(s.cfg.AllowedDomains, ", ")
+	for _, d := range s.cfg.AllowedDomains {
+		if strings.TrimSpace(d) == "*" {
+			domainsDesc = "any public domain (SSRF-protected)"
+			break
+		}
+	}
 	fetchSchema := json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Permitted http(s) URL to retrieve and extract text from"}},"required":["url"]}`)
 	tools := []tunnel.MCPToolSummary{
 		{
 			Name:         "fetch",
-			Description:  fmt.Sprintf("Fetch and extract clean text from an allowed URL via local %s retrieval (domains: %s).", modeLabel, strings.Join(s.cfg.AllowedDomains, ", ")),
+			Description:  fmt.Sprintf("Fetch and extract clean text from an allowed URL via local %s retrieval (domains: %s).", modeLabel, domainsDesc),
 			InputSchema:  fetchSchema,
 			ReadOnlyHint: true,
 		},
