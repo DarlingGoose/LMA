@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { classifyConnectorState, connectorStateLabel } from '~/composables/useConnectors'
-import type { DeviceRecord, ModelPullPreflight, OllamaModelInfo } from '~/types/api'
+import type { ConnectorSummary, DeviceRecord, ModelPullPreflight, OllamaModelInfo, RemoteUpdateResponse } from '~/types/api'
 
 const api = useApi()
 const toast = useToast()
@@ -38,6 +38,48 @@ const modelsLoading = ref(false)
 const pullModelName = ref('')
 const preflight = ref<ModelPullPreflight | null>(null)
 const pulling = ref(false)
+const updatingConnectorId = ref('')
+
+function canRemoteUpdate(c: ConnectorSummary): boolean {
+  return Boolean(c.connected && !c.shared && c.capabilities?.remote_update?.enabled)
+}
+
+async function remoteUpdateConnector(c: ConnectorSummary) {
+  if (!canRemoteUpdate(c) || updatingConnectorId.value) return
+  const target = latestCLIVersion.value.trim() || 'latest'
+  if (import.meta.client && !window.confirm(`Update "${c.device_name || c.id}" to ${target} and restart its lma process?`)) {
+    return
+  }
+  updatingConnectorId.value = c.id
+  try {
+    const res = await api.request<RemoteUpdateResponse>(
+      `/v1/connectors/${encodeURIComponent(c.id)}/update`,
+      {
+        method: 'POST',
+        body: {
+          target_version: latestCLIVersion.value.trim() || undefined,
+          restart: true,
+        },
+      },
+    )
+    toast.add({
+      title: res.restarting ? `Updated to ${res.target_version || target} — restarting…` : `Updated to ${res.target_version || target}`,
+      description: res.message || 'The connector is restarting with the new binary and will reconnect automatically.',
+      color: 'success',
+    })
+    // Refresh after the connector has had a moment to exec-restart and reconnect.
+    setTimeout(() => { void refreshConnectors() }, 3000)
+    setTimeout(() => { void refreshConnectors() }, 8000)
+  } catch (e) {
+    toast.add({
+      title: 'Remote update failed',
+      description: e instanceof Error ? e.message : String(e),
+      color: 'error',
+    })
+  } finally {
+    updatingConnectorId.value = ''
+  }
+}
 
 async function loadDevices() {
   try {
@@ -95,7 +137,7 @@ async function runPreflight() {
       `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/models/pull/preflight`,
       {
         method: 'POST',
-        body: { model: pullModelName.value.trim() },
+        body: { name: pullModelName.value.trim() },
       },
     )
   } catch (e) {
@@ -104,14 +146,21 @@ async function runPreflight() {
 }
 
 async function confirmPull() {
-  if (!selectedConnectorId.value || !pullModelName.value.trim()) return
+  if (!selectedConnectorId.value || !preflight.value) return
+  const modelName = (preflight.value.name || pullModelName.value).trim()
+  if (!modelName) return
   pulling.value = true
   try {
     await api.request(`/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/models/pull`, {
       method: 'POST',
-      body: { model: pullModelName.value.trim() },
+      body: {
+        name: modelName,
+        preflight_token: preflight.value.preflight_token || '',
+        confirmed: true,
+        acknowledge_memory_warning: Boolean(preflight.value.requires_memory_ack),
+      },
     })
-    toast.add({ title: `Pulled ${pullModelName.value.trim()}`, color: 'success' })
+    toast.add({ title: `Pulled ${modelName}`, color: 'success' })
     pullModelName.value = ''
     preflight.value = null
     await loadModels(selectedConnectorId.value)
@@ -292,15 +341,28 @@ onMounted(async () => {
                   <span class="font-medium text-warning">
                     New CLI {{ latestCLIVersion }} available
                   </span>
-                  <code class="font-mono text-default truncate">{{ cliInstallCmd }}</code>
                   <UButton
+                    v-if="canRemoteUpdate(c)"
                     size="xs"
                     color="warning"
-                    variant="soft"
-                    icon="i-lucide-copy"
-                    label="Copy"
-                    @click="copyInstallCmd"
+                    variant="solid"
+                    icon="i-lucide-download"
+                    :loading="updatingConnectorId === c.id"
+                    :disabled="Boolean(updatingConnectorId)"
+                    label="Update & Restart"
+                    @click="remoteUpdateConnector(c)"
                   />
+                  <template v-else>
+                    <code class="font-mono text-default truncate">{{ cliInstallCmd }}</code>
+                    <UButton
+                      size="xs"
+                      color="warning"
+                      variant="soft"
+                      icon="i-lucide-copy"
+                      label="Copy"
+                      @click="copyInstallCmd"
+                    />
+                  </template>
                 </div>
               </div>
               <UBadge
@@ -329,6 +391,17 @@ onMounted(async () => {
                   :icon="preferredConnectorId === c.id ? 'i-lucide-star' : undefined"
                   :label="preferredConnectorId === c.id ? 'Preferred' : 'Set preferred'"
                   @click="setPreferred(c.id)"
+                />
+                <UButton
+                  v-if="canRemoteUpdate(c) && !isOutdatedClientVersion(c.client_version)"
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  icon="i-lucide-arrow-up-circle"
+                  :loading="updatingConnectorId === c.id"
+                  :disabled="Boolean(updatingConnectorId)"
+                  label="Update CLI"
+                  @click="remoteUpdateConnector(c)"
                 />
               </div>
               <UButton
@@ -372,17 +445,17 @@ onMounted(async () => {
 
           <UAlert
             v-if="preflight"
-            :color="preflight.allowed ? 'info' : 'error'"
+            :color="preflight.disk_fit === 'insufficient' ? 'error' : preflight.requires_memory_ack || preflight.disk_fit === 'tight' ? 'warning' : 'info'"
             variant="soft"
-            :title="preflight.allowed ? `Ready to pull ${preflight.model}` : `Cannot pull ${preflight.model}`"
-            :description="preflight.reason || (preflight.already_present ? 'Model is already installed.' : 'Disk and policy checks passed.')"
+            :title="preflight.disk_fit === 'insufficient' ? `Cannot pull ${preflight.name}` : `Ready to pull ${preflight.name}`"
+            :description="preflight.assessment_reason || (preflight.estimated_download_bytes === 0 ? 'Model is already installed.' : preflight.estimated_download_bytes ? `Estimated download: ${(preflight.estimated_download_bytes / (1024 ** 3)).toFixed(2)} GB` : 'Disk and memory checks complete.')"
           >
-            <template v-if="preflight.allowed" #actions>
+            <template v-if="preflight.disk_fit !== 'insufficient'" #actions>
               <UButton
                 size="xs"
                 color="primary"
                 :loading="pulling"
-                label="Confirm pull"
+                :label="preflight.requires_memory_ack ? 'Pull anyway' : 'Confirm pull'"
                 @click="confirmPull"
               />
             </template>

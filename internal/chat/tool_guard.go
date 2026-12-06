@@ -114,6 +114,19 @@ func NewLazyToolCatalog(mcpDefs []map[string]any, mcpMap map[string]allowedToolS
 // MarkLoaded records definitions already in the initial prompt.
 func (c *LazyToolCatalog) MarkLoaded(alias string) { c.loaded[alias] = true }
 
+// Lookup finds an authorized tool by exact alias in the lazy catalog.
+func (c *LazyToolCatalog) Lookup(alias string) (LazyToolEntry, bool) {
+	if c == nil {
+		return LazyToolEntry{}, false
+	}
+	for _, e := range c.entries {
+		if e.Alias == alias {
+			return e, true
+		}
+	}
+	return LazyToolEntry{}, false
+}
+
 // SelectInitialTools keeps only a few relevant schemas in a small model's
 // prompt. Every other authorized tool remains reachable through find_tools.
 func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec, prompt string, contextTokens int) ([]map[string]any, map[string]allowedToolSpec) {

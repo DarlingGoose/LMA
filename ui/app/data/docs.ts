@@ -181,7 +181,7 @@ lma auth login --device --profile prod
 \`\`\`
 
 Open the printed verification URL on any signed-in device, review the requested connector name and origin, and click **Approve**. For Kubernetes deployments, mount a dedicated PVC or a read-only projected Secret (without \`subPath\`) via \`--credential-file\` — see \`deploy/k8s/headless-connector.yaml\`.`,
-    relatedSlugs: ['getting-started', 'chat-and-tools', 'mcp-tools', 'self-hosting'],
+    relatedSlugs: ['getting-started', 'chat-and-tools', 'chat-context', 'mcp-tools', 'self-hosting'],
   },
   {
     slug: 'chat-and-tools',
@@ -229,7 +229,49 @@ Click **Attach file** in the composer to open an inline modal without leaving yo
 Enable **Long-Term Memory** in **Settings → Memory (Opt-in)** to capture durable preferences and facts:
 - Choose **Lightweight heuristic** (zero GPU overhead), **Currently loaded model (if tool-capable)** (uses your warm VRAM model via Ollama \`/api/show\` capability check, with a configurable **fallback** to heuristic or a specific model), or a dedicated small local model.
 - Toggle **Auto-confirm** to activate memories immediately, or review and approve/forget candidates manually.`,
-    relatedSlugs: ['ollama-connector', 'sandboxed-files', 'mcp-tools'],
+    relatedSlugs: ['chat-context', 'ollama-connector', 'sandboxed-files', 'mcp-tools'],
+  },
+  {
+    slug: 'chat-context',
+    title: 'Chat Context & Reply Continuation',
+    summary: 'Set an Ollama context size, understand allocated versus supported tokens, and continue replies that reach an output limit.',
+    category: 'Getting Started',
+    icon: 'i-lucide-gauge',
+    status: 'ready',
+    readingTime: '4 min read',
+    plannedTopics: [],
+    markdown: `## Where to change it
+
+Open **Chat**, select an Ollama connector and model, then click **Context** in the chat toolbar. The menu has an **Allocation** mode, a size or maximum when applicable, and **Continue after output limit**. These choices are saved in this browser and sent with each chat turn. You do not need to restart \`lma connect\`.
+
+## Choose a context allocation
+
+- **Ollama default**: LMA does not send a \`num_ctx\` override. Ollama uses its own setting for the model.
+- **Auto: grow when needed**: LMA starts at 4,096 tokens and increases the request in steps as the estimated prompt grows, up to the **Maximum** you choose. The default is **Recommended for this device**, calculated from free memory and the selected model's size. If Ollama already has the model loaded with a larger allocation, Auto leaves that allocation alone.
+- **Fixed size**: LMA requests the selected size with Ollama's \`num_ctx\` option on each chat turn. Choose this when you know a longer prompt needs more room from the start.
+
+Sizes in the menu range from 4,096 to 131,072 tokens. LMA caps the request at the model's reported supported maximum when that maximum is known. A larger context can use substantially more RAM or VRAM and may slow generation, so increase it only as needed.
+
+The device recommendation reserves memory for the model and other processes, then uses a cautious estimate for the context cache. The connector reads Nvidia VRAM or Linux AMDGPU VRAM when available; otherwise it uses a more conservative system RAM estimate. It falls back to 8,192 tokens when memory or model size is unknown. Actual cache use varies by model architecture, Ollama settings, and concurrent requests; you can always choose a manual maximum. The recommendation updates as connector memory reports change.
+
+## Why a model can say 128k while the chat shows 4k
+
+**Supported maximum** is the context length advertised by the model. **Running allocation** is the window Ollama actually gave a loaded model. They are separate values. A model can advertise 128k and currently run with 4k. The **Devices** model list and the Chat **Context** menu display both when available. For an unloaded model, LMA may show a configured allocation or **unknown** until Ollama loads it.
+
+The context meter is an estimate while you type and stream. After a turn, LMA displays token usage reported by Ollama when available. The requested size is a setting for that turn; the model's supported maximum does not mean your machine has enough memory to run at that size.
+
+## Continue a reply that stops at its output limit
+
+Set **Continue after output limit** to **Off**, **Once** (default), **Twice**, or **Three times**. When Ollama explicitly reports that a reply hit its output token limit, LMA asks it to continue and appends the extra text to the same assistant message. This is a new generation pass, so it can still repeat or miss a few words. The setting does not extend the context window or resume a failed connection.
+
+If a reply is still cut short, try a higher continuation count. If the model loses track of earlier messages, raise the context maximum or use **Compact now** to summarize older chat turns. If the machine runs out of memory, lower the requested size.
+
+## \`lma connect\` and web settings
+
+The web setting applies to chat requests. \`lma connect\` forwards the requested \`num_ctx\` to your local Ollama instance; it does not rewrite Ollama's global configuration or a model's Modelfile. The CLI's RAM and VRAM safety ceilings remain configured separately through \`lma setup\` or \`~/.config/lma/config.yaml\`.
+
+The browser stores these chat choices locally, so set them again in another browser or device. An older connector may not report the supported maximum until it is updated and reconnected.`,
+    relatedSlugs: ['chat-and-tools', 'ollama-connector', 'mcp-tools'],
   },
   {
     slug: 'mcp-tools',

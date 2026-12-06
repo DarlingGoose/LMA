@@ -404,6 +404,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	hub.OnSweepStale = func(ctx context.Context) {
 		_ = mcpStore.ExpireStaleServers(ctx)
 	}
+	hub.TargetCLIVersion = func() string {
+		return buildinfo.CurrentInfo().CLI.Latest
+	}
 	hub.StartSweeper(ctx, cfg.HeartbeatInterval)
 
 	shareSvc := shares.Service{
@@ -786,6 +789,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleListConnectors},
 		&mserve.Endpoint{Path: "/v1/connectors/events", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleConnectorEvents},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleGetConnector},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/update", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleRemoteUpdate},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/prefer", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetPreferred},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/default-model", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetDefaultModel},
 		&mserve.Endpoint{Path: "/v1/models/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleGetPreferences},
@@ -829,6 +833,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleListSessions},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleCreateSession},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleGetSession},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleCloseSession},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}/edits", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleProposeEdit},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}/edits/{editId}/apply", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleApplyEdit},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}/commands", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleRequestCommand},

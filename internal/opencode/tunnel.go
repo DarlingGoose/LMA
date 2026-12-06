@@ -30,6 +30,8 @@ type RPCRequest struct {
 	RelPath     string   `json:"rel_path,omitempty"`
 	NewContent  string   `json:"new_content,omitempty"`
 	Query       string   `json:"query,omitempty"`
+	FileGlob    string   `json:"file_glob,omitempty"`
+	Regex       bool     `json:"regex,omitempty"`
 	Command     string   `json:"command,omitempty"`
 	Args        []string `json:"args,omitempty"`
 	AllowOnce   bool     `json:"allow_once,omitempty"`
@@ -124,7 +126,7 @@ func (m *WorkspaceManager) HandleTunnelStream(ctx context.Context, w io.Writer, 
 		writeResp(RPCResponse{OK: true, Content: content})
 
 	case "search_files":
-		matches, err := m.SearchFiles(req.ActorUserID, req.SessionID, req.Query)
+		matches, err := m.SearchFilesWithOptions(req.ActorUserID, req.SessionID, req.Query, req.RelPath, req.FileGlob, req.Regex)
 		if err != nil {
 			writeResp(RPCResponse{OK: false, Error: err.Error()})
 			return
@@ -342,6 +344,14 @@ func (s WorkspaceHTTPService) HandleGetSession(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.invoke(w, r, actor, connID, RPCRequest{Op: "get_session", SessionID: mux.Vars(r)["sessionId"]})
+}
+
+func (s WorkspaceHTTPService) HandleCloseSession(w http.ResponseWriter, r *http.Request) {
+	actor, connID, ok := s.requireOwner(w, r)
+	if !ok {
+		return
+	}
+	s.invoke(w, r, actor, connID, RPCRequest{Op: "close_session", SessionID: mux.Vars(r)["sessionId"]})
 }
 
 func (s WorkspaceHTTPService) HandleProposeEdit(w http.ResponseWriter, r *http.Request) {

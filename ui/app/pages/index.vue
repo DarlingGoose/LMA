@@ -203,11 +203,31 @@ const availableModels = ref<OllamaModelInfo[]>([])
 const selectedModel = ref('')
 const userPickedModel = ref(false)
 const codingWorkspaceOpen = ref(false)
+const codingWorkspaceMinimized = ref(false)
+const codingWorkspacePlacement = ref<'inline' | 'side'>('inline')
 const codingSession = ref<{ connector_id: string; session_id: string; repo_label: string } | null>(null)
 const codingRefreshKey = ref(0)
+function closeCodingWorkspace() {
+  codingWorkspaceOpen.value = false
+  codingWorkspaceMinimized.value = false
+  codingSession.value = null
+}
 function toggleCodingWorkspace() {
-  codingWorkspaceOpen.value = !codingWorkspaceOpen.value
-  if (!codingWorkspaceOpen.value) codingSession.value = null
+  if (codingWorkspaceOpen.value) {
+    closeCodingWorkspace()
+  } else {
+    codingWorkspaceOpen.value = true
+    codingWorkspaceMinimized.value = false
+  }
+}
+function setCodingWorkspacePlacement(next: 'inline' | 'side') {
+  codingWorkspacePlacement.value = next
+  if (next === 'side') {
+    codingWorkspaceMinimized.value = false
+    if (artifactPanelOpen.value) {
+      closeArtifactPanel()
+    }
+  }
 }
 const mcpServers = ref<MCPServerRecord[]>([])
 const selectedToolKeys = ref<string[]>([])
@@ -480,6 +500,7 @@ interface ContextUsageInfo {
   limit_tokens: number
   model_max_tokens?: number
   requested_context_tokens?: number
+  recommended_max_tokens?: number
   percent: number
   auto_compact_at_percent?: number
   auto_compact_enabled?: boolean
@@ -487,7 +508,7 @@ interface ContextUsageInfo {
 }
 const serverContextUsage = ref<ContextUsageInfo | null>(null)
 const contextMode = ref<'default' | 'auto' | 'fixed'>('auto')
-const contextMaxTokens = ref(8192)
+const contextMaxTokens = ref(0)
 const continuationLimit = ref(1)
 const contextChoices = [4096, 8192, 16384, 32768, 65536, 131072]
 
@@ -521,11 +542,23 @@ function formatCompactTokens(n: number): string {
 }
 
 const selectedModelInfo = computed(() => availableModels.value.find(m => m.name === selectedModel.value))
+const contextRecommendation = computed(() => {
+  if (selectedConnectorId.value === 'auto') {
+    const routeId = routePreview.value?.decision.selected?.connector_id
+    const routeConnector = onlineConnectors.value.find(c => c.id === routeId)
+    const routeModel = routeConnector?.capabilities?.ollama?.models?.find(m => typeof m !== 'string' && m.name === selectedModel.value)
+    if (routeModel && typeof routeModel !== 'string' && routeModel.recommended_context_length) return { tokens: routeModel.recommended_context_length, known: true }
+  }
+  const tokens = serverContextUsage.value?.recommended_max_tokens || (selectedConnectorId.value !== 'auto' ? selectedModelInfo.value?.recommended_context_length : undefined)
+  return { tokens: tokens || 8192, known: Boolean(tokens) }
+})
+const recommendedContextMax = computed(() => contextRecommendation.value.tokens)
 const effectiveContextUsage = computed(() => {
   const selModel = selectedModelInfo.value
   const allocated = selModel?.context_length || serverContextUsage.value?.limit_tokens || 4096
   const supported = selModel?.max_context_length || 0
-  const cap = supported > 0 ? Math.min(contextMaxTokens.value, supported) : contextMaxTokens.value
+  const requestedCap = contextMaxTokens.value || recommendedContextMax.value
+  const cap = supported > 0 ? Math.min(requestedCap, supported) : requestedCap
 
   let usedTokens = 0
   if (serverContextUsage.value && serverContextUsage.value.used_tokens > 0) {
@@ -560,6 +593,7 @@ const effectiveContextUsage = computed(() => {
   return {
     usedTokens,
     limitTokens: modelLimit,
+    capTokens: cap,
     percent: pct,
     autoCompactAt: serverContextUsage.value?.auto_compact_at_percent ?? 80,
     source: serverContextUsage.value?.source || (contextMode.value === 'default' ? (selModel?.context_length ? 'ollama' : 'estimated') : 'requested'),
@@ -1639,6 +1673,7 @@ async function loadModelsForConnector(connectorId: string) {
         const raw: OllamaModelInfo = typeof m === 'string' ? { name: m } : { ...m }
         if (!raw.name) continue
         const isLoaded = Boolean(raw.loaded || runningSet.has(raw.name))
+        if (!isLoaded && !raw.max_context_length) raw.context_length = undefined
         const existing = seen.get(raw.name)
         if (!existing) {
           seen.set(raw.name, { ...raw, loaded: isLoaded })
@@ -2502,7 +2537,7 @@ onMounted(async () => {
       webPreviewsEnabled.value = localStorage.getItem('lma-web-previews') === '1'
       const savedContext = JSON.parse(localStorage.getItem('lma-chat-context') || '{}')
       if (['default', 'auto', 'fixed'].includes(savedContext.mode)) contextMode.value = savedContext.mode
-      if (contextChoices.includes(Number(savedContext.max))) contextMaxTokens.value = Number(savedContext.max)
+      if ([0, ...contextChoices].includes(Number(savedContext.max))) contextMaxTokens.value = Number(savedContext.max)
       if ([0, 1, 2, 3].includes(Number(savedContext.continuations))) continuationLimit.value = Number(savedContext.continuations)
     } catch {
       // ignore
@@ -2898,7 +2933,7 @@ onMounted(async () => {
             </select>
 
             <UPopover :content="{ align: 'start', sideOffset: 6 }">
-              <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-gauge" :label="`Context ${contextMode === 'default' ? 'Ollama' : formatCompactTokens(Math.min(contextMaxTokens, effectiveContextUsage.supported || contextMaxTokens))}`" />
+              <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-gauge" :label="`Context ${contextMode === 'default' ? 'Ollama' : contextMaxTokens === 0 && !contextRecommendation.known ? 'Auto (device)' : `${contextMode === 'auto' ? 'Auto ≤' : ''}${formatCompactTokens(effectiveContextUsage.capTokens)}`}`" />
               <template #content>
                 <div class="w-72 max-w-[92vw] p-3 space-y-3 text-xs">
                   <p class="font-semibold text-highlighted">Model context</p>
@@ -2913,6 +2948,7 @@ onMounted(async () => {
                   <label v-if="contextMode !== 'default'" class="block space-y-1">
                     <span>{{ contextMode === 'auto' ? 'Maximum' : 'Size' }}</span>
                     <select v-model.number="contextMaxTokens" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default">
+                      <option :value="0">Recommended for this device{{ contextRecommendation.known ? ` (${formatCompactTokens(recommendedContextMax)})` : ' (calculated on send)' }}</option>
                       <option v-for="size in contextChoices" :key="size" :value="size" :disabled="effectiveContextUsage.supported > 0 && size > effectiveContextUsage.supported">
                         {{ formatCompactTokens(size) }} tokens
                       </option>
@@ -2927,7 +2963,11 @@ onMounted(async () => {
                       <option :value="3">Three times</option>
                     </select>
                   </label>
-                  <p class="text-muted">{{ selectedModelInfo?.loaded ? 'Running allocation' : 'Configured allocation' }}: {{ selectedModelInfo?.context_length ? formatCompactTokens(selectedModelInfo.context_length) : 'unknown' }}; model supports up to {{ effectiveContextUsage.supported ? formatCompactTokens(effectiveContextUsage.supported) : 'unknown' }}. Larger contexts use more memory. Settings are saved in this browser.</p>
+                  <p class="text-muted">{{ selectedModelInfo?.loaded ? 'Running allocation' : 'Configured allocation' }}: {{ selectedModelInfo?.context_length ? formatCompactTokens(selectedModelInfo.context_length) : 'unknown' }}; model supports up to {{ effectiveContextUsage.supported ? formatCompactTokens(effectiveContextUsage.supported) : 'unknown' }}. The device recommendation is an estimate based on free memory and model size. Settings are saved in this browser.</p>
+                  <NuxtLink to="/doc/chat-context" class="inline-flex items-center gap-1 text-primary hover:underline">
+                    Context and reply continuation guide
+                    <UIcon name="i-lucide-arrow-up-right" class="size-3" />
+                  </NuxtLink>
                 </div>
               </template>
             </UPopover>
@@ -3600,11 +3640,16 @@ onMounted(async () => {
       <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-2 sm:px-5 pt-1.5 sm:pt-2.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
         <div class="w-full space-y-2">
           <OpenCodeChatWorkspace
-            v-if="codingWorkspaceOpen"
+            v-if="codingWorkspaceOpen && codingWorkspacePlacement === 'inline'"
+            v-model:minimized="codingWorkspaceMinimized"
+            placement="inline"
             :connectors="connectors"
             :refresh-key="codingRefreshKey"
+            :active-session="codingSession"
             @select="codingSession = $event"
             @send="sendMessage"
+            @update:placement="setCodingWorkspacePlacement"
+            @close="closeCodingWorkspace"
           />
           <!-- Inline tool permission prompt when a tool is set to "Ask" -->
           <div
@@ -3681,6 +3726,46 @@ onMounted(async () => {
         </div>
       </div>
     </section>
+
+    <!-- Docked Right-Hand Coding Workspace Panel (wide screens: xl+) -->
+    <aside
+      v-if="codingWorkspaceOpen && codingWorkspacePlacement === 'side'"
+      class="hidden xl:flex w-[38%] min-w-[360px] max-w-[640px] shrink-0 flex-col min-h-0 overflow-hidden border-l border-muted bg-elevated/60"
+      aria-label="Coding workspace side panel"
+    >
+      <OpenCodeChatWorkspace
+        placement="side"
+        :connectors="connectors"
+        :refresh-key="codingRefreshKey"
+        :active-session="codingSession"
+        @select="codingSession = $event"
+        @send="sendMessage"
+        @update:placement="setCodingWorkspacePlacement"
+        @close="closeCodingWorkspace"
+      />
+    </aside>
+
+    <!-- Slideover fallback for docked Coding Workspace on smaller screens (< xl) -->
+    <USlideover
+      v-if="codingWorkspaceOpen && codingWorkspacePlacement === 'side' && !isWideScreen"
+      :open="codingWorkspaceOpen && codingWorkspacePlacement === 'side' && !isWideScreen"
+      side="right"
+      title="Coding workspace"
+      @update:open="(v) => { if (!v) setCodingWorkspacePlacement('inline') }"
+    >
+      <template #body>
+        <OpenCodeChatWorkspace
+          placement="side"
+          :connectors="connectors"
+          :refresh-key="codingRefreshKey"
+          :active-session="codingSession"
+          @select="codingSession = $event"
+          @send="sendMessage"
+          @update:placement="setCodingWorkspacePlacement"
+          @close="closeCodingWorkspace"
+        />
+      </template>
+    </USlideover>
 
     <!-- Collapsible Right-Hand Artifact / Live Canvas Panel (wide screens: xl+) -->
     <aside

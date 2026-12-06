@@ -376,6 +376,7 @@ func newConnectCommand() *cobra.Command {
 					}
 					return profiles.AllowRemotePluginInstall
 				}(),
+				DisableRemoteUpdate:      v.GetBool("no-remote-update"),
 				DataStore:                ls,
 			})
 			if err != nil {
@@ -409,6 +410,7 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().String("plugins-dir", "", "optional directory containing plugin YAML files")
 	cmd.Flags().String("skills-dir", "", "optional directory containing local SKILL.md files (default ~/.config/lma/skills)")
 	cmd.Flags().Bool("allow-remote-plugin-install", false, "opt-in: allow the connector owner to install/enable/disable/uninstall plugins remotely from the Plugin Store UI")
+	cmd.Flags().Bool("no-remote-update", false, "disable owner-triggered remote CLI self-update and restart on this connector")
 	cmd.Flags().String("profile", "", "local profile name")
 	cmd.Flags().String("server", "", "API base URL override (must match profile credential origin)")
 	cmd.Flags().String("device-name", "", "display name for this connector")
@@ -421,7 +423,7 @@ func newConnectCommand() *cobra.Command {
 		"data", "data-config",
 		"web", "web-config",
 		"opencode", "opencode-config",
-		"plugins", "plugins-dir", "skills-dir", "allow-remote-plugin-install",
+		"plugins", "plugins-dir", "skills-dir", "allow-remote-plugin-install", "no-remote-update",
 		"profile", "server", "device-name", "capacity", "heartbeat-interval",
 	} {
 		_ = v.BindPFlag(key, cmd.Flags().Lookup(key))

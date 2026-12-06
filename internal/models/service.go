@@ -12,25 +12,27 @@ import (
 
 	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/lma/internal/authz"
+	"github.com/DarlingGoose/lma/internal/contextsize"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 )
 
 type ModelView struct {
-	Name                   string     `json:"name"`
-	ConnectorID            string     `json:"connector_id"`
-	Digest                 string     `json:"digest,omitempty"`
-	Size                   int64      `json:"size,omitempty"`
-	Family                 string     `json:"family,omitempty"`
-	ParameterSize          string     `json:"parameter_size,omitempty"`
-	Quantization           string     `json:"quantization,omitempty"`
-	ContextLength          int        `json:"context_length,omitempty"`
-	MaxContextLength       int        `json:"max_context_length,omitempty"`
-	Loaded                 bool       `json:"loaded"`
-	Capabilities           []string   `json:"capabilities,omitempty"`
-	CapabilitySource       string     `json:"capability_source"`
-	CapabilitiesVerifiedAt *time.Time `json:"capabilities_verified_at,omitempty"`
+	Name                     string     `json:"name"`
+	ConnectorID              string     `json:"connector_id"`
+	Digest                   string     `json:"digest,omitempty"`
+	Size                     int64      `json:"size,omitempty"`
+	Family                   string     `json:"family,omitempty"`
+	ParameterSize            string     `json:"parameter_size,omitempty"`
+	Quantization             string     `json:"quantization,omitempty"`
+	ContextLength            int        `json:"context_length,omitempty"`
+	MaxContextLength         int        `json:"max_context_length,omitempty"`
+	RecommendedContextLength int        `json:"recommended_context_length,omitempty"`
+	Loaded                   bool       `json:"loaded"`
+	Capabilities             []string   `json:"capabilities,omitempty"`
+	CapabilitySource         string     `json:"capability_source"`
+	CapabilitiesVerifiedAt   *time.Time `json:"capabilities_verified_at,omitempty"`
 }
 
 type PreflightResponse struct {
@@ -147,11 +149,23 @@ func (s Service) HandleListModels(w http.ResponseWriter, r *http.Request) {
 			Family:           m.Family,
 			ParameterSize:    m.ParameterSize,
 			Quantization:     m.Quantization,
-			ContextLength:    m.ContextLength,
 			MaxContextLength: m.MaxContextLength,
 			Loaded:           loadedSet[m.Name],
 			CapabilitySource: CapabilitySourceUnknown,
 		}
+		if m.MaxContextLength > 0 || mv.Loaded {
+			mv.ContextLength = m.ContextLength
+		}
+		var running *tunnel.RunningModel
+		if rec.Capabilities.Ollama != nil {
+			for i := range rec.Capabilities.Ollama.RunningModels {
+				if rec.Capabilities.Ollama.RunningModels[i].Name == m.Name {
+					running = &rec.Capabilities.Ollama.RunningModels[i]
+					break
+				}
+			}
+		}
+		mv.RecommendedContextLength = contextsize.RecommendMax(rec.Capabilities.Hardware, m, running)
 		if vc, exists := verified[m.Name]; exists && vc.Digest == m.Digest && vc.OllamaVersion == ollamaVersion {
 			mv.Capabilities = vc.Capabilities
 			mv.CapabilitySource = vc.CapabilitySource
@@ -171,6 +185,9 @@ func (s Service) HandleListModels(w http.ResponseWriter, r *http.Request) {
 				t := vc.VerifiedAt
 				mv.CapabilitiesVerifiedAt = &t
 			}
+		}
+		if mv.MaxContextLength > 0 && mv.RecommendedContextLength > mv.MaxContextLength {
+			mv.RecommendedContextLength = mv.MaxContextLength
 		}
 		items = append(items, mv)
 	}
@@ -287,13 +304,21 @@ func (s Service) HandlePreflight(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Name string `json:"name"`
+		Name  string `json:"name"`
+		Model string `json:"model"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "model name is required", http.StatusBadRequest)
 		return
 	}
 	modelName := strings.TrimSpace(req.Name)
+	if modelName == "" {
+		modelName = strings.TrimSpace(req.Model)
+	}
+	if modelName == "" {
+		http.Error(w, "model name is required", http.StatusBadRequest)
+		return
+	}
 
 	est, _ := s.estimator().Estimate(r.Context(), modelName)
 	var downloadBytes *int64
@@ -394,12 +419,20 @@ func (s Service) HandlePullModel(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		Name                     string `json:"name"`
+		Model                    string `json:"model"`
 		PreflightToken           string `json:"preflight_token"`
 		Confirmed                bool   `json:"confirmed"`
 		AcknowledgeMemoryWarning bool   `json:"acknowledge_memory_warning"`
 		OverrideStoragePolicy    bool   `json:"override_storage_policy"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" || !req.Confirmed {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "name, preflight_token, and explicit confirmed=true are required", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		req.Name = strings.TrimSpace(req.Model)
+	}
+	if strings.TrimSpace(req.Name) == "" || !req.Confirmed {
 		http.Error(w, "name, preflight_token, and explicit confirmed=true are required", http.StatusBadRequest)
 		return
 	}

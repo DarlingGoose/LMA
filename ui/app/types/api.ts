@@ -99,6 +99,22 @@ export interface ConnectorCapabilities {
     repos?: string[]
     execute_mode?: string
   }
+  remote_update?: {
+    supported: boolean
+    enabled: boolean
+    os?: string
+    arch?: string
+  }
+}
+
+export interface RemoteUpdateResponse {
+  ok: boolean
+  previous_version?: string
+  target_version?: string
+  method?: string
+  restarting?: boolean
+  message?: string
+  error?: string
 }
 
 export type ConnectorStatusState = 'available' | 'working' | 'at_capacity' | 'queued' | 'offline'
@@ -147,17 +163,25 @@ export interface OllamaModelInfo {
   loaded?: boolean
   context_length?: number
   max_context_length?: number
+  recommended_context_length?: number
   capabilities?: string[]
   capability_source?: string
 }
 
 export interface ModelPullPreflight {
-  model: string
-  estimated_bytes?: number
-  available_bytes?: number
-  already_present?: boolean
-  allowed: boolean
-  reason?: string
+  name: string
+  connector_id?: string
+  estimated_total_bytes?: number | null
+  estimated_download_bytes?: number | null
+  free_disk_bytes?: number | null
+  disk_headroom_bytes?: number | null
+  disk_fit: 'fits' | 'tight' | 'insufficient' | 'unknown' | string
+  memory_fit?: string
+  memory_confidence?: string
+  assessment_reason?: string
+  requires_memory_ack?: boolean
+  preflight_token?: string
+  expires_at?: string
 }
 
 export interface MCPToolRecord {

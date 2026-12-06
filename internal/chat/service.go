@@ -16,6 +16,7 @@ import (
 
 	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/lma/internal/authz"
+	"github.com/DarlingGoose/lma/internal/contextsize"
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
@@ -681,30 +682,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		"storage_mode":    storageLabel,
 		"unsaved":         unsaved,
 	})
-	// Determine model's effective context window (in tokens) from Ollama capabilities when available.
+	// Determine the active allocation, supported maximum, and device recommendation.
 	modelCtxTokens := 0
 	modelMaxTokens := 0
-	if connRec != nil && connRec.Capabilities.Ollama != nil {
-		for _, rm := range connRec.Capabilities.Ollama.RunningModels {
-			if rm.Name == req.Model && rm.ContextLength > 0 {
-				modelCtxTokens = rm.ContextLength
-				break
-			}
-		}
-		if modelCtxTokens == 0 {
-			for _, m := range connRec.Capabilities.Ollama.Models {
-				if m.Name == req.Model && m.ContextLength > 0 {
-					modelCtxTokens = m.ContextLength
-					break
-				}
-			}
-		}
-		for _, m := range connRec.Capabilities.Ollama.Models {
-			if m.Name == req.Model {
-				modelMaxTokens = m.MaxContextLength
-				break
-			}
-		}
+	modelRecommendedTokens := 8192
+	if connRec != nil {
+		modelCtxTokens, modelMaxTokens, modelRecommendedTokens = contextsize.ForModel(&connRec.Capabilities, req.Model)
 	}
 	contextEstimateChars := len(req.Content) + len(proj.Instructions) + len(userInst.Background) + len(userInst.Tone) + len(userInst.Additional) + EstimateContextChars(history, latestCP) + len(FormatUntrustedMemoriesForUser(recalledMemories, userID)) + 1800
 	if conv.InstructionOverride != nil {
@@ -719,7 +702,11 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	contextEstimate := contextEstimateChars / 4
-	requestedContextTokens := ContextTargetTokens(req.ContextMode, req.ContextMaxTokens, modelCtxTokens, modelMaxTokens, contextEstimate)
+	contextCapTokens := req.ContextMaxTokens
+	if contextCapTokens <= 0 {
+		contextCapTokens = modelRecommendedTokens
+	}
+	requestedContextTokens := ContextTargetTokens(req.ContextMode, contextCapTokens, modelCtxTokens, modelMaxTokens, contextEstimate)
 	if requestedContextTokens > 0 {
 		modelCtxTokens = requestedContextTokens
 	}
@@ -917,16 +904,6 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	if s.Files != nil && len(execFilesConnIDs) > 0 {
 		ollamaTools, toolMap = registerSandboxExecTools(ollamaTools, toolMap, execFilesConnIDs[0])
 	}
-	if s.OpenCode != nil && req.OpenCodeSession != nil && strings.TrimSpace(req.OpenCodeSession.SessionID) != "" {
-		ollamaTools, toolMap = registerOpenCodeTools(ollamaTools, toolMap, *req.OpenCodeSession)
-		ocPrompt := formatOpenCodeSystemPrompt(*req.OpenCodeSession)
-		if len(ollamaMessages) > 0 && ollamaMessages[0]["role"] == "system" {
-			cur, _ := ollamaMessages[0]["content"].(string)
-			ollamaMessages[0]["content"] = cur + "\n\n" + ocPrompt
-		} else {
-			ollamaMessages = append([]map[string]any{{"role": "system", "content": ocPrompt}}, ollamaMessages...)
-		}
-	}
 	if builtinDefs, builtinMap := s.resolveBuiltinTools(req.AllowedTools); len(builtinDefs) > 0 {
 		if toolMap == nil {
 			toolMap = make(map[string]allowedToolSpec, len(builtinMap))
@@ -1068,6 +1045,22 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	// Keep the prompt small even when a chat enables many built-in or MCP tools.
 	// Discovery remains available for every authorized connected tool.
 	ollamaTools, toolMap, lazyCatalog = PrepareToolCatalog(ollamaTools, toolMap, discDefs, discMap, req.Content, modelCtxTokens)
+	if s.OpenCode != nil && req.OpenCodeSession != nil && strings.TrimSpace(req.OpenCodeSession.SessionID) != "" {
+		ollamaTools, toolMap = registerOpenCodeTools(ollamaTools, toolMap, *req.OpenCodeSession)
+		if lazyCatalog != nil {
+			for _, alias := range []string{ToolOpenCodeListFiles, ToolOpenCodeReadFile, ToolOpenCodeSearch, ToolOpenCodePropose, ToolOpenCodeRunCmd, ToolOpenCodeRequestCmd} {
+				lazyCatalog.MarkLoaded(alias)
+			}
+		}
+		ocSnapshot := s.buildOpenCodeProjectContext(r.Context(), actor, *req.OpenCodeSession)
+		ocPrompt := formatOpenCodeSystemPrompt(*req.OpenCodeSession, ocSnapshot)
+		if len(ollamaMessages) > 0 && ollamaMessages[0]["role"] == "system" {
+			cur, _ := ollamaMessages[0]["content"].(string)
+			ollamaMessages[0]["content"] = cur + "\n\n" + ocPrompt
+		} else {
+			ollamaMessages = append([]map[string]any{{"role": "system", "content": ocPrompt}}, ollamaMessages...)
+		}
+	}
 	if lazyCatalog != nil {
 		const discoveryHint = "If the tool you need is not listed, call lma_mcp__find_tools with a short query. It can find other authorized connected MCP and built-in tools; tools not enabled in this chat require approval."
 		if len(ollamaMessages) > 0 && ollamaMessages[0]["role"] == "system" {
@@ -1182,6 +1175,13 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			if fbErr == nil && fbConn != nil {
 				activeConnectorID = fbConn.ID
 				activeDeviceName = fbConn.DeviceName
+				if req.ContextMode == "auto" && req.ContextMaxTokens <= 0 {
+					modelCtxTokens, modelMaxTokens, modelRecommendedTokens = contextsize.ForModel(&fbConn.Capabilities, req.Model)
+					requestedContextTokens = ContextTargetTokens(req.ContextMode, modelRecommendedTokens, modelCtxTokens, modelMaxTokens, contextEstimate)
+					if requestedContextTokens > 0 {
+						modelCtxTokens = requestedContextTokens
+					}
+				}
 				req.ConnectorID = activeConnectorID
 				routeDec = fbDec
 				triedConnectors = append(triedConnectors, activeConnectorID)
@@ -1321,6 +1321,15 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			callID := uuid.NewString()
 			fnName := tc.Function.Name
 			spec, ok := toolMap[fnName]
+			if !ok && lazyCatalog != nil {
+				if entry, found := lazyCatalog.Lookup(fnName); found {
+					spec = entry.Spec
+					ok = true
+					toolMap[entry.Alias] = entry.Spec
+					lazyCatalog.MarkLoaded(entry.Alias)
+					ollamaTools = append(ollamaTools, entry.Definition)
+				}
+			}
 			if !ok {
 				rec := datastore.ToolCallRecord{
 					CallID:   callID,
@@ -1733,6 +1742,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		"used_tokens":              usedTokens,
 		"limit_tokens":             limitTokens,
 		"model_max_tokens":         modelMaxTokens,
+		"recommended_max_tokens":   modelRecommendedTokens,
 		"requested_context_tokens": requestedContextTokens,
 		"percent":                  pct,
 		"auto_compact_at_percent":  80,
@@ -2597,15 +2607,69 @@ func (s *Service) HandleListMemories(w http.ResponseWriter, r *http.Request) {
 		writeErrForStore(w, err)
 		return
 	}
-	mems, err := backend.ListMemories(r.Context(), projID, r.URL.Query().Get("status"))
+	statusFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	categoryFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("category")))
+	if categoryFilter == "all" {
+		categoryFilter = ""
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit > 200 {
+		limit = 200
+	}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+
+	allMems, err := backend.ListMemories(r.Context(), projID, "")
 	if err != nil {
 		writeErrForStore(w, err)
 		return
 	}
-	if mems == nil {
-		mems = []datastore.MemoryRecord{}
+	pendingCount := 0
+	filtered := make([]datastore.MemoryRecord, 0, len(allMems))
+	for _, m := range allMems {
+		if m.Status == "candidate" {
+			pendingCount++
+		}
+		if statusFilter != "" && !strings.EqualFold(m.Status, statusFilter) {
+			continue
+		}
+		if categoryFilter != "" {
+			cat := strings.ToLower(strings.TrimSpace(m.Category))
+			if cat == "" {
+				cat = "general"
+			}
+			if cat != categoryFilter {
+				continue
+			}
+		}
+		filtered = append(filtered, m)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"project_id": projID, "memories": mems})
+	total := len(filtered)
+	page := filtered
+	if limit > 0 {
+		if offset >= total {
+			page = []datastore.MemoryRecord{}
+		} else {
+			end := offset + limit
+			if end > total {
+				end = total
+			}
+			page = filtered[offset:end]
+		}
+	}
+	if page == nil {
+		page = []datastore.MemoryRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project_id":    projID,
+		"memories":      page,
+		"total":         total,
+		"pending_count": pendingCount,
+		"limit":         limit,
+		"offset":        offset,
+	})
 }
 
 // HandleCreateMemory handles POST /v1/chat/memories.
@@ -2777,15 +2841,70 @@ func (s *Service) HandleSearchMemories(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = 10
 	}
-	mems, err := backend.SearchMemories(r.Context(), projID, r.URL.Query().Get("q"), limit)
+	if limit > 200 {
+		limit = 200
+	}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	statusFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	categoryFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("category")))
+	if categoryFilter == "all" {
+		categoryFilter = ""
+	}
+	fetchLimit := limit
+	if offset > 0 || statusFilter != "" || categoryFilter != "" {
+		fetchLimit = offset + limit
+		if fetchLimit < 100 {
+			fetchLimit = 100
+		}
+		if fetchLimit > 200 {
+			fetchLimit = 200
+		}
+	}
+	mems, err := backend.SearchMemories(r.Context(), projID, r.URL.Query().Get("q"), fetchLimit)
 	if err != nil {
 		writeErrForStore(w, err)
 		return
 	}
-	if mems == nil {
-		mems = []datastore.MemoryRecord{}
+	filtered := make([]datastore.MemoryRecord, 0, len(mems))
+	for _, m := range mems {
+		if statusFilter != "" && !strings.EqualFold(m.Status, statusFilter) {
+			continue
+		}
+		if categoryFilter != "" {
+			cat := strings.ToLower(strings.TrimSpace(m.Category))
+			if cat == "" {
+				cat = "general"
+			}
+			if cat != categoryFilter {
+				continue
+			}
+		}
+		filtered = append(filtered, m)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"project_id": projID, "memories": mems})
+	total := len(filtered)
+	page := filtered
+	if offset >= total {
+		page = []datastore.MemoryRecord{}
+	} else {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		page = filtered[offset:end]
+	}
+	if page == nil {
+		page = []datastore.MemoryRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project_id": projID,
+		"memories":   page,
+		"total":      total,
+		"limit":      limit,
+		"offset":     offset,
+	})
 }
 
 // --- Retention & Bulk Purge ---

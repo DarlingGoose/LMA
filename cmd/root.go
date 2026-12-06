@@ -1,8 +1,13 @@
 package cmd
 
 import (
+	"errors"
+	"fmt"
 	"io"
+	"os"
 
+	"github.com/DarlingGoose/lma/internal/connector"
+	"github.com/DarlingGoose/lma/internal/selfupdate"
 	"github.com/spf13/cobra"
 )
 
@@ -28,12 +33,22 @@ func NewRootCommand() *cobra.Command {
 	root.AddCommand(newSpeechCommand())
 	root.AddCommand(newDoctorCommand())
 	root.AddCommand(newConnectCommand())
+	root.AddCommand(newUpdateCommand())
 	root.AddCommand(newVersionCommand())
 	return root
 }
 
 // Execute runs the command tree and returns errors to the caller.
-func Execute() error { return NewRootCommand().Execute() }
+// If a connected agent completed a remote self-update and requested a restart,
+// Execute replaces the current process in-place with the updated binary.
+func Execute() error {
+	err := NewRootCommand().Execute()
+	if errors.Is(err, connector.ErrRestartRequested) {
+		fmt.Fprintln(os.Stderr, "Self-update installed; restarting lma with original arguments...")
+		return selfupdate.RestartCurrentProcess()
+	}
+	return err
+}
 
 // ExecuteWithIO is useful to hosts that embed the CLI or capture help output.
 func ExecuteWithIO(args []string, out, errOut io.Writer) error {

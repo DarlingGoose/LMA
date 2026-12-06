@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -265,16 +266,44 @@ func (m *WorkspaceManager) ReadFile(ownerUserID, sessionID, rawRel string) (stri
 
 // SearchFiles performs a bounded case-insensitive substring search across non-ignored text files in the session's repo.
 func (m *WorkspaceManager) SearchFiles(ownerUserID, sessionID, query string) ([]string, error) {
+	return m.SearchFilesWithOptions(ownerUserID, sessionID, query, "", "", false)
+}
+
+// SearchFilesWithOptions performs a bounded grep/regex search across non-ignored text files in the session's repo,
+// optionally restricted to a relative subdirectory (relPath) and/or filename glob (fileGlob, e.g. "*.go", "*.yaml").
+func (m *WorkspaceManager) SearchFilesWithOptions(ownerUserID, sessionID, query, relPath, fileGlob string, isRegex bool) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sess := m.sessions[sessionID]
 	if sess == nil || sess.OwnerUserID != ownerUserID || sess.Status != "active" {
 		return nil, errors.New("session not found or forbidden")
 	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
+	rawQuery := strings.TrimSpace(query)
+	if rawQuery == "" {
 		return nil, errors.New("search query is required")
 	}
+	var re *regexp.Regexp
+	var qLower string
+	if isRegex {
+		compiled, err := regexp.Compile("(?i)" + rawQuery)
+		if err != nil {
+			return nil, fmt.Errorf("invalid regex %q: %w", rawQuery, err)
+		}
+		re = compiled
+	} else {
+		qLower = strings.ToLower(rawQuery)
+	}
+
+	startDir := "."
+	if trimmed := strings.TrimSpace(relPath); trimmed != "" && trimmed != "." {
+		clean, err := m.validateRepoRelPath(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		startDir = clean
+	}
+	globPattern := strings.TrimSpace(fileGlob)
+
 	root := m.rootForSession(sess)
 	if root == nil {
 		return nil, errors.New("session repository unavailable")
@@ -282,7 +311,7 @@ func (m *WorkspaceManager) SearchFiles(ownerUserID, sessionID, query string) ([]
 	const maxMatches = 60
 	var matches []string
 	rootFS := root.FS()
-	_ = fs.WalkDir(rootFS, ".", func(p string, d fs.DirEntry, err error) error {
+	_ = fs.WalkDir(rootFS, startDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || p == "." {
 			return nil
 		}
@@ -300,6 +329,13 @@ func (m *WorkspaceManager) SearchFiles(ownerUserID, sessionID, query string) ([]
 		if _, verr := m.validateRepoRelPath(norm); verr != nil {
 			return nil
 		}
+		if globPattern != "" {
+			baseMatch, _ := path.Match(globPattern, path.Base(norm))
+			fullMatch, _ := path.Match(globPattern, norm)
+			if !baseMatch && !fullMatch {
+				return nil
+			}
+		}
 		info, ierr := d.Info()
 		if ierr != nil || info.Size() > 256<<10 {
 			return nil
@@ -309,7 +345,13 @@ func (m *WorkspaceManager) SearchFiles(ownerUserID, sessionID, query string) ([]
 			return nil
 		}
 		for idx, line := range strings.Split(string(raw), "\n") {
-			if strings.Contains(strings.ToLower(line), q) {
+			matched := false
+			if re != nil {
+				matched = re.MatchString(line)
+			} else {
+				matched = strings.Contains(strings.ToLower(line), qLower)
+			}
+			if matched {
 				trimmed := strings.TrimSpace(line)
 				if len(trimmed) > 180 {
 					trimmed = trimmed[:180] + "…"
