@@ -57,10 +57,12 @@ func TestLazyToolCatalogSearchAndActivate(t *testing.T) {
 	if !strings.Contains(summary, "git__list_commits") || len(loaded) == 0 || loaded[0].Alias != "git__list_commits" {
 		t.Fatalf("expected git__list_commits top match, got summary=%q loaded=%d", summary, len(loaded))
 	}
-	// Second search for the same tool should not duplicate newlyLoaded.
+	// A second search may find other matches, but never reloads the same schema.
 	_, loadedAgain := cat.SearchAndActivate("git commits", 1)
-	if len(loadedAgain) != 0 {
-		t.Fatalf("expected already-loaded tool not to be returned twice, got %d", len(loadedAgain))
+	for _, entry := range loadedAgain {
+		if entry.Alias == "git__list_commits" {
+			t.Fatalf("already-loaded tool returned twice: %+v", loadedAgain)
+		}
 	}
 }
 
@@ -88,5 +90,47 @@ func TestLazyToolCatalogPreservesAskApprovalPolicy(t *testing.T) {
 	}
 	if loaded[0].Spec.Policy != "ask" {
 		t.Fatalf("expected Policy=ask on discovered tool, got %q", loaded[0].Spec.Policy)
+	}
+}
+
+func TestSelectInitialToolsKeepsDiscoveryPath(t *testing.T) {
+	var defs []map[string]any
+	specs := map[string]allowedToolSpec{}
+	for _, name := range []string{"web__search", "git__commits", "files__read", "calendar__events"} {
+		defs = append(defs, map[string]any{"function": map[string]any{"name": name, "description": name}})
+		specs[name] = allowedToolSpec{ServerID: strings.Split(name, "__")[0], Policy: "ask"}
+	}
+	selected, selectedSpecs := SelectInitialTools(defs, specs, "Search the web and read files", 4096)
+	if len(selected) != 2 || len(selectedSpecs) != 2 {
+		t.Fatalf("4k window should expose at most two direct tools, got %d", len(selected))
+	}
+	cat := NewLazyToolCatalog(defs, specs)
+	for alias := range selectedSpecs {
+		cat.MarkLoaded(alias)
+	}
+	_, loaded := cat.SearchAndActivate("calendar events", 2)
+	if len(loaded) != 1 || loaded[0].Alias != "calendar__events" || loaded[0].Spec.Policy != "ask" {
+		t.Fatalf("hidden authorized tool should remain discoverable with ask policy: %+v", loaded)
+	}
+	if got := ToolOutputBudgetForContext(4096); got != 2<<10 {
+		t.Fatalf("4k context output budget = %d", got)
+	}
+}
+
+func TestPrepareToolCatalogAlwaysExposesDiscovery(t *testing.T) {
+	directDefs := []map[string]any{{"function": map[string]any{"name": "web__search", "description": "Search web pages"}}}
+	directSpecs := map[string]allowedToolSpec{"web__search": {ServerID: "web", ToolName: "search"}}
+	discoverableDefs := []map[string]any{{"function": map[string]any{"name": "calendar__events", "description": "Read calendar events"}}}
+	discoverableSpecs := map[string]allowedToolSpec{"calendar__events": {ServerID: "calendar", ToolName: "events", Policy: "ask"}}
+	selected, specs, catalog := PrepareToolCatalog(directDefs, directSpecs, discoverableDefs, discoverableSpecs, "Hello", 4096)
+	if catalog == nil || len(selected) != 1 || len(specs) != 1 {
+		t.Fatalf("expected discovery-only prompt for unmatched task, got %d definitions and %d specs", len(selected), len(specs))
+	}
+	if _, ok := specs[ToolFindMCPTools]; !ok {
+		t.Fatal("discovery tool missing from initial prompt")
+	}
+	_, loaded := catalog.SearchAndActivate("calendar events", 2)
+	if len(loaded) != 1 || loaded[0].Spec.Policy != "ask" {
+		t.Fatalf("discoverable MCP tool lost approval policy: %+v", loaded)
 	}
 }

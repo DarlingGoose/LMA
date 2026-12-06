@@ -15,7 +15,6 @@ const navItems = [
   { label: 'MCP', to: '/mcp', icon: 'i-lucide-wrench' },
   { label: 'Plugins', to: '/plugins', icon: 'i-lucide-blocks' },
   { label: 'Files', to: '/files', icon: 'i-lucide-folder-open' },
-  { label: 'OpenCode', to: '/opencode', icon: 'i-lucide-terminal' },
   { label: 'Workspaces', to: '/workspaces', icon: 'i-lucide-layers' },
   { label: 'Settings', to: '/settings', icon: 'i-lucide-settings' },
   { label: 'Docs', to: '/doc', icon: 'i-lucide-book-open' },

@@ -8,10 +8,27 @@ import (
 )
 
 const (
-	DefaultContextBudgetChars = 24000 // ~6k tokens default conservative budget
+	DefaultContextBudgetChars = 16000 // ~4k tokens when runtime context is unknown
 	DefaultKeepRecentMessages = 4
 	MaxInstructionFieldBytes  = 4096
 )
+
+// HistoryBudgetChars reserves room for the current prompt and generation.
+// Character counts are an estimate; Ollama's actual tokenizer remains authoritative.
+func HistoryBudgetChars(contextChars, fixedPromptChars int) int {
+	if contextChars <= 0 {
+		contextChars = DefaultContextBudgetChars
+	}
+	outputReserve := contextChars / 4
+	if outputReserve < 4096 {
+		outputReserve = 4096
+	}
+	budget := contextChars - outputReserve - fixedPromptChars
+	if budget < 1024 {
+		return 1024
+	}
+	return budget
+}
 
 // EstimateContextChars approximates the character footprint of the messages
 // after the latest compaction checkpoint.

@@ -82,9 +82,11 @@ func TestDiscoverOllamaAndHardwareProbe(t *testing.T) {
 		case "/api/ps":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"models": []map[string]any{
-					{"name": "llama3.2:latest", "size": 2048, "size_vram": 1024},
+					{"name": "llama3.2:latest", "size": 2048, "size_vram": 1024, "context_length": 4096},
 				},
 			})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{"model_info": map[string]any{"llama.context_length": 131072}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -97,6 +99,9 @@ func TestDiscoverOllamaAndHardwareProbe(t *testing.T) {
 	}
 	if !capInfo.Healthy || capInfo.Version != "0.6.1" || len(capInfo.Models) != 1 || capInfo.Models[0].Name != "llama3.2:latest" || len(capInfo.RunningModels) != 1 {
 		t.Fatalf("unexpected OllamaCapability: %+v", capInfo)
+	}
+	if capInfo.Models[0].ContextLength != 4096 || capInfo.Models[0].MaxContextLength != 131072 {
+		t.Fatalf("expected loaded allocation and supported limit separately, got %+v", capInfo.Models[0])
 	}
 
 	hw := ProbeHardware(context.Background())

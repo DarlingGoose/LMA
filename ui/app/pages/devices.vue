@@ -409,7 +409,8 @@ onMounted(async () => {
                   {{ m.size ? `${(m.size / (1024 ** 3)).toFixed(2)} GB` : 'Size unknown' }}
                   <span v-if="m.parameter_size"> · {{ m.parameter_size }}</span>
                   <span v-if="m.quantization"> · {{ m.quantization }}</span>
-                  <span v-if="m.context_length"> · {{ formatContextLength(m.context_length) }}</span>
+                  <span v-if="m.context_length"> · {{ formatContextLength(m.context_length) }} allocated</span>
+                  <span v-if="m.max_context_length"> · up to {{ formatContextLength(m.max_context_length) }} supported</span>
                 </p>
                 <div v-if="m.capabilities && m.capabilities.length > 0" class="flex flex-wrap items-center gap-1 pt-0.5">
                   <UBadge

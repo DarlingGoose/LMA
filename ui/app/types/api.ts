@@ -146,6 +146,7 @@ export interface OllamaModelInfo {
   running?: boolean
   loaded?: boolean
   context_length?: number
+  max_context_length?: number
   capabilities?: string[]
   capability_source?: string
 }
@@ -406,6 +407,7 @@ export interface ChatMessage {
   tool_calls?: ToolCallRecord[]
   instruction_revision_id?: string
   interrupted?: boolean
+  interrupt_reason?: string
   tool_limit_reached?: boolean
   metrics?: TurnSpeedMetrics
   actual_route?: ActualRouteInfo

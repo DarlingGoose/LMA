@@ -202,6 +202,13 @@ const selectedConnectorId = ref('auto')
 const availableModels = ref<OllamaModelInfo[]>([])
 const selectedModel = ref('')
 const userPickedModel = ref(false)
+const codingWorkspaceOpen = ref(false)
+const codingSession = ref<{ connector_id: string; session_id: string; repo_label: string } | null>(null)
+const codingRefreshKey = ref(0)
+function toggleCodingWorkspace() {
+  codingWorkspaceOpen.value = !codingWorkspaceOpen.value
+  if (!codingWorkspaceOpen.value) codingSession.value = null
+}
 const mcpServers = ref<MCPServerRecord[]>([])
 const selectedToolKeys = ref<string[]>([])
 const routePreview = ref<RoutePreviewResponse | null>(null)
@@ -471,12 +478,28 @@ const turnMemorySummary = reactive<Record<string, { recalledCount: number; saved
 interface ContextUsageInfo {
   used_tokens: number
   limit_tokens: number
+  model_max_tokens?: number
+  requested_context_tokens?: number
   percent: number
   auto_compact_at_percent?: number
   auto_compact_enabled?: boolean
   source?: string
 }
 const serverContextUsage = ref<ContextUsageInfo | null>(null)
+const contextMode = ref<'default' | 'auto' | 'fixed'>('auto')
+const contextMaxTokens = ref(8192)
+const continuationLimit = ref(1)
+const contextChoices = [4096, 8192, 16384, 32768, 65536, 131072]
+
+watch([contextMode, contextMaxTokens, continuationLimit], () => {
+  serverContextUsage.value = null
+  if (!import.meta.client) return
+  localStorage.setItem('lma-chat-context', JSON.stringify({
+    mode: contextMode.value,
+    max: contextMaxTokens.value,
+    continuations: continuationLimit.value,
+  }))
+})
 
 // Optional web link previews (opt-in, stored in localStorage)
 const webPreviewsEnabled = ref(false)
@@ -497,10 +520,12 @@ function formatCompactTokens(n: number): string {
   return String(Math.round(n))
 }
 
+const selectedModelInfo = computed(() => availableModels.value.find(m => m.name === selectedModel.value))
 const effectiveContextUsage = computed(() => {
-  const selModel = availableModels.value.find(m => m.name === selectedModel.value)
-  const modelLimit = selModel?.context_length || serverContextUsage.value?.limit_tokens || 6000
-  const source = selModel?.context_length ? 'ollama' : (serverContextUsage.value?.source || 'estimated')
+  const selModel = selectedModelInfo.value
+  const allocated = selModel?.context_length || serverContextUsage.value?.limit_tokens || 4096
+  const supported = selModel?.max_context_length || 0
+  const cap = supported > 0 ? Math.min(contextMaxTokens.value, supported) : contextMaxTokens.value
 
   let usedTokens = 0
   if (serverContextUsage.value && serverContextUsage.value.used_tokens > 0) {
@@ -520,13 +545,25 @@ const effectiveContextUsage = computed(() => {
     usedTokens = Math.round(chars / 4)
   }
 
+  let modelLimit = allocated
+  if (contextMode.value === 'fixed') modelLimit = cap
+  if (contextMode.value === 'auto') {
+    if (allocated <= cap) {
+      modelLimit = Math.max(4096, allocated)
+      while (modelLimit < usedTokens + 1024 && modelLimit < cap) modelLimit = Math.min(cap, modelLimit * 2)
+    }
+  }
+  if (serverContextUsage.value?.limit_tokens && !streaming.value) {
+    modelLimit = serverContextUsage.value.limit_tokens
+  }
   const pct = modelLimit > 0 ? Math.min(100, Math.round((usedTokens / modelLimit) * 100)) : 0
   return {
     usedTokens,
     limitTokens: modelLimit,
     percent: pct,
     autoCompactAt: serverContextUsage.value?.auto_compact_at_percent ?? 80,
-    source,
+    source: serverContextUsage.value?.source || (contextMode.value === 'default' ? (selModel?.context_length ? 'ollama' : 'estimated') : 'requested'),
+    supported,
   }
 })
 
@@ -1768,10 +1805,17 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     content,
     attachments: attachmentsToSend,
     allowed_tools: allowedTools,
+    context_mode: contextMode.value,
+    context_max_tokens: contextMaxTokens.value,
+    continuation_limit: continuationLimit.value,
     instruction_override: chatInstructionOverride.value.trim() || undefined,
     instructions_disabled: chatInstructionsDisabled.value,
     timezone: effectiveTimezone.value,
     truncate_from_message_id: opts?.truncateFromMessageId || undefined,
+  }
+
+  if (codingWorkspaceOpen.value && codingSession.value) {
+    body.opencode_session = codingSession.value
   }
 
   if (
@@ -1811,6 +1855,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
   }
 
   try {
+    let sawFinal = false
     await api.streamSSE(
       endpoint,
       body,
@@ -1876,6 +1921,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           pushRunActivity('tool', `Calling tool ${payload.server_id}/${payload.tool_name}`, undefined, 'running')
         } else if (ev.event === 'tool_finished' || ev.event === 'tool_failed') {
           const failed = ev.event === 'tool_failed'
+          if (payload.server_id === 'lma_opencode') codingRefreshKey.value++
           const existing = assistantMsg.tool_calls?.find(
             tc => tc.server_id === payload.server_id && tc.tool_name === payload.tool_name && tc.status === 'started',
           )
@@ -1934,11 +1980,18 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
         } else if (ev.event === 'error') {
           const errText = payload.error || payload.message || 'Streaming error'
           pushRunActivity('error', 'Error', errText, 'failed')
+          assistantMsg.interrupted = true
           if (!assistantMsg.content) {
-            assistantMsg.interrupted = true
             failedTurnPrompts[assistantMsg.id] = { prompt: content, error: errText }
           }
         } else if (ev.event === 'final') {
+          sawFinal = true
+          if (codingWorkspaceOpen.value) codingRefreshKey.value++
+          if (payload.message?.content !== undefined) {
+            assistantMsg.content = String(payload.message.content)
+          }
+          assistantMsg.interrupted = Boolean(payload.interrupted)
+          assistantMsg.interrupt_reason = String(payload.message?.interrupt_reason || '')
           rekeyRunIfNeeded(payload.conversation_id, Boolean(payload.unsaved))
           const doneConvId = String(payload.conversation_id || activeConversationId.value || '')
           clearConversationApprovals(doneConvId)
@@ -1980,11 +2033,25 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           if (payload.context_usage && isViewingRun()) {
             serverContextUsage.value = payload.context_usage
           }
-          pushRunActivity('status', 'Completed', undefined, 'completed')
+          if (!assistantMsg.interrupted) {
+            pushRunActivity('status', 'Completed', undefined, 'completed')
+          }
         }
       },
       ctrl.signal,
     )
+
+    if (!sawFinal) {
+      assistantMsg.interrupted = true
+      assistantMsg.interrupt_reason = 'stream_disconnected'
+      const errText = 'The connection closed before the response finished. Retry the message.'
+      pushRunActivity('error', 'Stream disconnected', errText, 'failed')
+      if (!assistantMsg.content) {
+        failedTurnPrompts[assistantMsg.id] = { prompt: content, error: errText }
+      }
+    } else if (assistantMsg.interrupted && !assistantMsg.content && !failedTurnPrompts[assistantMsg.id]) {
+      failedTurnPrompts[assistantMsg.id] = { prompt: content, error: 'The model did not return an answer. Retry the message.' }
+    }
 
     if (!unsavedSession.value) {
       await loadConversations()
@@ -2010,8 +2077,8 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     if ((e as Error)?.name !== 'AbortError') {
       const errMsg = e instanceof Error ? e.message : String(e)
       pushRunActivity('error', 'Stream failed', errMsg, 'failed')
+      assistantMsg.interrupted = true
       if (!assistantMsg.content) {
-        assistantMsg.interrupted = true
         failedTurnPrompts[assistantMsg.id] = { prompt: content, error: errMsg }
       }
       toast.add({
@@ -2244,6 +2311,7 @@ async function saveRecoveredUnsavedSession() {
 }
 
 watch(selectedConnectorId, (id) => {
+  serverContextUsage.value = null
   loadModelsForConnector(id)
 })
 
@@ -2258,6 +2326,7 @@ watch(onlineConnectorSignature, () => {
 })
 
 watch(selectedModel, () => {
+  serverContextUsage.value = null
   refreshRoutePreview()
 })
 
@@ -2431,6 +2500,10 @@ onMounted(async () => {
   if (import.meta.client) {
     try {
       webPreviewsEnabled.value = localStorage.getItem('lma-web-previews') === '1'
+      const savedContext = JSON.parse(localStorage.getItem('lma-chat-context') || '{}')
+      if (['default', 'auto', 'fixed'].includes(savedContext.mode)) contextMode.value = savedContext.mode
+      if (contextChoices.includes(Number(savedContext.max))) contextMaxTokens.value = Number(savedContext.max)
+      if ([0, 1, 2, 3].includes(Number(savedContext.continuations))) continuationLimit.value = Number(savedContext.continuations)
     } catch {
       // ignore
     }
@@ -2444,6 +2517,7 @@ onMounted(async () => {
   const qPrompt = typeof route.query.prompt === 'string' ? route.query.prompt.trim() : ''
   const qPlugin = typeof route.query.plugin === 'string' ? route.query.plugin.trim() : ''
   const qConnector = typeof route.query.connector === 'string' ? route.query.connector.trim() : ''
+  if (route.query.code === '1') codingWorkspaceOpen.value = true
   if (qConversation) {
     await openConversation(qConversation)
     void router.replace({ query: {} })
@@ -2823,6 +2897,41 @@ onMounted(async () => {
               </option>
             </select>
 
+            <UPopover :content="{ align: 'start', sideOffset: 6 }">
+              <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-gauge" :label="`Context ${contextMode === 'default' ? 'Ollama' : formatCompactTokens(Math.min(contextMaxTokens, effectiveContextUsage.supported || contextMaxTokens))}`" />
+              <template #content>
+                <div class="w-72 max-w-[92vw] p-3 space-y-3 text-xs">
+                  <p class="font-semibold text-highlighted">Model context</p>
+                  <label class="block space-y-1">
+                    <span>Allocation</span>
+                    <select v-model="contextMode" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default">
+                      <option value="default">Ollama default</option>
+                      <option value="auto">Auto: grow when needed</option>
+                      <option value="fixed">Fixed size</option>
+                    </select>
+                  </label>
+                  <label v-if="contextMode !== 'default'" class="block space-y-1">
+                    <span>{{ contextMode === 'auto' ? 'Maximum' : 'Size' }}</span>
+                    <select v-model.number="contextMaxTokens" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default">
+                      <option v-for="size in contextChoices" :key="size" :value="size" :disabled="effectiveContextUsage.supported > 0 && size > effectiveContextUsage.supported">
+                        {{ formatCompactTokens(size) }} tokens
+                      </option>
+                    </select>
+                  </label>
+                  <label class="block space-y-1">
+                    <span>Continue after output limit</span>
+                    <select v-model.number="continuationLimit" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default">
+                      <option :value="0">Off</option>
+                      <option :value="1">Once</option>
+                      <option :value="2">Twice</option>
+                      <option :value="3">Three times</option>
+                    </select>
+                  </label>
+                  <p class="text-muted">{{ selectedModelInfo?.loaded ? 'Running allocation' : 'Configured allocation' }}: {{ selectedModelInfo?.context_length ? formatCompactTokens(selectedModelInfo.context_length) : 'unknown' }}; model supports up to {{ effectiveContextUsage.supported ? formatCompactTokens(effectiveContextUsage.supported) : 'unknown' }}. Larger contexts use more memory. Settings are saved in this browser.</p>
+                </div>
+              </template>
+            </UPopover>
+
             <!-- Built-in & MCP tool allowlist -->
             <UPopover :content="{ align: 'start', sideOffset: 6 }">
               <UButton
@@ -2977,6 +3086,15 @@ onMounted(async () => {
             />
             <UButton
               size="xs"
+              :color="codingWorkspaceOpen ? 'primary' : 'neutral'"
+              :variant="codingWorkspaceOpen ? 'soft' : 'outline'"
+              icon="i-lucide-terminal"
+              :label="codingSession && codingWorkspaceOpen ? `Code: ${codingSession.repo_label}` : 'Code'"
+              :title="codingWorkspaceOpen ? 'Close coding workspace' : 'Chat with a coding workspace'"
+              @click="toggleCodingWorkspace"
+            />
+            <UButton
+              size="xs"
               color="neutral"
               variant="outline"
               icon="i-lucide-git-branch"
@@ -2987,7 +3105,7 @@ onMounted(async () => {
             <button
               type="button"
               class="inline-flex items-center gap-1.5 rounded-md border border-muted bg-default px-2 py-1 text-[11px] text-muted hover:text-highlighted hover:border-default transition-colors cursor-pointer"
-              :title="`Context usage: ${effectiveContextUsage.usedTokens.toLocaleString()} / ${effectiveContextUsage.limitTokens.toLocaleString()} tokens (${effectiveContextUsage.percent}% · ${effectiveContextUsage.source === 'ollama' ? 'model window' : 'estimated'}). Auto-compacts around ${effectiveContextUsage.autoCompactAt}%. Click to compact now.`"
+              :title="`Context usage: ${effectiveContextUsage.usedTokens.toLocaleString()} / ${effectiveContextUsage.limitTokens.toLocaleString()} tokens (${effectiveContextUsage.percent}% · ${effectiveContextUsage.source === 'requested' ? 'requested allocation' : effectiveContextUsage.source === 'ollama' ? 'Ollama allocation' : 'estimated'}). Model supports ${effectiveContextUsage.supported ? effectiveContextUsage.supported.toLocaleString() : 'unknown'} tokens. Auto-compacts around ${effectiveContextUsage.autoCompactAt}%. Click to compact now.`"
               :disabled="!activeConversationId || unsavedSession"
               @click="openCompactPreview"
             >
@@ -3271,7 +3389,7 @@ onMounted(async () => {
                   {{ msg.actual_route.model }}{{ msg.actual_route.device_name ? ` · ${msg.actual_route.device_name}` : '' }}
                 </UBadge>
                 <UBadge v-if="msg.interrupted" color="warning" variant="soft" size="xs">
-                  Stopped
+                  Interrupted
                 </UBadge>
                 <span v-if="msg.metrics?.tokens_per_second" title="Completed-turn generation speed">
                   {{ msg.metrics.tokens_per_second.toFixed(1) }} tok/s
@@ -3295,6 +3413,11 @@ onMounted(async () => {
               :content="msg.content"
               :streaming="streaming && msgIdx === messages.length - 1"
             />
+            <p v-if="msg.interrupted && msg.content" class="mt-2 text-xs text-warning">
+              {{ msg.interrupt_reason === 'output_limit'
+                ? 'The model reached its output limit. Ask it to continue.'
+                : 'This response was interrupted and may be incomplete.' }}
+            </p>
 
             <!-- Optional rich web link previews (only on completed messages when opted in) -->
             <WebPreviewCard
@@ -3318,6 +3441,9 @@ onMounted(async () => {
                 @click="retryFailedTurn(msg.id)"
               />
             </div>
+            <p v-else-if="!streaming && !msg.content" class="text-xs text-warning">
+              No answer was returned for this turn. Please retry your message.
+            </p>
 
             <!-- Attached file cards -->
             <div v-if="msg.attachments && msg.attachments.length > 0" class="space-y-2 pt-1">
@@ -3473,6 +3599,13 @@ onMounted(async () => {
       <!-- Composer (pinned to bottom of dynamic viewport on mobile & desktop) -->
       <div class="shrink-0 sticky bottom-0 z-20 border-t border-muted bg-default/95 backdrop-blur px-2 sm:px-5 pt-1.5 sm:pt-2.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
         <div class="w-full space-y-2">
+          <OpenCodeChatWorkspace
+            v-if="codingWorkspaceOpen"
+            :connectors="connectors"
+            :refresh-key="codingRefreshKey"
+            @select="codingSession = $event"
+            @send="sendMessage"
+          />
           <!-- Inline tool permission prompt when a tool is set to "Ask" -->
           <div
             v-if="pendingToolApproval"

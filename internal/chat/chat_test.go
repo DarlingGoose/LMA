@@ -65,3 +65,12 @@ func TestCompactionTriggerAndUntrustedFraming(t *testing.T) {
 		t.Fatalf("unexpected untrusted tool framing: %s", framed)
 	}
 }
+
+func TestHistoryBudgetReservesCurrentPromptAndOutput(t *testing.T) {
+	if got := HistoryBudgetChars(16_384, 2_000); got != 10_288 {
+		t.Fatalf("unexpected history budget: %d", got)
+	}
+	if got := HistoryBudgetChars(16_384, 20_000); got != 1024 {
+		t.Fatalf("oversized fixed prompt should leave minimum history budget, got %d", got)
+	}
+}
