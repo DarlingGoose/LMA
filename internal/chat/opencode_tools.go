@@ -224,9 +224,12 @@ func registerOpenCodeTools(tools []map[string]any, toolMap map[string]allowedToo
 	}
 
 	add(ToolOpenCodeListFiles, "list_files", "allow",
-		"List non-ignored files in the active OpenCode repository (optionally under a relative subdirectory).",
+		"List non-ignored files in the active OpenCode repository. Supports optional subdirectory `path`, filename/path `pattern` filter (substring or glob like '*.sh'), `max_depth`, and `limit` (default 80) to keep context compact.",
 		map[string]any{
-			"path": map[string]any{"type": "string", "description": "Optional relative subdirectory path (leave empty for repo root)."},
+			"path":      map[string]any{"type": "string", "description": "Optional relative subdirectory path (leave empty for repo root)."},
+			"pattern":   map[string]any{"type": "string", "description": "Optional filename or path filter (case-insensitive substring or glob like '*.sh', '*update*', '*.yaml')."},
+			"max_depth": map[string]any{"type": "integer", "description": "Optional max directory depth relative to path (e.g. 1 for top-level files only)."},
+			"limit":     map[string]any{"type": "integer", "description": "Maximum number of file paths to return (default 80, max 200)."},
 		},
 		nil,
 	)
@@ -305,18 +308,78 @@ func (s *Service) invokeOpenCodeTool(ctx context.Context, actor authz.Principal,
 
 	switch spec.ToolName {
 	case "list_files":
+		subPath := strArg("path", "rel_path")
+		pattern := strArg("pattern", "search", "query", "glob")
+		maxDepth := 0
+		if rawD, ok := args["max_depth"]; ok {
+			switch v := rawD.(type) {
+			case float64:
+				maxDepth = int(v)
+			case int:
+				maxDepth = v
+			}
+		}
+		limit := 80
+		if rawL, ok := args["limit"]; ok {
+			switch v := rawL.(type) {
+			case float64:
+				limit = int(v)
+			case int:
+				limit = v
+			}
+		}
+		if limit <= 0 {
+			limit = 80
+		}
+		if limit > 200 {
+			limit = 200
+		}
 		resp, err := s.OpenCode.InvokeRPC(ctx, actor, ref.ConnectorID, opencode.RPCRequest{
 			Op:        "list_files",
 			SessionID: ref.SessionID,
-			RelPath:   strArg("path", "rel_path"),
+			RelPath:   subPath,
 		})
 		if err != nil {
 			return "", err
 		}
-		if len(resp.Files) == 0 {
+		patLower := strings.ToLower(strings.TrimSpace(pattern))
+		prefixTrim := strings.Trim(strings.TrimSpace(subPath), "/")
+		filtered := make([]string, 0, len(resp.Files))
+		for _, f := range resp.Files {
+			if maxDepth > 0 {
+				rel := f
+				if prefixTrim != "" && strings.HasPrefix(rel, prefixTrim+"/") {
+					rel = strings.TrimPrefix(rel, prefixTrim+"/")
+				}
+				if strings.Count(rel, "/")+1 > maxDepth {
+					continue
+				}
+			}
+			if patLower != "" {
+				fLower := strings.ToLower(f)
+				baseLower := strings.ToLower(path.Base(f))
+				baseMatch, _ := path.Match(patLower, baseLower)
+				fullMatch, _ := path.Match(patLower, fLower)
+				if !baseMatch && !fullMatch && !strings.Contains(fLower, patLower) {
+					continue
+				}
+			}
+			filtered = append(filtered, f)
+		}
+		if len(filtered) == 0 {
+			if patLower != "" {
+				return fmt.Sprintf("No files matching %q found.", pattern), nil
+			}
 			return "No files found.", nil
 		}
-		return strings.Join(resp.Files, "\n"), nil
+		if len(filtered) > limit {
+			shown := filtered[:limit]
+			return strings.Join(shown, "\n") + fmt.Sprintf(
+				"\n...(showing %d of %d matching files; pass 'path', 'pattern' (e.g. '*.sh'), or 'max_depth' to narrow results)",
+				limit, len(filtered),
+			), nil
+		}
+		return strings.Join(filtered, "\n"), nil
 
 	case "read_file":
 		rel := strArg("rel_path", "path")

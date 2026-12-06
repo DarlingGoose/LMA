@@ -200,36 +200,48 @@ func (m *WorkspaceManager) ListFiles(ownerUserID, sessionID, rawSubdir string) (
 		}
 		startDir = clean
 	}
-	const maxEntries = 250
+	const maxEntries = 5000
 	var out []string
 	rootFS := root.FS()
-	_ = fs.WalkDir(rootFS, startDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	// Breadth-first traversal so root-level files (e.g. update-lma.sh, Makefile, README.md)
+	// are always discovered first even in large repositories.
+	queue := []string{startDir}
+	for len(queue) > 0 && len(out) < maxEntries {
+		dir := queue[0]
+		queue = queue[1:]
+		entries, rerr := fs.ReadDir(rootFS, dir)
+		if rerr != nil {
+			continue
 		}
-		if p == "." {
-			return nil
-		}
-		norm := filepath.ToSlash(p)
-		if d.IsDir() {
-			base := strings.ToLower(d.Name())
-			if base == ".git" || base == "node_modules" || base == ".nuxt" || base == ".output" || base == "vendor" {
-				return fs.SkipDir
+		var subDirs []string
+		for _, d := range entries {
+			name := d.Name()
+			rel := name
+			if dir != "." {
+				rel = dir + "/" + name
+			}
+			norm := filepath.ToSlash(rel)
+			if d.IsDir() {
+				base := strings.ToLower(name)
+				if base == ".git" || base == "node_modules" || base == ".nuxt" || base == ".output" || base == "vendor" {
+					continue
+				}
+				if _, verr := m.validateRepoRelPath(norm); verr != nil {
+					continue
+				}
+				subDirs = append(subDirs, norm)
+				continue
 			}
 			if _, verr := m.validateRepoRelPath(norm); verr != nil {
-				return fs.SkipDir
+				continue
 			}
-			return nil
+			out = append(out, norm)
+			if len(out) >= maxEntries {
+				break
+			}
 		}
-		if _, verr := m.validateRepoRelPath(norm); verr != nil {
-			return nil
-		}
-		out = append(out, norm)
-		if len(out) >= maxEntries {
-			return fs.SkipAll
-		}
-		return nil
-	})
+		queue = append(queue, subDirs...)
+	}
 	sort.Strings(out)
 	return out, nil
 }
@@ -339,6 +351,18 @@ func (m *WorkspaceManager) SearchFilesWithOptions(ownerUserID, sessionID, query,
 		info, ierr := d.Info()
 		if ierr != nil || info.Size() > 256<<10 {
 			return nil
+		}
+		pathMatched := false
+		if re != nil {
+			pathMatched = re.MatchString(norm)
+		} else {
+			pathMatched = strings.Contains(strings.ToLower(norm), qLower)
+		}
+		if pathMatched {
+			matches = append(matches, fmt.Sprintf("%s:0: [filename match]", norm))
+			if len(matches) >= maxMatches {
+				return fs.SkipAll
+			}
 		}
 		raw, rerr := root.ReadFile(norm)
 		if rerr != nil || strings.ContainsRune(string(raw), 0) {
@@ -601,7 +625,7 @@ func selectSandboxRuntime(command string, args []string) files.RuntimeSpec {
 	fullCmd := append([]string{command}, args...)
 	base := strings.ToLower(filepath.Base(strings.TrimSpace(command)))
 	switch base {
-	case "go", "gofmt":
+	case "go", "gofmt", "make", "bash", "git":
 		return files.RuntimeSpec{
 			Image: files.DefaultGoSandboxImage,
 			Env: map[string]string{
