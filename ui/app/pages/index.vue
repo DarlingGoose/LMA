@@ -250,6 +250,7 @@ const defaultBuiltinPolicies: Record<string, ToolPolicyMode> = {
   'builtin::lma_builtin::web_fetch': 'ask',
   'builtin::lma_builtin::download_image': 'ask',
   'builtin::lma_builtin::list_models': 'allow',
+  'builtin::lma_builtin::list_devices': 'allow',
   'builtin::lma_builtin::set_context_size': 'ask',
   'builtin::lma_builtin::switch_model': 'ask',
 }
@@ -819,8 +820,17 @@ const builtinTools = [
     serverId: 'lma_builtin',
     toolName: 'list_models',
     connectorId: '',
-    label: 'Inspect Devices & Models',
-    description: 'Inspect connected devices, VRAM/RAM, and available models to recommend the best device/model',
+    label: 'Inspect Models',
+    description: 'Inspect connected Ollama devices, VRAM/RAM, and available models to recommend the best device/model',
+    builtin: true,
+  },
+  {
+    key: 'builtin::lma_builtin::list_devices',
+    serverId: 'lma_builtin',
+    toolName: 'list_devices',
+    connectorId: '',
+    label: 'List Connected Devices',
+    description: 'List all online connected devices (owned & shared) and their active services (Ollama, Files, Sandbox, MCP/Plugins, OpenCode, Data)',
     builtin: true,
   },
   {
