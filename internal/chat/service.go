@@ -45,6 +45,7 @@ type Service struct {
 	OAuthResolver        *pluginoauth.Resolver
 	Files                *files.Service
 	OpenCode             *opencode.WorkspaceHTTPService
+	ModelContextLookup   func(ctx context.Context, connectorID, modelName string) (mode string, maxTokens int, ok bool)
 	Shares               *shares.Service
 	FollowUps            FollowUpQueueStore
 	Hub                  *tunnel.Hub
@@ -703,10 +704,22 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	contextEstimate := contextEstimateChars / 4
 	contextCapTokens := req.ContextMaxTokens
+	effectiveContextMode := req.ContextMode
+	if contextCapTokens <= 0 && connRec != nil && s.ModelContextLookup != nil {
+		if cfgMode, cfgMax, ok := s.ModelContextLookup(r.Context(), connRec.ID, req.Model); ok && cfgMax > 0 {
+			contextCapTokens = cfgMax
+			if effectiveContextMode == "" || effectiveContextMode == "auto" {
+				effectiveContextMode = cfgMode
+			}
+		}
+	}
 	if contextCapTokens <= 0 {
 		contextCapTokens = modelRecommendedTokens
 	}
-	requestedContextTokens := ContextTargetTokens(req.ContextMode, contextCapTokens, modelCtxTokens, modelMaxTokens, contextEstimate)
+	if effectiveContextMode == "" && contextCapTokens > 0 {
+		effectiveContextMode = "auto"
+	}
+	requestedContextTokens := ContextTargetTokens(effectiveContextMode, contextCapTokens, modelCtxTokens, modelMaxTokens, contextEstimate)
 	if requestedContextTokens > 0 {
 		modelCtxTokens = requestedContextTokens
 	}

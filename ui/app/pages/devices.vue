@@ -39,6 +39,78 @@ const pullModelName = ref('')
 const preflight = ref<ModelPullPreflight | null>(null)
 const pulling = ref(false)
 const updatingConnectorId = ref('')
+const savingContextModel = ref('')
+
+const selectedConnector = computed(() =>
+  connectors.value.find(c => c.id === selectedConnectorId.value) ?? null,
+)
+
+function contextOptionsForModel(m: OllamaModelInfo): Array<{ value: number; label: string }> {
+  const rec = m.recommended_context_length || 0
+  const max = m.max_context_length || 0
+  const opts: Array<{ value: number; label: string }> = [
+    {
+      value: 0,
+      label: rec > 0 ? `Recommended (${formatContextLength(rec)})` : 'Recommended (auto)',
+    },
+  ]
+  const presets = [4096, 8192, 16384, 32768, 65536, 131072, 262144]
+  const seen = new Set<number>([0])
+  for (const tokens of presets) {
+    if (max > 0 && tokens > max) continue
+    if (!seen.has(tokens)) {
+      seen.add(tokens)
+      const tag = rec === tokens ? ' · rec' : max === tokens ? ' · max' : ''
+      opts.push({ value: tokens, label: `${formatContextLength(tokens)}${tag}` })
+    }
+  }
+  if (max > 0 && !seen.has(max)) {
+    seen.add(max)
+    opts.push({ value: max, label: `Max (${formatContextLength(max)})` })
+  }
+  if (m.configured_context_length && !seen.has(m.configured_context_length)) {
+    opts.push({
+      value: m.configured_context_length,
+      label: formatContextLength(m.configured_context_length),
+    })
+  }
+  return opts
+}
+
+async function saveModelContext(m: OllamaModelInfo, maxTokens: number, mode?: 'auto' | 'fixed') {
+  if (!selectedConnectorId.value) return
+  savingContextModel.value = m.name
+  const effectiveMode = maxTokens <= 0 ? 'recommended' : (mode || (m.configured_context_mode === 'fixed' ? 'fixed' : 'auto'))
+  try {
+    const res = await api.request<{ configured_context_mode?: string; configured_context_length?: number }>(
+      `/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/models/context`,
+      {
+        method: 'PUT',
+        body: {
+          model: m.name,
+          mode: effectiveMode,
+          max_tokens: maxTokens,
+        },
+      },
+    )
+    m.configured_context_mode = res.configured_context_mode || ''
+    m.configured_context_length = res.configured_context_length || 0
+    toast.add({
+      title: maxTokens <= 0
+        ? `${m.name}: using device-recommended context`
+        : `${m.name}: ${effectiveMode === 'fixed' ? 'fixed' : 'auto up to'} ${formatContextLength(maxTokens)}`,
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({
+      title: 'Failed to update context size',
+      description: e instanceof Error ? e.message : String(e),
+      color: 'error',
+    })
+  } finally {
+    savingContextModel.value = ''
+  }
+}
 
 function canRemoteUpdate(c: ConnectorSummary): boolean {
   return Boolean(c.connected && !c.shared && c.capabilities?.remote_update?.enabled)
@@ -483,8 +555,40 @@ onMounted(async () => {
                   <span v-if="m.parameter_size"> · {{ m.parameter_size }}</span>
                   <span v-if="m.quantization"> · {{ m.quantization }}</span>
                   <span v-if="m.context_length"> · {{ formatContextLength(m.context_length) }} allocated</span>
-                  <span v-if="m.max_context_length"> · up to {{ formatContextLength(m.max_context_length) }} supported</span>
+                  <span v-if="m.recommended_context_length"> · {{ formatContextLength(m.recommended_context_length) }} recommended</span>
+                  <span v-if="m.max_context_length"> · up to {{ formatContextLength(m.max_context_length) }} max</span>
                 </p>
+                <div
+                  v-if="selectedConnector && !selectedConnector.shared"
+                  class="flex flex-wrap items-center gap-1.5 pt-1"
+                >
+                  <span class="text-[11px] text-muted">Context:</span>
+                  <select
+                    :value="m.configured_context_length || 0"
+                    :disabled="savingContextModel === m.name"
+                    aria-label="Model context size"
+                    class="rounded border border-default bg-default px-1.5 py-0.5 text-[11px] text-default"
+                    @change="saveModelContext(m, Number(($event.target as HTMLSelectElement).value))"
+                  >
+                    <option
+                      v-for="opt in contextOptionsForModel(m)"
+                      :key="opt.value"
+                      :value="opt.value"
+                    >
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                  <UButton
+                    v-if="(m.configured_context_length || 0) > 0"
+                    size="xs"
+                    color="neutral"
+                    variant="outline"
+                    :loading="savingContextModel === m.name"
+                    :label="m.configured_context_mode === 'fixed' ? 'Fixed' : 'Auto cap'"
+                    :title="m.configured_context_mode === 'fixed' ? 'Always allocate this exact context window (click to switch to Auto cap)' : 'Grow automatically up to this cap as needed (click to switch to Fixed)'"
+                    @click="saveModelContext(m, m.configured_context_length || 0, m.configured_context_mode === 'fixed' ? 'auto' : 'fixed')"
+                  />
+                </div>
                 <div v-if="m.capabilities && m.capabilities.length > 0" class="flex flex-wrap items-center gap-1 pt-0.5">
                   <UBadge
                     v-for="cap in m.capabilities"

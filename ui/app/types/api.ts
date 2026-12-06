@@ -164,6 +164,8 @@ export interface OllamaModelInfo {
   context_length?: number
   max_context_length?: number
   recommended_context_length?: number
+  configured_context_mode?: string
+  configured_context_length?: number
   capabilities?: string[]
   capability_source?: string
 }

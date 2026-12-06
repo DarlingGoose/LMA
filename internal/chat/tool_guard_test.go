@@ -133,4 +133,8 @@ func TestPrepareToolCatalogAlwaysExposesDiscovery(t *testing.T) {
 	if len(loaded) != 1 || loaded[0].Spec.Policy != "ask" {
 		t.Fatalf("discoverable MCP tool lost approval policy: %+v", loaded)
 	}
+	entry, ok := catalog.Lookup("calendar__events")
+	if !ok || entry.Spec.ServerID != "calendar" || entry.Spec.Policy != "ask" {
+		t.Fatalf("direct Lookup should find deferred MCP tool with ask policy: ok=%v entry=%+v", ok, entry)
+	}
 }
