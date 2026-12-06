@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { MemoryRecord, OAuthCredentialSummary, RegistrationInvite, RetentionPolicy, UserInstructions } from '~/types/api'
+import type { MemoryRecord, OAuthCredentialSummary, RegistrationInvite, ReliabilityDelivery, ReliabilityMode, ReliabilityVerifierStrategy, RetentionPolicy, UserInstructions } from '~/types/api'
 
 const route = useRoute()
 const router = useRouter()
@@ -19,13 +19,14 @@ const {
 const { manualTimezone, browserTimezone, effectiveTimezone, timezoneOptions, setTimezone } = useUserTimezone()
 const { storageMode, activeProjectId, refreshStorageMode } = useWorkspaceContext()
 
-type SettingsTab = 'appearance' | 'instructions' | 'memory' | 'storage' | 'sharing' | 'integrations' | 'invites'
+type SettingsTab = 'appearance' | 'instructions' | 'reliability' | 'memory' | 'storage' | 'sharing' | 'integrations' | 'invites'
 const activeTab = ref<SettingsTab>('appearance')
 
 const tabItems = computed<Array<{ id: SettingsTab; label: string; icon: string }>>(() => {
   const base: Array<{ id: SettingsTab; label: string; icon: string }> = [
     { id: 'appearance', label: 'Appearance & Themes', icon: 'i-lucide-palette' },
     { id: 'instructions', label: 'Custom Instructions', icon: 'i-lucide-sliders-horizontal' },
+    { id: 'reliability', label: 'Reliability', icon: 'i-lucide-shield-check' },
     { id: 'memory', label: 'Memory (Opt-in)', icon: 'i-lucide-brain' },
     { id: 'storage', label: 'Storage & Retention', icon: 'i-lucide-database' },
     { id: 'sharing', label: 'Sharing & Apps', icon: 'i-lucide-share-2' },
@@ -36,6 +37,72 @@ const tabItems = computed<Array<{ id: SettingsTab; label: string; icon: string }
   }
   return base
 })
+
+const { prefs: relPrefs, supported: relSupported, fetchPreferences: fetchRelPrefs, savePreference: saveRelPref } = useReliabilityPreferences()
+const relScopeKind = ref<'user' | 'project'>('user')
+const relMode = ref<ReliabilityMode>('off')
+const relDelivery = ref<ReliabilityDelivery | ''>('')
+const relVerifierStrategy = ref<ReliabilityVerifierStrategy | ''>('auto')
+const relVerifierModel = ref('')
+const relAllowRepair = ref(true)
+const relAllowCrossDevice = ref(false)
+const relMaxModelCalls = ref<number | undefined>(undefined)
+const relMaxRepairs = ref<number | undefined>(undefined)
+const relMaxTokens = ref<number | undefined>(undefined)
+const relSaving = ref(false)
+
+function hydrateRelForm() {
+  const src = relScopeKind.value === 'project' ? relPrefs.value?.project : relPrefs.value?.user
+  relMode.value = src?.override?.mode ?? relPrefs.value?.effective.mode ?? 'off'
+  relDelivery.value = src?.delivery ?? ''
+  relVerifierStrategy.value = src?.verifier_strategy ?? 'auto'
+  relVerifierModel.value = src?.verifier_model ?? ''
+  relAllowRepair.value = src?.allow_repair ?? true
+  relAllowCrossDevice.value = src?.override?.allow_cross_device_transfer ?? false
+  relMaxModelCalls.value = src?.override?.budget?.max_model_calls
+  relMaxRepairs.value = src?.override?.budget?.max_repairs
+  relMaxTokens.value = src?.override?.budget?.max_tokens
+}
+
+watch(relScopeKind, () => hydrateRelForm())
+
+async function loadReliabilityPrefs() {
+  await fetchRelPrefs(activeProjectId.value || undefined)
+  hydrateRelForm()
+}
+
+async function saveReliabilitySettings() {
+  relSaving.value = true
+  try {
+    const scopeId = relScopeKind.value === 'project'
+      ? (activeProjectId.value || '')
+      : (user.value?.id || '')
+    const budget: Record<string, number> = {}
+    if (typeof relMaxModelCalls.value === 'number' && !Number.isNaN(relMaxModelCalls.value)) budget.max_model_calls = relMaxModelCalls.value
+    if (typeof relMaxRepairs.value === 'number' && !Number.isNaN(relMaxRepairs.value)) budget.max_repairs = relMaxRepairs.value
+    if (typeof relMaxTokens.value === 'number' && !Number.isNaN(relMaxTokens.value)) budget.max_tokens = relMaxTokens.value
+
+    await saveRelPref({
+      scope_kind: relScopeKind.value,
+      scope_id: scopeId,
+      override: {
+        mode: relMode.value,
+        allow_cross_device_transfer: relAllowCrossDevice.value,
+        ...(Object.keys(budget).length > 0 ? { budget } : {}),
+      },
+      verifier_strategy: relVerifierStrategy.value,
+      verifier_model: relVerifierStrategy.value === 'exact' ? relVerifierModel.value.trim() : '',
+      delivery: relDelivery.value,
+      allow_repair: relAllowRepair.value,
+    })
+    hydrateRelForm()
+    toast.add({ title: 'Reliability preferences saved', color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Failed to save reliability settings', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  } finally {
+    relSaving.value = false
+  }
+}
 
 const uploadingAvatar = ref(false)
 
@@ -1267,6 +1334,7 @@ onMounted(async () => {
     loadAdminOAuthProviders(),
     loadAdminInvites(),
     loadPurgePreview(),
+    loadReliabilityPrefs(),
   ])
 })
 </script>
@@ -2505,6 +2573,190 @@ onMounted(async () => {
         </form>
       </UCard>
       </div>
+    </section>
+
+    <section v-else-if="activeTab === 'reliability'" class="grid gap-6 lg:grid-cols-12">
+      <UCard class="lma-panel lg:col-span-7">
+        <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold text-highlighted">Reliability &amp; Verification</h2>
+              <p class="text-xs text-muted">
+                Configure deterministic checks, optional semantic verification, and delivery behavior. Defaults to <code class="font-mono">off</code> for compatibility.
+              </p>
+            </div>
+            <div class="flex items-center gap-1 rounded-lg border border-default p-0.5 text-xs">
+              <button
+                type="button"
+                class="rounded px-2.5 py-1 transition cursor-pointer"
+                :class="relScopeKind === 'user' ? 'bg-primary text-inverted font-medium' : 'text-muted hover:text-highlighted'"
+                @click="relScopeKind = 'user'"
+              >
+                Personal default
+              </button>
+              <button
+                v-if="activeProjectId"
+                type="button"
+                class="rounded px-2.5 py-1 transition cursor-pointer"
+                :class="relScopeKind === 'project' ? 'bg-primary text-inverted font-medium' : 'text-muted hover:text-highlighted'"
+                @click="relScopeKind = 'project'"
+              >
+                Current project
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <div v-if="!relSupported" class="text-xs text-muted py-4">
+          This server does not expose reliability preference controls yet.
+        </div>
+
+        <form v-else class="space-y-4" @submit.prevent="saveReliabilitySettings">
+          <div class="space-y-1.5">
+            <label class="text-xs font-medium text-highlighted">Verification mode</label>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <button
+                v-for="m in (['off', 'fast', 'balanced', 'strict'] as ReliabilityMode[])"
+                :key="m"
+                type="button"
+                class="rounded-lg border px-3 py-2 text-left text-xs transition cursor-pointer"
+                :class="relMode === m ? 'border-primary bg-primary/10 text-primary font-medium' : 'border-default text-muted hover:text-highlighted'"
+                @click="relMode = m"
+              >
+                <div class="capitalize">{{ m }}</div>
+                <div class="text-[10px] opacity-80">
+                  {{ m === 'off' ? 'No extra checks' : m === 'fast' ? '0 extra LLM calls' : m === 'balanced' ? 'Adaptive repair' : 'Independent critic' }}
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div class="space-y-1">
+              <label class="text-xs font-medium text-highlighted" for="rel-verifier-strategy">Verifier selection</label>
+              <select
+                id="rel-verifier-strategy"
+                v-model="relVerifierStrategy"
+                class="w-full rounded-lg border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+              >
+                <option value="auto">Auto (prefer independent when available)</option>
+                <option value="same">Same model (self-check fallback)</option>
+                <option value="independent">Independent model family required</option>
+                <option value="exact">Exact authorized model</option>
+              </select>
+            </div>
+
+            <div class="space-y-1">
+              <label class="text-xs font-medium text-highlighted" for="rel-delivery">Delivery mode</label>
+              <select
+                id="rel-delivery"
+                v-model="relDelivery"
+                class="w-full rounded-lg border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+              >
+                <option value="">Inherit mode default</option>
+                <option value="live">Live (post-hoc report)</option>
+                <option value="provisional">Provisional (stream draft, replace atomically)</option>
+                <option value="verified_only">Verified only (buffer until policy accepts)</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="relVerifierStrategy === 'exact'" class="space-y-1">
+            <label class="text-xs font-medium text-highlighted" for="rel-exact-model">Exact verifier model</label>
+            <UInput
+              id="rel-exact-model"
+              v-model="relVerifierModel"
+              size="sm"
+              placeholder="e.g. qwen2.5:14b (must be permitted on your connectors)"
+            />
+          </div>
+
+          <div class="space-y-2 rounded-lg border border-default/70 bg-elevated/40 p-3 text-xs">
+            <label class="flex items-start gap-2 cursor-pointer">
+              <input v-model="relAllowRepair" type="checkbox" class="mt-0.5">
+              <span>
+                <span class="font-medium text-highlighted block">Allow bounded repair attempts</span>
+                <span class="text-[11px] text-muted">Repairs fix reported findings without replaying side-effecting tools.</span>
+              </span>
+            </label>
+
+            <label class="flex items-start gap-2 cursor-pointer pt-1 border-t border-default/50">
+              <input v-model="relAllowCrossDevice" type="checkbox" class="mt-0.5">
+              <span>
+                <span class="font-medium text-highlighted block">Allow cross-device verification transfer (opt-in)</span>
+                <span class="text-[11px] text-muted">When enabled and permitted by server policy, prompt/evidence context may be sent to another authorized connector you can access for independent verification.</span>
+              </span>
+            </label>
+          </div>
+
+          <details class="rounded-lg border border-default/60 p-3 text-xs">
+            <summary class="cursor-pointer font-medium text-highlighted">Advanced budgets (optional overrides)</summary>
+            <div class="mt-3 grid gap-3 sm:grid-cols-3">
+              <div class="space-y-1">
+                <label class="text-[11px] text-muted" for="rel-max-calls">Max model calls</label>
+                <UInput id="rel-max-calls" v-model.number="relMaxModelCalls" type="number" min="0" size="xs" placeholder="Default" />
+              </div>
+              <div class="space-y-1">
+                <label class="text-[11px] text-muted" for="rel-max-repairs">Max repairs</label>
+                <UInput id="rel-max-repairs" v-model.number="relMaxRepairs" type="number" min="0" size="xs" placeholder="Default" />
+              </div>
+              <div class="space-y-1">
+                <label class="text-[11px] text-muted" for="rel-max-tokens">Max tokens</label>
+                <UInput id="rel-max-tokens" v-model.number="relMaxTokens" type="number" min="0" size="xs" placeholder="Default" />
+              </div>
+            </div>
+          </details>
+
+          <div class="flex justify-end">
+            <UButton type="submit" color="primary" size="sm" icon="i-lucide-save" label="Save reliability preferences" :loading="relSaving" />
+          </div>
+        </form>
+      </UCard>
+
+      <UCard class="lma-panel lg:col-span-5">
+        <template #header>
+          <h3 class="text-base font-semibold text-highlighted">Effective Policy &amp; Server Caps</h3>
+        </template>
+        <div v-if="relPrefs" class="space-y-3 text-xs">
+          <div class="grid grid-cols-2 gap-2">
+            <div class="rounded border border-default/60 p-2">
+              <div class="text-[10px] uppercase text-muted">Effective mode</div>
+              <div class="font-medium text-highlighted capitalize">{{ relPrefs.effective.mode }}</div>
+            </div>
+            <div class="rounded border border-default/60 p-2">
+              <div class="text-[10px] uppercase text-muted">Effective delivery</div>
+              <div class="font-medium text-highlighted">{{ relPrefs.effective_delivery }}</div>
+            </div>
+            <div class="rounded border border-default/60 p-2">
+              <div class="text-[10px] uppercase text-muted">Model verification</div>
+              <div class="font-medium text-highlighted">{{ relPrefs.effective.allow_model_verification ? 'Enabled' : 'Disabled' }}</div>
+            </div>
+            <div class="rounded border border-default/60 p-2">
+              <div class="text-[10px] uppercase text-muted">Cross-device transfer</div>
+              <div class="font-medium text-highlighted">{{ relPrefs.effective.allow_cross_device_transfer ? 'Allowed' : 'Disabled' }}</div>
+            </div>
+          </div>
+
+          <div class="rounded border border-default/60 p-2.5 space-y-1">
+            <div class="font-medium text-highlighted">Effective budgets</div>
+            <div class="text-muted">
+              Calls: {{ relPrefs.effective.budget.max_model_calls }} ·
+              Repairs: {{ relPrefs.effective.budget.max_repairs }} ·
+              Tokens: {{ relPrefs.effective.budget.max_tokens }}
+            </div>
+          </div>
+
+          <div v-if="relPrefs.server_caps" class="rounded border border-warning/40 bg-warning/5 p-2.5 space-y-1">
+            <div class="font-medium text-warning">Server ceilings active</div>
+            <div v-if="relPrefs.server_caps.max_mode" class="text-muted">Max mode: {{ relPrefs.server_caps.max_mode }}</div>
+            <div v-if="relPrefs.server_caps.allow_cross_device_transfer === false" class="text-muted">Cross-device transfer disabled by server</div>
+          </div>
+
+          <p class="text-[11px] text-muted">
+            Inheritance order: Defaults → Personal → Project → Conversation → Per-turn override, clamped by server ceilings.
+          </p>
+        </div>
+      </UCard>
     </section>
 
     <section v-else-if="activeTab === 'invites' && user?.is_admin" class="grid gap-6 lg:grid-cols-12">

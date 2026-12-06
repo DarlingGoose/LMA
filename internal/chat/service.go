@@ -48,9 +48,11 @@ type Service struct {
 	Files                *files.Service
 	OpenCode             *opencode.WorkspaceHTTPService
 	ModelContextLookup   func(ctx context.Context, connectorID, modelName string) (mode string, maxTokens int, ok bool)
-	Shares               *shares.Service
-	FollowUps            FollowUpQueueStore
-	Hub                  *tunnel.Hub
+	Shares                *shares.Service
+	FollowUps             FollowUpQueueStore
+	ReliabilityPrefs      *ReliabilityPreferencesStore
+	ReliabilityServerCaps *reliability.ServerConstraints
+	Hub                   *tunnel.Hub
 	Policy               authz.Policy
 	SessionUser          func(*http.Request) (*session.UserSessionData, error)
 	Speed                *SpeedTracker
@@ -629,7 +631,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
 		return
 	}
-	relPolicy, relDelivery, relErr := ResolveTurnReliability(req.Reliability, nil)
+	relPolicy, relDelivery, relErr := ResolveTurnReliability(req.Reliability, s.ReliabilityServerCaps)
 	if relErr != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_reliability_config", relErr.Error())
 		return
@@ -654,6 +656,15 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	if !proj.IsModelAllowed(req.Model) {
 		writeErr(w, http.StatusForbidden, "project_model_forbidden", fmt.Sprintf("model %q is not allowed in project %q", req.Model, proj.Name))
 		return
+	}
+	if s.ReliabilityPrefs != nil {
+		if resolvedPrefs, prefErr := s.resolveScopedPreferences(r.Context(), userID, projID, req.ConversationID, req.Reliability); prefErr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_reliability_config", prefErr.Error())
+			return
+		} else {
+			relPolicy = resolvedPrefs.Effective
+			relDelivery = resolvedPrefs.EffectiveDeliv
+		}
 	}
 
 	// Resolve explicit pin or Auto connector selection with digest/capability & authorization checks.

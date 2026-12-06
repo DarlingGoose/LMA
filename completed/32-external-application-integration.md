@@ -31,3 +31,20 @@ Provide opt-in managed inference to external apps without altering the native Ol
 ## Definition of done
 - Implementation, tests, contract/documentation updates and compatibility review complete.
 - Record changed files, test commands/results, remaining limitations and follow-up work in the task completion notes.
+
+## Completion
+
+Completed 2026-12-06.
+
+### Implementation references
+- `internal/apps/managed.go`, `internal/apps/service.go`, `internal/apiserver/server.go`: Added `POST /v1/ext/inference/managed` (`HandleExternalManagedInference`) leaving `/v1/ext/inference/stream` and `/v1/inference/stream` untouched. Reuses existing app bearer auth, `authz.ModelUse`, `EvaluateAppGrant`, share enforcement (`viaApp=true`), live revocation tracking, and active runtime accounting. Validates requested verifier models separately against the app grant, denies cross-device transfers on single-connector app grants, enforces bounded request/schema/reference sizes, returns buffered `verified_only` responses with typed `reliability.Report` and usage, withholds rejected/abstained draft content (`422`/`503`), and never creates chat history or executes side-effecting tools.
+- `internal/apps/managed_test.go`: Acceptance tests covering valid structured extraction, schema failure with zero draft leakage, bogus citation rejection, app grant verifier allowlist enforcement, cross-device denial, and cancellation timeout handling.
+- `api/openapi.yaml`, `docs/EXTERNAL_APPS_INTEGRATION.md`: Documented `POST /v1/ext/inference/managed` (plus `/v1/chat/reliability/preferences`), response status codes, idempotency semantics, and extraction/summarization/translation examples.
+
+### Verification
+- `go test -race -v ./internal/apps/...` — passed.
+- `go build ./...` — passed.
+
+### Remaining limitations and follow-up work
+- V1 managed inference is buffered (`verified_only`) and tool-free; managed SSE streaming for external apps can be added in a future contract revision if needed.
+- Model evaluation fixtures and adaptive routing are scoped to Task 33.

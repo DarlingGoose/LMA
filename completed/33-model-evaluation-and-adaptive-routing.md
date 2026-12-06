@@ -28,3 +28,27 @@ Measure actual reliability/cost trade-offs before using evaluation results for r
 ## Definition of done
 - Implementation, tests, contract/documentation updates and compatibility review complete.
 - Record changed files, test commands/results, remaining limitations and follow-up work in the task completion notes.
+
+## Completion
+
+Completed 2026-12-06.
+
+### Implementation references
+- `internal/reliability/eval_fixtures.go`: Added versioned labeled fixture suite (`eval-v1`) split into `calibration` and `held_out` sets with deterministic human-reviewed oracles covering JSON schema, citation integrity, fabricated quotes, tool receipt consistency, unanswerable questions, adversarial evidence, multilingual (Japanese/Spanish/English) translation, numerical contradiction, truncated evidence, and instruction compliance.
+- `internal/reliability/eval_runner.go`: Added `EvalRunConfig`, `EvalMetrics` (distinct per-turn vs. per-attempt stats, false accept/reject, unsupported/contradicted, abstention, coverage, first-pass acceptance, repair success, avg latency, tokens per accepted answer), `EvalCaseResult`, `EvalRunRecord`, and `RunEvaluation` supporting raw vs. managed comparison on identical fixtures.
+- `internal/reliability/metrics.go`: Added concurrency-safe, privacy-safe `MetricsObserver` with strictly bounded labels and latency histogram buckets, separated from evaluation metadata.
+- `internal/routing/adaptive.go`: Added `EvalSummary`, `AdaptiveRoutingPolicy`, and `SelectForWorkloadAdaptive` enforcing model digest invalidation, minimum sample count, freshness, dataset version match, and clean fallback to `SelectForWorkload` while preserving permissions, pins, residency, and cross-device restrictions.
+- `cmd/eval.go`, `cmd/root.go`: Added `lma eval run --split calibration|held_out --mode off|fast|balanced|strict [--compare-raw] [--json]` CLI runner.
+- `internal/reliability/eval_test.go`, `internal/routing/adaptive_test.go`: Acceptance tests for calibration/held-out deterministic scoring, empty sample & cancellation handling, privacy-safe bounded telemetry labels, digest invalidation, stale/insufficient sample fallback, and cross-device enforcement.
+- `docs/RELIABILITY.md`: Added reproducible evaluation CLI instructions and explicitly marked live local-model benchmarks as unrun.
+
+### Verification
+- `go test -race ./internal/reliability/... ./internal/routing/... ./internal/apps/... ./internal/chat/... ./internal/datastore/... ./internal/scheduler/...` — passed.
+- `go test ./cmd/...` — passed (note: pre-existing `cmd/auth_test.go` has an unrelated race on its test `bytes.Buffer` under `-race`).
+- `go run . eval run --split held_out --mode fast` — passed (`Raw baseline: false_accept=0.40`, `Managed (fast): false_accept=0.00 false_reject=0.00 coverage=1.00`).
+- `go vet ./...` — passed.
+- `go build ./...` — passed.
+- `cd ui && npm run typecheck && npm run build` — passed.
+
+### Remaining limitations and follow-up work
+- Live multi-model benchmarks against real installed Ollama models remain **unrun**; default chat policy remains `ModeOff` until quality and latency gates are evaluated and explicitly approved.

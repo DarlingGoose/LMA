@@ -31,3 +31,27 @@ Expose understandable controls and report details in the existing Nuxt UI.
 ## Definition of done
 - Implementation, tests, contract/documentation updates and compatibility review complete.
 - Record changed files, test commands/results, remaining limitations and follow-up work in the task completion notes.
+
+## Completion
+
+Completed 2026-12-06.
+
+### Implementation references
+- `internal/chat/reliability_prefs.go`, `internal/chat/service.go`, `internal/apiserver/server.go`: Added `lma_reliability_preferences` table migration, `ReliabilityPreferencesStore`, `GET/PUT /v1/chat/reliability/preferences` with explicit inheritance (`defaults -> user -> project -> conversation -> request` clamped by server ceilings), permission checks, fail-closed validation, and integration into `HandleStreamTurn`.
+- `internal/chat/reliability_prefs_test.go`: Added tests for inheritance, server ceiling clamping, cross-device privacy clamping, repair toggle, unauthenticated denial, and invalid strategy fail-closed validation.
+- `ui/app/types/api.ts`, `ui/app/composables/useReliabilityPreferences.ts`: Added reliability preference, report, and SSE types plus `useReliabilityPreferences` composable with graceful fallback for older servers.
+- `ui/app/components/ReliabilityReportCard.vue`: Accessible report card distinguishing policy acceptance from universal factual certainty (no invented confidence percentages), displaying checked/unchecked scope, sanitized evidence links, failed tool calls, and a user-initiated Retry button on failed/rejected turns.
+- `ui/app/components/ActivityTimeline.vue`: Extended timeline for `verification` and `repair` events.
+- `ui/app/components/ChatComposer.vue`: Added compact per-turn reliability override popover with inline latency and data-transfer guidance.
+- `ui/app/pages/settings.vue`: Added Reliability tab with personal/project scope selector, mode selector (`off`/`fast`/`balanced`/`strict`), verifier strategy (`auto`/`same`/`independent`/`exact`), delivery mode (`live`/`provisional`/`verified_only`), repair toggle, explicit cross-device opt-in consent notice, advanced budgets, and effective policy + server caps display.
+- `ui/app/pages/index.vue`: Wired reliability SSE events (`verification_started`, `verification_check`, `repair_started`, `verification_finished`, `response_replaced`), provisional draft badge, atomic replacement, per-turn composer override, and `ReliabilityReportCard` rendering.
+
+### Verification
+- `go test -race -v ./internal/chat/... -run TestReliabilityPreferences` — passed.
+- `go test -race ./internal/chat/... ./internal/reliability/...` — passed.
+- `go build ./...` — passed.
+- `cd ui && npm run typecheck && npm run build` — passed.
+
+### Remaining limitations and follow-up work
+- External application reliability opt-in and OpenAPI updates are scoped to Task 32.
+- Model evaluation harness and adaptive routing are scoped to Task 33.

@@ -28,9 +28,10 @@ type Service struct {
 	Policy      authz.Policy
 	Tracker     *ActiveTracker
 	SessionUser func(r *http.Request) (*session.UserSessionData, error)
-	AccessTTL   time.Duration
-	RefreshTTL  time.Duration
-	OnAudit     AuditFunc
+	AccessTTL      time.Duration
+	RefreshTTL     time.Duration
+	OnAudit        AuditFunc
+	ManagedInvoker ManagedModelInvoker
 }
 
 func (s Service) accessTTL() time.Duration {

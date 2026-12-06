@@ -95,3 +95,16 @@ Required validators cannot be silently skipped: a skipped required check fails c
   - `verified_only`: buffers candidate output (bounded by `MaxVerifiedBufferBytes = 512 KiB`) and emits `text_delta` only if policy accepts the result; rejected candidates never leak to `text_delta`, final assistant answers, or memory.
 - Versioned SSE events (`version: 1`): `verification_started`, `verification_check`, `repair_started`, `verification_finished`, and `response_replaced`. In `ModeOff`, zero reliability SSE events are emitted.
 - Interrupted turns never silently become verified; assistant-derived memory capture is gated on accepted outcomes; follow-up queues pause on terminal reject or interruption.
+
+## Evaluation, Telemetry, and Adaptive Routing
+
+- `internal/reliability/eval_fixtures.go` provides the versioned labeled fixture suite (`eval-v1`) split into `calibration` and `held_out` sets with deterministic human-reviewed oracles covering factual grounding, contradiction, unanswerable questions, citation integrity, JSON schema, tool receipt consistency, summarization, multilingual translation, instruction compliance, adversarial evidence, and truncated evidence.
+- `internal/reliability/eval_runner.go` (`RunEvaluation`) compares raw (`off`) vs. managed policies on identical fixtures while keeping per-turn (`TotalTurns`) and per-attempt (`TotalAttempts`) stats distinct and never logging private customer chat.
+- `internal/reliability/metrics.go` (`MetricsObserver`) records privacy-safe operational counters and latency histograms with strictly bounded labels (custom validator names collapse to `"custom"`).
+- `internal/routing/adaptive.go` (`SelectForWorkloadAdaptive`) optionally ranks eligible models using fresh, sufficiently sampled (`MinSamples >= 20`, `MaxAge <= 14d`), digest-matched (`ModelSnapshot.Digest`), dataset-matched evaluations, falling back cleanly to `SelectForWorkload` when qualifying measurements are absent. Permissions, pins, residency, and cross-device restrictions are never bypassed.
+- **Reproducible CLI**:
+  ```bash
+  go run . eval run --split calibration --mode fast
+  go run . eval run --split held_out --mode fast --json
+  ```
+- **Benchmark status**: Live multi-model benchmarks against local Ollama models are **unrun**; default chat policy remains `ModeOff` until quality and latency gates are evaluated and explicitly approved.

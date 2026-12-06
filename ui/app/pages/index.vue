@@ -18,11 +18,14 @@ import type {
   PendingFollowUp,
   ProjectPresenceMember,
   RoutePreviewResponse,
+  TurnReliabilityOverride,
   UserInstructions,
 } from '~/types/api'
 
 const api = useApi()
 const toast = useToast()
+const { prefs: reliabilityPrefs, fetchPreferences: fetchReliabilityPrefs } = useReliabilityPreferences()
+const turnReliabilityOverride = ref<TurnReliabilityOverride>({})
 const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
 const { workspaces, projects, activeProject, activeProjectId, isLocalOffline, selectProject, refreshAll: refreshWorkspaces } = useWorkspaceContext()
 const {
@@ -2439,6 +2442,12 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
   if (codingWorkspaceOpen.value && codingSession.value) {
     body.opencode_session = codingSession.value
   }
+  if (turnReliabilityOverride.value.mode || turnReliabilityOverride.value.delivery) {
+    body.reliability = {
+      ...(turnReliabilityOverride.value.mode ? { mode: turnReliabilityOverride.value.mode } : {}),
+      ...(turnReliabilityOverride.value.delivery ? { delivery: turnReliabilityOverride.value.delivery } : {}),
+    }
+  }
 
   if (
     activeArtifact.value
@@ -2506,10 +2515,30 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
         } else if (ev.event === 'status') {
           pushRunActivity('status', String(payload.state || 'working').replace(/_/g, ' '), payload.detail, 'running')
         } else if (ev.event === 'text_delta') {
+          if (payload.provisional) {
+            assistantMsg.provisional = true
+          }
           assistantMsg.content += String(payload.delta ?? payload.content ?? '')
           if (isViewingRun()) {
             scrollToBottom()
           }
+        } else if (ev.event === 'verification_started') {
+          pushRunActivity('verification', `Verifying response (${payload.mode || 'managed'})`, undefined, 'running')
+        } else if (ev.event === 'verification_check') {
+          const checkStatus = payload.status === 'failed' || payload.status === 'error' ? 'failed' : 'completed'
+          pushRunActivity('verification', `Check ${payload.validator || 'validator'}: ${payload.status || 'done'}`, payload.error_code ? String(payload.error_code) : undefined, checkStatus)
+        } else if (ev.event === 'repair_started') {
+          pushRunActivity('repair', `Repairing response (attempt ${payload.attempt || 1})`, payload.model ? String(payload.model) : undefined, 'running')
+        } else if (ev.event === 'response_replaced') {
+          assistantMsg.provisional = false
+          assistantMsg.content = String(payload.content ?? '')
+          pushRunActivity('verification', 'Response updated after verification', payload.reason ? String(payload.reason) : undefined, 'completed')
+          if (isViewingRun()) {
+            scrollToBottom()
+          }
+        } else if (ev.event === 'verification_finished') {
+          const finStatus = payload.outcome === 'rejected' || payload.outcome === 'error' ? 'failed' : 'completed'
+          pushRunActivity('verification', `Verification ${payload.outcome || 'finished'}`, payload.error_code ? String(payload.error_code) : undefined, finStatus)
         } else if (ev.event === 'tool_approval_required') {
           const callId = String(payload.call_id || '')
           const serverId = String(payload.server_id || '')
@@ -2618,6 +2647,10 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           if (codingWorkspaceOpen.value) codingRefreshKey.value++
           if (payload.message?.content !== undefined) {
             assistantMsg.content = String(payload.message.content)
+          }
+          assistantMsg.provisional = false
+          if (payload.reliability || payload.message?.reliability) {
+            assistantMsg.reliability = payload.reliability || payload.message.reliability
           }
           assistantMsg.interrupted = Boolean(payload.interrupted)
           assistantMsg.interrupt_reason = String(payload.message?.interrupt_reason || '')
@@ -3143,7 +3176,7 @@ onMounted(async () => {
       // Ignore malformed stored policies.
     }
   }
-  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata(), refreshPreferences(), loadUserFilePrefs()])
+  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata(), refreshPreferences(), loadUserFilePrefs(), fetchReliabilityPrefs(activeProjectId.value || undefined)])
   await loadConversations()
   void reconcileStalePendingApprovals()
   await syncPresence()
@@ -4223,10 +4256,24 @@ onMounted(async () => {
               :compact="!msg.content"
             />
 
+            <div
+              v-if="msg.provisional"
+              class="mb-1.5 inline-flex items-center gap-1.5 rounded-full bg-warning/15 px-2.5 py-0.5 text-[11px] font-medium text-warning"
+            >
+              <UIcon name="i-lucide-shield-alert" class="size-3" />
+              Provisional draft — verifying…
+            </div>
+
             <MarkdownRenderer
               v-if="msg.content"
               :content="msg.content"
               :streaming="streaming && msgIdx === messages.length - 1"
+            />
+            <ReliabilityReportCard
+              v-if="msg.role === 'assistant' && msg.reliability"
+              :record="msg.reliability"
+              :can-retry="!streaming && msgIdx === messages.length - 1 && msgIdx > 0 && messages[msgIdx - 1]?.role === 'user'"
+              @retry="() => { const prev = messages[msgIdx - 1]; if (prev?.content) sendMessage(prev.content) }"
             />
             <p v-if="msg.interrupted && msg.content" class="mt-2 text-xs text-warning">
               {{ msg.interrupt_reason === 'output_limit'
@@ -4541,7 +4588,10 @@ onMounted(async () => {
             :effective-instructions-preview="effectiveInstructionsPreview"
             :prefill-prompt="prefillPrompt"
             :slash-commands="slashCommands"
+            :reliability-override="turnReliabilityOverride"
+            :effective-reliability-mode="reliabilityPrefs?.effective?.mode ?? 'off'"
             @send="sendMessage"
+            @update-reliability-override="(v) => { turnReliabilityOverride = v }"
             @slash-command="handleSlashCommand"
             @queue-follow-up="queueFollowUp"
             @update-follow-up="updateFollowUp"
