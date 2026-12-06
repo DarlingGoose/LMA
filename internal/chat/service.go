@@ -971,6 +971,18 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				ollamaMessages = append([]map[string]any{{"role": "system", "content": docsHint}}, ollamaMessages...)
 			}
 		}
+		_, hasListModels := builtinMap[BuiltinServerID+"__"+BuiltinToolListModels]
+		_, hasSwitchModel := builtinMap[BuiltinServerID+"__"+BuiltinToolSwitchModel]
+		_, hasSetCtx := builtinMap[BuiltinServerID+"__"+BuiltinToolSetContextSize]
+		if (hasListModels || hasSwitchModel || hasSetCtx) && len(ollamaMessages) > 0 {
+			runtimeHint := "You can inspect all online connected devices and models (including VRAM/RAM, load, and recommended/max context sizes) with `lma_builtin__list_models`. If a task needs more context or a stronger/specialized model on a specific device, explain your recommendation clearly and call `lma_builtin__set_context_size` or `lma_builtin__switch_model` (passing `model`, optional `device`, optional `context_tokens`, and `reason`)."
+			if ollamaMessages[0]["role"] == "system" {
+				cur, _ := ollamaMessages[0]["content"].(string)
+				ollamaMessages[0]["content"] = cur + "\n\n" + runtimeHint
+			} else {
+				ollamaMessages = append([]map[string]any{{"role": "system", "content": runtimeHint}}, ollamaMessages...)
+			}
+		}
 	}
 	if len(userSkills) > 0 {
 		loadAlias := BuiltinServerID + "__" + BuiltinToolLoadSkill
@@ -1209,6 +1221,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		toolBudget        = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
 		turnApprovedTools = make(map[string]bool)
 		triedConnectors   = []string{activeConnectorID}
+		activeModel       = req.Model
 	)
 
 	for round := 0; round <= MaxToolRounds; round++ {
@@ -1230,7 +1243,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			sendEvent("status", map[string]any{"state": "thinking"})
 		}
 		roundText, roundThinking, roundToolCalls, roundUsage, streamErr := s.streamOllamaRound(
-			turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, toolsForRound,
+			turnCtx, actor, activeConnectorID, activeModel, ollamaMessages, toolsForRound,
 			func(delta string) {
 				if !emittedOutput {
 					emittedOutput = true
@@ -1247,7 +1260,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			strings.Contains(strings.ToLower(streamErr.Error()), "does not support tools") {
 			ollamaTools = nil
 			roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
-				turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, nil,
+				turnCtx, actor, activeConnectorID, activeModel, ollamaMessages, nil,
 				func(delta string) {
 					if !emittedOutput {
 						emittedOutput = true
@@ -1519,6 +1532,104 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			)
 			if approvalDenied {
 				toolErr = fmt.Errorf("user denied permission to run tool %s", spec.ToolName)
+			} else if spec.ServerID == BuiltinServerID && spec.ToolName == BuiltinToolListModels {
+				toolOut, toolErr = s.runBuiltinListModels(turnCtx, actor, proj, activeConnectorID, activeModel, modelCtxTokens)
+			} else if spec.ServerID == BuiltinServerID && spec.ToolName == BuiltinToolSetContextSize {
+				desired := 0
+				if raw, ok := tc.Function.Arguments["context_tokens"]; ok {
+					switch v := raw.(type) {
+					case float64:
+						desired = int(v)
+					case int:
+						desired = v
+					}
+				}
+				if desired <= 0 {
+					toolErr = errors.New("context_tokens must be a positive integer")
+				} else {
+					if desired < 2048 {
+						desired = 2048
+					}
+					maxCap := 262144
+					if modelMaxTokens > 0 && modelMaxTokens < maxCap {
+						maxCap = modelMaxTokens
+					}
+					if desired > maxCap {
+						desired = maxCap
+					}
+					requestedContextTokens = desired
+					modelCtxTokens = desired
+					toolBudget = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
+					sendEvent("connection_selected", map[string]any{
+						"connector_id":    activeConnectorID,
+						"model":           activeModel,
+						"conversation_id": conv.ID,
+						"unsaved":         unsaved,
+						"context_tokens":  requestedContextTokens,
+					})
+					toolOut = fmt.Sprintf("Context window updated to %d tokens (%s) for %s. Subsequent rounds in this turn will use this context size.",
+						requestedContextTokens, formatTokensShort(requestedContextTokens), activeModel)
+				}
+			} else if spec.ServerID == BuiltinServerID && spec.ToolName == BuiltinToolSwitchModel {
+				targetModel, _ := tc.Function.Arguments["model"].(string)
+				targetDevice, _ := tc.Function.Arguments["device"].(string)
+				if strings.TrimSpace(targetDevice) == "" {
+					targetDevice, _ = tc.Function.Arguments["connector_id"].(string)
+				}
+				newConn, newAlloc, newMax, newRec, swErr := s.resolveDeviceAndModelForSwitch(turnCtx, actor, proj, targetModel, targetDevice)
+				if swErr != nil {
+					toolErr = swErr
+				} else {
+					activeConnectorID = newConn.ID
+					activeModel = strings.TrimSpace(targetModel)
+					connRec = newConn
+					modelCtxTokens = newAlloc
+					modelMaxTokens = newMax
+					modelRecommendedTokens = newRec
+					desiredCtx := 0
+					if raw, ok := tc.Function.Arguments["context_tokens"]; ok {
+						switch v := raw.(type) {
+						case float64:
+							desiredCtx = int(v)
+						case int:
+							desiredCtx = v
+						}
+					}
+					if desiredCtx > 0 {
+						if desiredCtx < 2048 {
+							desiredCtx = 2048
+						}
+						if modelMaxTokens > 0 && desiredCtx > modelMaxTokens {
+							desiredCtx = modelMaxTokens
+						}
+						requestedContextTokens = desiredCtx
+						modelCtxTokens = desiredCtx
+					} else {
+						ctxCap := modelRecommendedTokens
+						ctxMode := "auto"
+						if s.ModelContextLookup != nil {
+							if cfgMode, cfgMax, ok := s.ModelContextLookup(turnCtx, newConn.ID, activeModel); ok && cfgMax > 0 {
+								ctxCap = cfgMax
+								ctxMode = cfgMode
+							}
+						}
+						requestedContextTokens = ContextTargetTokens(ctxMode, ctxCap, modelCtxTokens, modelMaxTokens, contextEstimate)
+						if requestedContextTokens > 0 {
+							modelCtxTokens = requestedContextTokens
+						}
+					}
+					toolBudget = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
+					sendEvent("connection_selected", map[string]any{
+						"connector_id":    activeConnectorID,
+						"device_name":     newConn.DeviceName,
+						"model":           activeModel,
+						"conversation_id": conv.ID,
+						"unsaved":         unsaved,
+						"context_tokens":  requestedContextTokens,
+					})
+					toolOut = fmt.Sprintf("Switched active runtime to model %q on device %q (connector_id=%s, context=%s). Continue answering the user's request now.",
+						activeModel, newConn.DeviceName, newConn.ID, formatTokensShort(modelCtxTokens))
+				}
 			} else if spec.ServerID == BuiltinServerID {
 				toolOut, toolErr = s.invokeBuiltinTool(turnCtx, builtinToolContext{
 					backend:      backend,

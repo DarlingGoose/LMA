@@ -150,6 +150,34 @@ func (s Service) EnforceAndTrack(
 		}
 		return reqCtx, finish, dec, nil
 	}
+	// Fallback: check shared-workspace device shares for this recipient & connector.
+	if !viaApp {
+		if wsShares, werr := s.Store.ListWorkspaceDeviceSharesForUserAndConnector(ctx, recipientUserID, connectorID); werr == nil {
+			for _, ws := range wsShares {
+				if ws.OwnerUserID != ownerUserID {
+					continue
+				}
+				switch action {
+				case authz.ConnectorRead:
+					if ws.AllowModels || ws.AllowMCP {
+						return ctx, func() {}, AccessDecision{Allowed: true, ShareID: "ws:" + ws.WorkspaceID}, nil
+					}
+				case authz.ModelUse:
+					if ws.PermitsModel(model) {
+						return ctx, func() {}, AccessDecision{Allowed: true, ShareID: "ws:" + ws.WorkspaceID}, nil
+					}
+				case authz.MCPRead, authz.MCPCall:
+					srvID := tool
+					if idx := strings.IndexByte(srvID, '/'); idx > 0 {
+						srvID = srvID[:idx]
+					}
+					if ws.AllowMCP && (srvID == "" || ws.PermitsMCPServer(srvID)) {
+						return ctx, func() {}, AccessDecision{Allowed: true, ShareID: "ws:" + ws.WorkspaceID}, nil
+					}
+				}
+			}
+		}
+	}
 	if lastDenied.Reason == "" {
 		lastDenied.Reason = "no active share grants this capability"
 	}
@@ -157,28 +185,41 @@ func (s Service) EnforceAndTrack(
 }
 
 // AllowedModelsForRecipient returns the exact set of models permitted by active shares
-// for (recipientUserID, connectorID), plus whether all models are explicitly confirmed.
+// (both direct user shares and shared-workspace device shares) for (recipientUserID, connectorID).
 func (s Service) AllowedModelsForRecipient(ctx context.Context, recipientUserID, connectorID string) (map[string]bool, bool) {
 	list, err := s.Store.ListActiveForRecipientAndConnector(ctx, recipientUserID, connectorID)
-	if err != nil {
-		return nil, false
-	}
 	allowed := make(map[string]bool)
 	allModels := false
 	now := time.Now().UTC()
-	for _, rec := range list {
-		usageDate := UsageDateInTimezone(now, rec.Timezone)
-		usage, _ := s.Store.GetDailyUsage(ctx, rec.ID, usageDate)
-		dec := EvaluateAccess(now, rec, usage, AccessRequest{Action: authz.ConnectorRead})
-		if !dec.Allowed {
-			continue
+	if err == nil {
+		for _, rec := range list {
+			usageDate := UsageDateInTimezone(now, rec.Timezone)
+			usage, _ := s.Store.GetDailyUsage(ctx, rec.ID, usageDate)
+			dec := EvaluateAccess(now, rec, usage, AccessRequest{Action: authz.ConnectorRead})
+			if !dec.Allowed {
+				continue
+			}
+			if rec.AllowAllModels && rec.AllowAllModelsConfirm {
+				allModels = true
+				continue
+			}
+			for _, m := range rec.ModelAllowlist {
+				allowed[strings.ToLower(strings.TrimSpace(m))] = true
+			}
 		}
-		if rec.AllowAllModels && rec.AllowAllModelsConfirm {
-			allModels = true
-			continue
-		}
-		for _, m := range rec.ModelAllowlist {
-			allowed[strings.ToLower(strings.TrimSpace(m))] = true
+	}
+	if wsShares, werr := s.Store.ListWorkspaceDeviceSharesForUserAndConnector(ctx, recipientUserID, connectorID); werr == nil {
+		for _, ws := range wsShares {
+			if !ws.AllowModels {
+				continue
+			}
+			if len(ws.AllowedModels) == 0 {
+				allModels = true
+				continue
+			}
+			for _, m := range ws.AllowedModels {
+				allowed[strings.ToLower(strings.TrimSpace(m))] = true
+			}
 		}
 	}
 	return allowed, allModels
@@ -512,6 +553,48 @@ func (s Service) HandleListSharedConnectors(w http.ResponseWriter, r *http.Reque
 			NextAvailableWindow: dec.NextAvailableWindow,
 			Reason:              dec.Reason,
 		})
+	}
+	// Also include connectors shared with any shared workspace the user belongs to.
+	seenConn := make(map[string]bool, len(views))
+	for _, v := range views {
+		seenConn[v.ConnectorID] = true
+	}
+	if wsShares, werr := s.Store.ListWorkspaceDeviceSharesForUser(r.Context(), userID); werr == nil {
+		for _, ws := range wsShares {
+			if seenConn[ws.ConnectorID] || (!ws.AllowModels && !ws.AllowMCP) {
+				continue
+			}
+			seenConn[ws.ConnectorID] = true
+			connRec, cerr := s.Connectors.GetConnector(r.Context(), ws.ConnectorID)
+			online := cerr == nil && connRec.IsRoutable(now)
+			connName := ws.ConnectorID
+			if cerr == nil && strings.TrimSpace(connRec.DeviceName) != "" {
+				connName = connRec.DeviceName
+			}
+			ownerName := ""
+			if s.Users != nil {
+				if u, uerr := s.Users.GetUserByID(r.Context(), ws.OwnerUserID); uerr == nil && u != nil {
+					ownerName = u.Username
+				}
+			}
+			models := []string{}
+			if ws.AllowModels && cerr == nil && connRec.Capabilities.Ollama != nil {
+				for _, m := range connRec.Capabilities.Ollama.Models {
+					if ws.PermitsModel(m.Name) {
+						models = append(models, m.Name)
+					}
+				}
+			}
+			views = append(views, sharedConnectorView{
+				ShareID:       "ws:" + ws.WorkspaceID + ":" + ws.ConnectorID,
+				ConnectorID:   ws.ConnectorID,
+				ConnectorName: connName,
+				OwnerUsername: ownerName,
+				Online:        online,
+				AllowedModels: models,
+				AllowedTools:  ws.AllowedMCPServers,
+			})
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"connectors": views})
 }

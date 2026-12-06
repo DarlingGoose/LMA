@@ -114,6 +114,20 @@ func (s Store) EnsureSchema(ctx context.Context) error {
 			active_requests INT NOT NULL DEFAULT 0,
 			PRIMARY KEY (share_id, usage_date)
 		)`,
+		`CREATE TABLE IF NOT EXISTS lma_workspace_device_shares (
+			workspace_id VARCHAR(64) NOT NULL,
+			connector_id VARCHAR(64) NOT NULL,
+			owner_user_id VARCHAR(64) NOT NULL,
+			allow_models TINYINT(1) NOT NULL DEFAULT 1,
+			allowed_models_json TEXT NULL,
+			allow_mcp TINYINT(1) NOT NULL DEFAULT 1,
+			allowed_mcp_servers_json TEXT NULL,
+			created_at DATETIME(6) NOT NULL,
+			updated_at DATETIME(6) NOT NULL,
+			PRIMARY KEY (workspace_id, connector_id),
+			INDEX idx_ws_dev_shares_owner (owner_user_id),
+			INDEX idx_ws_dev_shares_conn (connector_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {

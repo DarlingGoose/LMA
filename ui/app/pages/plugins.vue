@@ -68,6 +68,31 @@ function getInstalledOnTarget(slug: string) {
   return list.find(i => i.id.toLowerCase() === slug.toLowerCase()) ?? null
 }
 
+function getCardInstallState(p: StorePluginItem): { status: 'installed' | 'disabled' | 'none'; label: string } {
+  if (p.kind === 'skill') {
+    const sk = mySkills.value.find(s => s.slug.toLowerCase() === p.slug.toLowerCase())
+    if (!sk) return { status: 'none', label: '' }
+    return sk.enabled
+      ? { status: 'installed', label: 'Installed' }
+      : { status: 'disabled', label: 'Disabled' }
+  }
+  const onTarget = getInstalledOnTarget(p.slug)
+  if (onTarget) {
+    return onTarget.enabled
+      ? { status: 'installed', label: 'Installed' }
+      : { status: 'disabled', label: 'Disabled' }
+  }
+  for (const c of ownedOnlineConnectors.value) {
+    const hit = (c.capabilities?.plugins?.installed ?? []).find(i => i.id.toLowerCase() === p.slug.toLowerCase())
+    if (hit) {
+      return hit.enabled
+        ? { status: 'installed', label: 'Installed' }
+        : { status: 'disabled', label: 'Disabled' }
+    }
+  }
+  return { status: 'none', label: '' }
+}
+
 async function manageOnConnector(action: 'install' | 'enable' | 'disable' | 'uninstall', slug: string) {
   if (!targetConnectorId.value) return
   managingRemote.value = true
@@ -119,9 +144,25 @@ const inspectLoading = ref(false)
 const inspectedPlugin = ref<StorePluginItem | null>(null)
 const reviewedConfirmed = ref(false)
 
+interface VerifyCheck {
+  name: string
+  passed: boolean
+  message: string
+}
+
+interface VerifyReport {
+  ok: boolean
+  kind?: string
+  manifest_sha256?: string
+  checks: VerifyCheck[]
+}
+
 // Publish modal
 const publishOpen = ref(false)
 const publishing = ref(false)
+const verifying = ref(false)
+const requireVerifyBeforePublish = ref(true)
+const verifyReport = ref<VerifyReport | null>(null)
 const pubSlug = ref('')
 const pubName = ref('')
 const pubDescription = ref('')
@@ -144,6 +185,99 @@ tools:
         type: string
         default: "world"
 `)
+
+watch([pubSlug, pubDescription, pubYAML], () => {
+  if (verifyReport.value) {
+    verifyReport.value = null
+  }
+})
+
+function applyPublishTemplate(kind: 'command' | 'mcp' | 'skill') {
+  verifyReport.value = null
+  if (kind === 'skill') {
+    pubSlug.value = pubSlug.value || 'my-custom-skill'
+    pubName.value = pubName.value || 'My Custom Skill'
+    pubDescription.value = pubDescription.value || 'Reusable instruction skill for chat workflows'
+    pubTagsText.value = pubTagsText.value || 'skill, workflow'
+    pubYAML.value = `version: 1
+id: ${pubSlug.value || 'my-custom-skill'}
+name: ${pubName.value || 'My Custom Skill'}
+description: ${pubDescription.value || 'Reusable instruction skill for chat workflows'}
+kind: skill
+enabled: true
+instructions: |
+  # ${pubName.value || 'My Custom Skill'}
+  Follow these steps carefully when the user asks for help:
+  1. Clarify the goal and constraints.
+  2. Provide concise, actionable output.
+`
+  } else if (kind === 'mcp') {
+    pubSlug.value = pubSlug.value || 'my-mcp-server'
+    pubName.value = pubName.value || 'My MCP Server'
+    pubDescription.value = pubDescription.value || 'Local stdio MCP server integration'
+    pubTagsText.value = pubTagsText.value || 'mcp, dev'
+    pubYAML.value = `version: 1
+id: ${pubSlug.value || 'my-mcp-server'}
+name: ${pubName.value || 'My MCP Server'}
+description: ${pubDescription.value || 'Local stdio MCP server integration'}
+kind: mcp
+transport: stdio
+command: npx
+args: ["-y", "@modelcontextprotocol/server-everything"]
+enabled: true
+`
+  } else {
+    pubSlug.value = pubSlug.value || 'my-tool'
+    pubName.value = pubName.value || 'My Custom Tool'
+    pubDescription.value = pubDescription.value || 'Read-only local helper'
+    pubTagsText.value = pubTagsText.value || 'command, readonly'
+    pubYAML.value = `version: 1
+id: ${pubSlug.value || 'my-tool'}
+name: ${pubName.value || 'My Custom Tool'}
+description: ${pubDescription.value || 'Read-only local helper'}
+kind: command
+enabled: true
+tools:
+  - name: hello
+    description: Print a greeting
+    command: echo
+    args: ["Hello", "{{name}}"]
+    timeout_seconds: 10
+    read_only: true
+    parameters:
+      name:
+        type: string
+        default: "world"
+`
+  }
+}
+
+async function verifyPublishManifest() {
+  if (!pubYAML.value.trim()) {
+    toast.add({ title: 'YAML manifest is required', color: 'warning' })
+    return
+  }
+  verifying.value = true
+  try {
+    verifyReport.value = await api.request<VerifyReport>('/v1/plugins/store/verify', {
+      method: 'POST',
+      body: {
+        slug: pubSlug.value.trim(),
+        description: pubDescription.value.trim(),
+        yaml_manifest: pubYAML.value,
+      },
+    })
+    if (verifyReport.value.ok) {
+      toast.add({ title: 'Verification passed', description: 'Ready to publish to the Plugin Store.', color: 'success' })
+    } else {
+      toast.add({ title: 'Verification found issues', description: 'Fix the failed checks below before publishing.', color: 'warning' })
+    }
+  } catch (e) {
+    toast.add({ title: 'Verification failed', description: String(e), color: 'error' })
+  } finally {
+    verifying.value = false
+  }
+}
 
 async function loadStore() {
   loading.value = true
@@ -237,6 +371,12 @@ async function publishPlugin() {
     toast.add({ title: 'Slug and YAML manifest are required', color: 'warning' })
     return
   }
+  if (requireVerifyBeforePublish.value && !verifyReport.value?.ok) {
+    await verifyPublishManifest()
+    if (!verifyReport.value?.ok) {
+      return
+    }
+  }
   publishing.value = true
   try {
     const tags = pubTagsText.value
@@ -251,10 +391,12 @@ async function publishPlugin() {
         description: pubDescription.value.trim(),
         tags,
         yaml_manifest: pubYAML.value,
+        verified_sha256: verifyReport.value?.manifest_sha256 || undefined,
       },
     })
-    toast.add({ title: 'Plugin published to store', color: 'success' })
+    toast.add({ title: 'Published to Plugin Store', color: 'success' })
     publishOpen.value = false
+    verifyReport.value = null
     pubSlug.value = ''
     pubName.value = ''
     pubDescription.value = ''
@@ -732,7 +874,8 @@ onMounted(() => {
       <UCard
         v-for="p in plugins"
         :key="p.id"
-        class="lma-panel flex flex-col justify-between cursor-pointer hover:border-primary/50 transition-colors"
+        class="lma-panel flex flex-col justify-between cursor-pointer hover:border-primary/50 transition-all"
+        :class="getCardInstallState(p).status === 'installed' ? 'ring-1 ring-success/50 border-success/50 bg-success/[0.03]' : ''"
         @click="openInspect(p.slug)"
       >
         <div class="space-y-3">
@@ -743,14 +886,26 @@ onMounted(() => {
                 by @{{ p.author_username }} · <span class="font-mono">{{ p.slug }}</span>
               </p>
             </div>
-            <div class="flex items-center gap-1 shrink-0">
+            <div class="flex items-center gap-1.5 shrink-0">
               <UBadge
-                v-if="getInstalledOnTarget(p.slug)"
-                :color="getInstalledOnTarget(p.slug)?.enabled ? 'primary' : 'neutral'"
-                variant="subtle"
+                v-if="getCardInstallState(p).status === 'installed'"
+                color="success"
+                variant="solid"
                 size="xs"
+                icon="i-lucide-pin"
+                class="font-semibold shadow-xs"
               >
-                {{ getInstalledOnTarget(p.slug)?.enabled ? 'Installed' : 'Disabled' }}
+                {{ getCardInstallState(p).label }}
+              </UBadge>
+              <UBadge
+                v-else-if="getCardInstallState(p).status === 'disabled'"
+                color="warning"
+                variant="soft"
+                size="xs"
+                icon="i-lucide-pause-circle"
+                class="font-medium"
+              >
+                Disabled
               </UBadge>
               <UBadge :color="trustBadgeColor(p.trust_tier)" variant="soft" size="xs">
                 {{ trustLabel(p.trust_tier) }}
@@ -764,7 +919,7 @@ onMounted(() => {
 
           <div class="flex flex-wrap gap-1">
             <UBadge color="neutral" variant="subtle" size="xs">
-              {{ p.kind === 'mcp' ? 'MCP' : 'Command' }}
+              {{ p.kind === 'mcp' ? 'MCP' : p.kind === 'skill' ? 'Skill' : 'Command' }}
             </UBadge>
             <UBadge
               v-for="tag in p.tags.filter(t => t !== p.kind)"
@@ -784,7 +939,14 @@ onMounted(() => {
               <UIcon name="i-lucide-download" class="size-3.5" />
               {{ p.install_count }} {{ p.install_count === 1 ? 'install' : 'installs' }}
             </span>
-            <span class="text-primary font-medium inline-flex items-center gap-1">
+            <span
+              v-if="getCardInstallState(p).status === 'installed'"
+              class="text-success font-medium inline-flex items-center gap-1"
+            >
+              <UIcon name="i-lucide-check-circle-2" class="size-3.5" />
+              Installed · Manage
+            </span>
+            <span v-else class="text-primary font-medium inline-flex items-center gap-1">
               Review &amp; install
               <UIcon name="i-lucide-arrow-right" class="size-3.5" />
             </span>
@@ -1027,10 +1189,19 @@ onMounted(() => {
       </template>
     </UModal>
 
-    <!-- Publish Plugin Modal -->
-    <UModal v-model:open="publishOpen" title="Publish Plugin to Store" :ui="{ content: 'max-w-2xl' }">
+    <!-- Publish Plugin / Skill Modal -->
+    <UModal v-model:open="publishOpen" title="Publish Plugin or Skill to Store" :ui="{ content: 'max-w-2xl' }">
       <template #body>
         <form class="space-y-3 text-xs" @submit.prevent="publishPlugin">
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-muted bg-muted/25 px-3 py-2">
+            <span class="text-muted">Starter template:</span>
+            <div class="flex items-center gap-1.5">
+              <UButton type="button" size="xs" color="neutral" variant="outline" label="Command" @click="applyPublishTemplate('command')" />
+              <UButton type="button" size="xs" color="neutral" variant="outline" label="MCP" @click="applyPublishTemplate('mcp')" />
+              <UButton type="button" size="xs" color="neutral" variant="outline" icon="i-lucide-sparkles" label="Skill" @click="applyPublishTemplate('skill')" />
+            </div>
+          </div>
+
           <div class="grid gap-3 sm:grid-cols-2">
             <UFormField label="Slug" hint="3-64 lowercase letters, digits, or hyphens">
               <UInput v-model="pubSlug" placeholder="e.g. homelab-docker" size="sm" class="w-full" required />
@@ -1041,20 +1212,66 @@ onMounted(() => {
           </div>
 
           <UFormField label="Description">
-            <UInput v-model="pubDescription" placeholder="What does this plugin do?" size="sm" class="w-full" required />
+            <UInput v-model="pubDescription" placeholder="What does this plugin or skill do?" size="sm" class="w-full" required />
           </UFormField>
 
-          <UFormField label="Tags (comma-separated)" hint="e.g. dev, docker, monitoring, readonly">
+          <UFormField label="Tags (comma-separated)" hint="e.g. dev, docker, monitoring, skill, readonly">
             <UInput v-model="pubTagsText" placeholder="system, monitoring, readonly" size="sm" class="w-full" />
           </UFormField>
 
-          <UFormField label="Plugin YAML Manifest" hint="Never include real API tokens — use placeholders like REPLACE_WITH_YOUR_TOKEN.">
-            <UTextarea v-model="pubYAML" :rows="12" class="w-full font-mono text-[11px]" required />
+          <UFormField label="Plugin / Skill YAML Manifest" hint="Never include real API tokens — use placeholders like REPLACE_WITH_YOUR_TOKEN.">
+            <UTextarea v-model="pubYAML" :rows="11" class="w-full font-mono text-[11px]" required />
           </UFormField>
+
+          <!-- Pre-publish verification panel -->
+          <div class="rounded-lg border border-muted bg-muted/25 p-3 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="flex items-center gap-2 cursor-pointer text-default">
+                <input v-model="requireVerifyBeforePublish" type="checkbox" class="rounded border-default">
+                <span>Require verification checks to pass before publishing</span>
+              </label>
+              <UButton
+                type="button"
+                size="xs"
+                :color="verifyReport?.ok ? 'success' : 'primary'"
+                variant="soft"
+                :icon="verifyReport?.ok ? 'i-lucide-shield-check' : 'i-lucide-shield'"
+                :loading="verifying"
+                :label="verifyReport?.ok ? 'Verified' : 'Verify manifest'"
+                @click="verifyPublishManifest"
+              />
+            </div>
+
+            <ul v-if="verifyReport" class="space-y-1 pt-1 border-t border-muted/60">
+              <li
+                v-for="chk in verifyReport.checks"
+                :key="chk.name"
+                class="flex items-start gap-2 text-[11px]"
+              >
+                <UIcon
+                  :name="chk.passed ? 'i-lucide-check-circle-2' : 'i-lucide-x-circle'"
+                  class="size-3.5 shrink-0 mt-0.5"
+                  :class="chk.passed ? 'text-success' : 'text-error'"
+                />
+                <span class="text-default">
+                  <strong class="text-highlighted">{{ chk.name }}:</strong> {{ chk.message }}
+                </span>
+              </li>
+            </ul>
+            <p v-else class="text-[11px] text-muted">
+              Checks YAML schema, slug format, embedded secrets, shell-injection safety, parameter bindings, and skill instructions before making public.
+            </p>
+          </div>
 
           <div class="flex justify-end gap-2 pt-2">
             <UButton type="button" color="neutral" variant="ghost" label="Cancel" @click="publishOpen = false" />
-            <UButton type="submit" color="primary" :loading="publishing" label="Publish plugin" />
+            <UButton
+              type="submit"
+              color="primary"
+              :loading="publishing"
+              :disabled="requireVerifyBeforePublish && !verifyReport?.ok"
+              label="Publish to Store"
+            />
           </div>
         </form>
       </template>

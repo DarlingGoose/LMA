@@ -9,18 +9,32 @@ const { storageMode, isLocalOffline, refreshAll: refreshWorkspaces } = useWorksp
 const mobileNavOpen = ref(false)
 const onboardingOpen = useState<boolean>('lma-onboarding-open', () => false)
 
-const navItems = [
+const primaryNavItems = [
   { label: 'Chat', to: '/', icon: 'i-lucide-message-square' },
   { label: 'Devices', to: '/devices', icon: 'i-lucide-laptop' },
-  { label: 'MCP', to: '/mcp', icon: 'i-lucide-wrench' },
-  { label: 'Plugins', to: '/plugins', icon: 'i-lucide-blocks' },
   { label: 'Files', to: '/files', icon: 'i-lucide-folder-open' },
   { label: 'Workspaces', to: '/workspaces', icon: 'i-lucide-layers' },
-  { label: 'Settings', to: '/settings', icon: 'i-lucide-settings' },
-  { label: 'Docs', to: '/doc', icon: 'i-lucide-book-open' },
 ]
 
+const toolNavItems = [
+  { label: 'MCP servers & tools', to: '/mcp', icon: 'i-lucide-wrench' },
+  { label: 'Plugin Store', to: '/plugins', icon: 'i-lucide-blocks' },
+]
+
+const moreNavItems = [
+  { label: 'Settings', to: '/settings', icon: 'i-lucide-settings' },
+  { label: 'Docs & guides', to: '/doc', icon: 'i-lucide-book-open' },
+]
+
+const toolMenuItems = [toolNavItems]
+const moreMenuItems = [moreNavItems]
+const isToolsActive = computed(() => toolNavItems.some(item => isNavActive(item.to)))
+const isMoreActive = computed(() => moreNavItems.some(item => isNavActive(item.to)))
+
 function isNavActive(to: string): boolean {
+  if (to === '/workspaces') {
+    return route.path === '/workspaces' || route.path.startsWith('/workspaces/')
+  }
   if (to === '/doc') {
     return route.path === '/doc' || route.path.startsWith('/doc/')
   }
@@ -33,10 +47,11 @@ const accountMenuItems = computed(() => [
   ],
   [
     { label: 'Setup guide', icon: 'i-lucide-rocket', onSelect: () => { onboardingOpen.value = true } },
+    { label: 'Settings', icon: 'i-lucide-settings', to: '/settings' },
     { label: 'Custom instructions', icon: 'i-lucide-sliders-horizontal', to: '/settings?tab=instructions' },
     { label: 'Sharing & Apps', icon: 'i-lucide-share-2', to: '/settings?tab=sharing' },
     { label: 'Theme & Appearance', icon: 'i-lucide-palette', to: '/settings?tab=appearance' },
-    { label: 'About & Guides', icon: 'i-lucide-book-open', to: '/doc' },
+    { label: 'Docs & guides', icon: 'i-lucide-book-open', to: '/doc' },
     { label: 'GitHub', icon: 'i-lucide-github', to: GITHUB_REPO_URL, target: '_blank' },
   ],
   [
@@ -122,7 +137,7 @@ watch(() => route.path, () => {
 
           <nav class="hidden lg:flex items-center gap-1" aria-label="Main navigation">
             <UButton
-              v-for="item in navItems"
+              v-for="item in primaryNavItems"
               :key="item.to"
               :to="item.to"
               :icon="item.icon"
@@ -131,6 +146,26 @@ watch(() => route.path, () => {
               :color="isNavActive(item.to) ? 'primary' : 'neutral'"
               :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
             />
+            <UDropdownMenu :items="toolMenuItems">
+              <UButton
+                icon="i-lucide-wrench"
+                label="Tools"
+                trailing-icon="i-lucide-chevron-down"
+                size="sm"
+                :color="isToolsActive ? 'primary' : 'neutral'"
+                :variant="isToolsActive ? 'soft' : 'ghost'"
+              />
+            </UDropdownMenu>
+            <UDropdownMenu :items="moreMenuItems">
+              <UButton
+                icon="i-lucide-ellipsis"
+                label="More"
+                trailing-icon="i-lucide-chevron-down"
+                size="sm"
+                :color="isMoreActive ? 'primary' : 'neutral'"
+                :variant="isMoreActive ? 'soft' : 'ghost'"
+              />
+            </UDropdownMenu>
           </nav>
         </div>
 
@@ -182,7 +217,7 @@ watch(() => route.path, () => {
       <template #body>
         <nav class="flex flex-col gap-1.5" aria-label="Mobile navigation">
           <UButton
-            v-for="item in navItems"
+            v-for="item in primaryNavItems"
             :key="item.to"
             :to="item.to"
             :icon="item.icon"
@@ -192,31 +227,35 @@ watch(() => route.path, () => {
             :color="isNavActive(item.to) ? 'primary' : 'neutral'"
             :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
           />
+          <div class="pt-3 mt-2 border-t border-muted space-y-1.5">
+            <p class="px-2 text-xs font-semibold text-muted">Tools</p>
+            <UButton
+              v-for="item in toolNavItems"
+              :key="item.to"
+              :to="item.to"
+              :icon="item.icon"
+              :label="item.label"
+              block
+              class="justify-start"
+              :color="isNavActive(item.to) ? 'primary' : 'neutral'"
+              :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
+            />
+          </div>
+          <div class="pt-3 mt-2 border-t border-muted space-y-1.5">
+            <p class="px-2 text-xs font-semibold text-muted">More</p>
+            <UButton
+              v-for="item in moreNavItems"
+              :key="item.to"
+              :to="item.to"
+              :icon="item.icon"
+              :label="item.label"
+              block
+              class="justify-start"
+              :color="isNavActive(item.to) ? 'primary' : 'neutral'"
+              :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
+            />
+          </div>
         </nav>
-
-        <div class="mt-6 pt-4 border-t border-muted space-y-2 text-xs text-muted">
-          <p class="font-semibold text-highlighted">Resources &amp; Account</p>
-          <NuxtLink to="/doc" class="block py-1 hover:text-primary">
-            About LMA &amp; Documentation
-          </NuxtLink>
-          <NuxtLink to="/doc/getting-started" class="block py-1 hover:text-primary">
-            Quickstart &amp; CLI Guides
-          </NuxtLink>
-          <a
-            :href="GITHUB_REPO_URL"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="block py-1 hover:text-primary"
-          >
-            GitHub Repository
-          </a>
-          <NuxtLink to="/settings?tab=sharing" class="block py-1 hover:text-primary">
-            Owner shares &amp; incoming shared connectors
-          </NuxtLink>
-          <NuxtLink to="/settings?tab=sharing" class="block py-1 hover:text-primary">
-            Connected Apps &amp; OAuth consent
-          </NuxtLink>
-        </div>
       </template>
     </USlideover>
 
