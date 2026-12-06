@@ -9,7 +9,6 @@ import (
 
 const (
 	ToolFindMCPTools       = "lma_mcp__find_tools"
-	LazyToolThreshold      = 12
 	MaxTurnToolOutputBytes = 48 << 10 // 48 KiB total tool output budget per turn
 )
 
@@ -70,8 +69,7 @@ func IsReadOnlyBuiltInTool(spec allowedToolSpec) bool {
 	}
 }
 
-// LazyToolEntry holds one authorized MCP tool definition held back from the
-// initial prompt when the chat has > LazyToolThreshold MCP tools enabled.
+// LazyToolEntry holds one authorized tool definition for on-demand discovery.
 type LazyToolEntry struct {
 	Alias       string
 	ServerID    string
@@ -113,6 +111,111 @@ func NewLazyToolCatalog(mcpDefs []map[string]any, mcpMap map[string]allowedToolS
 	}
 }
 
+// MarkLoaded records definitions already in the initial prompt.
+func (c *LazyToolCatalog) MarkLoaded(alias string) { c.loaded[alias] = true }
+
+// SelectInitialTools keeps only a few relevant schemas in a small model's
+// prompt. Every other authorized tool remains reachable through find_tools.
+func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec, prompt string, contextTokens int) ([]map[string]any, map[string]allowedToolSpec) {
+	limit := 4
+	if contextTokens <= 4096 {
+		limit = 2
+	} else if contextTokens <= 8192 {
+		limit = 3
+	}
+	terms := strings.FieldsFunc(strings.ToLower(prompt), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	type ranked struct {
+		def   map[string]any
+		spec  allowedToolSpec
+		alias string
+		score int
+	}
+	var hits []ranked
+	for _, def := range defs {
+		fn, _ := def["function"].(map[string]any)
+		alias, _ := fn["name"].(string)
+		spec, ok := specs[alias]
+		if !ok {
+			continue
+		}
+		desc, _ := fn["description"].(string)
+		name := strings.ToLower(strings.ReplaceAll(alias, "_", " "))
+		hay := strings.ToLower(desc)
+		score := 0
+		for _, term := range terms {
+			if len(term) < 3 || term == "the" || term == "and" || term == "for" || term == "with" {
+				continue
+			}
+			if strings.Contains(name, term) {
+				score += 3
+			} else if strings.Contains(hay, term) {
+				score++
+			}
+		}
+		if score > 0 {
+			hits = append(hits, ranked{def: def, spec: spec, alias: alias, score: score})
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].alias < hits[j].alias
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	selected := make([]map[string]any, 0, len(hits))
+	selectedSpecs := make(map[string]allowedToolSpec, len(hits))
+	for _, hit := range hits {
+		selected = append(selected, hit.def)
+		selectedSpecs[hit.alias] = hit.spec
+	}
+	return selected, selectedSpecs
+}
+
+func ToolOutputBudgetForContext(contextTokens int) int {
+	switch {
+	case contextTokens <= 4096:
+		return 2 << 10
+	case contextTokens <= 8192:
+		return 4 << 10
+	case contextTokens <= 16384:
+		return 8 << 10
+	default:
+		return 16 << 10
+	}
+}
+
+// PrepareToolCatalog advertises a compact direct set plus permanent discovery
+// for all authorized tools, including MCP tools not pre-enabled in this chat.
+func PrepareToolCatalog(directDefs []map[string]any, directSpecs map[string]allowedToolSpec, discoverableDefs []map[string]any, discoverableSpecs map[string]allowedToolSpec, prompt string, contextTokens int) ([]map[string]any, map[string]allowedToolSpec, *LazyToolCatalog) {
+	allDefs := append(append([]map[string]any(nil), directDefs...), discoverableDefs...)
+	if len(allDefs) == 0 {
+		return directDefs, directSpecs, nil
+	}
+	allSpecs := make(map[string]allowedToolSpec, len(directSpecs)+len(discoverableSpecs))
+	for alias, spec := range directSpecs {
+		allSpecs[alias] = spec
+	}
+	for alias, spec := range discoverableSpecs {
+		allSpecs[alias] = spec
+	}
+	catalog := NewLazyToolCatalog(allDefs, allSpecs)
+	if contextTokens <= 0 {
+		contextTokens = 4096
+	}
+	selected, selectedSpecs := SelectInitialTools(allDefs, allSpecs, prompt, contextTokens)
+	for alias := range selectedSpecs {
+		catalog.MarkLoaded(alias)
+	}
+	selected = append(selected, catalog.MetaToolDef())
+	selectedSpecs[ToolFindMCPTools] = allowedToolSpec{ServerID: "lma_mcp", ToolName: "find_tools"}
+	return selected, selectedSpecs, catalog
+}
+
 func (c *LazyToolCatalog) MetaToolDef() map[string]any {
 	servers := map[string]bool{}
 	for _, e := range c.entries {
@@ -127,12 +230,12 @@ func (c *LazyToolCatalog) MetaToolDef() map[string]any {
 		"type": "function",
 		"function": map[string]any{
 			"name":        ToolFindMCPTools,
-			"description": fmt.Sprintf("Search and load from %d available MCP/plugin tools across servers [%s]. Tools not pre-enabled in this chat will prompt the user for approval before running.", len(c.entries), strings.Join(srvList, ", ")),
+			"description": fmt.Sprintf("Find tools for this task among %d authorized tools on [%s]. Connected MCP tools can be searched here on every turn. Tools not pre-enabled in this chat require approval before running.", len(c.entries), strings.Join(srvList, ", ")),
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"query": map[string]any{"type": "string", "description": "Keywords describing the tool or server you need"},
-					"limit": map[string]any{"type": "integer", "description": "Maximum tools to load (1-6, default 5)"},
+					"limit": map[string]any{"type": "integer", "description": "Maximum tools to load (1-3, default 2)"},
 				},
 				"required": []string{"query"},
 			},
@@ -143,8 +246,8 @@ func (c *LazyToolCatalog) MetaToolDef() map[string]any {
 // SearchAndActivate finds up to `limit` matching authorized tools and returns their
 // definitions so the caller can append them to the active turn's `ollamaTools` and `toolMap`.
 func (c *LazyToolCatalog) SearchAndActivate(query string, limit int) (summary string, newlyLoaded []LazyToolEntry) {
-	if limit <= 0 || limit > 6 {
-		limit = 5
+	if limit <= 0 || limit > 3 {
+		limit = 2
 	}
 	terms := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
 
@@ -154,6 +257,9 @@ func (c *LazyToolCatalog) SearchAndActivate(query string, limit int) (summary st
 	}
 	var hits []scored
 	for _, e := range c.entries {
+		if c.loaded[e.Alias] {
+			continue
+		}
 		hay := strings.ToLower(e.ServerID + " " + e.ToolName + " " + e.Description)
 		score := 0
 		if len(terms) == 0 {
@@ -180,10 +286,10 @@ func (c *LazyToolCatalog) SearchAndActivate(query string, limit int) (summary st
 		hits = hits[:limit]
 	}
 	if len(hits) == 0 {
-		return fmt.Sprintf("No authorized MCP tools matched %q.", query), nil
+		return fmt.Sprintf("No additional authorized tools matched %q.", query), nil
 	}
 	var sb strings.Builder
-	sb.WriteString("Loaded matching MCP tools for this turn:\n")
+	sb.WriteString("Loaded matching tools for this turn:\n")
 	for _, h := range hits {
 		fmt.Fprintf(&sb, "- %s: %s\n", h.entry.Alias, h.entry.Description)
 		if !c.loaded[h.entry.Alias] {

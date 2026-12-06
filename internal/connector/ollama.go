@@ -176,53 +176,60 @@ func DiscoverOllama(ctx context.Context, client *http.Client, baseURL string, ca
 		psResp.Body.Close()
 	}
 
-	// Populate context_length for installed models (runtime /api/ps first, then cached /api/show).
+	// Report both the loaded allocation and the model's advertised capacity.
 	for i := range capInfo.Models {
 		m := &capInfo.Models[i]
+		configured, supported := lookupModelContextLengths(ctx, client, base, m.Name, m.Digest)
+		m.MaxContextLength = supported
 		if cl := runningCtx[m.Name]; cl > 0 {
 			m.ContextLength = cl
 			continue
 		}
-		if cl := lookupModelContextLength(ctx, client, base, m.Name, m.Digest); cl > 0 {
-			m.ContextLength = cl
+		if configured > 0 {
+			m.ContextLength = configured
 		}
 	}
 
 	return capInfo, nil
 }
 
-var modelContextCache sync.Map // key: base+"|"+name+"|"+digest -> int
+type modelContextLengths struct {
+	configured int
+	supported  int
+}
 
-func lookupModelContextLength(ctx context.Context, client *http.Client, base, name, digest string) int {
+var modelContextCache sync.Map // key: base+"|"+name+"|"+digest -> modelContextLengths
+
+func lookupModelContextLengths(ctx context.Context, client *http.Client, base, name, digest string) (int, int) {
 	if name == "" {
-		return 0
+		return 0, 0
 	}
 	cacheKey := base + "|" + name + "|" + digest
 	if v, ok := modelContextCache.Load(cacheKey); ok {
-		if n, ok := v.(int); ok {
-			return n
+		if lengths, ok := v.(modelContextLengths); ok {
+			return lengths.configured, lengths.supported
 		}
 	}
 	body, _ := json.Marshal(map[string]string{"name": name})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/show", bytes.NewReader(body))
 	if err != nil {
-		return 0
+		return 0, 0
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0
+		return 0, 0
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0
+		return 0, 0
 	}
 	var show struct {
 		Parameters string         `json:"parameters"`
 		ModelInfo  map[string]any `json:"model_info"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&show); err != nil {
-		return 0
+		return 0, 0
 	}
 	ctxLen := 0
 	// Check explicit num_ctx override in Modelfile parameters first.
@@ -236,25 +243,24 @@ func lookupModelContextLength(ctx context.Context, client *http.Client, base, na
 			}
 		}
 	}
-	// Otherwise read <family>.context_length from model_info.
-	if ctxLen == 0 {
-		for k, v := range show.ModelInfo {
-			if strings.HasSuffix(strings.ToLower(k), ".context_length") || strings.EqualFold(k, "context_length") {
-				switch n := v.(type) {
-				case float64:
-					if int(n) > ctxLen {
-						ctxLen = int(n)
-					}
-				case int:
-					if n > ctxLen {
-						ctxLen = n
-					}
+	// The architecture limit can be larger than the active allocation.
+	supported := 0
+	for k, v := range show.ModelInfo {
+		if strings.HasSuffix(strings.ToLower(k), ".context_length") || strings.EqualFold(k, "context_length") {
+			switch n := v.(type) {
+			case float64:
+				if int(n) > supported {
+					supported = int(n)
+				}
+			case int:
+				if n > supported {
+					supported = n
 				}
 			}
 		}
 	}
-	modelContextCache.Store(cacheKey, ctxLen)
-	return ctxLen
+	modelContextCache.Store(cacheKey, modelContextLengths{configured: ctxLen, supported: supported})
+	return ctxLen, supported
 }
 
 type OllamaAgentConfig struct {

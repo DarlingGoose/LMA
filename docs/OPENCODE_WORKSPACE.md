@@ -1,6 +1,6 @@
 # OpenCode Remote Coding Workspace (`lma opencode`)
 
-LMA lets a signed-in owner expose one explicitly chosen local Git repository to an isolated OpenCode coding session reachable from the LMA web UI (`/opencode`). Repository access, diff application, and command execution are separate, owner-only capabilities (`coding.workspace`) — shared connectors and external apps receive **no** coding workspace access by default.
+LMA lets a signed-in owner expose one explicitly chosen local Git repository to an isolated OpenCode coding session from the regular Chat view. Open **Code** beside the chat controls to select a coding device and session, then talk to the assistant in the usual conversation. Repository access, diff application, and command execution are separate, owner-only capabilities (`coding.workspace`) — shared connectors and external apps receive **no** coding workspace access by default.
 
 ## 1. Setup & Connect
 
@@ -24,7 +24,7 @@ lma opencode connect
 ## 2. How Repository Isolation & Diffs Work
 
 - LMA opens the repository via Go's race-resistant `os.OpenRoot`, blocking symlinks escaping the repo, `..` traversal, `.git/`, `.gitmodules`, and `.env*` files.
-- Each coding session stages proposed edits as reviewable diffs (`OldContent` vs `NewContent`). Nothing touches your repository until you explicitly click **Apply diff** in `/opencode`.
+- Each coding session stages proposed edits as reviewable diffs (`OldContent` vs `NewContent`). Nothing touches your repository until you explicitly click **Apply diff** in Chat's **Code** panel.
 - Every read, diff apply, command request, approval decision, and execution is recorded in a fail-closed, SHA-256 hash-chained local audit log outside the repository.
 - `git push` and credential publication are unconditionally denied.
 
@@ -32,7 +32,7 @@ lma opencode connect
 
 Command execution is **disabled by default** (`execute_mode: none`). When you explicitly enable `--execute docker` (or `kubernetes`):
 
-- Every command starts as `pending` and shows an **Allow once / Reject** prompt in `/opencode` with the exact command, arguments, working directory, network mode, and timeout.
+- Every command starts as `pending` and shows an **Allow once / Reject** prompt in Chat's **Code** panel with the exact command, arguments, working directory, network mode, and timeout.
 - Approvals are **single-use** and bound to the exact `(session_id, command, args, policy_version)`. There is no persistent "allow always".
 - Approved commands run inside an ephemeral container mounting **only** the session's isolated working directory — **never** your host home directory, SSH agent, cloud credentials, or Docker socket:
   ```

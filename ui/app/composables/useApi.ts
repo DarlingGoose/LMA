@@ -107,9 +107,21 @@ export function useApi() {
       dataLines = []
     }
 
+    const processLine = (line: string) => {
+      if (line === '') {
+        flush()
+      } else if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim()
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart())
+      }
+    }
+
     while (true) {
       const { value, done } = await reader.read()
       if (done) {
+        buffer += decoder.decode()
+        if (buffer) processLine(buffer.replace(/\r$/, ''))
         flush()
         break
       }
@@ -118,13 +130,7 @@ export function useApi() {
       buffer = lines.pop() ?? ''
 
       for (const line of lines) {
-        if (line === '') {
-          flush()
-        } else if (line.startsWith('event:')) {
-          currentEvent = line.slice(6).trim()
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trimStart())
-        }
+        processLine(line)
       }
     }
   }

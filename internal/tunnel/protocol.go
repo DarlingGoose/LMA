@@ -15,11 +15,11 @@ import (
 const (
 	ProtocolVersion = 1
 
-	StreamModel      byte = 0x01
-	StreamHeartbeat  byte = 0x02
-	StreamMCPCatalog byte = 0x03
-	StreamMCPCall    byte = 0x04
-	StreamFile       byte = 0x05
+	StreamModel        byte = 0x01
+	StreamHeartbeat    byte = 0x02
+	StreamMCPCatalog   byte = 0x03
+	StreamMCPCall      byte = 0x04
+	StreamFile         byte = 0x05
 	StreamExecute      byte = 0x06
 	StreamData         byte = 0x07
 	StreamPluginManage byte = 0x09
@@ -112,10 +112,10 @@ func NegotiateVersion(req RegisterRequest, serverSupported []int) (int, bool) {
 }
 
 type Capabilities struct {
-	Services []string           `json:"services,omitempty"`
-	Ollama   *OllamaCapability  `json:"ollama,omitempty"`
-	MCP      *MCPCapability     `json:"mcp,omitempty"`
-	Files    *FilesCapability   `json:"files,omitempty"`
+	Services []string            `json:"services,omitempty"`
+	Ollama   *OllamaCapability   `json:"ollama,omitempty"`
+	MCP      *MCPCapability      `json:"mcp,omitempty"`
+	Files    *FilesCapability    `json:"files,omitempty"`
 	Data     *DataCapability     `json:"data,omitempty"`
 	Plugins  *PluginsCapability  `json:"plugins,omitempty"`
 	OpenCode *OpenCodeCapability `json:"opencode,omitempty"`
@@ -169,14 +169,15 @@ type HardwareSummary struct {
 }
 
 type ModelInfo struct {
-	Name          string    `json:"name"`
-	Digest        string    `json:"digest,omitempty"`
-	Size          int64     `json:"size,omitempty"`
-	ModifiedAt    time.Time `json:"modified_at,omitempty"`
-	Family        string    `json:"family,omitempty"`
-	ParameterSize string    `json:"parameter_size,omitempty"`
-	Quantization  string    `json:"quantization,omitempty"`
-	ContextLength int       `json:"context_length,omitempty"`
+	Name             string    `json:"name"`
+	Digest           string    `json:"digest,omitempty"`
+	Size             int64     `json:"size,omitempty"`
+	ModifiedAt       time.Time `json:"modified_at,omitempty"`
+	Family           string    `json:"family,omitempty"`
+	ParameterSize    string    `json:"parameter_size,omitempty"`
+	Quantization     string    `json:"quantization,omitempty"`
+	ContextLength    int       `json:"context_length,omitempty"`
+	MaxContextLength int       `json:"max_context_length,omitempty"`
 }
 
 type RunningModel struct {
@@ -402,6 +403,7 @@ func ContextForStream(parent context.Context, r io.Reader) (context.Context, con
 	}()
 	return ctx, cancel
 }
+
 // StreamBodyToChunks copies an io.Reader into length-delimited chunks terminated by EOF.
 func StreamBodyToChunks(w io.Writer, r io.Reader, maxChunk int) error {
 	if maxChunk <= 0 || uint32(maxChunk) > MaxChunkBytes {

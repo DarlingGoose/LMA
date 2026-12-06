@@ -26,6 +26,7 @@ type ModelView struct {
 	ParameterSize          string     `json:"parameter_size,omitempty"`
 	Quantization           string     `json:"quantization,omitempty"`
 	ContextLength          int        `json:"context_length,omitempty"`
+	MaxContextLength       int        `json:"max_context_length,omitempty"`
 	Loaded                 bool       `json:"loaded"`
 	Capabilities           []string   `json:"capabilities,omitempty"`
 	CapabilitySource       string     `json:"capability_source"`
@@ -146,13 +147,17 @@ func (s Service) HandleListModels(w http.ResponseWriter, r *http.Request) {
 			Family:           m.Family,
 			ParameterSize:    m.ParameterSize,
 			Quantization:     m.Quantization,
+			ContextLength:    m.ContextLength,
+			MaxContextLength: m.MaxContextLength,
 			Loaded:           loadedSet[m.Name],
 			CapabilitySource: CapabilitySourceUnknown,
 		}
 		if vc, exists := verified[m.Name]; exists && vc.Digest == m.Digest && vc.OllamaVersion == ollamaVersion {
 			mv.Capabilities = vc.Capabilities
 			mv.CapabilitySource = vc.CapabilitySource
-			mv.ContextLength = vc.ContextLength
+			if mv.MaxContextLength == 0 {
+				mv.MaxContextLength = vc.ContextLength
+			}
 			t := vc.VerifiedAt
 			mv.CapabilitiesVerifiedAt = &t
 		} else if canInspect && inspectedCount < 20 && inspectBudgetCtx.Err() == nil {
@@ -160,7 +165,9 @@ func (s Service) HandleListModels(w http.ResponseWriter, r *http.Request) {
 			if vc, ok := s.inspectAndCacheModelShow(inspectBudgetCtx, principal, connectorID, m.Name, m.Digest, ollamaVersion); ok {
 				mv.Capabilities = vc.Capabilities
 				mv.CapabilitySource = vc.CapabilitySource
-				mv.ContextLength = vc.ContextLength
+				if mv.MaxContextLength == 0 {
+					mv.MaxContextLength = vc.ContextLength
+				}
 				t := vc.VerifiedAt
 				mv.CapabilitiesVerifiedAt = &t
 			}
