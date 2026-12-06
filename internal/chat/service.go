@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -420,10 +421,41 @@ func (s *Service) HandleDeleteConversation(w http.ResponseWriter, r *http.Reques
 // --- Chat Streaming Turn & Activity ---
 
 type allowedToolSpec struct {
-	ServerID    string `json:"server_id"`
-	ToolName    string `json:"tool_name"`
-	ConnectorID string `json:"connector_id,omitempty"`
-	Policy      string `json:"policy,omitempty"` // "allow" (default) | "ask"
+	ServerID            string            `json:"server_id"`
+	ToolName            string            `json:"tool_name"`
+	ConnectorID         string            `json:"connector_id,omitempty"`
+	Policy              string            `json:"policy,omitempty"` // "allow" (default) | "ask"
+	DeviceTargets       map[string]string `json:"-"`                // lowercase device name / connector_id -> connector_id
+	DeviceNames         []string          `json:"-"`                // sorted online device names hosting this tool
+	InjectedDeviceParam bool              `json:"-"`                // true if we injected optional "device" param
+}
+
+func injectMultiDeviceParam(params any, deviceNames []string, defaultDevice string) (any, bool) {
+	if len(deviceNames) < 2 {
+		return params, false
+	}
+	obj, ok := params.(map[string]any)
+	if !ok || obj == nil {
+		obj = map[string]any{"type": "object"}
+	}
+	props, ok := obj["properties"].(map[string]any)
+	if !ok || props == nil {
+		props = map[string]any{}
+		obj["properties"] = props
+	}
+	if _, exists := props["device"]; exists {
+		return obj, false
+	}
+	desc := fmt.Sprintf("Optional target device name to run this tool on (available: %s).", strings.Join(deviceNames, ", "))
+	if defaultDevice != "" {
+		desc += fmt.Sprintf(" Defaults to %s.", defaultDevice)
+	}
+	props["device"] = map[string]any{
+		"type":        "string",
+		"enum":        deviceNames,
+		"description": desc,
+	}
+	return obj, true
 }
 
 type ephemeralMsg struct {
@@ -2242,6 +2274,8 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 			continue
 		}
 		var best *mcpServerCandidate
+		deviceTargets := map[string]string{}
+		deviceNamesSet := map[string]string{} // connectorID -> display name
 		for _, entry := range servers {
 			srv := entry.srv
 			if srv.ServerID != spec.ServerID {
@@ -2260,9 +2294,18 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 				}
 				online := srv.Enabled && srv.Healthy && now.Before(srv.LeaseExpiresAt)
 				activeCount := 0
+				devName := srv.ConnectorID
 				if rec, ok := getConn(srv.ConnectorID); ok {
 					online = online && rec.IsRoutable(now)
 					activeCount = rec.ActiveCount
+					if strings.TrimSpace(rec.DeviceName) != "" {
+						devName = strings.TrimSpace(rec.DeviceName)
+					}
+				}
+				if online {
+					deviceTargets[strings.ToLower(srv.ConnectorID)] = srv.ConnectorID
+					deviceTargets[strings.ToLower(devName)] = srv.ConnectorID
+					deviceNamesSet[srv.ConnectorID] = devName
 				}
 				cand := mcpServerCandidate{
 					server:      srv,
@@ -2290,18 +2333,27 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 		if best.tool.RequireConfirmation || best.tool.DestructiveHint {
 			effectivePolicy = "ask"
 		}
-		byName[alias] = allowedToolSpec{
-			ServerID:    best.server.ServerID,
-			ToolName:    best.tool.Name,
-			ConnectorID: best.server.ConnectorID,
-			Policy:      effectivePolicy,
+		devNames := make([]string, 0, len(deviceNamesSet))
+		for _, n := range deviceNamesSet {
+			devNames = append(devNames, n)
 		}
+		sort.Strings(devNames)
 		var params any = map[string]any{"type": "object"}
 		if len(best.tool.InputSchema) > 0 {
 			var parsed any
 			if err := json.Unmarshal(best.tool.InputSchema, &parsed); err == nil {
 				params = parsed
 			}
+		}
+		params, injectedDev := injectMultiDeviceParam(params, devNames, deviceNamesSet[best.server.ConnectorID])
+		byName[alias] = allowedToolSpec{
+			ServerID:            best.server.ServerID,
+			ToolName:            best.tool.Name,
+			ConnectorID:         best.server.ConnectorID,
+			Policy:              effectivePolicy,
+			DeviceTargets:       deviceTargets,
+			DeviceNames:         devNames,
+			InjectedDeviceParam: injectedDev,
 		}
 		defs = append(defs, map[string]any{
 			"type": "function",
@@ -2364,6 +2416,8 @@ func (s *Service) resolveDiscoverableMCPTools(
 	}
 
 	bestByAlias := make(map[string]mcpServerCandidate)
+	targetsByAlias := make(map[string]map[string]string)
+	namesByAlias := make(map[string]map[string]string)
 	for _, entry := range servers {
 		srv := entry.srv
 		if !projFilter.IsMCPServerAllowed(srv.ServerID) {
@@ -2371,9 +2425,13 @@ func (s *Service) resolveDiscoverableMCPTools(
 		}
 		online := srv.Enabled && srv.Healthy && now.Before(srv.LeaseExpiresAt)
 		activeCount := 0
+		devName := srv.ConnectorID
 		if rec, ok := getConn(srv.ConnectorID); ok {
 			online = online && rec.IsRoutable(now)
 			activeCount = rec.ActiveCount
+			if strings.TrimSpace(rec.DeviceName) != "" {
+				devName = strings.TrimSpace(rec.DeviceName)
+			}
 		}
 		if !online {
 			continue
@@ -2390,6 +2448,13 @@ func (s *Service) resolveDiscoverableMCPTools(
 			if denied[alias] {
 				continue
 			}
+			if targetsByAlias[alias] == nil {
+				targetsByAlias[alias] = map[string]string{}
+				namesByAlias[alias] = map[string]string{}
+			}
+			targetsByAlias[alias][strings.ToLower(srv.ConnectorID)] = srv.ConnectorID
+			targetsByAlias[alias][strings.ToLower(devName)] = srv.ConnectorID
+			namesByAlias[alias][srv.ConnectorID] = devName
 			cand := mcpServerCandidate{
 				server:      srv,
 				tool:        t,
@@ -2410,18 +2475,27 @@ func (s *Service) resolveDiscoverableMCPTools(
 	var defs []map[string]any
 	byName := make(map[string]allowedToolSpec, len(bestByAlias))
 	for alias, best := range bestByAlias {
-		byName[alias] = allowedToolSpec{
-			ServerID:    best.server.ServerID,
-			ToolName:    best.tool.Name,
-			ConnectorID: best.server.ConnectorID,
-			Policy:      "ask", // Always require explicit user approval for tools not pre-enabled in the chat!
+		devNames := make([]string, 0, len(namesByAlias[alias]))
+		for _, n := range namesByAlias[alias] {
+			devNames = append(devNames, n)
 		}
+		sort.Strings(devNames)
 		var params any = map[string]any{"type": "object"}
 		if len(best.tool.InputSchema) > 0 {
 			var parsed any
 			if err := json.Unmarshal(best.tool.InputSchema, &parsed); err == nil {
 				params = parsed
 			}
+		}
+		params, injectedDev := injectMultiDeviceParam(params, devNames, namesByAlias[alias][best.server.ConnectorID])
+		byName[alias] = allowedToolSpec{
+			ServerID:            best.server.ServerID,
+			ToolName:            best.tool.Name,
+			ConnectorID:         best.server.ConnectorID,
+			Policy:              "ask", // Always require explicit user approval for tools not pre-enabled in the chat!
+			DeviceTargets:       targetsByAlias[alias],
+			DeviceNames:         devNames,
+			InjectedDeviceParam: injectedDev,
 		}
 		defs = append(defs, map[string]any{
 			"type": "function",
@@ -2436,6 +2510,35 @@ func (s *Service) resolveDiscoverableMCPTools(
 }
 
 func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec allowedToolSpec, args map[string]any) (string, error) {
+	targetConnID := spec.ConnectorID
+	targetDeviceLabel := ""
+	forwardArgs := args
+	if len(spec.DeviceTargets) > 0 && args != nil {
+		requestedDev, _ := args["device"].(string)
+		if strings.TrimSpace(requestedDev) == "" {
+			requestedDev, _ = args["connector_id"].(string)
+		}
+		if q := strings.TrimSpace(requestedDev); q != "" {
+			resolved, ok := spec.DeviceTargets[strings.ToLower(q)]
+			if !ok {
+				return "", fmt.Errorf("device %q does not have %s/%s online (available: %s)", q, spec.ServerID, spec.ToolName, strings.Join(spec.DeviceNames, ", "))
+			}
+			targetConnID = resolved
+			targetDeviceLabel = q
+		}
+		if spec.InjectedDeviceParam {
+			cloned := make(map[string]any, len(args))
+			for k, v := range args {
+				if k == "device" {
+					continue
+				}
+				cloned[k] = v
+			}
+			forwardArgs = cloned
+		}
+	}
+	spec.ConnectorID = targetConnID
+
 	var callAuth *mcp.CallAuth
 	if s.MCPStore.DB != nil {
 		if srv, err := s.MCPStore.GetServer(ctx, spec.ConnectorID, spec.ServerID); err == nil && srv != nil && srv.Auth != nil && srv.Auth.Type == "oauth2" {
@@ -2472,7 +2575,7 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 	wireBody, err := json.Marshal(mcp.CallRequest{
 		ServerID:  spec.ServerID,
 		ToolName:  spec.ToolName,
-		Arguments: args,
+		Arguments: forwardArgs,
 		Auth:      callAuth,
 	})
 	if err != nil {
@@ -2502,6 +2605,9 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 	})
 	if err != nil {
 		return "", err
+	}
+	if targetDeviceLabel != "" {
+		return fmt.Sprintf("[device: %s]\n%s", targetDeviceLabel, out.String()), nil
 	}
 	return out.String(), nil
 }
