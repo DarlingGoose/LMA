@@ -87,6 +87,8 @@ export interface ConnectorCapabilities {
   plugins?: {
     enabled: boolean
     allow_remote_install: boolean
+    allow_remote_edit?: boolean
+    allow_remote_config_edit?: boolean
     installed?: Array<{
       id: string
       name?: string

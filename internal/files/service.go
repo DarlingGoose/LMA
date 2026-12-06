@@ -3,6 +3,7 @@ package files
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,10 +18,27 @@ import (
 )
 
 type Service struct {
-	Connectors  tunnel.Store
-	Hub         *tunnel.Hub
-	Policy      authz.Policy
-	SessionUser func(r *http.Request) (*session.UserSessionData, error)
+	DB              *sql.DB
+	Connectors      tunnel.Store
+	Hub             *tunnel.Hub
+	Policy          authz.Policy
+	FileShares      *FileShareStore
+	ShareUsers      FileShareUserLookup
+	ShareWorkspaces FileShareWorkspaceLookup
+	SessionUser     func(r *http.Request) (*session.UserSessionData, error)
+}
+
+func (s Service) requireBrowserUser(w http.ResponseWriter, r *http.Request) (authz.Principal, bool) {
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		http.Error(w, "browser session required", http.StatusUnauthorized)
+		return authz.Principal{}, false
+	}
+	u, err := s.SessionUser(r)
+	if err != nil || u == nil || !u.SignedIn || u.UserID == "" {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return authz.Principal{}, false
+	}
+	return authz.Principal{Kind: authz.BrowserPrincipal, UserID: u.UserID}, true
 }
 
 func (s Service) requireActor(w http.ResponseWriter, r *http.Request, action authz.Action) (authz.Principal, string, bool) {
@@ -45,6 +63,14 @@ func (s Service) requireActor(w http.ResponseWriter, r *http.Request, action aut
 		ScopeID:     rec.OwnerUserID,
 		ConnectorID: rec.ID,
 	}, action); err != nil {
+		// Allow non-owners only for read/write when they hold an active file location share on this connector.
+		// Path-prefix containment is strictly enforced inside invokeFileOp.
+		if s.FileShares != nil && (action == authz.FilesRead || action == authz.FilesWrite) {
+			_, shares := s.FileShares.CheckAccess(r.Context(), u.UserID, rec.ID, ".", action == authz.FilesWrite)
+			if len(shares) > 0 {
+				return actor, connID, true
+			}
+		}
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return authz.Principal{}, "", false
 	}
@@ -52,6 +78,41 @@ func (s Service) requireActor(w http.ResponseWriter, r *http.Request, action aut
 }
 
 func (s Service) invokeFileOp(ctx context.Context, actor authz.Principal, action authz.Action, connID string, env FileStreamEnvelope, uploadReader io.Reader) (FileStreamResponse, []byte, error) {
+	routeActor := actor
+	if s.Connectors.DB != nil {
+		if rec, cerr := s.Connectors.GetConnector(ctx, connID); cerr == nil && rec.OwnerUserID != "" && rec.OwnerUserID != actor.UserID {
+			if s.FileShares == nil || (action != authz.FilesRead && action != authz.FilesWrite) {
+				return FileStreamResponse{}, nil, ErrPermissionDenied
+			}
+			needWrite := action == authz.FilesWrite
+			allowed, matching := s.FileShares.CheckAccess(ctx, actor.UserID, connID, env.Path, needWrite)
+			if !allowed {
+				// If a shared user lists the root of a shared connector, return only their shared prefix entries.
+				if env.Op == "list" && (strings.TrimSpace(env.Path) == "" || strings.TrimSpace(env.Path) == ".") && len(matching) > 0 {
+					var synth []FileEntry
+					seenPrefix := make(map[string]bool)
+					for _, sh := range matching {
+						if seenPrefix[sh.PathPrefix] {
+							continue
+						}
+						seenPrefix[sh.PathPrefix] = true
+						synth = append(synth, FileEntry{
+							ID:    fileIDForRel(sh.PathPrefix),
+							Name:  sh.PathPrefix,
+							Path:  sh.PathPrefix,
+							IsDir: true,
+						})
+					}
+					return FileStreamResponse{OK: true, Entries: synth, Total: len(synth)}, nil, nil
+				}
+				return FileStreamResponse{}, nil, ErrPermissionDenied
+			}
+			// Route through tunnel under connector owner after path-prefix share check succeeded,
+			// keeping env.Actor.UserID as the actual shared user for local audit logs.
+			routeActor = authz.Principal{Kind: authz.BrowserPrincipal, UserID: rec.OwnerUserID}
+		}
+	}
+
 	var rawUpload []byte
 	if uploadReader != nil {
 		var err error
@@ -72,7 +133,7 @@ func (s Service) invokeFileOp(ctx context.Context, actor authz.Principal, action
 		tunnel.RouteRequest{
 			ConnectorID: connID,
 			StreamType:  tunnel.StreamFile,
-			Actor:       actor,
+			Actor:       routeActor,
 			Action:      action,
 			Body:        framedReq,
 		},

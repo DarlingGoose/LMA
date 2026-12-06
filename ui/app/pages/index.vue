@@ -24,7 +24,7 @@ import type {
 const api = useApi()
 const toast = useToast()
 const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
-const { activeProject, activeProjectId, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
+const { workspaces, projects, activeProject, activeProjectId, isLocalOffline, selectProject, refreshAll: refreshWorkspaces } = useWorkspaceContext()
 const {
   artifact: activeArtifact,
   panelOpen: artifactPanelOpen,
@@ -39,6 +39,131 @@ const {
 const canvasMode = ref<'preview' | 'edit'>('preview')
 const canvasFilePath = ref('')
 const savingCanvas = ref(false)
+const defaultFileSaveConnectorId = ref('')
+const defaultFileSaveDir = ref('')
+
+interface MessageSavedFileChip {
+  path: string
+  name: string
+  connectorId: string
+  isImage: boolean
+  isCanvasable: boolean
+}
+
+interface MessageCanvasChip {
+  kind: 'html' | 'slides'
+  label: string
+  title: string
+  content: string
+}
+
+function extractMessageSavedFiles(msg: ChatMessage): MessageSavedFileChip[] {
+  if (!msg.tool_calls?.length) return []
+  const seen = new Set<string>()
+  const out: MessageSavedFileChip[] = []
+  const add = (rawPath: string, connectorId: string) => {
+    const p = rawPath.trim().replace(/^[`'"]+|[`'",.)]+$/g, '')
+    if (!p || seen.has(p)) return
+    seen.add(p)
+    const lower = p.toLowerCase()
+    const isImage = /\.(png|jpe?g|webp|gif|svg|avif|bmp)$/.test(lower)
+    const isCanvasable = /\.(md|markdown|html?|svg)$/.test(lower)
+    out.push({
+      path: p,
+      name: p.split('/').pop() || p,
+      connectorId,
+      isImage,
+      isCanvasable,
+    })
+  }
+  for (const tc of msg.tool_calls) {
+    if (tc.status === 'failed' || !tc.summary) continue
+    const connId = tc.connector_id || ''
+    // Matches: "Wrote path/file.md (123 bytes)." or "Saved image to path/img.png (123 bytes..."
+    const mSingle = tc.summary.match(/(?:Wrote|Saved image to)\s+([^\s(]+)/)
+    if (mSingle?.[1]) add(mSingle[1], connId)
+    // Matches: "Saved output files (...): path1, path2"
+    const mMulti = tc.summary.match(/Saved output files[^:]*:\s*([^\n]+)/)
+    if (mMulti?.[1]) {
+      for (const part of mMulti[1].split(',')) {
+        add(part, connId)
+      }
+    }
+  }
+  return out
+}
+
+function extractMessageCanvasArtifacts(content: string): MessageCanvasChip[] {
+  if (!content) return []
+  const out: MessageCanvasChip[] = []
+  const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g
+  let match: RegExpExecArray | null
+  let htmlIdx = 0
+  let svgIdx = 0
+  let slideIdx = 0
+  while ((match = fenceRe.exec(content)) !== null) {
+    const lang = (match[1] || '').toLowerCase()
+    const body = (match[2] || '').trim()
+    if (!body) continue
+    if (lang === 'html' || lang === 'htm') {
+      htmlIdx++
+      out.push({
+        kind: 'html',
+        label: htmlIdx > 1 ? `Live Canvas · HTML #${htmlIdx}` : 'Live Canvas · HTML',
+        title: htmlIdx > 1 ? `HTML Preview #${htmlIdx}` : 'HTML Preview',
+        content: body,
+      })
+    } else if (lang === 'svg' || (lang === 'xml' && /^\s*(?:<\?[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE[\s\S]*?>\s*)*<svg[\s>]/i.test(body))) {
+      svgIdx++
+      out.push({
+        kind: 'html',
+        label: svgIdx > 1 ? `Live Canvas · SVG #${svgIdx}` : 'Live Canvas · SVG',
+        title: svgIdx > 1 ? `SVG Graphic #${svgIdx}` : 'SVG Graphic',
+        content: `<!DOCTYPE html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#fff">${body}</body></html>`,
+      })
+    } else if ((lang === 'markdown' || lang === 'md' || lang === 'marp') && /\b(?:marp|presentation):\s*true/i.test(body)) {
+      slideIdx++
+      out.push({
+        kind: 'slides',
+        label: slideIdx > 1 ? `Live Canvas · Slides #${slideIdx}` : 'Live Canvas · Slides',
+        title: slideIdx > 1 ? `Slide Deck #${slideIdx}` : 'Slide Deck',
+        content: body,
+      })
+    }
+  }
+  return out
+}
+
+function openSavedFileChip(chip: MessageSavedFileChip) {
+  const connId = chip.connectorId || defaultFileSaveConnectorId.value || onlineConnectors.value.find(c => c.capabilities?.files?.enabled)?.id || ''
+  if (!connId) {
+    toast.add({ title: 'No file connector online', color: 'warning' })
+    return
+  }
+  if (chip.isCanvasable) {
+    void openFileInCanvas({
+      id: chip.path,
+      name: chip.name,
+      path: chip.path,
+      is_dir: false,
+      size_bytes: 0,
+      connector_id: connId,
+    })
+    return
+  }
+  const url = api.resolveUrl(`/v1/connectors/${encodeURIComponent(connId)}/files/download?path=${encodeURIComponent(chip.path)}`)
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+async function loadUserFilePrefs() {
+  try {
+    const prefs = await api.request<{ default_connector_id?: string; default_save_dir?: string }>('/v1/files/preferences')
+    defaultFileSaveConnectorId.value = prefs.default_connector_id || ''
+    defaultFileSaveDir.value = prefs.default_save_dir || ''
+  } catch {
+    // Ignore
+  }
+}
 const isWideScreen = ref(true)
 
 let wideScreenMql: MediaQueryList | null = null
@@ -46,21 +171,48 @@ function onWideScreenChange(ev: MediaQueryListEvent) {
   isWideScreen.value = ev.matches
 }
 
-function deriveCanvasFilePath(art: { kind: string; title: string; filePath?: string }): string {
+function deriveCanvasFilePath(art: { kind: string; language?: string; title: string; filePath?: string }): string {
   if (art.filePath) return art.filePath
+  if (art.kind === 'code' && /\.[a-z0-9]{1,8}$/i.test(art.title || '')) {
+    return art.title
+  }
   const slug = (art.title || 'document')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48) || 'document'
+  if (art.kind === 'code') {
+    const lang = (art.language || '').toLowerCase()
+    const extMap: Record<string, string> = {
+      go: '.go', python: '.py', py: '.py', javascript: '.js', js: '.js', typescript: '.ts', ts: '.ts',
+      bash: '.sh', sh: '.sh', sql: '.sql', yaml: '.yaml', yml: '.yaml', json: '.json', css: '.css', rust: '.rs', vue: '.vue',
+    }
+    return `${slug}${extMap[lang] || '.txt'}`
+  }
   const ext = art.kind === 'html' ? '.html' : '.md'
   return `${slug}${ext}`
+}
+
+const canRunCanvasInSandbox = computed(() => {
+  const art = activeArtifact.value
+  if (!art || art.kind !== 'code' || sandboxExecConnectors.value.length === 0) return false
+  const lang = (art.language || '').toLowerCase()
+  return lang === 'go' || lang === 'golang' || lang === 'python' || lang === 'py'
+})
+
+function runCanvasInSandbox() {
+  const art = activeArtifact.value
+  if (!art || !canRunCanvasInSandbox.value || streaming.value) return
+  const lang = (art.language || '').toLowerCase()
+  const isGo = lang === 'go' || lang === 'golang'
+  const tool = isGo ? 'lma_sandbox__run_go' : 'lma_sandbox__run_python'
+  void sendMessage(`Run the current ${isGo ? 'Go' : 'Python'} script from Live Canvas using ${tool} and show the exact stdout/stderr output.`)
 }
 
 watch(
   () => activeArtifact.value?.id,
   () => {
-    canvasMode.value = 'preview'
+    canvasMode.value = activeArtifact.value?.kind === 'code' ? 'edit' : 'preview'
     if (activeArtifact.value && activeArtifact.value.kind !== 'url') {
       canvasFilePath.value = deriveCanvasFilePath(activeArtifact.value)
     } else {
@@ -74,6 +226,7 @@ async function saveCanvasToFiles() {
   const art = activeArtifact.value
   if (!art || art.kind === 'url' || savingCanvas.value) return
   const targetConn = onlineConnectors.value.find(c => c.id === art.connectorId && c.capabilities?.files?.enabled)
+    ?? onlineConnectors.value.find(c => c.id === defaultFileSaveConnectorId.value && c.capabilities?.files?.enabled)
     ?? onlineConnectors.value.find(c => c.capabilities?.files?.enabled)
   if (!targetConn) {
     toast.add({
@@ -83,8 +236,11 @@ async function saveCanvasToFiles() {
     })
     return
   }
-  const relPath = (canvasFilePath.value || deriveCanvasFilePath(art)).trim().replace(/^\/+/, '')
+  let relPath = (canvasFilePath.value || deriveCanvasFilePath(art)).trim().replace(/^\/+/, '')
   if (!relPath) return
+  if (defaultFileSaveDir.value && !relPath.includes('/') && (!defaultFileSaveConnectorId.value || targetConn.id === defaultFileSaveConnectorId.value)) {
+    relPath = `${defaultFileSaveDir.value}/${relPath}`
+  }
   savingCanvas.value = true
   try {
     let bodyText = art.content
@@ -124,7 +280,7 @@ async function saveCanvasToFiles() {
 
 function isCanvasEditableEntry(entry: ConnectorFileEntry): boolean {
   const lower = (entry.name || '').toLowerCase()
-  return lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.html') || lower.endsWith('.htm') || lower.endsWith('.txt')
+  return /\.(md|markdown|html|htm|txt|go|py|js|ts|tsx|jsx|sh|yaml|yml|json|sql|css|vue)$/.test(lower)
 }
 
 async function openFileInCanvas(entry: ConnectorFileEntry) {
@@ -140,15 +296,21 @@ async function openFileInCanvas(entry: ConnectorFileEntry) {
     }
     const text = await resp.text()
     const lower = entry.name.toLowerCase()
-    let kind: 'slides' | 'markdown' | 'html' = 'markdown'
+    let kind: 'slides' | 'markdown' | 'html' | 'code' = 'markdown'
+    let language: string | undefined
     if (lower.endsWith('.html') || lower.endsWith('.htm')) {
       kind = 'html'
     } else if ((lower.endsWith('.md') || lower.endsWith('.markdown')) && (/\b(?:marp|presentation):\s*true/i.test(text) || /\n---\n/.test(text))) {
       kind = 'slides'
+    } else if (/\.(go|py|js|ts|tsx|jsx|sh|yaml|yml|json|sql|css|vue)$/.test(lower)) {
+      kind = 'code'
+      const ext = lower.slice(lower.lastIndexOf('.') + 1)
+      language = ext === 'py' ? 'python' : ext === 'yml' ? 'yaml' : ext
     }
     openArtifact({
       id: `file-${cid}-${entry.path}`,
       kind,
+      language,
       title: entry.name,
       content: text,
       filePath: entry.path,
@@ -168,9 +330,23 @@ async function openFileInCanvas(entry: ConnectorFileEntry) {
 function syncCanvasFromAssistantReply(replyText: string) {
   const art = activeArtifact.value
   if (!art || !artifactPanelOpen.value || !canvasSyncWithChat.value || art.kind === 'url') return
-  const targetKind = art.kind === 'markdown' ? 'doc' : art.kind
-  const segs = parseContentSegments(replyText || '').filter(s => s.kind === targetKind)
-  const lastMatch = segs.length > 0 ? segs[segs.length - 1]!.content : null
+  let lastMatch: string | null = null
+  if (art.kind === 'code') {
+    const wantLang = (art.language || '').toLowerCase()
+    const re = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(replyText || '')) !== null) {
+      const l = (m[1] || '').toLowerCase()
+      const norm = l === 'py' ? 'python' : l === 'golang' ? 'go' : l
+      if (!wantLang || norm === wantLang) {
+        lastMatch = (m[2] || '').trimEnd()
+      }
+    }
+  } else {
+    const targetKind = art.kind === 'markdown' ? 'doc' : art.kind
+    const segs = parseContentSegments(replyText || '').filter(s => s.kind === targetKind)
+    lastMatch = segs.length > 0 ? segs[segs.length - 1]!.content : null
+  }
   if (lastMatch && lastMatch !== art.content) {
     updateArtifactContent(lastMatch, true)
     toast.add({
@@ -191,6 +367,39 @@ const conversations = ref<ConversationSummary[]>([])
 const activeConversationId = ref<string>('')
 const messages = ref<ChatMessage[]>([])
 const checkpoints = ref<CompactionCheckpoint[]>([])
+
+// Map each compaction checkpoint to the message right after which it occurred
+// (using covered_until_message_id first, then falling back to created_at timestamp).
+const checkpointTimeline = computed(() => {
+  const byMsgId = new Map<string, CompactionCheckpoint[]>()
+  const trailing: CompactionCheckpoint[] = []
+  const msgIds = new Set(messages.value.map(m => m.id))
+
+  for (const cp of checkpoints.value) {
+    let anchorId = ''
+    if (cp.covered_until_message_id && msgIds.has(cp.covered_until_message_id)) {
+      anchorId = cp.covered_until_message_id
+    } else if (cp.created_at && messages.value.length > 0) {
+      const cpTime = Date.parse(cp.created_at)
+      if (Number.isFinite(cpTime)) {
+        for (const m of messages.value) {
+          const mTime = m.created_at ? Date.parse(m.created_at) : NaN
+          if (Number.isFinite(mTime) && mTime <= cpTime) {
+            anchorId = m.id
+          }
+        }
+      }
+    }
+    if (anchorId) {
+      const arr = byMsgId.get(anchorId) ?? []
+      arr.push(cp)
+      byMsgId.set(anchorId, arr)
+    } else {
+      trailing.push(cp)
+    }
+  }
+  return { byMsgId, trailing }
+})
 const loadingConversations = ref(false)
 
 // Search with highlighted snippets
@@ -309,6 +518,32 @@ const pendingApprovalsByConversation = computed<Record<string, typeof pendingApp
   return map
 })
 
+async function reconcileStalePendingApprovals() {
+  const convIds = Array.from(new Set(
+    pendingApprovals.value
+      .map(p => p.conversation_id)
+      .filter((id): id is string => Boolean(id)),
+  ))
+  if (convIds.length === 0) return
+  await Promise.allSettled(convIds.map(async (convId) => {
+    if (activeRuns[convId]?.streaming) return
+    try {
+      const act = await api.request<{ active?: boolean }>(
+        `/v1/chat/conversations/${encodeURIComponent(convId)}/active`,
+      )
+      if (!act.active) {
+        clearConversationApprovals(convId)
+        if (activeConversationId.value === convId) {
+          pendingToolApproval.value = null
+        }
+      }
+    } catch {
+      // If the conversation no longer exists or is unreachable, clear stale badge.
+      clearConversationApprovals(convId)
+    }
+  }))
+}
+
 async function respondToolApproval(decision: 'allow_once' | 'allow_chat' | 'deny') {
   const current = pendingToolApproval.value
   if (!current) return
@@ -324,7 +559,14 @@ async function respondToolApproval(decision: 'allow_once' | 'allow_chat' | 'deny
     clearPendingApproval(current.call_id)
     pendingToolApproval.value = null
   } catch (e) {
-    toast.add({ title: 'Could not submit tool decision', description: String(e), color: 'error' })
+    const msg = String(e)
+    // If the approval already expired or was resolved elsewhere, clear the stale prompt/badge.
+    if (/404|409|410|not found|already|expired/i.test(msg)) {
+      clearPendingApproval(current.call_id)
+      pendingToolApproval.value = null
+    } else {
+      toast.add({ title: 'Could not submit tool decision', description: msg, color: 'error' })
+    }
   } finally {
     respondingApproval.value = false
   }
@@ -432,23 +674,28 @@ async function syncPresence() {
   }
 }
 
-async function watchSharedConversation(conversationId: string) {
+async function watchSharedConversation(conversationId: string, skipOpen = false) {
   if (!conversationId) return
-  await openConversation(conversationId)
-  // Reattach to live SSE stream if another member has an active turn in this shared conversation.
+  if (!skipOpen) {
+    await openConversation(conversationId)
+  }
+  // Reattach to live SSE stream if a background or teammate turn is active on the server.
   try {
     const resp = await fetch(
       api.resolveUrl(`/v1/chat/conversations/${encodeURIComponent(conversationId)}/active?stream=1`),
       { credentials: 'include' },
     )
     if (!resp.ok || !resp.body) return
+    streaming.value = true
     const reader = resp.body.getReader()
     const decoder = new TextDecoder()
     let buf = ''
     let liveMsg: ChatMessage | null = null
+    let sawFinal = false
     while (true) {
       const { value, done } = await reader.read()
       if (done) break
+      if (activeConversationId.value !== conversationId) break
       buf += decoder.decode(value, { stream: true })
       const lines = buf.split(/\r?\n/)
       buf = lines.pop() ?? ''
@@ -464,8 +711,9 @@ async function watchSharedConversation(conversationId: string) {
                 messages.value.push(liveMsg)
               }
               liveMsg.content += String(payload.delta ?? '')
+              scrollToBottom()
             } else if (curEv === 'final') {
-              await openConversation(conversationId)
+              sawFinal = true
             }
           } catch {
             // ignore
@@ -473,8 +721,16 @@ async function watchSharedConversation(conversationId: string) {
         }
       }
     }
+    streaming.value = false
+    if (activeConversationId.value === conversationId) {
+      // Sync final persisted messages and drain any queued follow-ups now that the turn finished.
+      await openConversation(conversationId)
+      if (sawFinal && !streaming.value && !queuePaused.value && pendingFollowUps.value.length > 0) {
+        void dispatchNextFollowUp(conversationId)
+      }
+    }
   } catch {
-    // Ignore stream close
+    streaming.value = false
   }
 }
 
@@ -1409,7 +1665,12 @@ async function refreshConversationsQuietly(forceSyncActive = false) {
             `/v1/chat/conversations/${encodeURIComponent(targetId)}/active`,
           )
           if (act.active && !streaming.value && activeConversationId.value === targetId) {
-            void watchSharedConversation(targetId)
+            void watchSharedConversation(targetId, true)
+          } else if (!act.active && !streaming.value && activeConversationId.value === targetId) {
+            await loadPersistedQueue(targetId)
+            if (!queuePaused.value && pendingFollowUps.value.length > 0) {
+              void dispatchNextFollowUp(targetId)
+            }
           }
         } catch {
           // Ignore active-status check failures.
@@ -1541,15 +1802,22 @@ async function openConversation(conversationId: string) {
       selectedModel.value = detail.conversation.model
     }
     scrollToBottom(true)
-    void loadPersistedQueue(conversationId)
+    await loadPersistedQueue(conversationId)
 
-    // If a detached turn is still running on the server (e.g. after a tab reload), reattach live!
+    // If a detached turn is still running on the server (e.g. after a tab reload or phone lock), reattach live!
     try {
       const act = await api.request<{ active?: boolean; turn_id?: string }>(
         `/v1/chat/conversations/${encodeURIComponent(conversationId)}/active`,
       )
       if (act.active && activeConversationId.value === conversationId) {
-        void watchSharedConversation(conversationId)
+        void watchSharedConversation(conversationId, true)
+      } else if (!act.active && activeConversationId.value === conversationId) {
+        clearConversationApprovals(conversationId)
+        pendingToolApproval.value = null
+        if (!queuePaused.value && pendingFollowUps.value.length > 0) {
+          // Server finished the earlier turn while away (e.g. phone locked); drain queued follow-ups automatically!
+          void dispatchNextFollowUp(conversationId)
+        }
       }
     } catch {
       // Ignore active-status check failures.
@@ -1581,6 +1849,67 @@ function startNewChat() {
   unsavedSession.value = isLocalOffline.value
   mobileHistoryOpen.value = false
   userScrolledUp.value = false
+}
+
+// Move conversation to another project/workspace
+const moveModalOpen = ref(false)
+const moveConvId = ref('')
+const moveConvTitle = ref('')
+const moveTargetProjectId = ref('')
+const movingConversation = ref(false)
+
+const movableTargetProjects = computed(() =>
+  projects.value
+    .filter(p => p.id !== activeProjectId.value)
+    .map((p) => {
+      const ws = workspaces.value.find(w => w.id === p.workspace_id)
+      const wsLabel = ws ? `${ws.name} (${ws.kind})` : 'workspace'
+      return { id: p.id, label: `${wsLabel} → ${p.name}` }
+    }),
+)
+
+function openMoveConversationModal(conv: ConversationSummary) {
+  moveConvId.value = conv.id
+  moveConvTitle.value = conv.title || 'Untitled conversation'
+  moveTargetProjectId.value = movableTargetProjects.value[0]?.id ?? ''
+  moveModalOpen.value = true
+}
+
+async function confirmMoveConversation() {
+  if (!moveConvId.value || !moveTargetProjectId.value) return
+  movingConversation.value = true
+  try {
+    const res = await api.request<{ conversation: ConversationSummary; target_project_id: string }>(
+      `/v1/chat/conversations/${encodeURIComponent(moveConvId.value)}/move`,
+      {
+        method: 'POST',
+        body: {
+          source_project_id: activeProjectId.value || undefined,
+          target_project_id: moveTargetProjectId.value,
+        },
+      },
+    )
+    const targetLabel = movableTargetProjects.value.find(p => p.id === moveTargetProjectId.value)?.label || 'target project'
+    toast.add({
+      title: 'Conversation moved',
+      description: `Moved "${moveConvTitle.value}" to ${targetLabel}.`,
+      color: 'success',
+    })
+    moveModalOpen.value = false
+    const movedWasActive = activeConversationId.value === moveConvId.value
+    await loadConversations()
+    if (movedWasActive && res.target_project_id) {
+      await selectProject(res.target_project_id)
+      await loadConversations()
+      if (res.conversation?.id) {
+        await openConversation(res.conversation.id)
+      }
+    }
+  } catch (e) {
+    toast.add({ title: 'Move failed', description: String(e), color: 'error' })
+  } finally {
+    movingConversation.value = false
+  }
 }
 
 function requestDeleteConversation(conversationId: string) {
@@ -2002,6 +2331,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
   ) {
     body.active_document = {
       kind: activeArtifact.value.kind,
+      language: activeArtifact.value.language || '',
       title: activeArtifact.value.title,
       file_path: activeArtifact.value.filePath || canvasFilePath.value || '',
       content: activeArtifact.value.content,
@@ -2240,36 +2570,59 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     // Sequential FIFO dispatch (only if still viewing this conversation):
     if (isViewingRun()) {
       if (!assistantMsg.interrupted && !queuePaused.value && pendingFollowUps.value.length > 0) {
-        const next = pendingFollowUps.value.shift()
-        if (next) {
-          if (next.attachments?.length) {
-            draftAttachments.value = [...next.attachments]
-          }
-          nextTick(() => sendMessage(next.content))
-        }
+        void dispatchNextFollowUp(activeConversationId.value)
       } else if (assistantMsg.interrupted && pendingFollowUps.value.length > 0) {
         queuePaused.value = true
       }
     }
   } catch (e) {
-    if (isViewingRun() && pendingFollowUps.value.length > 0) {
-      queuePaused.value = true
-    }
-    if ((e as Error)?.name !== 'AbortError') {
-      const errMsg = e instanceof Error ? e.message : String(e)
-      pushRunActivity('error', 'Stream failed', errMsg, 'failed')
-      assistantMsg.interrupted = true
-      if (!assistantMsg.content) {
-        failedTurnPrompts[assistantMsg.id] = { prompt: content, error: errMsg }
+    const errName = (e as Error)?.name || ''
+    const errMsg = e instanceof Error ? e.message : String(e)
+    const isNetworkDrop = errName !== 'AbortError'
+      && (document.visibilityState === 'hidden'
+        || /network|failed to fetch|load failed|input stream|body stream|stream|connection|reset|closed|timeout/i.test(errMsg))
+
+    if (isNetworkDrop && activeConversationId.value && !unsavedSession.value) {
+      // Phone locked or tab backgrounded dropped the SSE socket, while the server turn continues in the background.
+      // Quietly re-check server status instead of pausing the queue or showing a false error!
+      const convId = activeConversationId.value
+      void (async () => {
+        try {
+          const act = await api.request<{ active?: boolean }>(
+            `/v1/chat/conversations/${encodeURIComponent(convId)}/active`,
+          )
+          if (activeConversationId.value !== convId) return
+          if (act.active) {
+            void watchSharedConversation(convId, true)
+          } else {
+            await openConversation(convId)
+          }
+        } catch {
+          // Will resync automatically on visibilitychange when user returns.
+        }
+      })()
+    } else {
+      if (isViewingRun() && pendingFollowUps.value.length > 0) {
+        queuePaused.value = true
       }
-      toast.add({
-        title: 'Chat stream error',
-        description: errMsg,
-        color: 'error',
-      })
+      if (errName !== 'AbortError') {
+        pushRunActivity('error', 'Stream failed', errMsg, 'failed')
+        assistantMsg.interrupted = true
+        if (!assistantMsg.content) {
+          failedTurnPrompts[assistantMsg.id] = { prompt: content, error: errMsg }
+        }
+        toast.add({
+          title: 'Chat stream error',
+          description: errMsg,
+          color: 'error',
+        })
+      }
     }
   } finally {
     run.streaming = false
+    if (run.convKey) {
+      clearConversationApprovals(run.convKey)
+    }
     if (activeRuns[run.convKey] === run) {
       delete activeRuns[run.convKey]
     }
@@ -2277,6 +2630,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
       streaming.value = false
       abortController.value = null
       activeTurnId.value = ''
+      pendingToolApproval.value = null
     }
   }
 }
@@ -2351,14 +2705,30 @@ async function pauseFollowUpQueue() {
   }
 }
 
+async function dispatchNextFollowUp(conversationId?: string) {
+  if (streaming.value || queuePaused.value || pendingFollowUps.value.length === 0) return
+  const next = pendingFollowUps.value.shift()
+  if (!next) return
+  const convId = conversationId || activeConversationId.value
+  if (convId && !unsavedSession.value && next.id && !next.id.startsWith('q-')) {
+    await api.request(
+      `/v1/chat/conversations/${encodeURIComponent(convId)}/queue/${encodeURIComponent(next.id)}`,
+      { method: 'DELETE' },
+    ).catch(() => {})
+  }
+  if (next.attachments?.length) {
+    draftAttachments.value = [...next.attachments]
+  }
+  nextTick(() => sendMessage(next.content))
+}
+
 async function resumeFollowUpQueue() {
   queuePaused.value = false
   if (activeConversationId.value && !unsavedSession.value) {
     await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/resume`, { method: 'POST' }).catch(() => {})
   }
   if (!streaming.value && pendingFollowUps.value.length > 0) {
-    const next = pendingFollowUps.value.shift()
-    if (next) sendMessage(next.content)
+    void dispatchNextFollowUp(activeConversationId.value)
   }
 }
 
@@ -2655,8 +3025,9 @@ onMounted(async () => {
       // Ignore malformed stored policies.
     }
   }
-  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata(), refreshPreferences()])
+  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadMetadata(), refreshPreferences(), loadUserFilePrefs()])
   await loadConversations()
+  void reconcileStalePendingApprovals()
   await syncPresence()
   if (import.meta.client) {
     document.addEventListener('visibilitychange', handleTabReturn)
@@ -2909,15 +3280,28 @@ onMounted(async () => {
               </div>
             </div>
           </button>
-          <UButton
-            size="xs"
-            color="error"
-            variant="ghost"
-            icon="i-lucide-trash-2"
-            class="shrink-0 opacity-60 group-hover:opacity-100 focus:opacity-100"
-            aria-label="Delete conversation"
-            @click.stop="requestDeleteConversation(conv.id)"
-          />
+          <div class="flex items-center gap-0.5 shrink-0">
+            <UButton
+              v-if="movableTargetProjects.length > 0"
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              icon="i-lucide-folder-input"
+              class="opacity-60 group-hover:opacity-100 focus:opacity-100"
+              title="Move to another project / workspace"
+              aria-label="Move conversation"
+              @click.stop="openMoveConversationModal(conv)"
+            />
+            <UButton
+              size="xs"
+              color="error"
+              variant="ghost"
+              icon="i-lucide-trash-2"
+              class="opacity-60 group-hover:opacity-100 focus:opacity-100"
+              aria-label="Delete conversation"
+              @click.stop="requestDeleteConversation(conv.id)"
+            />
+          </div>
         </div>
         <UButton
           v-if="hasMoreConversations"
@@ -3053,15 +3437,25 @@ onMounted(async () => {
                   </div>
                 </div>
               </button>
-              <UButton
-                size="xs"
-                color="error"
-                variant="ghost"
-                icon="i-lucide-trash-2"
-                class="shrink-0"
-                aria-label="Delete conversation"
-                @click.stop="requestDeleteConversation(conv.id)"
-              />
+          <div class="flex items-center gap-0.5 shrink-0">
+            <UButton
+              v-if="movableTargetProjects.length > 0"
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              icon="i-lucide-folder-input"
+              aria-label="Move conversation"
+              @click.stop="openMoveConversationModal(conv)"
+            />
+            <UButton
+              size="xs"
+              color="error"
+              variant="ghost"
+              icon="i-lucide-trash-2"
+              aria-label="Delete conversation"
+              @click.stop="requestDeleteConversation(conv.id)"
+            />
+          </div>
             </div>
             <UButton
               v-if="hasMoreConversations"
@@ -3754,6 +4148,35 @@ onMounted(async () => {
               />
             </div>
 
+            <!-- Live Canvas & Saved File badges for completed assistant messages -->
+            <div
+              v-if="msg.role === 'assistant' && !(streaming && msgIdx === messages.length - 1) && (extractMessageCanvasArtifacts(msg.content).length > 0 || extractMessageSavedFiles(msg).length > 0)"
+              class="flex flex-wrap items-center gap-1.5 pt-1.5"
+            >
+              <UButton
+                v-for="(artChip, aIdx) in extractMessageCanvasArtifacts(msg.content)"
+                :key="`art-${aIdx}`"
+                size="xs"
+                color="primary"
+                variant="soft"
+                :icon="artChip.kind === 'slides' ? 'i-lucide-presentation' : 'i-lucide-panel-right-open'"
+                :label="artChip.label"
+                title="Open in Live Canvas"
+                @click="openArtifact({ id: `msg-art-${msg.id}-${aIdx}`, kind: artChip.kind, title: artChip.title, content: artChip.content })"
+              />
+              <UButton
+                v-for="fileChip in extractMessageSavedFiles(msg)"
+                :key="`file-${fileChip.path}`"
+                size="xs"
+                color="success"
+                variant="soft"
+                :icon="fileChip.isImage ? 'i-lucide-image' : 'i-lucide-file-check'"
+                :label="`File · ${fileChip.name}`"
+                :title="fileChip.isCanvasable ? `Open ${fileChip.path} in Live Canvas` : `Open / download ${fileChip.path}`"
+                @click="openSavedFileChip(fileChip)"
+              />
+            </div>
+
             <!-- Tool calls & memory activity summary -->
             <div
               v-if="(msg.tool_calls && msg.tool_calls.length > 0 && !(streaming && msgIdx === messages.length - 1)) || turnMemorySummary[msg.id]"
@@ -3884,12 +4307,24 @@ onMounted(async () => {
               <span>Edit &amp; resend</span>
             </button>
           </div>
+
+          <!-- Inline compaction checkpoints that happened right after this message -->
+          <div
+            v-if="checkpointTimeline.byMsgId.get(msg.id)?.length"
+            class="w-full mt-2 space-y-1"
+          >
+            <CompactionEventCard
+              v-for="cp in checkpointTimeline.byMsgId.get(msg.id)"
+              :key="cp.id"
+              :checkpoint="cp"
+            />
+          </div>
         </div>
 
-        <!-- Compaction checkpoints visible in timeline -->
-        <div v-if="checkpoints.length > 0" class="w-full space-y-2">
+        <!-- Trailing compaction checkpoints (e.g. running/failed without a message anchor yet) -->
+        <div v-if="checkpointTimeline.trailing.length > 0" class="w-full space-y-1">
           <CompactionEventCard
-            v-for="cp in checkpoints"
+            v-for="cp in checkpointTimeline.trailing"
             :key="cp.id"
             :checkpoint="cp"
           />
@@ -4111,6 +4546,16 @@ onMounted(async () => {
           class="flex-1 min-w-0 rounded border border-muted bg-default px-2 py-1 font-mono text-[11px] text-default focus:outline-none focus:border-primary"
         >
         <UButton
+          v-if="canRunCanvasInSandbox"
+          size="xs"
+          color="success"
+          variant="soft"
+          icon="i-lucide-play"
+          :disabled="streaming"
+          label="Run in Sandbox"
+          @click="runCanvasInSandbox"
+        />
+        <UButton
           size="xs"
           color="primary"
           variant="soft"
@@ -4129,6 +4574,12 @@ onMounted(async () => {
           class="w-full flex-1 min-h-[420px] rounded-lg border border-muted bg-default p-3 font-mono text-xs text-default resize-none focus:outline-none focus:border-primary"
           @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value, true)"
         />
+        <div
+          v-else-if="activeArtifact.kind === 'code'"
+          class="rounded-xl border border-muted bg-default p-3 overflow-x-auto"
+        >
+          <pre class="font-mono text-xs text-default whitespace-pre"><code>{{ activeArtifact.content }}</code></pre>
+        </div>
         <SlideDeckViewer
           v-else-if="activeArtifact.kind === 'slides'"
           :source="activeArtifact.content"
@@ -4189,6 +4640,16 @@ onMounted(async () => {
               @click="canvasMode = 'edit'"
             />
             <UButton
+              v-if="canRunCanvasInSandbox"
+              size="xs"
+              color="success"
+              variant="soft"
+              icon="i-lucide-play"
+              :disabled="streaming"
+              label="Run in Sandbox"
+              @click="runCanvasInSandbox"
+            />
+            <UButton
               size="xs"
               color="primary"
               variant="soft"
@@ -4205,6 +4666,12 @@ onMounted(async () => {
             class="w-full flex-1 min-h-[55vh] rounded-lg border border-muted bg-default p-3 font-mono text-xs text-default resize-none focus:outline-none focus:border-primary"
             @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value, true)"
           />
+          <div
+            v-else-if="activeArtifact.kind === 'code'"
+            class="rounded-xl border border-muted bg-default p-3 overflow-x-auto"
+          >
+            <pre class="font-mono text-xs text-default whitespace-pre"><code>{{ activeArtifact.content }}</code></pre>
+          </div>
           <SlideDeckViewer
             v-else-if="activeArtifact.kind === 'slides'"
             :source="activeArtifact.content"
@@ -4234,6 +4701,40 @@ onMounted(async () => {
         </div>
       </template>
     </USlideover>
+
+    <!-- Move Conversation to Another Project / Workspace Modal -->
+    <UModal v-model:open="moveModalOpen" title="Move Chat to Another Project">
+      <template #body>
+        <div class="space-y-4 text-xs">
+          <p class="text-muted">
+            Move <strong class="text-highlighted">{{ moveConvTitle }}</strong> (all messages and compaction checkpoints) into another project or shared workspace. Personal memories remain private.
+          </p>
+          <UFormField label="Destination project / workspace">
+            <select
+              v-model="moveTargetProjectId"
+              aria-label="Destination project"
+              class="w-full rounded-md border border-default bg-default px-2.5 py-2 text-xs text-default"
+            >
+              <option v-for="opt in movableTargetProjects" :key="opt.id" :value="opt.id">
+                {{ opt.label }}
+              </option>
+            </select>
+          </UFormField>
+          <div class="flex justify-end gap-2 pt-2 border-t border-muted">
+            <UButton size="xs" color="neutral" variant="ghost" label="Cancel" @click="moveModalOpen = false" />
+            <UButton
+              size="xs"
+              color="primary"
+              icon="i-lucide-folder-input"
+              :loading="movingConversation"
+              :disabled="!moveTargetProjectId"
+              label="Move chat"
+              @click="confirmMoveConversation"
+            />
+          </div>
+        </div>
+      </template>
+    </UModal>
 
     <!-- Inline Attach & Upload File Modal -->
     <UModal v-model:open="attachModalOpen" title="Attach or Upload Files">

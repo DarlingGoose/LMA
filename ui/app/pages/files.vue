@@ -24,6 +24,96 @@ interface FileAuditEntry {
 const api = useApi()
 const toast = useToast()
 const { connectors, refresh: refreshConnectors } = useConnectors()
+const { workspaces, refreshAll: refreshWorkspaces } = useWorkspaceContext()
+
+interface FileLocationShare {
+  id: string
+  owner_user_id: string
+  connector_id: string
+  path_prefix: string
+  target_kind: 'user' | 'workspace'
+  target_id: string
+  target_label: string
+  can_read: boolean
+  can_write: boolean
+  created_at: string
+}
+
+const shareModalOpen = ref(false)
+const outgoingFileShares = ref<FileLocationShare[]>([])
+const incomingFileShares = ref<FileLocationShare[]>([])
+const sharePathPrefix = ref('')
+const shareTargetKind = ref<'workspace' | 'user'>('workspace')
+const shareTargetWorkspaceId = ref('')
+const shareTargetUsername = ref('')
+const shareCanRead = ref(true)
+const shareCanWrite = ref(false)
+const savingFileShare = ref(false)
+
+const sharedWorkspaces = computed(() =>
+  workspaces.value.filter(w => w.kind === 'shared'),
+)
+
+async function loadFileShares() {
+  try {
+    const res = await api.request<{ outgoing?: FileLocationShare[]; incoming?: FileLocationShare[] }>('/v1/files/shares')
+    outgoingFileShares.value = res.outgoing ?? []
+    incomingFileShares.value = res.incoming ?? []
+  } catch {
+    outgoingFileShares.value = []
+    incomingFileShares.value = []
+  }
+}
+
+function openShareLocationModal(overridePath?: string) {
+  sharePathPrefix.value = overridePath !== undefined ? overridePath : (currentPath.value || '.')
+  if (!shareTargetWorkspaceId.value && sharedWorkspaces.value.length > 0) {
+    shareTargetWorkspaceId.value = sharedWorkspaces.value[0]?.id ?? ''
+  }
+  shareModalOpen.value = true
+  void loadFileShares()
+}
+
+async function createFileLocationShare() {
+  if (!selectedConnectorId.value) return
+  savingFileShare.value = true
+  try {
+    await api.request('/v1/files/shares', {
+      method: 'POST',
+      body: {
+        connector_id: selectedConnectorId.value,
+        path_prefix: sharePathPrefix.value.trim() || '.',
+        target_kind: shareTargetKind.value,
+        target_workspace_id: shareTargetKind.value === 'workspace' ? shareTargetWorkspaceId.value : undefined,
+        target_username: shareTargetKind.value === 'user' ? shareTargetUsername.value.trim() : undefined,
+        can_read: shareCanRead.value,
+        can_write: shareCanWrite.value,
+      },
+    })
+    toast.add({ title: 'File location shared', color: 'success' })
+    shareTargetUsername.value = ''
+    await loadFileShares()
+  } catch (e) {
+    toast.add({ title: 'Could not share location', description: String(e), color: 'error' })
+  } finally {
+    savingFileShare.value = false
+  }
+}
+
+async function revokeFileLocationShare(id: string) {
+  try {
+    await api.request(`/v1/files/shares/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    toast.add({ title: 'File share revoked', color: 'success' })
+    await loadFileShares()
+  } catch (e) {
+    toast.add({ title: 'Revoke failed', description: String(e), color: 'error' })
+  }
+}
+
+async function openIncomingFileShare(sh: FileLocationShare) {
+  selectedConnectorId.value = sh.connector_id
+  await browse(sh.path_prefix === '.' ? '' : sh.path_prefix)
+}
 
 const selectedConnectorId = ref('')
 const currentPath = ref('')
@@ -37,6 +127,47 @@ const refreshing = ref(false)
 const uploading = ref(false)
 const errorNotice = ref('')
 const showAudit = ref(false)
+
+// Default save location preferences (applies to Chat tools, sandbox exports, and Live Canvas)
+const defaultSaveConnectorId = ref('')
+const defaultSaveDir = ref('')
+const savingFilePrefs = ref(false)
+
+async function loadFilePreferences() {
+  try {
+    const prefs = await api.request<{ default_connector_id?: string; default_save_dir?: string }>('/v1/files/preferences')
+    defaultSaveConnectorId.value = prefs.default_connector_id || ''
+    defaultSaveDir.value = prefs.default_save_dir || ''
+  } catch {
+    // Ignore if preferences endpoint unavailable
+  }
+}
+
+async function saveFilePreferences(overrideConnectorId?: string, overrideDir?: string) {
+  savingFilePrefs.value = true
+  const connId = overrideConnectorId !== undefined ? overrideConnectorId : defaultSaveConnectorId.value
+  const dir = overrideDir !== undefined ? overrideDir : defaultSaveDir.value
+  try {
+    const saved = await api.request<{ default_connector_id?: string; default_save_dir?: string }>('/v1/files/preferences', {
+      method: 'PUT',
+      body: {
+        default_connector_id: connId,
+        default_save_dir: dir.trim().replace(/^\/+|\/+$/g, ''),
+      },
+    })
+    defaultSaveConnectorId.value = saved.default_connector_id || ''
+    defaultSaveDir.value = saved.default_save_dir || ''
+    toast.add({
+      title: 'Default save location updated',
+      description: defaultSaveDir.value ? `Saves will default to /${defaultSaveDir.value}` : 'Saves will default to sandbox root.',
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({ title: 'Could not save default location', description: String(e), color: 'error' })
+  } finally {
+    savingFilePrefs.value = false
+  }
+}
 
 // Explorer sidebar folder tree state
 const sidebarOpen = ref(true)
@@ -466,8 +597,9 @@ onMounted(async () => {
       // Ignore storage failures.
     }
   }
-  await refreshConnectors()
-  const first = fileConnectors.value[0]
+  await Promise.allSettled([refreshConnectors(), refreshWorkspaces(), loadFilePreferences(), loadFileShares()])
+  const preferred = fileConnectors.value.find(c => c.id === defaultSaveConnectorId.value)
+  const first = preferred ?? fileConnectors.value[0]
   if (first) {
     selectedConnectorId.value = first.id
     expandAncestors(first.id, '')
@@ -550,11 +682,88 @@ onBeforeUnmount(() => {
           color="neutral"
           variant="outline"
           size="sm"
+          icon="i-lucide-share-2"
+          :label="outgoingFileShares.length > 0 ? `Share (${outgoingFileShares.length})` : 'Share location'"
+          :disabled="!selectedConnectorId"
+          @click="openShareLocationModal()"
+        />
+
+        <UButton
+          color="neutral"
+          variant="outline"
+          size="sm"
           icon="i-lucide-scroll-text"
           label="Audit log"
           @click="showAudit = !showAudit; if (showAudit) loadAudit()"
         />
       </div>
+    </div>
+
+    <!-- Incoming shared file locations from other users / shared workspaces -->
+    <div
+      v-if="incomingFileShares.length > 0"
+      class="lma-panel px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-xs"
+    >
+      <span class="font-medium text-highlighted flex items-center gap-1.5 shrink-0">
+        <UIcon name="i-lucide-folder-heart" class="size-3.5 text-primary" />
+        Shared with you:
+      </span>
+      <UButton
+        v-for="sh in incomingFileShares"
+        :key="sh.id"
+        size="xs"
+        :color="selectedConnectorId === sh.connector_id && currentPath === (sh.path_prefix === '.' ? '' : sh.path_prefix) ? 'primary' : 'neutral'"
+        :variant="selectedConnectorId === sh.connector_id && currentPath === (sh.path_prefix === '.' ? '' : sh.path_prefix) ? 'soft' : 'outline'"
+        icon="i-lucide-folder"
+        :label="`${sh.path_prefix} (${sh.can_write ? 'read/write' : 'read'} · ${sh.target_label})`"
+        @click="openIncomingFileShare(sh)"
+      />
+    </div>
+
+    <!-- Default Save Location bar (applies across Chat tools, sandbox outputs, and Live Canvas) -->
+    <div
+      v-if="fileConnectors.length > 0"
+      class="rounded-xl border border-muted bg-elevated/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <UIcon name="i-lucide-folder-check" class="size-4 text-primary shrink-0" />
+        <span class="font-medium text-highlighted">Default save location:</span>
+        <select
+          v-model="defaultSaveConnectorId"
+          aria-label="Default file save device"
+          class="rounded-md border border-default bg-default px-2 py-1 text-xs text-default"
+        >
+          <option value="">First writable device (auto)</option>
+          <option v-for="c in fileConnectors" :key="c.id" :value="c.id">
+            {{ c.device_name || c.id.slice(0, 8) }}
+          </option>
+        </select>
+        <UInput
+          v-model="defaultSaveDir"
+          size="xs"
+          placeholder="Default folder (e.g. outputs or downloads)"
+          class="w-56"
+          aria-label="Default save folder"
+        />
+        <UButton
+          size="xs"
+          color="primary"
+          variant="soft"
+          icon="i-lucide-save"
+          :loading="savingFilePrefs"
+          label="Save default"
+          @click="saveFilePreferences()"
+        />
+      </div>
+      <UButton
+        v-if="selectedConnectorId && (selectedConnectorId !== defaultSaveConnectorId || (currentPath || '') !== defaultSaveDir)"
+        size="xs"
+        color="neutral"
+        variant="ghost"
+        icon="i-lucide-star"
+        label="Use current folder"
+        @click="saveFilePreferences(selectedConnectorId, currentPath)"
+      />
     </div>
 
     <div class="flex flex-col lg:flex-row items-start gap-4">
@@ -962,6 +1171,104 @@ onBeforeUnmount(() => {
           <p v-if="previewTruncated" class="text-muted">
             Preview truncated to bounded limit. Use Download for the full file.
           </p>
+        </div>
+      </template>
+    </UModal>
+    <!-- Share File / Folder Location Modal -->
+    <UModal v-model:open="shareModalOpen" title="Share File Storage Location" :ui="{ content: 'max-w-xl' }">
+      <template #body>
+        <div class="space-y-4 text-xs">
+          <p class="text-muted">
+            Grant a specific user or shared workspace scoped access to a folder or file (e.g. <code class="font-mono">family</code>, <code class="font-mono">docs/recipes</code>, or <code class="font-mono">notes/list.md</code>). Recipients can only access paths inside the granted prefix.
+          </p>
+
+          <form class="space-y-3 rounded-lg border border-muted bg-muted/25 p-3" @submit.prevent="createFileLocationShare">
+            <UFormField label="Folder or file path prefix" hint="Use '.' for the entire connector, or a relative path like 'family/recipes'">
+              <UInput v-model="sharePathPrefix" size="sm" placeholder="family/recipes" class="w-full font-mono" required />
+            </UFormField>
+
+            <div class="grid gap-3 sm:grid-cols-2">
+              <UFormField label="Share with">
+                <select
+                  v-model="shareTargetKind"
+                  aria-label="Share target type"
+                  class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+                >
+                  <option value="workspace">Shared Workspace</option>
+                  <option value="user">Specific User (@username)</option>
+                </select>
+              </UFormField>
+
+              <UFormField v-if="shareTargetKind === 'workspace'" label="Workspace">
+                <select
+                  v-model="shareTargetWorkspaceId"
+                  aria-label="Target workspace"
+                  class="w-full rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+                >
+                  <option value="" disabled>Select shared workspace…</option>
+                  <option v-for="ws in sharedWorkspaces" :key="ws.id" :value="ws.id">
+                    {{ ws.name }}
+                  </option>
+                </select>
+              </UFormField>
+
+              <UFormField v-else label="Username">
+                <UInput v-model="shareTargetUsername" size="sm" placeholder="@username" class="w-full" />
+              </UFormField>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div class="flex items-center gap-4">
+                <label class="flex items-center gap-1.5 cursor-pointer text-default">
+                  <input v-model="shareCanRead" type="checkbox" class="rounded border-default" :disabled="shareCanWrite">
+                  <span>Read access</span>
+                </label>
+                <label class="flex items-center gap-1.5 cursor-pointer text-default">
+                  <input v-model="shareCanWrite" type="checkbox" class="rounded border-default" @change="shareCanWrite && (shareCanRead = true)">
+                  <span>Write access</span>
+                </label>
+              </div>
+              <UButton
+                type="submit"
+                size="xs"
+                color="primary"
+                icon="i-lucide-share-2"
+                :loading="savingFileShare"
+                :disabled="(shareTargetKind === 'workspace' && !shareTargetWorkspaceId) || (shareTargetKind === 'user' && !shareTargetUsername.trim())"
+                label="Grant access"
+              />
+            </div>
+          </form>
+
+          <div class="space-y-2">
+            <h3 class="font-semibold text-highlighted">Active Shared Locations ({{ outgoingFileShares.length }})</h3>
+            <p v-if="outgoingFileShares.length === 0" class="text-muted">
+              No folders or files are shared yet.
+            </p>
+            <ul v-else class="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+              <li
+                v-for="sh in outgoingFileShares"
+                :key="sh.id"
+                class="flex items-center justify-between gap-2 rounded-lg border border-muted bg-default px-2.5 py-2"
+              >
+                <div class="min-w-0 space-y-0.5">
+                  <p class="font-mono font-medium text-highlighted truncate">{{ sh.path_prefix }}</p>
+                  <p class="text-[11px] text-muted">
+                    {{ sh.target_kind === 'workspace' ? 'Workspace' : 'User' }}: <strong class="text-default">{{ sh.target_label }}</strong>
+                    · {{ sh.can_write ? 'Read & Write' : 'Read only' }}
+                  </p>
+                </div>
+                <UButton
+                  size="xs"
+                  color="error"
+                  variant="ghost"
+                  icon="i-lucide-trash-2"
+                  label="Revoke"
+                  @click="revokeFileLocationShare(sh.id)"
+                />
+              </li>
+            </ul>
+          </div>
         </div>
       </template>
     </UModal>

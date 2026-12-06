@@ -249,6 +249,45 @@ func (s StoreService) HandleDelete(w http.ResponseWriter, r *http.Request) {
 	writePluginJSON(w, http.StatusOK, map[string]any{"deleted": true, "slug": slug})
 }
 
+// HandleValidateRemoteYAML serves POST /v1/connectors/{connectorId}/configs/validate.
+// Strictly owner-only browser session dry-run validator for plugin and device config YAML.
+func (s StoreService) HandleValidateRemoteYAML(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		writePluginJSON(w, http.StatusUnauthorized, map[string]string{"error": "browser session required"})
+		return
+	}
+	if s.SessionUser == nil || s.Connectors.DB == nil {
+		writePluginJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "validation unavailable"})
+		return
+	}
+	ses, err := s.SessionUser(r)
+	if err != nil || ses == nil || ses.UserID == "" {
+		writePluginJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	connID := strings.TrimSpace(mux.Vars(r)["connectorId"])
+	rec, err := s.Connectors.GetConnector(r.Context(), connID)
+	if err != nil {
+		writePluginJSON(w, http.StatusNotFound, map[string]string{"error": "connector not found"})
+		return
+	}
+	if rec.OwnerUserID != ses.UserID {
+		writePluginJSON(w, http.StatusForbidden, map[string]string{"error": "only the connector owner can validate configs for this device"})
+		return
+	}
+	var req struct {
+		Kind         string `json:"kind"` // plugin | web | files | opencode
+		ID           string `json:"id"`
+		YAMLManifest string `json:"yaml_manifest"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
+		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	res := ValidateRemoteYAML(req.Kind, req.ID, req.YAMLManifest)
+	writePluginJSON(w, http.StatusOK, res)
+}
+
 // HandleRemoteManage serves POST /v1/connectors/{connectorId}/plugins/manage.
 // Strictly owner-only (browser session required) and only succeeds if the target
 // connector opted in via `lma connect --allow-remote-plugin-install`.
@@ -280,21 +319,46 @@ func (s StoreService) HandleRemoteManage(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req struct {
-		Action   string `json:"action"` // install | enable | disable | uninstall
-		Slug     string `json:"slug"`
-		PluginID string `json:"plugin_id"`
+		Action       string `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
+		Slug         string `json:"slug"`
+		PluginID     string `json:"plugin_id"`
+		ConfigKind   string `json:"config_kind"` // web | files | opencode
+		YAMLManifest string `json:"yaml_manifest"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	wireReq := RemoteManageRequest{
-		Action: action,
-		ID:     strings.TrimSpace(req.PluginID),
+		Action:       action,
+		ID:           strings.TrimSpace(req.PluginID),
+		ConfigKind:   strings.ToLower(strings.TrimSpace(req.ConfigKind)),
+		YAMLManifest: req.YAMLManifest,
 	}
 	if wireReq.ID == "" {
 		wireReq.ID = strings.TrimSpace(req.Slug)
+	}
+
+	// Pre-validate YAML strictly on the API server before sending any write over the tunnel.
+	if action == "save_plugin" {
+		val := ValidateRemoteYAML("plugin", wireReq.ID, req.YAMLManifest)
+		if !val.OK {
+			writePluginJSON(w, http.StatusBadRequest, map[string]any{
+				"error":      strings.Join(val.Errors, "; "),
+				"validation": val,
+			})
+			return
+		}
+	} else if action == "save_config" {
+		val := ValidateRemoteYAML(wireReq.ConfigKind, "", req.YAMLManifest)
+		if !val.OK {
+			writePluginJSON(w, http.StatusBadRequest, map[string]any{
+				"error":      strings.Join(val.Errors, "; "),
+				"validation": val,
+			})
+			return
+		}
 	}
 
 	var storeItem StorePlugin
@@ -376,6 +440,9 @@ func (s StoreService) HandleRemoteManage(w http.ResponseWriter, r *http.Request)
 		"ok":            true,
 		"action":        action,
 		"plugin_id":     manageResp.PluginID,
+		"config_kind":   manageResp.ConfigKind,
+		"config_name":   manageResp.ConfigName,
+		"yaml_manifest": manageResp.YAMLManifest,
 		"installed":     manageResp.Installed,
 		"install_count": storeItem.InstallCount,
 	})

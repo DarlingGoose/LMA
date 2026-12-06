@@ -116,17 +116,22 @@ function createSafeMarked(resolveLocalImage?: (relPath: string) => string | null
         return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer nofollow">[Image: ${alt}]</a>`
       },
 
-      // Fenced code blocks with language label and accessible copy button.
+      // Fenced code blocks with language label, Open in Canvas (for scripts/code), and accessible copy button.
       code(token: Tokens.Code) {
         const lang = (token.lang || 'text').trim().split(/\s+/)[0] || 'text'
+        const lowerLang = lang.toLowerCase()
         const safeLang = escapeHtml(lang)
         const safeCode = escapeHtml(token.text)
         const encoded = encodeURIComponent(token.text)
+        const canvasCodeLangs = new Set(['go', 'golang', 'python', 'py', 'javascript', 'js', 'typescript', 'ts', 'tsx', 'jsx', 'bash', 'sh', 'zsh', 'sql', 'yaml', 'yml', 'json', 'css', 'rust', 'rs', 'c', 'cpp', 'java', 'vue', 'dockerfile'])
+        const canvasBtn = canvasCodeLangs.has(lowerLang)
+          ? `<button type="button" class="lma-code-copy" data-open-canvas-code="${encoded}" data-open-canvas-lang="${safeLang}" aria-label="Open ${safeLang} code in Live Canvas">Canvas</button>`
+          : ''
         return [
           '<div class="lma-code-block">',
           '<div class="lma-code-header">',
           `<span>${safeLang}</span>`,
-          `<button type="button" class="lma-code-copy" data-copy-code="${encoded}" aria-label="Copy ${safeLang} code block">Copy</button>`,
+          `<span class="inline-flex items-center gap-1.5">${canvasBtn}<button type="button" class="lma-code-copy" data-copy-code="${encoded}" aria-label="Copy ${safeLang} code block">Copy</button></span>`,
           '</div>',
           `<pre><code class="language-${safeLang}">${safeCode}</code></pre>`,
           '</div>',
@@ -152,12 +157,23 @@ export function renderSafeMarkdown(source: string, options?: RenderMarkdownOptio
 }
 
 export interface ParsedContentSegment {
-  kind: 'markdown' | 'slides' | 'html' | 'mermaid' | 'chart' | 'doc'
+  kind: 'markdown' | 'slides' | 'html' | 'xml' | 'mermaid' | 'chart' | 'doc'
   content: string
   lang?: string
 }
 
-const SPECIAL_FENCE_LANGS = new Set(['slides', 'marp', 'presentation', 'mermaid', 'chart', 'chartjs', 'graph', 'markdown', 'md', 'html', 'htm', 'svg'])
+/**
+ * Returns true when an XML/SVG snippet has an <svg> root element (ignoring
+ * leading <?xml ...?>, <!DOCTYPE ...>, and HTML/XML comments).
+ */
+export function isSvgMarkup(raw: string): boolean {
+  const stripped = (raw || '')
+    .replace(/^\s*(?:<\?[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE[\s\S]*?>\s*)*/i, '')
+    .trimStart()
+  return /^<svg[\s>]/i.test(stripped)
+}
+
+const SPECIAL_FENCE_LANGS = new Set(['slides', 'marp', 'presentation', 'mermaid', 'chart', 'chartjs', 'graph', 'markdown', 'md', 'html', 'htm', 'svg', 'xml'])
 
 /**
  * Nesting-aware line-by-line parser that splits out special fenced blocks
@@ -191,7 +207,11 @@ export function parseContentSegments(raw: string): ParsedContentSegment[] {
     if (!activeKind) return
     const body = activeBuf.join('\n').trim()
     if (body) {
-      out.push({ kind: activeKind, content: body, lang: activeLang })
+      if (activeKind === 'xml' && isSvgMarkup(body)) {
+        out.push({ kind: 'html', content: body, lang: 'svg' })
+      } else {
+        out.push({ kind: activeKind, content: body, lang: activeLang })
+      }
     }
     activeKind = null
     activeLang = ''
@@ -220,6 +240,8 @@ export function parseContentSegments(raw: string): ParsedContentSegment[] {
             activeKind = 'chart'
           } else if (lang === 'markdown' || lang === 'md') {
             activeKind = 'doc'
+          } else if (lang === 'xml') {
+            activeKind = 'xml'
           } else {
             activeKind = 'html'
           }

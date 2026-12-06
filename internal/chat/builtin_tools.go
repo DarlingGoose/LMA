@@ -1030,6 +1030,44 @@ func (s *Service) resolveUserFilesConnectors(ctx context.Context, userID string,
 				addConn(rec)
 			}
 		}
+		// Also include online file connectors where userID has an explicit shared folder/file grant
+		// (either direct user share or via shared workspace membership). Sandboxed exec remains owner-only.
+		if s.Files.FileShares != nil {
+			if incoming, serr := s.Files.FileShares.ListIncoming(ctx, userID); serr == nil {
+				byConn := make(map[string][]string)
+				connCanWrite := make(map[string]bool)
+				for _, sh := range incoming {
+					if !sh.CanRead {
+						continue
+					}
+					perm := "read"
+					if sh.CanWrite {
+						perm = "read/write"
+						connCanWrite[sh.ConnectorID] = true
+					}
+					byConn[sh.ConnectorID] = append(byConn[sh.ConnectorID], fmt.Sprintf("%s [%s]", sh.PathPrefix, perm))
+				}
+				for cid, prefixes := range byConn {
+					if seen[cid] {
+						continue
+					}
+					rec, rerr := s.Connectors.GetConnector(ctx, cid)
+					if rerr != nil || !rec.Connected || rec.Draining || rec.RevokedAt != nil || !connectorHasService(rec, "files") {
+						continue
+					}
+					seen[cid] = true
+					ids = append(ids, cid)
+					if connCanWrite[cid] && rec.Capabilities.Files != nil && rec.Capabilities.Files.AllowWrite {
+						writable[cid] = true
+					}
+					devName := rec.DeviceName
+					if devName == "" {
+						devName = cid
+					}
+					labels = append(labels, fmt.Sprintf("%s (%s — shared locations: %s)", devName, cid, strings.Join(prefixes, ", ")))
+				}
+			}
+		}
 	}
 	return ids, labels, writable, execConnIDs
 }

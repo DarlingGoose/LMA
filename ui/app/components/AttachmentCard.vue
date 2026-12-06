@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { AttachmentRef } from '~/types/api'
+import { isSvgMarkup } from '~/utils/markdown'
 
 const props = defineProps<{
   attachment: AttachmentRef
@@ -17,6 +18,14 @@ const isSvg = computed(() =>
   props.attachment.content_type === 'image/svg+xml'
   || props.attachment.name.toLowerCase().endsWith('.svg'),
 )
+const isXml = computed(() =>
+  !isSvg.value && (
+    props.attachment.content_type === 'application/xml'
+    || props.attachment.content_type === 'text/xml'
+    || props.attachment.content_type.endsWith('+xml')
+    || props.attachment.name.toLowerCase().endsWith('.xml')
+  ),
+)
 const isHtml = computed(() =>
   props.attachment.content_type === 'text/html'
   || props.attachment.name.toLowerCase().endsWith('.html')
@@ -27,6 +36,7 @@ const isAudio = computed(() => props.attachment.content_type.startsWith('audio/'
 const isTextOrMarkdown = computed(() =>
   isHtml.value
   || isSvg.value
+  || isXml.value
   || props.attachment.content_type.startsWith('text/')
   || props.attachment.content_type === 'application/json'
   || props.attachment.name.endsWith('.md'),
@@ -188,9 +198,14 @@ async function togglePreview() {
         class="w-full max-w-md"
       />
       <HtmlArtifactPreview
-        v-else-if="(isHtml || isSvg) && previewText"
+        v-else-if="(isHtml || isSvg || (isXml && isSvgMarkup(previewText))) && previewText"
         :code="previewText"
-        :language="isSvg ? 'svg' : 'html'"
+        :language="(isSvg || (isXml && isSvgMarkup(previewText))) ? 'svg' : 'html'"
+        :title="attachment.name"
+      />
+      <XmlTreeViewer
+        v-else-if="isXml && previewText"
+        :code="previewText"
         :title="attachment.name"
       />
       <MarkdownRenderer

@@ -386,6 +386,129 @@ func (s *Service) HandleUpdateConversation(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// HandleMoveConversation handles POST /v1/chat/conversations/{conversationId}/move.
+// Moves a conversation (messages + compaction checkpoints) from source_project_id to target_project_id,
+// supporting both same-backend (Hosted->Hosted) and cross-backend (Local<->Hosted) moves.
+func (s *Service) HandleMoveConversation(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	convID := pathVar(r, "conversationId")
+	var req struct {
+		SourceProjectID string `json:"source_project_id"`
+		TargetProjectID string `json:"target_project_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.TargetProjectID) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "target_project_id is required")
+		return
+	}
+	srcProjID, _, err := s.resolveProjectID(r.Context(), userID, req.SourceProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	dstProjID, _, err := s.resolveProjectID(r.Context(), userID, req.TargetProjectID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	if srcProjID == dstProjID {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "conversation is already in that project")
+		return
+	}
+	srcAcc, err := s.Workspaces.CheckProjectAccess(r.Context(), userID, srcProjID)
+	if err != nil || !srcAcc.CanWrite {
+		writeErr(w, http.StatusForbidden, "forbidden", "write access required on source project")
+		return
+	}
+	dstAcc, err := s.Workspaces.CheckProjectAccess(r.Context(), userID, dstProjID)
+	if err != nil || !dstAcc.CanWrite {
+		writeErr(w, http.StatusForbidden, "forbidden", "write access required on target project")
+		return
+	}
+
+	srcBackend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, srcProjID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	dstBackend, _, _, err := s.DataStore.ResolveBackend(r.Context(), userID, dstProjID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+
+	srcConv, err := srcBackend.GetConversation(r.Context(), srcProjID, convID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	srcMsgs, err := srcBackend.ListMessages(r.Context(), srcProjID, convID)
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+	srcCPs, _ := srcBackend.ListCheckpoints(r.Context(), srcProjID, convID)
+
+	newConv, err := dstBackend.CreateConversation(r.Context(), datastore.Conversation{
+		ProjectID:                dstProjID,
+		OwnerUserID:              userID,
+		Title:                    srcConv.Title,
+		PreferredModel:           srcConv.PreferredModel,
+		PreferredConnectorID:     srcConv.PreferredConnectorID,
+		AutoCompact:              srcConv.AutoCompact,
+		InstructionOverride:      srcConv.InstructionOverride,
+		InstructionsDisabled:     srcConv.InstructionsDisabled,
+		OptInPrivateInstructions: srcConv.OptInPrivateInstructions,
+	})
+	if err != nil {
+		writeErrForStore(w, err)
+		return
+	}
+
+	oldToNewMsgID := make(map[string]string, len(srcMsgs))
+	for _, m := range srcMsgs {
+		copied := m
+		copied.ID = ""
+		copied.ConversationID = newConv.ID
+		copied.ProjectID = dstProjID
+		saved, aerr := dstBackend.AppendMessage(r.Context(), copied)
+		if aerr != nil {
+			_, _ = dstBackend.DeleteConversation(r.Context(), dstProjID, newConv.ID)
+			writeErrForStore(w, aerr)
+			return
+		}
+		oldToNewMsgID[m.ID] = saved.ID
+	}
+	for _, cp := range srcCPs {
+		copiedCP := cp
+		copiedCP.ID = ""
+		copiedCP.ConversationID = newConv.ID
+		copiedCP.ProjectID = dstProjID
+		if mapped, ok := oldToNewMsgID[cp.CoveredUntilMessageID]; ok {
+			copiedCP.CoveredUntilMessageID = mapped
+		}
+		_, _ = dstBackend.SaveCheckpoint(r.Context(), copiedCP)
+	}
+
+	if _, derr := srcBackend.DeleteConversation(r.Context(), srcProjID, convID); derr != nil {
+		_ = derr
+	}
+	if s.OnItemDeleted != nil {
+		s.OnItemDeleted(r.Context(), userID, "conversation", convID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conversation":      newConv,
+		"source_project_id": srcProjID,
+		"target_project_id": dstProjID,
+	})
+}
+
 // HandleDeleteConversation handles DELETE /v1/chat/conversations/{conversationId}.
 func (s *Service) HandleDeleteConversation(w http.ResponseWriter, r *http.Request) {
 	userID, ok := s.requireBrowserUser(w, r)
@@ -493,6 +616,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		TruncateFromMessageID string                    `json:"truncate_from_message_id"`
 		ActiveDocument        *struct {
 			Kind     string `json:"kind"`
+			Language string `json:"language"`
 			Title    string `json:"title"`
 			FilePath string `json:"file_path"`
 			Content  string `json:"content"`
@@ -695,8 +819,11 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	var writeMu sync.Mutex
 	seq := 0
 	sendEvent := func(eventName string, payload map[string]any) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		seq++
 		payload["seq"] = seq
 		payload["turn_id"] = turnID
@@ -707,6 +834,31 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b)
 		flusher.Flush()
 	}
+
+	// Send periodic SSE keepalive comments so reverse proxies (Caddy/Cloudflare/nginx)
+	// and mobile networks do not drop idle HTTP/2 streams during model loading, thinking,
+	// Docker sandbox runs, or tool approval waits.
+	keepaliveDone := make(chan struct{})
+	defer close(keepaliveDone)
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-keepaliveDone:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				writeMu.Lock()
+				if r.Context().Err() == nil {
+					_, _ = fmt.Fprint(w, ": keepalive\n\n")
+					flusher.Flush()
+				}
+				writeMu.Unlock()
+			}
+		}
+	}()
 
 	sendEvent("connection_selected", map[string]any{
 		"connector_id":    req.ConnectorID,
@@ -926,6 +1078,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			fenceHint = "```slides (with `---` between slides)"
 		} else if docKind == "html" {
 			fenceHint = "```html"
+		} else if docKind == "code" {
+			lang := strings.TrimSpace(req.ActiveDocument.Language)
+			if lang == "" {
+				lang = "text"
+			}
+			fenceHint = "```" + lang
 		}
 		var docBuf strings.Builder
 		fmt.Fprintf(&docBuf, "The user currently has an open %s document in the Live Canvas", docKind)
@@ -942,9 +1100,28 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		canvasHints = append(canvasHints, "Connected sandboxed files are available. When creating Markdown documents or slide decks, you can discover user images (.png, .jpg, .jpeg, .webp) with lma_files__list and embed them directly using standard Markdown image syntax like ![caption](relative/path/to/image.png).")
 	}
 
+	var userFilePrefs files.UserFilePreferences
+	if s.Files != nil {
+		if prefs, perr := s.Files.GetUserFilePreferences(r.Context(), userID); perr == nil {
+			userFilePrefs = prefs
+		}
+	}
+	defaultExecConnID := ""
+	if len(execFilesConnIDs) > 0 {
+		defaultExecConnID = execFilesConnIDs[0]
+		if userFilePrefs.DefaultConnectorID != "" {
+			for _, id := range execFilesConnIDs {
+				if id == userFilePrefs.DefaultConnectorID {
+					defaultExecConnID = id
+					break
+				}
+			}
+		}
+	}
+
 	var sandboxAttachedFiles []string
-	if s.Files != nil && len(execFilesConnIDs) > 0 {
-		execConnID := execFilesConnIDs[0]
+	if s.Files != nil && defaultExecConnID != "" {
+		execConnID := defaultExecConnID
 		seenAtt := make(map[string]bool)
 		addAtt := func(atts []datastore.AttachmentRef) {
 			for _, att := range atts {
@@ -971,11 +1148,11 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(sandboxAttachedFiles) > 0 {
 			canvasHints = append(canvasHints, fmt.Sprintf(
-				"Go/Python Docker sandbox execution (`lma_sandbox__run_go`, `lma_sandbox__run_python`) is enabled. Files attached to this chat are automatically staged into `/inputs/<path>` (read-only) and `/scratch/<path>` (writable): %s. You can also discover any other previously uploaded or existing files with `lma_files__list` and request attaching them via `input_files`.",
+				"Go and Python Docker sandbox execution (`lma_sandbox__run_go`, `lma_sandbox__run_python`) are BOTH enabled. When the user asks to run Go or Python code, you MUST actually call `lma_sandbox__run_go` (for Go) or `lma_sandbox__run_python` (for Python) instead of simulating or fabricating execution output, and never claim Go is unsupported. Write non-interactive code (pass values via args/constants instead of `fmt.Scanln`/`input()`). Files attached to this chat are automatically staged into `/inputs/<path>` (read-only) and `/scratch/<path>` (writable): %s. You can also discover any other previously uploaded or existing files with `lma_files__list` and request attaching them via `input_files`.",
 				strings.Join(sandboxAttachedFiles, ", "),
 			))
 		} else {
-			canvasHints = append(canvasHints, "Go/Python Docker sandbox execution (`lma_sandbox__run_go`, `lma_sandbox__run_python`) is enabled. You can discover previously uploaded or existing files in the user's sandboxed storage via `lma_files__list` and request attaching them into `/inputs/<path>` and `/scratch/<path>` via `input_files`.")
+			canvasHints = append(canvasHints, "Go and Python Docker sandbox execution (`lma_sandbox__run_go`, `lma_sandbox__run_python`) are BOTH enabled. When the user asks to run Go or Python code, you MUST actually call `lma_sandbox__run_go` (for Go) or `lma_sandbox__run_python` (for Python) instead of simulating or fabricating execution output, and never claim Go is unsupported. Write non-interactive code (pass values via args/constants instead of `fmt.Scanln`/`input()`). You can discover previously uploaded or existing files in the user's sandboxed storage via `lma_files__list` and request attaching them into `/inputs/<path>` and `/scratch/<path>` via `input_files`.")
 		}
 	}
 	if len(canvasHints) > 0 && len(ollamaMessages) > 0 {
@@ -988,8 +1165,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		ollamaMessages = append(ollamaMessages[:lastIdx], append([]map[string]any{hintMsg}, ollamaMessages[lastIdx:]...)...)
 	}
 
-	if s.Files != nil && len(execFilesConnIDs) > 0 {
-		ollamaTools, toolMap = registerSandboxExecTools(ollamaTools, toolMap, execFilesConnIDs[0])
+	if s.Files != nil && defaultExecConnID != "" {
+		ollamaTools, toolMap = registerSandboxExecTools(ollamaTools, toolMap, defaultExecConnID)
 	}
 	if builtinDefs, builtinMap := s.resolveBuiltinTools(req.AllowedTools); len(builtinDefs) > 0 {
 		if toolMap == nil {
@@ -1158,7 +1335,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 
 		if len(writableFilesConns) > 0 {
 			defaultWriteConnID := defaultFilesConnID
-			if !writableFilesConns[defaultWriteConnID] {
+			if userFilePrefs.DefaultConnectorID != "" && writableFilesConns[userFilePrefs.DefaultConnectorID] {
+				defaultWriteConnID = userFilePrefs.DefaultConnectorID
+			} else if !writableFilesConns[defaultWriteConnID] {
 				for _, id := range filesConnIDs {
 					if writableFilesConns[id] {
 						defaultWriteConnID = id
@@ -1746,7 +1925,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 						toolErr = derr
 					} else {
 						if fileKey == "" {
-							fileKey = fmt.Sprintf("images/downloaded-%d%s", time.Now().Unix(), imgExt)
+							fileKey = fmt.Sprintf("downloaded-%d%s", time.Now().Unix(), imgExt)
 						} else {
 							lower := strings.ToLower(fileKey)
 							hasImgExt := false
@@ -1759,6 +1938,11 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 							if !hasImgExt {
 								fileKey += imgExt
 							}
+						}
+						if userFilePrefs.DefaultSaveDir != "" && targetConnID == userFilePrefs.DefaultConnectorID && !strings.HasPrefix(fileKey, userFilePrefs.DefaultSaveDir+"/") && !strings.Contains(fileKey, "/") {
+							fileKey = userFilePrefs.DefaultSaveDir + "/" + fileKey
+						} else if !strings.Contains(fileKey, "/") && userFilePrefs.DefaultSaveDir != "" && userFilePrefs.DefaultConnectorID == "" {
+							fileKey = userFilePrefs.DefaultSaveDir + "/" + fileKey
 						}
 						writtenEntry, ferr := s.Files.WriteBytesForTool(turnCtx, actor, targetConnID, fileKey, imgData, conv.ID, "lma_files__download_image")
 						if ferr != nil {
@@ -1781,6 +1965,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				if fileKey == "" || targetConnID == "" || !writableFilesConns[targetConnID] {
 					toolErr = errors.New("write access is not enabled for the selected file connector")
 				} else {
+					if userFilePrefs.DefaultSaveDir != "" && !strings.Contains(fileKey, "/") && (userFilePrefs.DefaultConnectorID == "" || targetConnID == userFilePrefs.DefaultConnectorID) {
+						fileKey = userFilePrefs.DefaultSaveDir + "/" + fileKey
+					}
 					writtenEntry, ferr := s.Files.WriteFileForTool(turnCtx, actor, targetConnID, fileKey, fileContent, conv.ID)
 					if ferr != nil {
 						toolErr = ferr
@@ -1946,7 +2133,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				toolOut, toolErr = s.invokeOpenCodeTool(turnCtx, actor, req.OpenCodeSession, spec, tc.Function.Arguments)
 			} else if prefetched[tcIdx].ok {
 				toolOut, toolErr = prefetched[tcIdx].out, prefetched[tcIdx].err
-			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments, sandboxAttachedFiles); handled {
+			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments, sandboxAttachedFiles, userFilePrefs.DefaultSaveDir); handled {
 				toolOut, toolErr = out, serr
 			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments); handled {
 				toolOut, toolErr = out, berr

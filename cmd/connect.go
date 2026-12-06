@@ -349,6 +349,35 @@ func newConnectCommand() *cobra.Command {
 			if cmd.Flags().Changed("max-vram-percent") || os.Getenv("LMA_MAX_VRAM_PERCENT") != "" {
 				maxVRAMPct = v.GetInt("max-vram-percent")
 			}
+			watchFilesPath := filesCfgPath
+			if watchFilesPath == "" && (!filesExplicit || enableFiles) {
+				if defPath, err := files.DefaultConfigPath(); err == nil {
+					watchFilesPath = defPath
+				}
+			}
+			watchOpenCodePath := opencodeCfgPath
+			if watchOpenCodePath == "" && (!opencodeExplicit || enableOpenCode) {
+				if defPath, err := opencode.DefaultConfigPath(); err == nil {
+					watchOpenCodePath = defPath
+				}
+			}
+			watchWebPath := webCfgPath
+			if watchWebPath == "" && (!webExplicit || enableWeb) {
+				if defPath, err := webmcp.DefaultConfigPath(); err == nil {
+					watchWebPath = defPath
+				}
+			}
+			allowRemotePluginEdit := true
+			if profiles.AllowRemotePluginEdit != nil {
+				allowRemotePluginEdit = *profiles.AllowRemotePluginEdit
+			}
+			if cmd.Flags().Changed("allow-remote-plugin-edit") || os.Getenv("LMA_ALLOW_REMOTE_PLUGIN_EDIT") != "" {
+				allowRemotePluginEdit = v.GetBool("allow-remote-plugin-edit")
+			}
+			allowRemoteConfigEdit := profiles.AllowRemoteConfigEdit
+			if cmd.Flags().Changed("allow-remote-config-edit") || os.Getenv("LMA_ALLOW_REMOTE_CONFIG_EDIT") != "" {
+				allowRemoteConfigEdit = v.GetBool("allow-remote-config-edit")
+			}
 			agent, err := connector.NewAgent(connector.AgentConfig{
 				ServerURL:         serverURL,
 				ConnectorID:       cred.ConnectorID,
@@ -376,29 +405,16 @@ func newConnectCommand() *cobra.Command {
 					}
 					return profiles.AllowRemotePluginInstall
 				}(),
+				DisableRemotePluginEdit:  !allowRemotePluginEdit,
+				AllowRemoteConfigEdit:    allowRemoteConfigEdit,
+				FilesConfigPath:          watchFilesPath,
+				OpenCodeConfigPath:       watchOpenCodePath,
+				WebConfigPath:            watchWebPath,
 				DisableRemoteUpdate:      v.GetBool("no-remote-update"),
 				DataStore:                ls,
 			})
 			if err != nil {
 				return err
-			}
-			watchFilesPath := filesCfgPath
-			if watchFilesPath == "" && (!filesExplicit || enableFiles) {
-				if defPath, err := files.DefaultConfigPath(); err == nil {
-					watchFilesPath = defPath
-				}
-			}
-			watchOpenCodePath := opencodeCfgPath
-			if watchOpenCodePath == "" && (!opencodeExplicit || enableOpenCode) {
-				if defPath, err := opencode.DefaultConfigPath(); err == nil {
-					watchOpenCodePath = defPath
-				}
-			}
-			watchWebPath := webCfgPath
-			if watchWebPath == "" && (!webExplicit || enableWeb) {
-				if defPath, err := webmcp.DefaultConfigPath(); err == nil {
-					watchWebPath = defPath
-				}
 			}
 			watchPluginsDir := ""
 			if enablePlugins {
@@ -441,6 +457,8 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().String("plugins-dir", "", "optional directory containing plugin YAML files")
 	cmd.Flags().String("skills-dir", "", "optional directory containing local SKILL.md files (default ~/.config/lma/skills)")
 	cmd.Flags().Bool("allow-remote-plugin-install", false, "opt-in: allow the connector owner to install/enable/disable/uninstall plugins remotely from the Plugin Store UI")
+	cmd.Flags().Bool("allow-remote-plugin-edit", true, "allow the connector owner to view/edit/validate installed plugin YAML files from the browser (default true)")
+	cmd.Flags().Bool("allow-remote-config-edit", false, "opt-in: allow the connector owner to view/edit/validate web.yaml, files.yaml, and opencode.yaml from the browser")
 	cmd.Flags().Bool("no-remote-update", false, "disable owner-triggered remote CLI self-update and restart on this connector")
 	cmd.Flags().String("profile", "", "local profile name")
 	cmd.Flags().String("server", "", "API base URL override (must match profile credential origin)")
@@ -454,7 +472,7 @@ func newConnectCommand() *cobra.Command {
 		"data", "data-config",
 		"web", "web-config",
 		"opencode", "opencode-config",
-		"plugins", "plugins-dir", "skills-dir", "allow-remote-plugin-install", "no-remote-update",
+		"plugins", "plugins-dir", "skills-dir", "allow-remote-plugin-install", "allow-remote-plugin-edit", "allow-remote-config-edit", "no-remote-update",
 		"profile", "server", "device-name", "capacity", "heartbeat-interval",
 	} {
 		_ = v.BindPFlag(key, cmd.Flags().Lookup(key))

@@ -81,6 +81,11 @@ type AgentConfig struct {
 	PluginsDir               string
 	SkillsDir                string
 	AllowRemotePluginInstall bool
+	DisableRemotePluginEdit  bool
+	AllowRemoteConfigEdit    bool
+	FilesConfigPath          string
+	OpenCodeConfigPath       string
+	WebConfigPath            string
 	DisableRemoteUpdate      bool
 }
 
@@ -373,12 +378,14 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	}
 
 	var pluginsCap *tunnel.PluginsCapability
-	if strings.TrimSpace(a.cfg.PluginsDir) != "" || strings.TrimSpace(a.cfg.SkillsDir) != "" {
+	if strings.TrimSpace(a.cfg.PluginsDir) != "" || strings.TrimSpace(a.cfg.SkillsDir) != "" || a.cfg.AllowRemoteConfigEdit {
 		pluginsCap = &tunnel.PluginsCapability{
-			Enabled:            true,
-			AllowRemoteInstall: a.cfg.AllowRemotePluginInstall,
-			Installed:          plugins.ListInstalledSummaries(a.cfg.PluginsDir),
-			Skills:             plugins.CollectLocalSkills(a.cfg.PluginsDir, a.cfg.SkillsDir, a.log),
+			Enabled:               true,
+			AllowRemoteInstall:    a.cfg.AllowRemotePluginInstall,
+			AllowRemoteEdit:       !a.cfg.DisableRemotePluginEdit,
+			AllowRemoteConfigEdit: a.cfg.AllowRemoteConfigEdit,
+			Installed:             plugins.ListInstalledSummaries(a.cfg.PluginsDir),
+			Skills:                plugins.CollectLocalSkills(a.cfg.PluginsDir, a.cfg.SkillsDir, a.log),
 		}
 	}
 
@@ -958,14 +965,58 @@ func (a *Agent) handleMCPPromptGetStream(parentCtx context.Context, stream *yamu
 	_ = tunnel.StreamBodyToChunks(stream, bytes.NewReader(payload), 16*1024)
 }
 
+func atomicWriteConfigYAML(destPath, content string) error {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return err
+	}
+	tmp := destPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, destPath)
+}
+
+func (a *Agent) resolveConfigPath(kind string) (string, string, error) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "web":
+		p := strings.TrimSpace(a.cfg.WebConfigPath)
+		if p == "" {
+			var err error
+			p, err = webmcp.DefaultConfigPath()
+			if err != nil {
+				return "", "", err
+			}
+		}
+		return p, "web.yaml", nil
+	case "files":
+		p := strings.TrimSpace(a.cfg.FilesConfigPath)
+		if p == "" {
+			var err error
+			p, err = files.DefaultConfigPath()
+			if err != nil {
+				return "", "", err
+			}
+		}
+		return p, "files.yaml", nil
+	case "opencode":
+		p := strings.TrimSpace(a.cfg.OpenCodeConfigPath)
+		if p == "" {
+			var err error
+			p, err = opencode.DefaultConfigPath()
+			if err != nil {
+				return "", "", err
+			}
+		}
+		return p, "opencode.yaml", nil
+	default:
+		return "", "", fmt.Errorf("unsupported config kind %q", kind)
+	}
+}
+
 func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
 	reqID := env.RequestID
 	if reqID == "" {
 		reqID = uuid.NewString()
-	}
-	if !a.cfg.AllowRemotePluginInstall || strings.TrimSpace(a.cfg.PluginsDir) == "" {
-		writeStreamErr(stream, tunnel.StreamPluginManage, reqID, gen, tunnel.ErrCodeForbidden, "remote plugin install is disabled on this connector; start with 'lma connect --allow-remote-plugin-install' to opt in")
-		return
 	}
 	var req plugins.RemoteManageRequest
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -975,8 +1026,30 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 
 	dir := a.cfg.PluginsDir
 	action := strings.ToLower(strings.TrimSpace(req.Action))
+
+	switch action {
+	case "get_plugin", "save_plugin":
+		if a.cfg.DisableRemotePluginEdit || strings.TrimSpace(dir) == "" {
+			writeStreamErr(stream, tunnel.StreamPluginManage, reqID, gen, tunnel.ErrCodeForbidden, "remote plugin YAML editing is disabled on this connector")
+			return
+		}
+	case "get_config", "save_config":
+		if !a.cfg.AllowRemoteConfigEdit {
+			writeStreamErr(stream, tunnel.StreamPluginManage, reqID, gen, tunnel.ErrCodeForbidden, "remote config editing is disabled on this connector; opt in with 'allow_remote_config_edit: true' in ~/.config/lma/config.yaml or 'lma connect --allow-remote-config-edit'")
+			return
+		}
+	default:
+		if !a.cfg.AllowRemotePluginInstall || strings.TrimSpace(dir) == "" {
+			writeStreamErr(stream, tunnel.StreamPluginManage, reqID, gen, tunnel.ErrCodeForbidden, "remote plugin install is disabled on this connector; start with 'lma connect --allow-remote-plugin-install' to opt in")
+			return
+		}
+	}
+
 	var targetID string
+	var respYAML string
+	var respConfigKind, respConfigName string
 	var opErr error
+	reloadPlugins := false
 
 	switch action {
 	case "install":
@@ -998,6 +1071,166 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		targetID = p.ID
 		destPath := filepath.Join(dir, p.ID+".yaml")
 		opErr = plugins.SaveFile(destPath, p)
+		reloadPlugins = opErr == nil
+
+	case "get_plugin":
+		targetID = strings.TrimSpace(req.ID)
+		if targetID == "" || strings.ContainsAny(targetID, "/\\..") {
+			opErr = errors.New("invalid plugin id")
+			break
+		}
+		path := filepath.Join(dir, targetID+".yaml")
+		if _, statErr := os.Stat(path); statErr != nil {
+			path = filepath.Join(dir, targetID+".yml")
+		}
+		rawBytes, rerr := os.ReadFile(path)
+		if rerr != nil {
+			opErr = fmt.Errorf("read plugin %q: %w", targetID, rerr)
+			break
+		}
+		respYAML = string(rawBytes)
+
+	case "save_plugin":
+		targetID = strings.TrimSpace(req.ID)
+		if targetID == "" || strings.ContainsAny(targetID, "/\\..") {
+			opErr = errors.New("invalid plugin id")
+			break
+		}
+		val := plugins.ValidateRemoteYAML("plugin", targetID, req.YAMLManifest)
+		if !val.OK {
+			opErr = errors.New(strings.Join(val.Errors, "; "))
+			break
+		}
+		p, err := plugins.ParseYAML(req.YAMLManifest)
+		if err != nil {
+			opErr = err
+			break
+		}
+		if missing := plugins.CheckDependencies(p); len(missing) > 0 {
+			opErr = plugins.FormatMissingDependenciesError(missing)
+			break
+		}
+		path := filepath.Join(dir, targetID+".yaml")
+		if _, statErr := os.Stat(filepath.Join(dir, targetID+".yml")); statErr == nil {
+			if _, statYaml := os.Stat(path); statYaml != nil {
+				path = filepath.Join(dir, targetID+".yml")
+			}
+		}
+		opErr = atomicWriteConfigYAML(path, req.YAMLManifest)
+		reloadPlugins = opErr == nil
+
+	case "get_config":
+		cfgPath, cfgName, perr := a.resolveConfigPath(req.ConfigKind)
+		if perr != nil {
+			opErr = perr
+			break
+		}
+		respConfigKind = strings.ToLower(strings.TrimSpace(req.ConfigKind))
+		respConfigName = cfgName
+		rawBytes, rerr := os.ReadFile(cfgPath)
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				respYAML = ""
+			} else {
+				opErr = rerr
+			}
+			break
+		}
+		respYAML = string(rawBytes)
+
+	case "save_config":
+		cfgKind := strings.ToLower(strings.TrimSpace(req.ConfigKind))
+		cfgPath, cfgName, perr := a.resolveConfigPath(cfgKind)
+		if perr != nil {
+			opErr = perr
+			break
+		}
+		respConfigKind = cfgKind
+		respConfigName = cfgName
+		val := plugins.ValidateRemoteYAML(cfgKind, "", req.YAMLManifest)
+		if !val.OK {
+			opErr = errors.New(strings.Join(val.Errors, "; "))
+			break
+		}
+		// Write to a temporary file and test-load locally before replacing the real config!
+		tmpPath := cfgPath + ".validate.tmp"
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+			opErr = err
+			break
+		}
+		if err := os.WriteFile(tmpPath, []byte(req.YAMLManifest), 0o600); err != nil {
+			opErr = err
+			break
+		}
+		switch cfgKind {
+		case "web":
+			wcfg, lerr := webmcp.LoadConfig(tmpPath)
+			if lerr != nil {
+				_ = os.Remove(tmpPath)
+				opErr = lerr
+				break
+			}
+			var srv *webmcp.Server
+			if wcfg.Enabled {
+				var serr error
+				srv, serr = webmcp.NewServer(wcfg, nil, nil)
+				if serr != nil {
+					_ = os.Remove(tmpPath)
+					opErr = serr
+					break
+				}
+			}
+			if err := os.Rename(tmpPath, cfgPath); err != nil {
+				_ = os.Remove(tmpPath)
+				opErr = err
+				break
+			}
+			a.SetWebMCP(srv)
+		case "files":
+			fcfg, _, lerr := files.LoadEffectiveConfig(tmpPath, files.FlagOverrides{}, os.Getenv)
+			if lerr != nil {
+				_ = os.Remove(tmpPath)
+				opErr = lerr
+				break
+			}
+			sb, serr := files.NewSandbox(fcfg, nil)
+			if serr != nil {
+				_ = os.Remove(tmpPath)
+				opErr = serr
+				break
+			}
+			if err := os.Rename(tmpPath, cfgPath); err != nil {
+				_ = sb.Close()
+				_ = os.Remove(tmpPath)
+				opErr = err
+				break
+			}
+			if prev := a.SetFileSandbox(sb); prev != nil {
+				time.AfterFunc(15*time.Second, func() { _ = prev.Close() })
+			}
+		case "opencode":
+			ocfg, lerr := opencode.LoadConfig(tmpPath)
+			if lerr != nil {
+				_ = os.Remove(tmpPath)
+				opErr = lerr
+				break
+			}
+			mgr, merr := opencode.NewWorkspaceManager(ocfg)
+			if merr != nil {
+				_ = os.Remove(tmpPath)
+				opErr = merr
+				break
+			}
+			if err := os.Rename(tmpPath, cfgPath); err != nil {
+				_ = mgr.Close()
+				_ = os.Remove(tmpPath)
+				opErr = err
+				break
+			}
+			if prev := a.SetOpenCodeWorkspace(mgr); prev != nil {
+				time.AfterFunc(15*time.Second, func() { _ = prev.Close() })
+			}
+		}
 
 	case "enable", "disable":
 		targetID = strings.TrimSpace(req.ID)
@@ -1016,6 +1249,7 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		}
 		p.Enabled = action == "enable"
 		opErr = plugins.SaveFile(path, p)
+		reloadPlugins = opErr == nil
 
 	case "uninstall":
 		targetID = strings.TrimSpace(req.ID)
@@ -1032,6 +1266,7 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		if !removed {
 			opErr = fmt.Errorf("plugin %q not found", targetID)
 		}
+		reloadPlugins = opErr == nil
 
 	default:
 		opErr = fmt.Errorf("unsupported plugin action %q", req.Action)
@@ -1042,20 +1277,23 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		return
 	}
 
-	// Hot-reload plugins and push updated catalog to the API immediately!
-	res := plugins.LoadDir(dir, a.log)
-	if a.cfg.PluginRunner != nil {
-		a.cfg.PluginRunner.Reload(res.CommandPlugins())
+	if reloadPlugins && strings.TrimSpace(dir) != "" {
+		res := plugins.LoadDir(dir, a.log)
+		if a.cfg.PluginRunner != nil {
+			a.cfg.PluginRunner.Reload(res.CommandPlugins())
+		}
+		go a.pushCatalogUpdate()
+		a.log.Info("remote plugin action applied", "action", action, "plugin_id", targetID, "loaded", len(res.Plugins), "attempted", res.Total)
 	}
-	go a.pushCatalogUpdate()
-
-	a.log.Info("remote plugin action applied", "action", action, "plugin_id", targetID, "loaded", len(res.Plugins), "attempted", res.Total)
 
 	respPayload := plugins.RemoteManageResponse{
-		OK:        true,
-		PluginID:  targetID,
-		Action:    action,
-		Installed: plugins.ListInstalledSummaries(dir),
+		OK:           true,
+		PluginID:     targetID,
+		ConfigKind:   respConfigKind,
+		ConfigName:   respConfigName,
+		YAMLManifest: respYAML,
+		Action:       action,
+		Installed:    plugins.ListInstalledSummaries(dir),
 	}
 	raw, _ := json.Marshal(respPayload)
 	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamPluginManage, tunnel.StreamEnvelope{

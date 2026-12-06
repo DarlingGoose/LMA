@@ -277,6 +277,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := files.MigratePreferences(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := mcp.Migrate(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -599,10 +603,19 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			return srv.Auth, nil
 		},
 	}
+	fileShareStore := &files.FileShareStore{DB: db}
+	if err := files.MigrateFileShares(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate file shares: %w", err)
+	}
 	filesSvc := files.Service{
-		Connectors: tunnel.Store{DB: db},
-		Hub:        hub,
-		Policy:     policy,
+		DB:              db,
+		Connectors:      tunnel.Store{DB: db},
+		Hub:             hub,
+		Policy:          policy,
+		FileShares:      fileShareStore,
+		ShareUsers:      store,
+		ShareWorkspaces: fileShareWorkspaceAdapter{store: workspaceSvc.Store},
 		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
 		},
@@ -737,6 +750,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/plugins/store/{slug}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleDelete},
 		&mserve.Endpoint{Path: "/v1/plugins/store/{slug}/install", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleInstall},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/plugins/manage", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginStoreSvc.HandleRemoteManage},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/configs/validate", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginStoreSvc.HandleValidateRemoteYAML},
 		&mserve.Endpoint{Path: "/v1/skills", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleListSkills},
 		&mserve.Endpoint{Path: "/v1/skills", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleCreateSkill},
 		&mserve.Endpoint{Path: "/v1/skills/{slug}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleUpdateSkill},
@@ -816,6 +830,8 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/queue/policy", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: schedSvc.HandleSavePolicy},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/queue", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: schedSvc.HandleGetQueue},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/queue/{itemId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: schedSvc.HandleCancelQueueItem},
+		&mserve.Endpoint{Path: "/v1/files/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleGetPreferences},
+		&mserve.Endpoint{Path: "/v1/files/preferences", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleSetPreferences},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleList},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleDelete},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/files/quota", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleQuota},
@@ -916,6 +932,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/conversations", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCreateConversation},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetConversation},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUpdateConversation},
+		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/move", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleMoveConversation},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleDeleteConversation},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/messages", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleStreamTurn},
 		&mserve.Endpoint{Path: "/v1/chat/conversations/{conversationId}/compact/preview", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCompactPreview},
@@ -938,6 +955,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/search/reindex", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleReindex},
 		&mserve.Endpoint{Path: "/v1/chat/instructions", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetInstructions},
 		&mserve.Endpoint{Path: "/v1/chat/instructions", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveInstructions},
+		&mserve.Endpoint{Path: "/v1/files/shares", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleListFileShares},
+		&mserve.Endpoint{Path: "/v1/files/shares", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleCreateFileShare},
+		&mserve.Endpoint{Path: "/v1/files/shares/{shareId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: filesSvc.HandleRevokeFileShare},
 		&mserve.Endpoint{Path: "/v1/chat/instructions/history", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleClearInstructionsHistory},
 		&mserve.Endpoint{Path: "/v1/chat/memories", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleListMemories},
 		&mserve.Endpoint{Path: "/v1/chat/memories", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleCreateMemory},
@@ -1036,6 +1056,23 @@ func isNativeBearerPath(r *http.Request) bool {
 func isWebSocketUpgrade(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") ||
 		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
+type fileShareWorkspaceAdapter struct {
+	store workspace.Store
+}
+
+func (a fileShareWorkspaceAdapter) GetWorkspaceNameForMember(ctx context.Context, workspaceID, userID string) (string, error) {
+	list, err := a.store.ListWorkspacesForUser(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	for _, ws := range list {
+		if ws.ID == workspaceID {
+			return ws.Name, nil
+		}
+	}
+	return "", errors.New("workspace not found")
 }
 
 type chatSkillAdapter struct {

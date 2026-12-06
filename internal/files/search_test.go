@@ -77,3 +77,21 @@ func TestSandboxSearchContentAndStat(t *testing.T) {
 		t.Fatalf("unexpected dir stat: %+v", dst)
 	}
 }
+
+func TestPathWithinPrefix(t *testing.T) {
+	if !PathWithinPrefix("family/recipes/pasta.md", "family") {
+		t.Fatal("expected family/recipes/pasta.md within family")
+	}
+	if !PathWithinPrefix("family", "family") {
+		t.Fatal("expected exact prefix match")
+	}
+	if PathWithinPrefix("family-taxes/2025.pdf", "family") {
+		t.Fatal("must not match sibling prefix family-taxes")
+	}
+	if PathWithinPrefix("../etc/passwd", "family") {
+		t.Fatal("must reject path traversal")
+	}
+	if !PathWithinPrefix("anything/here.txt", ".") {
+		t.Fatal("root '.' prefix should allow any sanitized relative path")
+	}
+}
