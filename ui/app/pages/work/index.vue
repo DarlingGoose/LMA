@@ -16,30 +16,25 @@ const {
 const objective = ref('')
 const constraintsText = ref('')
 const workMode = ref<'general' | 'coding' | 'review'>('general')
-const codingAutonomy = ref<'read_only' | 'suggest' | 'implement' | 'autonomous'>('suggest')
+const codingAutonomy = ref<'suggest'>('suggest')
 const targetRepo = ref('')
-const targetPR = ref('')
+const targetPR = ref<number | undefined>()
 const reliabilityMode = ref<'off' | 'fast' | 'balanced' | 'strict'>('fast')
-const maxModelCalls = ref(20)
+const maxModelCalls = ref(40)
 const submitting = ref(false)
 
-const workModeOptions = [
+const allWorkModeOptions = [
   { label: 'General Workflow (research, docs, data, repo tasks)', value: 'general' },
-  { label: 'Isolated Coding (patch / implement / test in sandbox)', value: 'coding' },
-  { label: 'Agentic PR Code Review (read-only evidence audit)', value: 'review' },
+  { label: 'Coding patch proposal (isolated snapshot)', value: 'coding' },
+  { label: 'PR review draft (read-only)', value: 'review' },
 ]
-
-const autonomyOptions = [
-  { label: 'Read-only (no edits)', value: 'read_only' },
-  { label: 'Suggest (default: unified diff patch only)', value: 'suggest' },
-  { label: 'Implement (approved edits in isolated session)', value: 'implement' },
-  { label: 'Autonomous (bounded edit/test/repair in isolation)', value: 'autonomous' },
-]
+const supportedModes = computed(() => capabilities.value?.supported_workflow_modes ?? ['general'])
+const workModeOptions = computed(() => allWorkModeOptions.filter(option => supportedModes.value.includes(option.value as 'general' | 'coding' | 'review')))
 
 watch(workMode, (m) => {
-  if (m === 'review') codingAutonomy.value = 'read_only'
-  else if (m === 'coding') codingAutonomy.value = 'suggest'
+  if (m === 'coding') codingAutonomy.value = 'suggest'
 })
+watch(supportedModes, modes => { if (!modes.includes(workMode.value)) workMode.value = 'general' })
 
 const onlineConnectors = computed(() =>
   (connectors.value || []).filter(c => c.connected && !c.draining),
@@ -74,6 +69,9 @@ function statusColor(status: string): 'neutral' | 'info' | 'warning' | 'success'
 
 async function refresh() {
   await fetchCapabilities()
+  if (capabilities.value?.max_model_calls_limit && maxModelCalls.value > capabilities.value.max_model_calls_limit) {
+    maxModelCalls.value = capabilities.value.max_model_calls_limit
+  }
   if (activeProject.value?.id && capabilities.value?.enabled) {
     await listRuns(activeProject.value.id)
   }
@@ -87,16 +85,19 @@ async function handleSubmit() {
       .split('\n')
       .map(s => s.trim())
       .filter(Boolean)
-    if (workMode.value !== 'general') {
-      constraints.push(`work_mode=${workMode.value}`, `autonomy=${codingAutonomy.value}`)
-      if (targetRepo.value.trim()) constraints.push(`repo=${targetRepo.value.trim()}`)
-      if (workMode.value === 'review' && targetPR.value.trim()) constraints.push(`pr=${targetPR.value.trim()}`)
+    const workflow = workMode.value === 'general' ? undefined : {
+      mode: workMode.value,
+      repo_id: targetRepo.value.trim(),
+      ...(workMode.value === 'review'
+        ? { pr_number: Number(targetPR.value), autonomy: 'read_only' as const }
+        : { autonomy: codingAutonomy.value }),
     }
     const created = await createRun(activeProject.value.id, {
       objective: objective.value.trim(),
       constraints,
+      workflow,
       reliability_mode: reliabilityMode.value,
-      budget: { max_model_calls: maxModelCalls.value },
+      max_model_calls: capabilities.value?.max_model_calls_limit ? maxModelCalls.value : undefined,
       idempotency_key: `ui-${Date.now()}`,
     })
     if (created) {
@@ -111,7 +112,12 @@ async function handleSubmit() {
 
 watch(
   () => activeProject.value?.id,
-  async (pid) => {
+  async (pid, previous) => {
+    if (previous && pid !== previous) {
+      targetRepo.value = ''
+      targetPR.value = undefined
+      workMode.value = 'general'
+    }
     if (pid && capabilities.value?.enabled) {
       await listRuns(pid)
     }
@@ -165,6 +171,15 @@ onMounted(refresh)
     />
 
     <UAlert
+      v-else-if="capabilities?.enabled && !supportedModes.includes('coding') && !supportedModes.includes('review')"
+      color="info"
+      variant="subtle"
+      icon="i-lucide-info"
+      title="Coding and PR review workflows are not available on this server"
+      description="General workflows are available. Coding and review appear here after their execution services are configured."
+    />
+
+    <UAlert
       v-if="storageMode?.mode === 'local' && isLocalOffline"
       color="warning"
       variant="subtle"
@@ -200,25 +215,23 @@ onMounted(refresh)
               :disabled="isLocalOffline"
             />
           </UFormField>
-          <UFormField v-if="workMode !== 'general'" label="Autonomy Level (remote writes require separate approval)">
-            <USelect
-              v-model="codingAutonomy"
-              :items="autonomyOptions"
-              value-key="value"
-              label-key="label"
-              :disabled="isLocalOffline || workMode === 'review'"
-            />
-          </UFormField>
         </div>
 
         <div v-if="workMode !== 'general'" class="grid gap-4 sm:grid-cols-2">
           <UFormField label="Target Repository (local label or immutable Git repo ID)">
-            <UInput v-model="targetRepo" placeholder="e.g., demo-repo or gh-repo-123456" :disabled="isLocalOffline" />
+            <UInput v-model="targetRepo" placeholder="e.g., demo-repo or gh-repo-123456" :disabled="isLocalOffline" required />
           </UFormField>
           <UFormField v-if="workMode === 'review'" label="Pull Request Number">
-            <UInput v-model="targetPR" placeholder="e.g., 42" :disabled="isLocalOffline" />
+            <UInput v-model.number="targetPR" type="number" min="1" step="1" placeholder="e.g., 42" :disabled="isLocalOffline" required />
           </UFormField>
         </div>
+
+        <p v-if="workMode === 'coding'" class="text-xs text-muted">
+          This mode proposes a patch from inspected code. It does not apply edits or run tests.
+        </p>
+        <p v-if="workMode === 'review'" class="text-xs text-muted">
+          This mode reads the selected PR snapshot and drafts a report. Review findings before sharing them.
+        </p>
 
         <UFormField label="Objective" required>
           <UTextarea
@@ -229,16 +242,13 @@ onMounted(refresh)
           />
         </UFormField>
 
-        <UFormField label="Constraints (optional, one per line)">
-          <UTextarea
-            v-model="constraintsText"
-            :rows="2"
-            placeholder="e.g., Cite observed file paths only&#10;Do not modify repository files"
-            :disabled="isLocalOffline"
-          />
-        </UFormField>
-
-        <div class="grid gap-4 sm:grid-cols-2">
+        <details class="rounded-lg border border-default p-3">
+          <summary class="cursor-pointer font-medium">Advanced settings</summary>
+          <div class="mt-4 space-y-4">
+          <UFormField label="Constraints (optional, one per line)">
+            <UTextarea v-model="constraintsText" :rows="2" placeholder="e.g., Cite observed file paths only" :disabled="isLocalOffline" />
+          </UFormField>
+          <div class="grid gap-4 sm:grid-cols-2">
           <UFormField label="Reliability Mode">
             <USelect
               v-model="reliabilityMode"
@@ -249,16 +259,18 @@ onMounted(refresh)
             />
           </UFormField>
 
-          <UFormField label="Max Model Calls">
+          <UFormField v-if="capabilities?.max_model_calls_limit" label="Max Model Calls">
             <UInput
               v-model.number="maxModelCalls"
               type="number"
               min="1"
-              max="100"
+              :max="capabilities?.max_model_calls_limit || 40"
               :disabled="isLocalOffline"
             />
           </UFormField>
-        </div>
+          </div>
+          </div>
+        </details>
 
         <div class="flex items-center justify-between pt-2">
           <p class="text-xs text-muted">
@@ -268,7 +280,7 @@ onMounted(refresh)
             type="submit"
             icon="i-lucide-play"
             :loading="submitting"
-            :disabled="!objective.trim() || !activeProject?.id || isLocalOffline"
+            :disabled="!objective.trim() || !activeProject?.id || isLocalOffline || (capabilities?.max_model_calls_limit && (!Number.isInteger(maxModelCalls) || maxModelCalls < 1 || maxModelCalls > capabilities.max_model_calls_limit)) || (workMode !== 'general' && (!targetRepo.trim() || !supportedModes.includes(workMode))) || (workMode === 'review' && (!Number.isInteger(Number(targetPR)) || Number(targetPR) < 1))"
           >
             Create Run
           </UButton>

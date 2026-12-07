@@ -1,6 +1,11 @@
 # Headless LMA Ollama Connector for Kubernetes (RFC 8628 + Non-Root + Outbound Only)
-# Uses the single lma-api image with command overridden to `lma ollama connect`.
+# Uses the dedicated lma-connector image.
 # No inbound Service or public port is exposed.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lma-connector
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -30,15 +35,15 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: enroll
-          image: ghcr.io/darlinggoose/lma-api:latest
-          command: ["lma", "auth", "login", "--device", "--server", "https://lma.darlinggoose.com", "--profile", "prod"]
+          image: ghcr.io/darlinggoose/lma-connector:latest
+          args: ["auth", "login", "--device", "--server", "https://lma.darlinggoose.com", "--profile", "prod"]
           env:
             - name: XDG_CONFIG_HOME
               value: /var/lib/lma-creds
@@ -76,25 +81,26 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: connector
-          image: ghcr.io/darlinggoose/lma-api:latest
-          command:
-            - lma
-            - ollama
-            - connect
-            - --profile
-            - prod
-            - --ollama-url
-            - http://ollama.lma-connector.svc.cluster.local:11434
+          image: ghcr.io/darlinggoose/lma-connector:latest
+          args: ["connect", "--no-remote-update"]
           env:
             - name: XDG_CONFIG_HOME
               value: /var/lib/lma-creds
+            - name: LMA_SERVER_URL
+              value: https://lma.darlinggoose.com
+            - name: LMA_OLLAMA_URL
+              value: http://ollama.lma-connector.svc.cluster.local:11434
+            - name: LMA_ALLOW_REMOTE_OLLAMA
+              value: "true"
+            - name: LMA_CAPACITY
+              value: "2"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -108,6 +114,4 @@ spec:
           persistentVolumeClaim:
             claimName: lma-connector-creds
 ---
-# Mode B Alternative: Projected Kubernetes Secret mount (NO subPath so kubelet atomic symlink rotation works!).
-# Mount `secretName: lma-connector-secret` at `/run/secrets/lma` (defaultMode: 0440) and pass
-# `--credential-file /run/secrets/lma/credential.json`. Never put tokens in Helm values or env vars.
+# Mode B alternative is in headless-connector-secret.yaml. Apply one Deployment mode.

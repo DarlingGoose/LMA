@@ -32,6 +32,10 @@ const {
 } = useModelPreferences()
 
 const devices = ref<DeviceRecord[]>([])
+const editingExpiryId = ref('')
+const savingExpiryId = ref('')
+const confirmNeverId = ref('')
+const expiryDraft = ref('')
 const selectedConnectorId = ref('')
 const models = ref<OllamaModelInfo[]>([])
 const modelsLoading = ref(false)
@@ -624,6 +628,45 @@ async function revokeDevice(id: string) {
   }
 }
 
+function expiryLabel(device: DeviceRecord): string {
+  if (device.expiry_policy === 'never') return 'Never expires (not recommended)'
+  if (!device.expires_at) return 'Expiry unavailable'
+  const date = new Date(device.expires_at)
+  if (Number.isNaN(date.getTime())) return 'Expiry unavailable'
+  const label = date.toLocaleString()
+  if (date.getTime() <= Date.now()) return `Expired ${label}`
+  if (date.getTime() - Date.now() < 14 * 24 * 60 * 60 * 1000) return `Expires soon: ${label}`
+  return `Expires ${label}`
+}
+
+function beginEditExpiry(device: DeviceRecord) {
+  editingExpiryId.value = device.id
+  confirmNeverId.value = ''
+  const date = device.expires_at ? new Date(device.expires_at) : new Date(Date.now() + 90 * 24 * 60 * 60 * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  expiryDraft.value = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+async function saveExpiry(id: string, never = false) {
+  const date = never ? null : new Date(expiryDraft.value)
+  if (!never && (!date || Number.isNaN(date.getTime()) || date.getTime() <= Date.now() + 5 * 60 * 1000)) {
+    toast.add({ title: 'Choose a future date', description: 'Expiry must be more than five minutes away.', color: 'error' })
+    return
+  }
+  savingExpiryId.value = id
+  try {
+    await api.request('/v1/devices', { method: 'PATCH', body: { id, expires_at: never ? 0 : date!.toISOString() } })
+    toast.add({ title: never ? 'Device set to never expire' : 'Device expiry updated', color: 'success' })
+    editingExpiryId.value = ''
+    confirmNeverId.value = ''
+    await loadDevices()
+  } catch (e) {
+    toast.add({ title: 'Expiry update failed', description: String(e), color: 'error' })
+  } finally {
+    savingExpiryId.value = ''
+  }
+}
+
 async function removeDevice(id: string) {
   try {
     await api.request('/v1/devices', { method: 'DELETE', query: { id, purge: 'true' } })
@@ -720,6 +763,9 @@ onMounted(async () => {
           <p class="text-muted">Keep chats and memories encrypted on your own machine.</p>
         </div>
       </div>
+      <p class="mt-3 text-xs text-muted">
+        Capacity limits concurrent requests, not Linux processes. Start with 1 on a laptop, 2 on a desktop, or 4 on a workstation after checking memory and latency. Set it with <code class="font-mono">lma connect --capacity 1</code>, or use <code class="font-mono">lma service install --capacity 1</code> to start at login.
+      </p>
     </UCard>
 
     <div class="grid gap-6 lg:grid-cols-2">
@@ -1253,14 +1299,30 @@ onMounted(async () => {
               <code class="font-mono text-highlighted" :title="d.id">{{ d.id.slice(0, 8) }}</code>
               <span v-if="d.device_name" class="font-medium text-highlighted truncate">{{ d.device_name }}</span>
               <UBadge v-if="d.revoked_at" color="neutral" variant="subtle" size="xs">Revoked</UBadge>
+              <UBadge v-else-if="d.expires_at && new Date(d.expires_at).getTime() <= Date.now()" color="error" variant="soft" size="xs">Expired</UBadge>
               <UBadge v-else color="success" variant="soft" size="xs">Active</UBadge>
             </div>
             <p class="text-muted">
               Authorized {{ new Date(d.created_at).toLocaleString() }}
               <span class="hidden sm:inline font-mono"> · {{ d.id }}</span>
             </p>
+            <p :class="d.expiry_policy === 'never' || (d.expires_at && new Date(d.expires_at).getTime() - Date.now() < 14 * 24 * 60 * 60 * 1000) ? 'text-warning' : 'text-muted'">
+              {{ expiryLabel(d) }}
+            </p>
+            <div v-if="editingExpiryId === d.id" class="space-y-2 pt-2">
+              <label class="block text-muted" :for="`device-expiry-${d.id}`">New expiry date and time (up to 10 years ahead)</label>
+              <input :id="`device-expiry-${d.id}`" v-model="expiryDraft" type="datetime-local" class="w-full rounded-md border border-default bg-default px-2 py-1.5 text-sm text-default" />
+              <p class="text-muted">No expiry leaves this device credential valid until you revoke it. This is not recommended, especially on shared or unattended machines.</p>
+              <div class="flex flex-wrap gap-2">
+                <UButton size="xs" :loading="savingExpiryId === d.id" @click="saveExpiry(d.id)">Save date</UButton>
+                <UButton v-if="confirmNeverId !== d.id" size="xs" color="warning" variant="outline" @click="confirmNeverId = d.id">Set no expiry (0)</UButton>
+                <UButton v-else size="xs" color="warning" :loading="savingExpiryId === d.id" @click="saveExpiry(d.id, true)">Confirm no expiry</UButton>
+                <UButton size="xs" color="neutral" variant="ghost" @click="editingExpiryId = ''; confirmNeverId = ''">Cancel</UButton>
+              </div>
+            </div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
+            <UButton v-if="!d.revoked_at && (!d.expires_at || new Date(d.expires_at).getTime() > Date.now())" size="xs" color="neutral" variant="soft" label="Edit expiry" @click="beginEditExpiry(d)" />
             <UButton
               v-if="!d.revoked_at"
               size="xs"

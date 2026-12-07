@@ -1,11 +1,17 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/DarlingGoose/lma/internal/connector"
 )
 
 func TestLoadCredentialFileSecurityAndProjectedSecretReload(t *testing.T) {
@@ -52,6 +58,12 @@ func TestLoadCredentialFileSecurityAndProjectedSecretReload(t *testing.T) {
 	if _, err := LoadCredentialFile(goodPath, "https://lma.darlinggoose.com"); err == nil {
 		t.Fatal("expected expired credential to be rejected")
 	}
+	if err := os.WriteFile(goodPath, []byte(strings.Repeat("x", 16<<10+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCredentialFile(goodPath, "https://lma.darlinggoose.com"); err == nil {
+		t.Fatal("expected oversized credential file to be rejected")
+	}
 
 	// 5. Simulate Kubernetes projected Secret atomic symlink rotation (no subPath mount).
 	v1Dir := filepath.Join(dir, "..data_v1")
@@ -80,5 +92,82 @@ func TestLoadCredentialFileSecurityAndProjectedSecretReload(t *testing.T) {
 	got2, err := LoadCredentialFile(mountedFile, "https://lma.darlinggoose.com")
 	if err != nil || got2.AccessToken != "lma_dev_secret2_rotated" {
 		t.Fatalf("v2 rotated projected secret reload failed: %+v err=%v", got2, err)
+	}
+}
+
+func TestProjectedCredentialIsUsedByTunnelAndReloaded(t *testing.T) {
+	var received []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = append(received, r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "credential.json")
+	write := func(token, id string) {
+		t.Helper()
+		b, err := json.Marshal(ProjectedCredential{ConnectorID: id, ServerOrigin: srv.URL, AccessToken: token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("first-token", "conn-1")
+	cred, provider, err := connectorCredential(path, "", "default", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := connector.NewAgent(connector.AgentConfig{
+		ServerURL: srv.URL, ConnectorID: cred.ConnectorID, Token: cred.AccessToken,
+		TokenProvider: provider, EnableOllama: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.Run(context.Background()); err == nil {
+		t.Fatal("expected server rejection")
+	}
+	write("rotated-token", "conn-1")
+	if err := agent.Run(context.Background()); err == nil {
+		t.Fatal("expected server rejection")
+	}
+	if len(received) != 2 || received[0] != "Bearer first-token" || received[1] != "Bearer rotated-token" {
+		t.Fatalf("tunnel did not use projected credential rotation: %v", received)
+	}
+	write("new-token", "conn-2")
+	if err := agent.Run(context.Background()); err == nil {
+		t.Fatal("connector ID change must be rejected")
+	}
+	if len(received) != 2 {
+		t.Fatal("changed connector ID reached the server")
+	}
+}
+
+func TestOllamaConnectUsesCredentialFileEnvironment(t *testing.T) {
+	var auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "credential.json")
+	b, err := json.Marshal(ProjectedCredential{ConnectorID: "conn-env", ServerOrigin: srv.URL, AccessToken: "env-file-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("LMA_SERVER_URL", srv.URL)
+	t.Setenv("LMA_CREDENTIAL_FILE", path)
+	cmd := newOllamaConnectCommand()
+	cmd.SetArgs(nil)
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("expected test server to reject the tunnel")
+	}
+	if auth != "Bearer env-file-token" {
+		t.Fatalf("connector did not send mounted credential: %q", auth)
 	}
 }

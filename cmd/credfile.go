@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strings"
@@ -34,8 +35,14 @@ func LoadCredentialFile(path, expectedOrigin string) (ProjectedCredential, error
 	if strings.TrimSpace(path) == "" {
 		return ProjectedCredential{}, errors.New("credential file path is required")
 	}
-	// Follow Kubernetes projected Secret symlinks to the target regular file, then validate it.
-	info, err := os.Stat(path)
+	// Opening first makes the mode check and read refer to the same target even
+	// if Kubernetes swaps a projected Secret symlink concurrently.
+	f, err := os.Open(path)
+	if err != nil {
+		return ProjectedCredential{}, fmt.Errorf("open credential file: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return ProjectedCredential{}, fmt.Errorf("stat credential file: %w", err)
 	}
@@ -48,9 +55,13 @@ func LoadCredentialFile(path, expectedOrigin string) (ProjectedCredential, error
 		return ProjectedCredential{}, fmt.Errorf("credential file %s has overly permissive mode %04o (must not be group-writable or world-accessible)", path, perm)
 	}
 
-	raw, err := os.ReadFile(path)
+	const maxCredentialBytes = 16 << 10
+	raw, err := io.ReadAll(io.LimitReader(f, maxCredentialBytes+1))
 	if err != nil {
 		return ProjectedCredential{}, fmt.Errorf("read credential file: %w", err)
+	}
+	if len(raw) > maxCredentialBytes {
+		return ProjectedCredential{}, errors.New("credential file exceeds 16 KiB")
 	}
 	var cred ProjectedCredential
 	if err := json.Unmarshal(raw, &cred); err != nil {
@@ -71,4 +82,32 @@ func LoadCredentialFile(path, expectedOrigin string) (ProjectedCredential, error
 		return ProjectedCredential{}, fmt.Errorf("credential origin mismatch: file bound to %q, refusing to send to %q", cred.ServerOrigin, expectedOrigin)
 	}
 	return cred, nil
+}
+
+// connectorCredential selects the projected Secret when configured, otherwise
+// retains the existing profile credential behavior. The callback revalidates
+// the file before each reconnect and keeps the logical connector ID stable.
+func connectorCredential(path, credPath, profile, serverURL string) (ProjectedCredential, func() (string, error), error) {
+	if strings.TrimSpace(path) == "" {
+		cred, err := loadBoundCredential(credPath, profile, serverURL)
+		if err != nil {
+			return ProjectedCredential{}, nil, err
+		}
+		return ProjectedCredential{ConnectorID: cred.ConnectorID, AccessToken: cred.AccessToken}, nil, nil
+	}
+	cred, err := LoadCredentialFile(path, serverURL)
+	if err != nil {
+		return ProjectedCredential{}, nil, err
+	}
+	refresh := func() (string, error) {
+		updated, err := LoadCredentialFile(path, serverURL)
+		if err != nil {
+			return "", err
+		}
+		if updated.ConnectorID != cred.ConnectorID {
+			return "", errors.New("credential file changed connector_id; restart with the new connector")
+		}
+		return updated.AccessToken, nil
+	}
+	return cred, refresh, nil
 }

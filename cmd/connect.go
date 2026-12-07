@@ -159,7 +159,7 @@ func newConnectCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cred, err := loadBoundCredential(credPath, profile, serverURL)
+			cred, tokenProvider, err := connectorCredential(v.GetString("credential-file"), credPath, profile, serverURL)
 			if err != nil {
 				return err
 			}
@@ -379,40 +379,41 @@ func newConnectCommand() *cobra.Command {
 				allowRemoteConfigEdit = v.GetBool("allow-remote-config-edit")
 			}
 			agent, err := connector.NewAgent(connector.AgentConfig{
-				ServerURL:         serverURL,
-				ConnectorID:       cred.ConnectorID,
-				Token:             cred.AccessToken,
-				DeviceName:        v.GetString("device-name"),
-				ClientVersion:     effectiveCLIVersion(),
-				Capacity:          v.GetInt("capacity"),
-				HeartbeatInterval: v.GetDuration("heartbeat-interval"),
-				Logger:            logger,
-				EnableOllama:      enableOllama,
-				OllamaURL:         v.GetString("ollama-url"),
-				AllowRemoteOllama: v.GetBool("allow-remote-ollama"),
+				ServerURL:                  serverURL,
+				ConnectorID:                cred.ConnectorID,
+				Token:                      cred.AccessToken,
+				TokenProvider:              tokenProvider,
+				DeviceName:                 v.GetString("device-name"),
+				ClientVersion:              effectiveCLIVersion(),
+				Capacity:                   v.GetInt("capacity"),
+				HeartbeatInterval:          v.GetDuration("heartbeat-interval"),
+				Logger:                     logger,
+				EnableOllama:               enableOllama,
+				OllamaURL:                  v.GetString("ollama-url"),
+				AllowRemoteOllama:          v.GetBool("allow-remote-ollama"),
 				MaxRAMPercent:              maxRAMPct,
 				MaxVRAMPercent:             maxVRAMPct,
 				DisableAutoUnloadOnGPUBusy: !v.GetBool("auto-unload-on-gpu-busy"),
-				FileSandbox:              sb,
-				MCPManager:               mgr,
-				WebMCP:                   webSrv,
-				OpenCodeWorkspace:        ocMgr,
-				PluginRunner:             pluginRunner,
-				PluginsDir:               pluginsDir,
-				SkillsDir:                skillsDir,
+				FileSandbox:                sb,
+				MCPManager:                 mgr,
+				WebMCP:                     webSrv,
+				OpenCodeWorkspace:          ocMgr,
+				PluginRunner:               pluginRunner,
+				PluginsDir:                 pluginsDir,
+				SkillsDir:                  skillsDir,
 				AllowRemotePluginInstall: func() bool {
 					if cmd.Flags().Changed("allow-remote-plugin-install") || os.Getenv("LMA_ALLOW_REMOTE_PLUGIN_INSTALL") != "" {
 						return v.GetBool("allow-remote-plugin-install")
 					}
 					return profiles.AllowRemotePluginInstall
 				}(),
-				DisableRemotePluginEdit:  !allowRemotePluginEdit,
-				AllowRemoteConfigEdit:    allowRemoteConfigEdit,
-				FilesConfigPath:          watchFilesPath,
-				OpenCodeConfigPath:       watchOpenCodePath,
-				WebConfigPath:            watchWebPath,
-				DisableRemoteUpdate:      v.GetBool("no-remote-update"),
-				DataStore:                ls,
+				DisableRemotePluginEdit: !allowRemotePluginEdit,
+				AllowRemoteConfigEdit:   allowRemoteConfigEdit,
+				FilesConfigPath:         watchFilesPath,
+				OpenCodeConfigPath:      watchOpenCodePath,
+				WebConfigPath:           watchWebPath,
+				DisableRemoteUpdate:     v.GetBool("no-remote-update"),
+				DataStore:               ls,
 			})
 			if err != nil {
 				return err
@@ -464,6 +465,7 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().Bool("no-remote-update", false, "disable owner-triggered remote CLI self-update and restart on this connector")
 	cmd.Flags().String("profile", "", "local profile name")
 	cmd.Flags().String("server", "", "API base URL override (must match profile credential origin)")
+	cmd.Flags().String("credential-file", "", "read device credential from a mounted JSON file (LMA_CREDENTIAL_FILE)")
 	cmd.Flags().String("device-name", "", "display name for this connector")
 	cmd.Flags().Int("capacity", 4, "maximum concurrent streams handled by this connector")
 	cmd.Flags().Duration("heartbeat-interval", 5*time.Second, "capability and health heartbeat interval")
@@ -475,7 +477,7 @@ func newConnectCommand() *cobra.Command {
 		"web", "web-config",
 		"opencode", "opencode-config",
 		"plugins", "plugins-dir", "skills-dir", "allow-remote-plugin-install", "allow-remote-plugin-edit", "allow-remote-config-edit", "no-remote-update",
-		"profile", "server", "device-name", "capacity", "heartbeat-interval",
+		"profile", "server", "credential-file", "device-name", "capacity", "heartbeat-interval",
 	} {
 		_ = v.BindPFlag(key, cmd.Flags().Lookup(key))
 	}

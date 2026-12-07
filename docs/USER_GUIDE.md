@@ -10,12 +10,22 @@ Download the archive for your OS/architecture from GitHub Releases and verify `S
 - **Desktop browser flow**: `lma auth login` (uses `https://lma-api.darlinggoose.com` by default; pass `--server <api-url>` if self-hosting)
 - **Headless server / Kubernetes (RFC 8628)**: `lma auth login --device --profile prod` — open the printed URL on any signed-in device and approve the one-time user code.
 
+Device credentials expire after 90 days by default. **Devices & Models → Authenticated CLI Devices** shows the expiry and lets the owner choose a future date (up to ten years ahead), or `0` for no expiry with an explicit warning. No expiry is not recommended because a copied credential remains usable until revoked. Changing the expiry updates server policy immediately for new connections; active tunnels are rechecked within one minute. It does not replace a connector's token. A token that has expired or been revoked must be re-enrolled with `lma auth login` and the connector restarted. A running connector also keeps its token in memory, so signing in again does not hot reload it; restart `lma-connect.service` after re-enrollment. Docker and Kubernetes connector containers likewise need a restart after credential replacement.
+
 ## 3. Connect Local Services
 
 - **Ollama models**: `lma connect --ollama` (or `lma ollama connect`)
 - **MCP servers & local gateway**: `lma mcp add ...`, `lma connect --mcp`, `lma mcp serve` for local IDE/agent consumption, and `lma plugin auth login <id>` / `lma mcp auth login <id>` for per-user OAuth 2.1 + PKCE logins stored in encrypted hosted or local `lma data` storage (see [`docs/PLUGIN_OAUTH.md`](PLUGIN_OAUTH.md)).
 - **Sandboxed local files**: `lma files setup` -> `lma files connect` -> inspect local tamper-evident audit with `lma files audit --verify`.
 - **Private local data store**: `lma data setup --encrypt` -> `lma data connect` (or `lma connect --data`). Back up with `lma data backup` and restore with `lma data restore`. Note that backups created before a retention expiry or manual deletion may still contain older data until you rotate or delete those backup files.
+
+### Start the Linux connector automatically
+
+After signing in and configuring local services, run `lma service install` (or `lma service install --profile <name> --capacity 1`). This installs a systemd **user** service for `lma connect`, enables it at login, and starts it immediately. It uses the same user credentials and connector configuration as an interactive `lma connect`; no token is copied into the service file. The default capacity is 4 concurrent requests; `--capacity` sets the connector limit and re-running install updates and restarts the service. Check it with `systemctl --user status lma-connect.service` and view logs with `journalctl --user -u lma-connect.service`. Run `lma service remove` to stop and remove it.
+
+The user service starts when that user logs in. If it must start at machine boot before login, an administrator can enable lingering for that account with `loginctl enable-linger <username>`. Keep the installed `lma` binary at the same path: the service points to the binary used for installation. Re-run `lma service install` after moving the binary. This option requires Linux with systemd and a working user service manager; it does not install the hosted API or frontend.
+
+`--capacity` limits concurrent requests on the connector, not Linux processes. For interactive use, run `lma connect --capacity 1` (or `lma ollama connect --capacity 1`). Start with **1** for a CPU-only or single-GPU laptop; use **2** for a desktop with enough memory to hold the model and parallel context; increase to **4** only after measuring memory and latency on a workstation. Keep LMA capacity at or below Ollama's `OLLAMA_NUM_PARALLEL`. The per-device queue policy can further lower `max_active`, but cannot exceed the connector's advertised capacity. See [capacity guidance](CAPACITY_AND_RESIDENCY.md).
 
 ## 4. Public Overview, Guided Setup, & Dashboard
 

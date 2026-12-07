@@ -11,8 +11,19 @@ LMA supports RFC 8628 Device Authorization (`POST /v1/auth/device/authorize`, `G
 
 ## Persistence Modes & Rotation
 
-- **Mode A — Dedicated Writable Volume (PVC)**: Stores `config.yaml` and `credentials.json` (`0600`) on a single-writer volume (`replicas: 1`, `strategy: Recreate`). Rotated credentials (`POST /v1/auth/cli/token/rotate`) are written atomically before expiry and survive pod restarts.
-- **Mode B — Read-Only Projected Secret (`--credential-file`)**: Mount the Secret directory WITHOUT `subPath` (`defaultMode: 0440`, `fsGroup: 65532`). `LoadCredentialFile` validates regular-file type, strict permissions (`perm & 0027 == 0`), canonical `server_origin`, and expiry, and picks up kubelet's atomic `..data` symlink updates automatically on reconnect.
+- **Mode A — Dedicated Writable Volume (PVC)**: Stores `config.yaml` and `credentials.json` (`0600`) on a single-writer volume (`replicas: 1`, `strategy: Recreate`). The connector restarts with the same device identity after pod replacement. Re-enroll before the device token expires; the CLI does not currently rotate it automatically.
+- **Mode B — Read-Only Projected Secret (`--credential-file` or `LMA_CREDENTIAL_FILE`)**: Use [`headless-connector-secret.yaml`](../deploy/k8s/headless-connector-secret.yaml) instead of the PVC Deployment. Mount the whole Secret directory without `subPath` (`defaultMode: 0440`, `fsGroup: 10001`). The CLI validates regular-file type, permissions, canonical `server_origin`, and optional expiry. It re-reads the file before each reconnect, including when the server closes a tunnel after token rotation. A new `connector_id` needs a pod restart.
+
+To create a projected credential from a local enrollment, run the following on the trusted machine that owns the CLI profile. The file contains a bearer credential; keep it out of Git and terminal output:
+
+```sh
+umask 077
+mkdir -p connector-secrets
+jq -e --arg profile prod '.profiles[$profile] | {connector_id, server_origin: .server_url, access_token, expires_at}' ~/.config/lma/credentials.json > connector-secrets/credential.json
+chmod 0600 connector-secrets/credential.json
+```
+
+For Compose, set `LMA_CONNECTOR_SECRETS_DIR` to the absolute path of `connector-secrets` and `LMA_CONNECTOR_USER` to the file owner's numeric UID:GID (`id -u` and `id -g`). For Kubernetes, create the Secret from that file using your normal secret management flow, then apply the Secret-backed Deployment. Keep the Secret namespace restricted because its contents grant connector access. The `expires_at` field may be omitted if the server's device expiry policy is managed separately; server authorization remains authoritative.
 
 ## Revocation & Re-Enrollment
 

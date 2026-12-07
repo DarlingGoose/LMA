@@ -74,6 +74,8 @@ export interface WorkCapabilities {
   enabled: boolean
   supported_formats: string[]
   features: string[]
+  supported_workflow_modes?: Array<'general' | 'coding' | 'review'>
+  max_model_calls_limit?: number
 }
 
 export interface WorkflowBudget {
@@ -139,6 +141,7 @@ export interface WorkflowRun {
       require_independent_verifier?: boolean
     }
     budget: WorkflowBudget
+    template?: { template_id: string; template_version: string; template_hash?: string }
   }
   created_at: string
   updated_at: string
@@ -158,6 +161,41 @@ export interface WorkflowTaskState {
   updated_at: string
 }
 
+export interface WorkflowPlanTask {
+  id: string
+  name: string
+  kind: string
+  capability?: { capability_id: string }
+  expected_output: { output_name: string; media_type: string }
+}
+
+export interface WorkflowPlan {
+  revision: number
+  tasks: WorkflowPlanTask[]
+}
+
+export interface WorkflowAttempt {
+  id: string
+  task_id: string
+  status: string
+  validation_status: string
+  source_coverage: string
+  error_message?: string
+  reliability_report?: {
+    checks?: Array<{ validator: string; status: string; summary?: string }>
+    extracted_claims?: number
+  }
+}
+
+export interface WorkflowApproval {
+  id: string
+  task_id: string
+  capability_id: string
+  target?: string
+  reason: string
+  expires_at: string
+}
+
 export interface WorkflowEvent {
   sequence: number
   event_id: string
@@ -175,6 +213,13 @@ export interface CreateWorkRunInput {
   constraints?: string[]
   reliability_mode?: 'off' | 'fast' | 'balanced' | 'strict'
   budget?: Partial<WorkflowBudget>
+  max_model_calls?: number
+  workflow?: {
+    mode: 'coding' | 'review'
+    repo_id: string
+    pr_number?: number
+    autonomy?: CodingAutonomyLevel
+  }
   idempotency_key?: string
 }
 
@@ -186,6 +231,9 @@ export function useWorkflow() {
   const runs = useState<WorkflowRun[]>('work-runs', () => [])
   const currentRun = useState<WorkflowRun | null>('work-current-run', () => null)
   const currentTasks = useState<WorkflowTaskState[]>('work-current-tasks', () => [])
+  const currentPlan = useState<WorkflowPlan | null>('work-current-plan', () => null)
+  const currentAttempts = useState<WorkflowAttempt[]>('work-current-attempts', () => [])
+  const currentApprovals = useState<WorkflowApproval[]>('work-current-approvals', () => [])
   const events = useState<WorkflowEvent[]>('work-events', () => [])
   const lastSequence = useState<number>('work-last-seq', () => 0)
   const loading = useState<boolean>('work-loading', () => false)
@@ -197,6 +245,9 @@ export function useWorkflow() {
     runs.value = []
     currentRun.value = null
     currentTasks.value = []
+    currentPlan.value = null
+    currentAttempts.value = []
+    currentApprovals.value = []
     events.value = []
     lastSequence.value = 0
     loading.value = false
@@ -264,15 +315,21 @@ export function useWorkflow() {
     loading.value = true
     error.value = ''
     try {
-      const res = await api.request<{ run: WorkflowRun; tasks: WorkflowTaskState[] }>(
+      const res = await api.request<{ run: WorkflowRun; tasks: WorkflowTaskState[]; plan?: WorkflowPlan; attempts?: WorkflowAttempt[]; approvals?: WorkflowApproval[] }>(
         `/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`,
       )
       currentRun.value = res.run ?? null
       currentTasks.value = Array.isArray(res.tasks) ? res.tasks : []
+      currentPlan.value = res.plan ?? null
+      currentAttempts.value = Array.isArray(res.attempts) ? res.attempts : []
+      currentApprovals.value = Array.isArray(res.approvals) ? res.approvals : []
     } catch (err) {
       error.value = extractApiError(err).message
       currentRun.value = null
       currentTasks.value = []
+      currentPlan.value = null
+      currentAttempts.value = []
+      currentApprovals.value = []
     } finally {
       loading.value = false
     }
@@ -426,6 +483,9 @@ export function useWorkflow() {
     runs,
     currentRun,
     currentTasks,
+    currentPlan,
+    currentAttempts,
+    currentApprovals,
     events,
     lastSequence,
     loading,

@@ -164,6 +164,8 @@ export interface DeviceRecord {
   id: string
   device_name: string
   created_at: string
+  expires_at?: string | null
+  expiry_policy?: 'default' | 'custom' | 'never'
   last_used_at?: string
   revoked_at?: string
 }

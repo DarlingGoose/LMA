@@ -40,9 +40,12 @@ var ErrRestartRequested = errors.New("connector restart requested after self-upd
 // AgentConfig configures a multi-service connector agent that can advertise
 // Ollama, local MCP servers, or both over one outbound WebSocket+yamux tunnel.
 type AgentConfig struct {
-	ServerURL         string
-	ConnectorID       string
-	Token             string
+	ServerURL   string
+	ConnectorID string
+	Token       string
+	// TokenProvider is called before each tunnel dial. It permits a projected
+	// Secret to rotate without retaining a stale token across reconnects.
+	TokenProvider     func() (string, error)
 	DeviceName        string
 	ClientVersion     string
 	Capacity          int
@@ -276,7 +279,15 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 			return nil
 		}
-		connected, err := a.connectOnce(runCtx)
+		token := a.cfg.Token
+		if a.cfg.TokenProvider != nil {
+			var err error
+			token, err = a.cfg.TokenProvider()
+			if err != nil {
+				return fmt.Errorf("reload connector credential: %w", err)
+			}
+		}
+		connected, err := a.connectOnce(runCtx, token)
 		if a.restartRequested.Load() {
 			return ErrRestartRequested
 		}
@@ -458,9 +469,9 @@ func (a *Agent) pushCatalogUpdate() {
 	_ = sendControlStream(ysess, tunnel.StreamMCPCatalog, gen, payload)
 }
 
-func (a *Agent) connectOnce(ctx context.Context) (bool, error) {
+func (a *Agent) connectOnce(ctx context.Context, token string) (bool, error) {
 	hdr := http.Header{}
-	hdr.Set("Authorization", "Bearer "+a.cfg.Token)
+	hdr.Set("Authorization", "Bearer "+token)
 
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	ws, resp, err := dialer.DialContext(ctx, a.wsURL, hdr)

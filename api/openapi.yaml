@@ -87,7 +87,27 @@ paths:
     get:
       operationId: listOwnDevices
       responses:
-        '200': { description: Own devices without token values }
+        '200': { description: Own devices with expires_at (null when expiry_policy is never), without token values }
+    patch:
+      operationId: updateOwnDeviceExpiry
+      description: Set an active owned device's expiry to an RFC3339 date more than five minutes and at most ten years ahead, or 0 for no expiry. No expiry is not recommended. Expired and revoked devices must be re-enrolled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, expires_at]
+              properties:
+                id: { type: string, format: uuid }
+                expires_at:
+                  oneOf:
+                    - { type: string, format: date-time }
+                    - { type: integer, enum: [0] }
+      responses:
+        '204': { description: Expiry updated }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
     delete:
       operationId: revokeOwnDevice
       parameters:
@@ -1661,7 +1681,7 @@ paths:
     get:
       operationId: getWorkCapabilities
       security: [{ browserSession: [] }, { appToken: [] }]
-      description: Advertises Work API schema version, enabled status, and supported artifact formats for older client discovery.
+      description: Advertises Work API schema version, enabled status, supported artifact formats, supported workflow modes, and server model-call limit. Coding and review modes appear only when the host has explicitly configured their execution services.
       responses:
         '200': { description: Work capability discovery payload }
   /v1/projects/{projectId}/runs:
@@ -1681,6 +1701,7 @@ paths:
     post:
       operationId: createProjectRun
       security: [{ browserSession: [] }, { appToken: [] }]
+      description: Accepts an optional typed `workflow` selection (`coding` suggest with repo_id, or read-only `review` with repo_id and pr_number). The server validates and persists the selected built-in plan. `max_model_calls` is an optional bounded override.
       parameters:
         - { name: projectId, in: path, required: true, schema: { type: string } }
       responses:
@@ -1699,7 +1720,7 @@ paths:
         - { name: projectId, in: path, required: true, schema: { type: string } }
         - { name: runId, in: path, required: true, schema: { type: string } }
       responses:
-        '200': { description: Scoped workflow run, active plan revision, and task states }
+        '200': { description: Scoped workflow run, active plan revision, task states, latest attempt summaries, and pending approvals bound to the authenticated principal }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
   /v1/projects/{projectId}/runs/{runId}/tasks:
@@ -1779,7 +1800,7 @@ paths:
     get:
       operationId: downloadProjectRunArtifact
       security: [{ browserSession: [] }, { appToken: [] }]
-      description: Authenticated attachment download for published verified artifacts only.
+      description: Authenticated attachment download for published artifacts or accepted run deliverable payloads only. Publication does not imply factual certainty.
       parameters:
         - { name: projectId, in: path, required: true, schema: { type: string } }
         - { name: runId, in: path, required: true, schema: { type: string } }
