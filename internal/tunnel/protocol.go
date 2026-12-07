@@ -176,10 +176,11 @@ type PluginsCapability struct {
 // DataCapability advertises a user-owned local private data connector without
 // exposing any host filesystem path.
 type DataCapability struct {
-	Healthy          bool  `json:"healthy"`
-	SchemaVersion    int   `json:"schema_version"`
-	EncryptedAtRest  bool  `json:"encrypted_at_rest"`
-	WriterGeneration int64 `json:"writer_generation"`
+	Healthy               bool  `json:"healthy"`
+	SchemaVersion         int   `json:"schema_version"`
+	WorkflowSchemaVersion int   `json:"workflow_schema_version,omitempty"`
+	EncryptedAtRest       bool  `json:"encrypted_at_rest"`
+	WriterGeneration      int64 `json:"writer_generation"`
 }
 
 // HardwareSummary reports owner-visible compute and storage preflight metrics
