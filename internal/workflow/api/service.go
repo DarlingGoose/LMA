@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/workflow"
 	"github.com/DarlingGoose/lma/internal/workflow/artifact"
 	"github.com/DarlingGoose/lma/internal/workflow/broker"
+	"github.com/DarlingGoose/lma/internal/workflow/domains/coding"
 	"github.com/DarlingGoose/lma/internal/workflow/events"
 	"github.com/DarlingGoose/lma/internal/workflow/recovery"
 	"github.com/DarlingGoose/lma/internal/workflow/security"
@@ -58,7 +60,12 @@ type ServiceConfig struct {
 	Auth              Authenticator
 	ServerBudgetCap   workflow.Budget
 	ServerConstraints *reliability.ServerConstraints
-	Clock             workflow.Clock
+	// Specialized modes are advertised only after their executor and capabilities
+	// have been wired by the host. A template label alone never enables a mode.
+	CodingEnabled bool
+	ReviewEnabled bool
+	Capabilities  workflow.CapabilityCatalog
+	Clock         workflow.Clock
 }
 
 // Service exposes project-scoped, versioned Work HTTP and SSE endpoints.
@@ -80,32 +87,71 @@ func NewService(cfg ServiceConfig) *Service {
 // CapabilitiesResponse advertises Work API schema version and feature flags for
 // backward-compatible discovery by older clients.
 type CapabilitiesResponse struct {
-	SchemaVersion    string   `json:"schema_version"`
-	Enabled          bool     `json:"enabled"`
-	SupportedFormats []string `json:"supported_formats"`
-	Features         []string `json:"features"`
+	SchemaVersion          string   `json:"schema_version"`
+	Enabled                bool     `json:"enabled"`
+	SupportedFormats       []string `json:"supported_formats"`
+	Features               []string `json:"features"`
+	SupportedWorkflowModes []string `json:"supported_workflow_modes"`
+	MaxModelCallsLimit     int      `json:"max_model_calls_limit"`
+}
+
+type runCheckSummary struct {
+	Validator string `json:"validator"`
+	Status    string `json:"status"`
+	Summary   string `json:"summary,omitempty"`
+}
+
+type runAttemptSummary struct {
+	ID                string `json:"id"`
+	TaskID            string `json:"task_id"`
+	Status            string `json:"status"`
+	ValidationStatus  string `json:"validation_status"`
+	SourceCoverage    string `json:"source_coverage"`
+	ErrorMessage      string `json:"error_message,omitempty"`
+	ReliabilityReport *struct {
+		Checks []runCheckSummary `json:"checks"`
+	} `json:"reliability_report,omitempty"`
+}
+
+type runApprovalSummary struct {
+	ID           string    `json:"id"`
+	TaskID       string    `json:"task_id"`
+	CapabilityID string    `json:"capability_id"`
+	Target       string    `json:"target,omitempty"`
+	Reason       string    `json:"reason"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+// WorkflowSelection is a typed, server-validated selection of a built-in plan.
+type WorkflowSelection struct {
+	Mode     string               `json:"mode"`
+	RepoID   string               `json:"repo_id"`
+	PRNumber int                  `json:"pr_number,omitempty"`
+	Autonomy coding.AutonomyLevel `json:"autonomy,omitempty"`
 }
 
 // CreateRunRequest is the strict JSON payload for POST /v1/projects/{projectId}/runs.
 type CreateRunRequest struct {
-	Objective            string                      `json:"objective"`
-	Constraints          []string                    `json:"constraints,omitempty"`
-	InitialInputs        []workflow.InputRef         `json:"initial_inputs,omitempty"`
-	Deliverables         []workflow.DeliverableSpec  `json:"deliverables,omitempty"`
+	Objective            string                       `json:"objective"`
+	Constraints          []string                     `json:"constraints,omitempty"`
+	InitialInputs        []workflow.InputRef          `json:"initial_inputs,omitempty"`
+	Deliverables         []workflow.DeliverableSpec   `json:"deliverables,omitempty"`
 	Template             *workflow.TemplateProvenance `json:"template,omitempty"`
-	ReliabilityMode      *reliability.Mode           `json:"reliability_mode,omitempty"`
-	ReliabilityProfile   *reliability.Profile        `json:"reliability_profile,omitempty"`
-	Budget               *workflow.Budget            `json:"budget,omitempty"`
-	IdempotencyKey       string                      `json:"idempotency_key,omitempty"`
-	ConversationOriginID string                      `json:"conversation_origin_id,omitempty"`
+	Workflow             *WorkflowSelection           `json:"workflow,omitempty"`
+	ReliabilityMode      *reliability.Mode            `json:"reliability_mode,omitempty"`
+	ReliabilityProfile   *reliability.Profile         `json:"reliability_profile,omitempty"`
+	Budget               *workflow.Budget             `json:"budget,omitempty"`
+	MaxModelCalls        *int                         `json:"max_model_calls,omitempty"`
+	IdempotencyKey       string                       `json:"idempotency_key,omitempty"`
+	ConversationOriginID string                       `json:"conversation_origin_id,omitempty"`
 }
 
 // CreateRunResponse returns durable run metadata asynchronously.
 type CreateRunResponse struct {
-	Run               workflow.Run       `json:"run"`
-	Deduplicated      bool               `json:"deduplicated,omitempty"`
-	EffectiveBudget   workflow.Budget    `json:"effective_budget"`
-	EffectivePolicy   reliability.Policy `json:"effective_policy"`
+	Run             workflow.Run       `json:"run"`
+	Deduplicated    bool               `json:"deduplicated,omitempty"`
+	EffectiveBudget workflow.Budget    `json:"effective_budget"`
+	EffectivePolicy reliability.Policy `json:"effective_policy"`
 }
 
 // ApprovalDecisionRequest is the strict payload for POST .../approvals/{approvalId}.
@@ -116,11 +162,20 @@ type ApprovalDecisionRequest struct {
 
 // HandleCapabilities serves GET /v1/work/capabilities.
 func (s *Service) HandleCapabilities(w http.ResponseWriter, _ *http.Request) {
+	modes := []string{"general"}
+	if s.cfg.Capabilities != nil && s.cfg.CodingEnabled {
+		modes = append(modes, "coding")
+	}
+	if s.cfg.Capabilities != nil && s.cfg.ReviewEnabled {
+		modes = append(modes, "review")
+	}
 	writeJSON(w, http.StatusOK, CapabilitiesResponse{
-		SchemaVersion:    workflow.SchemaVersion,
-		Enabled:          s.cfg.Enabled,
-		SupportedFormats: []string{"text/plain", "text/markdown", "application/json", "text/csv", "application/zip"},
-		Features:         []string{"durable_runs", "sse_cursor_replay", "single_use_approvals", "deterministic_artifacts"},
+		SchemaVersion:          workflow.SchemaVersion,
+		Enabled:                s.cfg.Enabled,
+		SupportedFormats:       []string{"text/plain", "text/markdown", "application/json", "text/csv", "application/zip"},
+		Features:               []string{"durable_runs", "sse_cursor_replay", "single_use_approvals", "deterministic_artifacts"},
+		SupportedWorkflowModes: modes,
+		MaxModelCallsLimit:     s.cfg.ServerBudgetCap.MaxModelCalls,
 	})
 }
 
@@ -154,6 +209,14 @@ func (s *Service) HandleCreateRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.Workflow != nil && req.Template != nil {
+		writeWorkflowError(w, workflow.FieldError(workflow.ErrCodeInvalidContract, "template", "template cannot be supplied with workflow selection"))
+		return
+	}
+	if req.Workflow != nil && (len(req.InitialInputs) > 0 || len(req.Deliverables) > 0) {
+		writeWorkflowError(w, workflow.FieldError(workflow.ErrCodeInvalidContract, "workflow", "selected workflows define their own inputs and deliverables"))
+		return
+	}
 
 	// Resolve reliability policy using existing reliability precedence (default Off unless explicitly selected).
 	var reqOverride *reliability.PolicyOverride
@@ -180,6 +243,15 @@ func (s *Service) HandleCreateRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		effBudget = security.EffectiveBudget(*req.Budget, s.cfg.ServerBudgetCap)
+	}
+	if req.MaxModelCalls != nil {
+		if *req.MaxModelCalls < 1 || *req.MaxModelCalls > s.cfg.ServerBudgetCap.MaxModelCalls {
+			writeWorkflowError(w, workflow.FieldError(workflow.ErrCodeInvalidArguments, "max_model_calls", "must be within the server model-call limit"))
+			return
+		}
+		if *req.MaxModelCalls < effBudget.MaxModelCalls {
+			effBudget.MaxModelCalls = *req.MaxModelCalls
+		}
 	}
 
 	storageMode := principal.StorageMode
@@ -226,7 +298,18 @@ func (s *Service) HandleCreateRun(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt: now,
 	}
 
-	created, isNew, err := s.cfg.Store.CreateRun(r.Context(), run, nil)
+	var initialPlan *workflow.PlanRevision
+	if req.Workflow != nil {
+		plan, err := s.planSelectedWorkflow(r.Context(), principal.AuthContext, run, *req.Workflow)
+		if err != nil {
+			writeWorkflowError(w, err)
+			return
+		}
+		initialPlan = &plan
+		run.Snapshot.Template = plan.Template
+		run.Snapshot.Deliverables = plan.Deliverables
+	}
+	created, isNew, err := s.cfg.Store.CreateRun(r.Context(), run, initialPlan)
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
@@ -285,7 +368,8 @@ func (s *Service) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 	}
 	vars := mux.Vars(r)
 	projectID, runID := vars["projectId"], vars["runId"]
-	if _, ok := s.authenticate(w, r, projectID, "runs:read"); !ok {
+	principal, ok := s.authenticate(w, r, projectID, "runs:read")
+	if !ok {
 		return
 	}
 	run, err := s.cfg.Store.GetRun(r.Context(), projectID, runID)
@@ -293,7 +377,43 @@ func (s *Service) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 		writeWorkflowError(w, err)
 		return
 	}
-	tasks, _ := s.cfg.Store.ListTaskStates(r.Context(), projectID, runID)
+	tasks, err := s.cfg.Store.ListTaskStates(r.Context(), projectID, runID)
+	if err != nil {
+		writeWorkflowError(w, err)
+		return
+	}
+	attempts, err := s.cfg.Store.ListAttempts(r.Context(), projectID, runID, "")
+	if err != nil {
+		writeWorkflowError(w, err)
+		return
+	}
+	latest := make(map[string]workflow.TaskAttempt, len(tasks))
+	for _, att := range attempts {
+		latest[att.ID] = att
+	}
+	attemptSummaries := make([]runAttemptSummary, 0, len(tasks))
+	for _, state := range tasks {
+		att, ok := latest[state.LatestAttemptID]
+		if !ok {
+			continue
+		}
+		summary := runAttemptSummary{ID: att.ID, TaskID: att.TaskID, Status: string(att.Status), ValidationStatus: string(att.ValidationStatus), SourceCoverage: string(att.SourceCoverage), ErrorMessage: att.ErrorMessage}
+		if att.ReliabilityReport != nil {
+			summary.ReliabilityReport = &struct {
+				Checks []runCheckSummary `json:"checks"`
+			}{Checks: make([]runCheckSummary, 0, len(att.ReliabilityReport.Checks))}
+			for _, check := range att.ReliabilityReport.Checks {
+				summary.ReliabilityReport.Checks = append(summary.ReliabilityReport.Checks, runCheckSummary{Validator: string(check.Validator), Status: string(check.Status), Summary: check.Summary})
+			}
+		}
+		attemptSummaries = append(attemptSummaries, summary)
+	}
+	approvals := make([]runApprovalSummary, 0)
+	if s.cfg.Approvals != nil {
+		for _, rec := range s.cfg.Approvals.ListPending(projectID, runID, principal.PrincipalID) {
+			approvals = append(approvals, runApprovalSummary{ID: rec.ID, TaskID: rec.Binding.TaskID, CapabilityID: rec.Binding.CapabilityID, Target: rec.Binding.Target, Reason: rec.Reason, ExpiresAt: rec.ExpiresAt})
+		}
+	}
 	var plan *workflow.PlanRevision
 	if run.ActivePlanRevision > 0 {
 		if p, perr := s.cfg.Store.GetPlanRevision(r.Context(), projectID, runID, run.ActivePlanRevision); perr == nil {
@@ -301,9 +421,11 @@ func (s *Service) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"run":   run,
-		"plan":  plan,
-		"tasks": tasks,
+		"run":       run,
+		"plan":      plan,
+		"tasks":     tasks,
+		"attempts":  attemptSummaries,
+		"approvals": approvals,
 	})
 }
 
@@ -447,7 +569,7 @@ func (s *Service) HandleApprovalDecision(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	vars := mux.Vars(r)
-	projectID, approvalID := vars["projectId"], vars["approvalId"]
+	projectID, runID, approvalID := vars["projectId"], vars["runId"], vars["approvalId"]
 	principal, ok := s.authenticate(w, r, projectID, "runs:approve")
 	if !ok {
 		return
@@ -459,6 +581,17 @@ func (s *Service) HandleApprovalDecision(w http.ResponseWriter, r *http.Request)
 	var req ApprovalDecisionRequest
 	if err := decodeStrictJSON(r, &req); err != nil {
 		writeWorkflowError(w, err)
+		return
+	}
+	boundToRun := false
+	for _, pending := range s.cfg.Approvals.ListPending(projectID, runID, principal.PrincipalID) {
+		if pending.ID == approvalID {
+			boundToRun = true
+			break
+		}
+	}
+	if !boundToRun {
+		writeWorkflowError(w, workflow.NewError(workflow.ErrCodeNotFound, "pending approval not found for this run"))
 		return
 	}
 	rec, err := s.cfg.Approvals.Decide(approvalID, principal.PrincipalID, req.Approve)
@@ -479,25 +612,60 @@ func (s *Service) HandleDownloadArtifact(w http.ResponseWriter, r *http.Request)
 	if _, ok := s.authenticate(w, r, projectID, "artifacts:download"); !ok {
 		return
 	}
-	if s.cfg.Artifacts == nil {
-		writeWorkflowError(w, workflow.NewError(workflow.ErrCodeInternal, "artifact service unavailable"))
-		return
+	if s.cfg.Artifacts != nil {
+		dl, err := s.cfg.Artifacts.DownloadArtifact(r.Context(), projectID, artifactID)
+		if err == nil {
+			if dl.Artifact.RunID != runID {
+				writeWorkflowError(w, workflow.NewError(workflow.ErrCodeNotFound, "artifact does not belong to run"))
+				return
+			}
+			writeDownload(w, dl.ContentType, dl.ContentDisposition, dl.Artifact.ContentHash, dl.Bytes)
+			return
+		}
+		if workflow.CodeOf(err) != workflow.ErrCodeNotFound {
+			writeWorkflowError(w, err)
+			return
+		}
 	}
-	dl, err := s.cfg.Artifacts.DownloadArtifact(r.Context(), projectID, artifactID)
+	// Generic engine outputs are published in the run store rather than the
+	// artifact service. Resolve them by the exact run's accepted deliverables.
+	run, err := s.cfg.Store.GetRun(r.Context(), projectID, runID)
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
 	}
-	if dl.Artifact.RunID != runID {
-		writeWorkflowError(w, workflow.NewError(workflow.ErrCodeNotFound, "artifact does not belong to run"))
+	for name, output := range run.DeliverableOutputs {
+		if output.PayloadID != artifactID || !output.Published {
+			continue
+		}
+		_, raw, readErr := s.cfg.Store.ReadPayload(r.Context(), projectID, artifactID, false)
+		if readErr != nil {
+			writeWorkflowError(w, readErr)
+			return
+		}
+		if workflow.ComputeBytesHash(raw) != output.ContentHash {
+			writeWorkflowError(w, workflow.NewError(workflow.ErrCodeValidationFailed, "output integrity check failed on download"))
+			return
+		}
+		base := strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' {
+				return r
+			}
+			return '_'
+		}, path.Base(name))
+		writeDownload(w, output.MediaType, fmt.Sprintf(`attachment; filename="%s"`, base), output.ContentHash, raw)
 		return
 	}
-	w.Header().Set("Content-Type", dl.ContentType)
-	w.Header().Set("Content-Disposition", dl.ContentDisposition)
-	w.Header().Set("X-Content-Type-Options", dl.NoSniffHeader)
-	w.Header().Set("X-Artifact-SHA256", dl.Artifact.ContentHash)
+	writeWorkflowError(w, workflow.NewError(workflow.ErrCodeNotFound, "published artifact not found"))
+}
+
+func writeDownload(w http.ResponseWriter, mediaType, disposition, hash string, raw []byte) {
+	w.Header().Set("Content-Type", mediaType)
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Artifact-SHA256", hash)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(dl.Bytes)
+	_, _ = w.Write(raw)
 }
 
 func (s *Service) requireEnabled(w http.ResponseWriter) bool {

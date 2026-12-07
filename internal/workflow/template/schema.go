@@ -222,6 +222,13 @@ func CompileToPlan(
 	for i, t := range def.Tasks {
 		tCopy := t
 		tCopy.Inputs = append([]workflow.InputRef(nil), t.Inputs...)
+		if len(tCopy.Arguments) > 0 {
+			bound, bindErr := bindArgumentParameters(tCopy.Arguments, resolvedParams)
+			if bindErr != nil {
+				return workflow.PlanRevision{}, nil, bindErr
+			}
+			tCopy.Arguments = bound
+		}
 		if len(tCopy.Dependencies) == 0 && len(resolvedParams) > 0 {
 			for k, rawVal := range resolvedParams {
 				tCopy.Inputs = append(tCopy.Inputs, workflow.InputRef{
@@ -255,6 +262,56 @@ func CompileToPlan(
 		return workflow.PlanRevision{}, nil, err
 	}
 	return plan, dag, nil
+}
+
+// bindArgumentParameters replaces only whole JSON string values. Parameters
+// remain typed JSON data and can never become executable template expressions.
+func bindArgumentParameters(raw json.RawMessage, params map[string]json.RawMessage) (json.RawMessage, error) {
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, workflow.WrapError(workflow.ErrCodeInvalidArguments, "invalid task arguments", err)
+	}
+	var bind func(any) (any, error)
+	bind = func(v any) (any, error) {
+		switch typed := v.(type) {
+		case string:
+			if strings.HasPrefix(typed, "{{params.") && strings.HasSuffix(typed, "}}") {
+				name := strings.TrimSuffix(strings.TrimPrefix(typed, "{{params."), "}}")
+				encoded, ok := params[name]
+				if !ok {
+					return nil, workflow.FieldError(workflow.ErrCodeInvalidArguments, "parameters."+name, "parameter is missing")
+				}
+				var decoded any
+				if err := json.Unmarshal(encoded, &decoded); err != nil {
+					return nil, err
+				}
+				return decoded, nil
+			}
+		case map[string]any:
+			for key, item := range typed {
+				bound, err := bind(item)
+				if err != nil {
+					return nil, err
+				}
+				typed[key] = bound
+			}
+		case []any:
+			for i, item := range typed {
+				bound, err := bind(item)
+				if err != nil {
+					return nil, err
+				}
+				typed[i] = bound
+			}
+		}
+		return v, nil
+	}
+	bound, err := bind(value)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(bound)
+	return encoded, err
 }
 
 func resolveParameters(specs []ParameterSpec, supplied map[string]any) (map[string]json.RawMessage, error) {

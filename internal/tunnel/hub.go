@@ -453,6 +453,26 @@ func (h *Hub) HandleTunnelWS(w http.ResponseWriter, r *http.Request) {
 		prev.close()
 	}
 	h.notifyUser(userID)
+	// A tunnel may outlive its credential. Recheck while connected so expiry,
+	// rotation, and policy changes do not leave an authenticated session open.
+	go func(token string) {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-ticker.C:
+				checkCtx, stop := context.WithTimeout(sessCtx, 5*time.Second)
+				id, owner, err := h.authToken(checkCtx, token)
+				stop()
+				if err != nil || id != connectorID || owner != userID {
+					ls.close()
+					return
+				}
+			}
+		}
+	}(parts[1])
 
 	defer func() {
 		ls.close()

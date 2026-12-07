@@ -11,10 +11,29 @@ import (
 
 	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/workflow"
+	"github.com/DarlingGoose/lma/internal/workflow/capability"
 	"github.com/DarlingGoose/lma/internal/workflow/domains/coding"
 	"github.com/DarlingGoose/lma/internal/workflow/domains/gitprovider"
 	"github.com/DarlingGoose/lma/internal/workflow/security"
 )
+
+func TestPRSnapshotCapabilityReadsSelectedPR(t *testing.T) {
+	provider := gitprovider.NewMockGitProvider("github", nil)
+	provider.Snapshots["repo-1#42"] = gitprovider.PRSnapshot{
+		Repo:         gitprovider.RepositoryMeta{ImmutableID: "repo-1"},
+		PR:           gitprovider.PullRequest{Number: 42, RepoImmutableID: "repo-1", HeadSHA: "head-42"},
+		ChangedFiles: []gitprovider.PRFileChange{{Path: "src/fix.go", Status: "modified", Patch: "+fixed"}},
+	}
+	registry := capability.NewRegistry(capability.RegistryOptions{})
+	if err := gitprovider.RegisterCapabilities(registry, gitprovider.NewGitBrokerService(provider, nil, nil, nil, nil), "proj-1"); err != nil {
+		t.Fatal(err)
+	}
+	scope := workflow.Scope{ProjectID: "proj-1", PrincipalID: "user-1", PrincipalKind: workflow.PrincipalBrowser, StorageMode: workflow.StorageModeHosted}
+	result, err := registry.Execute(context.Background(), nil, workflow.CapabilityCallRequest{RunID: "run-1", TaskID: "inspect", AttemptID: "att-1", Scope: scope, CapabilityID: "git.pr.snapshot", Version: "1", Arguments: json.RawMessage(`{"repo_id":"repo-1","pr_number":42}`)})
+	if err != nil || result.Receipt.Status != workflow.ReceiptSucceeded || !strings.Contains(string(result.Payload), "src/fix.go") {
+		t.Fatalf("snapshot result=%+v err=%v", result, err)
+	}
+}
 
 type toggleGrant struct{ allow bool }
 

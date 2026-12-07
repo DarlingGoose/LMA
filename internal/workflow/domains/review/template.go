@@ -15,26 +15,26 @@ func CodeReviewTemplate() template.TemplateDefinition {
 		SchemaVersion: template.TemplateSchemaVersion,
 		ID:            "review.pr_evidence_audit",
 		Version:       "1.0.0",
-		Name:          "Agentic Pull Request Review (Read-Only)",
-		Description:   "Inspects a pinned PR snapshot, analyzes changed components for evidence-backed defects, validates source anchors and CI provenance, and produces a structured review report.",
+		Name:          "Pull Request Review Draft (Read-Only)",
+		Description:   "Inspects a pinned PR snapshot and drafts findings for human review. Source-anchor validation and publication require separate execution steps.",
 		Mode:          template.ModeFixed,
 		Parameters: []template.ParameterSpec{
 			{Name: "repo_id", Type: template.ParamString, Required: true},
 			{Name: "pr_number", Type: template.ParamInteger, Required: true},
 		},
-		RequiredCapabilities: []string{"git.repo.inspect"},
+		RequiredCapabilities: []string{"git.pr.snapshot"},
 		Tasks: []workflow.TaskSpec{
 			{
 				ID:   "inspect_pr",
 				Name: "Inspect pinned PR snapshot and CI checks",
 				Kind: workflow.TaskKindTool,
 				Capability: &workflow.CapabilityRequirement{
-					CapabilityID: "git.repo.inspect",
+					CapabilityID: "git.pr.snapshot",
 					Version:      "1",
 					EffectClass:  workflow.EffectReadOnly,
 					Required:     true,
 				},
-				Arguments:  json.RawMessage(`{"repo_id":"{{params.repo_id}}"}`),
+				Arguments:  json.RawMessage(`{"repo_id":"{{params.repo_id}}","pr_number":"{{params.pr_number}}"}`),
 				RetryClass: workflow.RetryIdempotent,
 				ExpectedOutput: workflow.OutputBounds{
 					OutputName: "pr_snapshot",
@@ -43,7 +43,7 @@ func CodeReviewTemplate() template.TemplateDefinition {
 			},
 			{
 				ID:           "analyze_changes",
-				Name:         "Synthesize evidence-backed review findings",
+				Name:         "Draft review findings from PR snapshot",
 				Kind:         workflow.TaskKindGenerate,
 				Dependencies: []string{"inspect_pr"},
 				Inputs: []workflow.InputRef{

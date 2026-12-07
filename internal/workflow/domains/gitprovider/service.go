@@ -16,25 +16,25 @@ import (
 // PublishBranchRequest commits and pushes an isolated AGT-21 session snapshot
 // to a server-generated run-owned feature branch.
 type PublishBranchRequest struct {
-	RunID                 string `json:"run_id"`
-	TaskID                string `json:"task_id"`
-	AttemptID             string `json:"attempt_id"`
-	SessionID             string `json:"session_id"`
-	ExpectedRepoID        string `json:"expected_repo_id"`
-	ExpectedOrigin        string `json:"expected_origin"`
-	ExpectedOwner         string `json:"expected_owner"`
-	ExpectedName          string `json:"expected_name"`
-	BranchPrefix          string `json:"branch_prefix,omitempty"`
-	Slug                  string `json:"slug"`
-	TargetRefOverride     string `json:"target_ref_override,omitempty"` // validated strictly by ValidatePushTarget
-	Force                 bool   `json:"force,omitempty"`               // always rejected if true
-	DeleteRef             bool   `json:"delete_ref,omitempty"`          // always rejected if true
-	ExpectedRemoteOldSHA  string `json:"expected_remote_old_sha,omitempty"`
-	CommitMessage         string `json:"commit_message"`
-	VerifiedTreeHash      string `json:"verified_tree_hash,omitempty"`
-	AllowFailedChecksDraft bool  `json:"allow_failed_checks_draft,omitempty"`
-	ApprovalID            string `json:"approval_id"`
-	PolicyRevision        int    `json:"policy_revision"`
+	RunID                  string `json:"run_id"`
+	TaskID                 string `json:"task_id"`
+	AttemptID              string `json:"attempt_id"`
+	SessionID              string `json:"session_id"`
+	ExpectedRepoID         string `json:"expected_repo_id"`
+	ExpectedOrigin         string `json:"expected_origin"`
+	ExpectedOwner          string `json:"expected_owner"`
+	ExpectedName           string `json:"expected_name"`
+	BranchPrefix           string `json:"branch_prefix,omitempty"`
+	Slug                   string `json:"slug"`
+	TargetRefOverride      string `json:"target_ref_override,omitempty"` // validated strictly by ValidatePushTarget
+	Force                  bool   `json:"force,omitempty"`               // always rejected if true
+	DeleteRef              bool   `json:"delete_ref,omitempty"`          // always rejected if true
+	ExpectedRemoteOldSHA   string `json:"expected_remote_old_sha,omitempty"`
+	CommitMessage          string `json:"commit_message"`
+	VerifiedTreeHash       string `json:"verified_tree_hash,omitempty"`
+	AllowFailedChecksDraft bool   `json:"allow_failed_checks_draft,omitempty"`
+	ApprovalID             string `json:"approval_id"`
+	PolicyRevision         int    `json:"policy_revision"`
 }
 
 // CreateDraftPRRequest opens a draft PR from an already-pushed run-owned branch.
@@ -349,6 +349,35 @@ func RegisterCapabilities(reg *capability.Registry, svc *GitBrokerService, proje
 			return "", nil, err
 		}
 		b, _ := json.Marshal(meta)
+		return "application/json", b, nil
+	})); err != nil {
+		return err
+	}
+
+	if err := reg.Register(capability.Descriptor{
+		ID:                 "git.pr.snapshot",
+		Version:            "1",
+		Name:               "Read Pinned Pull Request Snapshot",
+		Description:        "Read changed files and CI checks for a specific pull request without write access.",
+		InputSchema:        json.RawMessage(`{"type":"object","required":["repo_id","pr_number"],"properties":{"repo_id":{"type":"string"},"pr_number":{"type":"integer","minimum":1}}}`),
+		EffectClass:        workflow.EffectReadOnly,
+		Locality:           capability.LocalityServer,
+		IdempotencySupport: capability.IdempotencyKeyed,
+		Bindings:           bindings,
+	}, capability.HandlerFunc(func(ctx context.Context, _ reliability.AuthContext, _ capability.Descriptor, _ workflow.CapabilityCallRequest, args map[string]any) (string, []byte, error) {
+		repoID, _ := args["repo_id"].(string)
+		prNumber, _ := args["pr_number"].(float64)
+		if prNumber < 1 || prNumber != float64(int(prNumber)) {
+			return "", nil, workflow.FieldError(workflow.ErrCodeInvalidArguments, "pr_number", "valid PR number required")
+		}
+		snapshot, err := svc.provider.GetPRSnapshot(ctx, repoID, int(prNumber))
+		if err != nil {
+			return "", nil, err
+		}
+		if snapshot.Repo.ImmutableID != repoID || snapshot.PR.RepoImmutableID != repoID || snapshot.PR.Number != int(prNumber) || snapshot.PR.HeadSHA == "" {
+			return "", nil, workflow.NewError(workflow.ErrCodeConflict, "PR snapshot identity is incomplete or mismatched")
+		}
+		b, _ := json.Marshal(snapshot)
 		return "application/json", b, nil
 	})); err != nil {
 		return err

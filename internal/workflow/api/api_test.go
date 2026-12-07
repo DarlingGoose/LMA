@@ -176,6 +176,25 @@ func TestWorkAPIEndToEndSecurityIdempotencySSEAndDownloads(t *testing.T) {
 	apr, _ := approvals.Request(security.ApprovalBinding{
 		PrincipalID: "user-1", ProjectID: "proj-1", RunID: runID, TaskID: "t2", CapabilityID: "ext.write",
 	}, "confirm write", 5*time.Minute)
+	for _, tc := range []struct {
+		user    string
+		visible bool
+	}{{"user-1", true}, {"user-2", false}} {
+		get := httptest.NewRequest(http.MethodGet, "/v1/projects/proj-1/runs/"+runID, nil)
+		get.Header.Set("X-Test-User", tc.user)
+		got := httptest.NewRecorder()
+		router.ServeHTTP(got, get)
+		if got.Code != http.StatusOK || strings.Contains(got.Body.String(), apr.ID) != tc.visible {
+			t.Fatalf("approval visibility user=%s code=%d body=%s", tc.user, got.Code, got.Body.String())
+		}
+	}
+	wrongRun := httptest.NewRequest(http.MethodPost, "/v1/projects/proj-1/runs/other-run/approvals/"+apr.ID, bytes.NewBufferString(`{"approve":true}`))
+	wrongRun.Header.Set("X-Test-User", "user-1")
+	wrongRec := httptest.NewRecorder()
+	router.ServeHTTP(wrongRec, wrongRun)
+	if wrongRec.Code == http.StatusOK {
+		t.Fatalf("cross-run approval was accepted: %s", wrongRec.Body.String())
+	}
 	recApr := httptest.NewRecorder()
 	rApr := httptest.NewRequest(http.MethodPost, "/v1/projects/proj-1/runs/"+runID+"/approvals/"+apr.ID, bytes.NewBufferString(`{"approve":true}`))
 	rApr.Header.Set("X-Test-User", "user-1")

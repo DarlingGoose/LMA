@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -111,6 +112,22 @@ func (s *ApprovalStore) Request(binding ApprovalBinding, reason string, ttl time
 	s.records[rec.ID] = rec
 	s.mu.Unlock()
 	return rec, nil
+}
+
+// ListPending returns only unexpired approvals bound to the exact run and
+// principal. It does not expose normalized argument hashes or other scopes.
+func (s *ApprovalStore) ListPending(projectID, runID, principalID string) []ApprovalRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.clock.Now().UTC()
+	out := make([]ApprovalRecord, 0)
+	for _, rec := range s.records {
+		if rec.State == ApprovalPending && now.Before(rec.ExpiresAt) && rec.Binding.ProjectID == projectID && rec.Binding.RunID == runID && rec.Binding.PrincipalID == principalID {
+			out = append(out, rec)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
 }
 
 // Decide records an explicit human/authorized principal approval or denial.

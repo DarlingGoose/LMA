@@ -10,12 +10,30 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func TestPrivateCredentialsAndServerProfiles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lma", "credentials.json")
@@ -50,7 +68,7 @@ func TestLoginCLIDeniedAndStateMismatchStoreNoCredential(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", cfgDir)
 	t.Setenv("HOME", cfgDir)
 
-	var out bytes.Buffer
+	var out syncBuffer
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -132,7 +150,7 @@ func TestLoginCLISuccessSavesPrivateCredential(t *testing.T) {
 	}))
 	defer fakeAPI.Close()
 
-	var out bytes.Buffer
+	var out syncBuffer
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

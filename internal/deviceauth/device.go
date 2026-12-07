@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/credentials/user"
 	"github.com/DarlingGoose/lma/internal/authz"
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 )
 
@@ -63,7 +65,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`CREATE TABLE IF NOT EXISTS lma_devices (
 		 id CHAR(36) PRIMARY KEY, user_id VARCHAR(36) NOT NULL,
 		 token_hash BINARY(32) NOT NULL UNIQUE, created_at DATETIME(6) NOT NULL,
-		 expires_at DATETIME(6) NOT NULL, revoked_at DATETIME(6) NULL,
+		 expires_at DATETIME(6) NOT NULL, expiry_policy VARCHAR(8) NOT NULL DEFAULT 'default', revoked_at DATETIME(6) NULL,
 		 INDEX (user_id, created_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS lma_device_authorizations (
@@ -83,6 +85,18 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate device auth: %w", err)
+		}
+	}
+	var existing int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='lma_devices' AND COLUMN_NAME='expiry_policy'`).Scan(&existing); err != nil {
+		return fmt.Errorf("inspect device expiry policy: %w", err)
+	}
+	if existing == 0 {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE lma_devices ADD COLUMN expiry_policy VARCHAR(8) NOT NULL DEFAULT 'default'`); err != nil {
+			var mysqlErr *mysql.MySQLError
+			if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1060 {
+				return fmt.Errorf("migrate device expiry policy: %w", err)
+			}
 		}
 	}
 	return nil
@@ -448,7 +462,7 @@ func (s Service) RotateToken(w http.ResponseWriter, r *http.Request) {
 	nextExpiry := time.Now().UTC().Add(tokenLifetime)
 	res, err := s.DB.ExecContext(
 		r.Context(),
-		`UPDATE lma_devices SET token_hash=?, expires_at=? WHERE id=? AND token_hash=? AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP(6)`,
+		`UPDATE lma_devices SET token_hash=?, expires_at=CASE WHEN expiry_policy='default' THEN ? ELSE expires_at END WHERE id=? AND token_hash=? AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP(6)`,
 		nextHash[:], nextExpiry, deviceID, oldHash[:],
 	)
 	if err != nil {
@@ -468,11 +482,16 @@ func (s Service) RotateToken(w http.ResponseWriter, r *http.Request) {
 	})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	var actualExpiry time.Time
+	if err := s.DB.QueryRowContext(r.Context(), `SELECT expires_at FROM lma_devices WHERE id=?`, deviceID).Scan(&actualExpiry); err != nil {
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"access_token": nextToken,
 		"token_type":   "Bearer",
 		"connector_id": deviceID,
-		"expires_at":   nextExpiry.Format(time.RFC3339),
+		"expires_at":   actualExpiry.Format(time.RFC3339),
 	})
 }
 
@@ -535,25 +554,30 @@ func (s Service) Devices(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,created_at,expires_at,revoked_at FROM lma_devices WHERE user_id=? ORDER BY created_at DESC`, userID)
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,created_at,expires_at,expiry_policy,revoked_at FROM lma_devices WHERE user_id=? ORDER BY created_at DESC`, userID)
 		if err != nil {
 			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		defer rows.Close()
 		type device struct {
-			ID        string     `json:"id"`
-			CreatedAt time.Time  `json:"created_at"`
-			ExpiresAt time.Time  `json:"expires_at"`
-			RevokedAt *time.Time `json:"revoked_at,omitempty"`
+			ID           string     `json:"id"`
+			CreatedAt    time.Time  `json:"created_at"`
+			ExpiresAt    *time.Time `json:"expires_at"`
+			ExpiryPolicy string     `json:"expiry_policy"`
+			RevokedAt    *time.Time `json:"revoked_at,omitempty"`
 		}
 		items := []device{}
 		for rows.Next() {
 			var item device
 			var revoked sql.NullTime
-			if err := rows.Scan(&item.ID, &item.CreatedAt, &item.ExpiresAt, &revoked); err != nil {
+			var expiry time.Time
+			if err := rows.Scan(&item.ID, &item.CreatedAt, &expiry, &item.ExpiryPolicy, &revoked); err != nil {
 				http.Error(w, "database unavailable", http.StatusServiceUnavailable)
 				return
+			}
+			if item.ExpiryPolicy != "never" {
+				item.ExpiresAt = &expiry
 			}
 			if revoked.Valid {
 				item.RevokedAt = &revoked.Time
@@ -566,6 +590,10 @@ func (s Service) Devices(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		return
+	}
+	if r.Method == http.MethodPatch {
+		s.updateDeviceExpiry(w, r, userID, principal)
 		return
 	}
 	if r.Method == http.MethodDelete {
@@ -627,4 +655,75 @@ func (s Service) Devices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusMethodNotAllowed)
+}
+
+// updateDeviceExpiry changes only the server-side expiry policy. It never returns
+// or replaces the connector's bearer token.
+func (s Service) updateDeviceExpiry(w http.ResponseWriter, r *http.Request, userID string, principal authz.Principal) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var input struct {
+		ID        string          `json:"id"`
+		ExpiresAt json.RawMessage `json:"expires_at"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
+		http.Error(w, "invalid expiry request", http.StatusBadRequest)
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		http.Error(w, "invalid expiry request", http.StatusBadRequest)
+		return
+	}
+	if _, err := uuid.Parse(input.ID); err != nil {
+		http.Error(w, "invalid device id", http.StatusBadRequest)
+		return
+	}
+	if err := s.Policy.Check(r.Context(), principal, authz.Resource{ScopeKind: authz.UserScope, ScopeID: userID, ConnectorID: input.ID}, authz.ConnectorRegister); err != nil {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	policy, expiry, err := parseDeviceExpiry(input.ExpiresAt, time.Now().UTC())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var exists int
+	if err := s.DB.QueryRowContext(r.Context(), `SELECT 1 FROM lma_devices WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP(6)`, input.ID, userID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+		} else {
+			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		}
+		return
+	}
+	result, err := s.DB.ExecContext(r.Context(), `UPDATE lma_devices SET expires_at=?, expiry_policy=? WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP(6)`, expiry, policy, input.ID, userID)
+	if err != nil {
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if changed, err := result.RowsAffected(); err == nil && changed == 0 {
+		if err := s.DB.QueryRowContext(r.Context(), `SELECT 1 FROM lma_devices WHERE id=? AND user_id=? AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP(6)`, input.ID, userID).Scan(&exists); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	s.audit(r.Context(), AuditEvent{ActorKind: string(authz.BrowserPrincipal), ActorID: userID, ScopeKind: string(authz.UserScope), ScopeID: userID, Operation: "connector.expiry.update", TargetID: input.ID, Decision: policy, StatusCode: http.StatusNoContent})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func parseDeviceExpiry(raw json.RawMessage, now time.Time) (string, time.Time, error) {
+	if string(raw) == "0" {
+		return "never", time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC), nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", time.Time{}, errors.New("expires_at must be an RFC3339 date or 0")
+	}
+	expiry, err := time.Parse(time.RFC3339, value)
+	if err != nil || !expiry.After(now.Add(5*time.Minute)) || expiry.After(now.AddDate(10, 0, 0)) {
+		return "", time.Time{}, errors.New("expires_at must be more than five minutes and at most ten years from now")
+	}
+	return "custom", expiry.UTC(), nil
 }

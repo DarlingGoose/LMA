@@ -830,7 +830,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/auth/device/authorize", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.DeviceAuthorize},
 		&mserve.Endpoint{Path: "/v1/auth/device/verify", Methods: []string{http.MethodGet, http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: devices.DeviceVerify},
 		&mserve.Endpoint{Path: "/v1/auth/device/token", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: devices.DeviceToken},
-		&mserve.Endpoint{Path: "/v1/devices", Methods: []string{http.MethodGet, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: devices.Devices},
+		&mserve.Endpoint{Path: "/v1/devices", Methods: []string{http.MethodGet, http.MethodPatch, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: devices.Devices},
 		&mserve.Endpoint{Path: "/v1/connectors/tunnel", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: hub.HandleTunnelWS},
 		&mserve.Endpoint{Path: "/v1/connectors", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleListConnectors},
 		&mserve.Endpoint{Path: "/v1/connectors/events", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleConnectorEvents},
