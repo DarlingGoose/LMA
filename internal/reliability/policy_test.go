@@ -52,7 +52,7 @@ func TestPresets(t *testing.T) {
 			mode:                    ModeBalanced,
 			wantModelVerification:   true,
 			wantIndependentVerifier: false,
-			wantMaxModelCalls:       2,
+			wantMaxModelCalls:       5,
 			wantOnFailure:           FailureActionRepair,
 			wantOnUnverifiable:      FailureActionWarn,
 		},
@@ -99,9 +99,10 @@ func TestPresets(t *testing.T) {
 
 func TestResolvePolicyPrecedenceAndExplicitZeroFalse(t *testing.T) {
 	tests := []struct {
-		name   string
-		layers PolicyLayers
-		check  func(t *testing.T, p Policy)
+		name    string
+		layers  PolicyLayers
+		check   func(t *testing.T, p Policy)
+		wantErr bool
 	}{
 		{
 			name:   "empty layers resolve to default off",
@@ -266,20 +267,19 @@ func TestResolvePolicyPrecedenceAndExplicitZeroFalse(t *testing.T) {
 					AllowModelVerification: ptr(false),
 				},
 			},
-			check: func(t *testing.T, p Policy) {
-				if p.AllowModelVerification {
-					t.Errorf("expected AllowModelVerification=false")
-				}
-				if p.RequireIndependentVerifier {
-					t.Errorf("expected RequireIndependentVerifier=false")
-				}
-			},
+			wantErr: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := ResolvePolicy(tc.layers)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected server conflict")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("ResolvePolicy unexpected error: %v", err)
 			}

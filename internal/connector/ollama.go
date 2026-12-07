@@ -264,6 +264,52 @@ func lookupModelContextLengths(ctx context.Context, client *http.Client, base, n
 	return ctxLen, supported
 }
 
+// UnloadOllamaModels sends keep_alive=0 to local Ollama for each named model to
+// immediately release VRAM (e.g. when a game or external GPU workload starts).
+func UnloadOllamaModels(ctx context.Context, client *http.Client, baseURL string, modelNames []string) (int, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = DefaultOllamaURL
+	}
+	unloaded := 0
+	var lastErr error
+	for _, name := range modelNames {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"model":      name,
+			"keep_alive": 0,
+		})
+		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, base+"/api/generate", bytes.NewReader(payload))
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			unloaded++
+		} else {
+			lastErr = fmt.Errorf("ollama unload %s returned HTTP %d", name, resp.StatusCode)
+		}
+	}
+	return unloaded, lastErr
+}
+
 type OllamaAgentConfig struct {
 	ServerURL         string
 	ConnectorID       string

@@ -10,6 +10,7 @@ export function useAuth() {
     invite_required: true,
     registration_enabled: true,
   }))
+  const registrationPolicyStatus = useState<'idle' | 'loaded' | 'error'>('lma-registration-policy-status', () => 'idle')
 
   async function fetchRegistrationPolicy(): Promise<RegistrationPolicy> {
     if (import.meta.server && !api.apiBase.value) {
@@ -19,9 +20,12 @@ export function useAuth() {
       const policy = await api.request<RegistrationPolicy>('/user/registration-policy')
       if (policy && policy.registration_mode) {
         registrationPolicy.value = policy
+        registrationPolicyStatus.value = 'loaded'
+      } else {
+        registrationPolicyStatus.value = 'error'
       }
     } catch {
-      // Keep default invite-only policy if backend is unreachable.
+      registrationPolicyStatus.value = 'error'
     }
     return registrationPolicy.value
   }
@@ -96,6 +100,11 @@ export function useAuth() {
     }
     user.value = null
     authLoaded.value = true
+    useConnectors().reset()
+    useOnboarding().reset()
+    useWorkspaceContext().reset()
+    useReliabilityPreferences().reset()
+    useUserPreferences().reset()
     await navigateTo('/login')
   }
 
@@ -104,6 +113,7 @@ export function useAuth() {
     authLoaded,
     loading,
     registrationPolicy,
+    registrationPolicyStatus,
     fetchUser,
     fetchRegistrationPolicy,
     login,

@@ -120,6 +120,71 @@ func TestSelectRoutePreferredAndLoadedSuggestion(t *testing.T) {
 	}
 }
 
+func TestSelectRoutePausedExternalGPUBusyTPSAndVRAM(t *testing.T) {
+	t.Run("paused device is skipped in auto and rejected when pinned", func(t *testing.T) {
+		c1 := makeCandidate("c1", "Gaming-PC", "u1", 0, 2, "llama3:8b", "d1", true, nil)
+		c1.InferencePaused = true
+		c2 := makeCandidate("c2", "Server-GPU", "u1", 0, 2, "llama3:8b", "d1", false, nil)
+
+		dec, err := SelectRoute(RouteRequest{UserID: "u1", ConnectorID: "auto", Model: "llama3:8b"}, []Candidate{c1, c2})
+		if err != nil || dec.Selected == nil || dec.Selected.ConnectorID != "c2" {
+			t.Fatalf("expected auto to skip paused c1 and pick c2, got dec=%+v err=%v", dec, err)
+		}
+		_, pinErr := SelectRoute(RouteRequest{UserID: "u1", ConnectorID: "c1", Model: "llama3:8b"}, []Candidate{c1, c2})
+		if pinErr == nil {
+			t.Fatalf("expected error when pinning paused device c1")
+		}
+	})
+
+	t.Run("external GPU busy (gaming) is avoided even if model was loaded there", func(t *testing.T) {
+		c1 := makeCandidate("c1", "Gaming-PC", "u1", 0, 2, "llama3:8b", "d1", true, nil)
+		c1.ExternalGPUBusy = true
+		c1.ExternalGPUBusyReason = "external app using 9.0 GiB VRAM (56%)"
+		c2 := makeCandidate("c2", "Server-GPU", "u1", 0, 2, "llama3:8b", "d1", false, nil)
+
+		dec, err := SelectRoute(RouteRequest{UserID: "u1", ConnectorID: "auto", Model: "llama3:8b"}, []Candidate{c1, c2})
+		if err != nil || dec.Selected == nil || dec.Selected.ConnectorID != "c2" {
+			t.Fatalf("expected auto to avoid external-GPU-busy c1 and pick c2, got dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("significantly faster measured TPS wins over slower device", func(t *testing.T) {
+		c1 := makeCandidate("c1", "Slow-Laptop", "u1", 0, 2, "llama3:8b", "d1", false, nil)
+		m1 := c1.Models["llama3:8b"]
+		m1.MeasuredTPS = 22.0
+		c1.Models["llama3:8b"] = m1
+
+		c2 := makeCandidate("c2", "Fast-Desktop", "u1", 0, 2, "llama3:8b", "d1", false, nil)
+		m2 := c2.Models["llama3:8b"]
+		m2.MeasuredTPS = 85.0
+		c2.Models["llama3:8b"] = m2
+
+		dec, err := SelectRoute(RouteRequest{UserID: "u1", ConnectorID: "auto", Model: "llama3:8b"}, []Candidate{c1, c2})
+		if err != nil || dec.Selected == nil || dec.Selected.ConnectorID != "c2" {
+			t.Fatalf("expected faster TPS device c2, got dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("device where model fits in free VRAM beats one that spills to CPU", func(t *testing.T) {
+		c1 := makeCandidate("c1", "Small-8GB", "u1", 0, 2, "qwen2.5:14b", "d1", false, nil)
+		c1.VRAMAvailableBytes = 6 << 30
+		m1 := c1.Models["qwen2.5:14b"]
+		m1.SizeBytes = 9 << 30
+		c1.Models["qwen2.5:14b"] = m1
+
+		c2 := makeCandidate("c2", "Big-24GB", "u1", 0, 2, "qwen2.5:14b", "d1", false, nil)
+		c2.VRAMAvailableBytes = 20 << 30
+		m2 := c2.Models["qwen2.5:14b"]
+		m2.SizeBytes = 9 << 30
+		c2.Models["qwen2.5:14b"] = m2
+
+		dec, err := SelectRoute(RouteRequest{UserID: "u1", ConnectorID: "auto", Model: "qwen2.5:14b"}, []Candidate{c1, c2})
+		if err != nil || dec.Selected == nil || dec.Selected.ConnectorID != "c2" {
+			t.Fatalf("expected VRAM-fit device c2, got dec=%+v err=%v", dec, err)
+		}
+	})
+}
+
 func TestFallbackPolicyBeforeAndAfterOutputOrSideEffects(t *testing.T) {
 	if !CanFallback(false, false) {
 		t.Fatal("disconnect before output and before side effects must allow fallback")

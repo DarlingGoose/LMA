@@ -57,7 +57,7 @@ func newOllamaConnectCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cred, err := loadBoundCredential(credPath, profile, serverURL)
+			cred, tokenProvider, err := connectorCredential(v.GetString("credential-file"), credPath, profile, serverURL)
 			if err != nil {
 				return err
 			}
@@ -81,6 +81,7 @@ func newOllamaConnectCommand() *cobra.Command {
 				ServerURL:         serverURL,
 				ConnectorID:       cred.ConnectorID,
 				Token:             cred.AccessToken,
+				TokenProvider:     tokenProvider,
 				DeviceName:        v.GetString("device-name"),
 				ClientVersion:     Version,
 				EnableOllama:      true,
@@ -106,6 +107,7 @@ func newOllamaConnectCommand() *cobra.Command {
 	cmd.Flags().String("config", "", "optional YAML config file for ollama connector settings")
 	cmd.Flags().String("profile", "", "local profile name (defaults to active_profile in config.yaml)")
 	cmd.Flags().String("server", "", "API base URL override (must match profile credential origin)")
+	cmd.Flags().String("credential-file", "", "read device credential from a mounted JSON file (LMA_CREDENTIAL_FILE)")
 	cmd.Flags().String("ollama-url", connector.DefaultOllamaURL, "local Ollama base URL (loopback by default)")
 	cmd.Flags().Bool("allow-remote-ollama", false, "allow connecting to a non-loopback Ollama URL")
 	cmd.Flags().Int("max-ram-percent", 90, "reject new inference when host RAM usage reaches this percent (1-100, 0=unlimited)")
@@ -113,7 +115,7 @@ func newOllamaConnectCommand() *cobra.Command {
 	cmd.Flags().String("device-name", "", "display name for this connector (defaults to hostname)")
 	cmd.Flags().Int("capacity", 2, "maximum concurrent Ollama requests handled by this device")
 	cmd.Flags().Duration("heartbeat-interval", 5*time.Second, "capability and health heartbeat interval")
-	for _, key := range []string{"config", "profile", "server", "ollama-url", "allow-remote-ollama", "max-ram-percent", "max-vram-percent", "device-name", "capacity", "heartbeat-interval"} {
+	for _, key := range []string{"config", "profile", "server", "credential-file", "ollama-url", "allow-remote-ollama", "max-ram-percent", "max-vram-percent", "device-name", "capacity", "heartbeat-interval"} {
 		_ = v.BindPFlag(key, cmd.Flags().Lookup(key))
 	}
 	return cmd

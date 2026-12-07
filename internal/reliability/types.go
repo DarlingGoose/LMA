@@ -243,17 +243,18 @@ func (e EvidenceItem) ByteSize() int {
 
 // Input holds the turn payload and authorized context to evaluate.
 type Input struct {
-	TurnID   string          `json:"turn_id,omitempty"`
-	Prompt   string          `json:"prompt,omitempty"`
-	Response string          `json:"response,omitempty"`
-	Profile  Profile         `json:"profile,omitempty"`
-	Model    ModelRef        `json:"model,omitempty"`
-	Schema   json.RawMessage `json:"schema,omitempty"`
-	Evidence []EvidenceItem  `json:"evidence,omitempty"`
-	Ledger   *EvidenceLedger `json:"-"`
-	Claims   []Claim         `json:"claims,omitempty"`
-	Metadata map[string]any  `json:"metadata,omitempty"`
-	Auth     AuthContext     `json:"-"`
+	TurnID                   string          `json:"turn_id,omitempty"`
+	Prompt                   string          `json:"prompt,omitempty"`
+	Response                 string          `json:"response,omitempty"`
+	Profile                  Profile         `json:"profile,omitempty"`
+	Model                    ModelRef        `json:"model,omitempty"`
+	Schema                   json.RawMessage `json:"schema,omitempty"`
+	Evidence                 []EvidenceItem  `json:"evidence,omitempty"`
+	Ledger                   *EvidenceLedger `json:"-"`
+	Claims                   []Claim         `json:"claims,omitempty"`
+	ClaimCoverageLimitations []string        `json:"claim_coverage_limitations,omitempty"`
+	Metadata                 map[string]any  `json:"metadata,omitempty"`
+	Auth                     AuthContext     `json:"-"`
 }
 
 // TotalEvidenceBytes returns the total accounted evidence bytes on Input.
@@ -292,40 +293,53 @@ type Usage struct {
 
 // CheckResult is the structured output of a single validator run.
 type CheckResult struct {
-	Validator      string      `json:"validator"`
-	Required       bool        `json:"required"`
-	Status         CheckStatus `json:"status"`
-	Summary        string      `json:"summary,omitempty"`
-	Issues         []Issue     `json:"issues,omitempty"`
-	CheckedScope   []string    `json:"checked_scope,omitempty"`
-	UncheckedScope []string    `json:"unchecked_scope,omitempty"`
-	DurationMS     int64       `json:"duration_ms"`
-	ErrorCode      ErrorCode   `json:"error_code,omitempty"`
-	ErrorMessage   string      `json:"error_message,omitempty"`
-	Usage          Usage       `json:"usage"`
-	ModelUsed      *ModelRef   `json:"model_used,omitempty"`
-	Independent    bool        `json:"independent,omitempty"`
+	Validator       string      `json:"validator"`
+	Required        bool        `json:"required"`
+	Status          CheckStatus `json:"status"`
+	Summary         string      `json:"summary,omitempty"`
+	Issues          []Issue     `json:"issues,omitempty"`
+	CheckedScope    []string    `json:"checked_scope,omitempty"`
+	UncheckedScope  []string    `json:"unchecked_scope,omitempty"`
+	DurationMS      int64       `json:"duration_ms"`
+	ErrorCode       ErrorCode   `json:"error_code,omitempty"`
+	ErrorMessage    string      `json:"error_message,omitempty"`
+	Usage           Usage       `json:"usage"`
+	ModelUsed       *ModelRef   `json:"model_used,omitempty"`
+	Independent     bool        `json:"independent,omitempty"`
+	CheckedClaims   *int        `json:"checked_claims,omitempty"`
+	OmittedClaims   *int        `json:"omitted_claims,omitempty"`
+	VisibleEvidence *int        `json:"visible_evidence,omitempty"`
+	SupportedClaims *int `json:"supported_claims,omitempty"`
+	ContradictedClaims *int `json:"contradicted_claims,omitempty"`
+	UnsupportedClaims *int `json:"unsupported_claims,omitempty"`
+	UnknownClaims *int `json:"unknown_claims,omitempty"`
 }
 
 // Report is the serializable record of a reliability evaluation run.
 type Report struct {
-	PolicyVersion  string        `json:"policy_version"`
-	Mode           Mode          `json:"mode"`
-	Profile        Profile       `json:"profile"`
-	Delivery       Delivery      `json:"delivery"`
-	Outcome        Outcome       `json:"outcome"`
-	FailureAction  FailureAction `json:"failure_action,omitempty"`
-	StartedAt      time.Time     `json:"started_at"`
-	CompletedAt    time.Time     `json:"completed_at"`
-	DurationMS     int64         `json:"duration_ms"`
-	Checks         []CheckResult `json:"checks"`
-	Issues         []Issue       `json:"issues,omitempty"`
-	CheckedScope   []string      `json:"checked_scope,omitempty"`
-	UncheckedScope []string      `json:"unchecked_scope,omitempty"`
-	Usage          Usage         `json:"usage"`
-	BudgetExceeded bool          `json:"budget_exceeded,omitempty"`
-	ErrorCode      ErrorCode     `json:"error_code,omitempty"`
-	ErrorMessage   string        `json:"error_message,omitempty"`
+	PolicyVersion   string        `json:"policy_version"`
+	Mode            Mode          `json:"mode"`
+	Profile         Profile       `json:"profile"`
+	Delivery        Delivery      `json:"delivery"`
+	Outcome         Outcome       `json:"outcome"`
+	FailureAction   FailureAction `json:"failure_action,omitempty"`
+	StartedAt       time.Time     `json:"started_at"`
+	CompletedAt     time.Time     `json:"completed_at"`
+	DurationMS      int64         `json:"duration_ms"`
+	Checks          []CheckResult `json:"checks"`
+	Issues          []Issue       `json:"issues,omitempty"`
+	CheckedScope    []string      `json:"checked_scope,omitempty"`
+	UncheckedScope  []string      `json:"unchecked_scope,omitempty"`
+	Usage           Usage         `json:"usage"`
+	BudgetExceeded  bool          `json:"budget_exceeded,omitempty"`
+	ErrorCode       ErrorCode     `json:"error_code,omitempty"`
+	ErrorMessage    string        `json:"error_message,omitempty"`
+	PlannedChecks   []string      `json:"planned_checks,omitempty"`
+	ExecutedChecks  []string      `json:"executed_checks,omitempty"`
+	SkippedChecks   []string      `json:"skipped_checks,omitempty"`
+	ExtractedClaims *int          `json:"extracted_claims,omitempty"`
+	ActionClaims *int `json:"action_claims,omitempty"`
+	ToolReceipts *int `json:"tool_receipts,omitempty"`
 }
 
 // MarshalJSON produces stable JSON for persistence and API serialization.

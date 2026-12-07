@@ -90,3 +90,18 @@ jobs:
             ghcr.io/darlinggoose/lma:${{ steps.meta.outputs.plain_tag }}
             ghcr.io/darlinggoose/lma:${{ steps.meta.outputs.sha }}
             ghcr.io/darlinggoose/lma:latest
+      - name: Build and push ghcr.io/darlinggoose/lma-connector
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.connector
+          push: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.tag }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          tags: |
+            ghcr.io/darlinggoose/lma-connector:${{ steps.meta.outputs.tag }}
+            ghcr.io/darlinggoose/lma-connector:${{ steps.meta.outputs.plain_tag }}
+            ghcr.io/darlinggoose/lma-connector:${{ steps.meta.outputs.sha }}
+            ghcr.io/darlinggoose/lma-connector:latest

@@ -40,9 +40,12 @@ var ErrRestartRequested = errors.New("connector restart requested after self-upd
 // AgentConfig configures a multi-service connector agent that can advertise
 // Ollama, local MCP servers, or both over one outbound WebSocket+yamux tunnel.
 type AgentConfig struct {
-	ServerURL         string
-	ConnectorID       string
-	Token             string
+	ServerURL   string
+	ConnectorID string
+	Token       string
+	// TokenProvider is called before each tunnel dial. It permits a projected
+	// Secret to rotate without retaining a stale token across reconnects.
+	TokenProvider     func() (string, error)
 	DeviceName        string
 	ClientVersion     string
 	Capacity          int
@@ -54,11 +57,12 @@ type AgentConfig struct {
 	OnConnected       func(generation int64)
 
 	// Optional Ollama service.
-	EnableOllama      bool
-	OllamaURL         string
-	AllowRemoteOllama bool
-	MaxRAMPercent     int // 1..100 ceiling; 0 = unlimited
-	MaxVRAMPercent    int // 1..100 ceiling; 0 = unlimited
+	EnableOllama               bool
+	OllamaURL                  string
+	AllowRemoteOllama          bool
+	MaxRAMPercent              int  // 1..100 ceiling; 0 = unlimited
+	MaxVRAMPercent             int  // 1..100 ceiling; 0 = unlimited
+	DisableAutoUnloadOnGPUBusy bool // when false (default), auto-unloads idle Ollama models when external GPU pressure is detected
 
 	// Optional MCP service.
 	MCPManager *mcp.Manager
@@ -275,7 +279,15 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 			return nil
 		}
-		connected, err := a.connectOnce(runCtx)
+		token := a.cfg.Token
+		if a.cfg.TokenProvider != nil {
+			var err error
+			token, err = a.cfg.TokenProvider()
+			if err != nil {
+				return fmt.Errorf("reload connector credential: %w", err)
+			}
+		}
+		connected, err := a.connectOnce(runCtx, token)
 		if a.restartRequested.Load() {
 			return ErrRestartRequested
 		}
@@ -392,6 +404,28 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	var hw *tunnel.HardwareSummary
 	if a.cfg.EnableOllama {
 		hw = a.cfg.HardwareProbe(ctx)
+		activeReqs := int(a.active.Load())
+		EvaluateExternalGPUPressure(hw, ollamaCap, activeReqs)
+		if hw != nil && hw.ExternalGPUBusy && activeReqs == 0 && ollamaCap != nil && len(ollamaCap.RunningModels) > 0 && !a.cfg.DisableAutoUnloadOnGPUBusy {
+			names := make([]string, 0, len(ollamaCap.RunningModels))
+			for _, rm := range ollamaCap.RunningModels {
+				names = append(names, rm.Name)
+			}
+			if unloaded, uerr := UnloadOllamaModels(ctx, a.probeHTTP, a.ollamaURL.String(), names); unloaded > 0 {
+				a.log.Info("auto-unloaded idle Ollama models due to external GPU pressure",
+					"reason", hw.ExternalGPUBusyReason,
+					"unloaded", unloaded,
+				)
+				// Refresh running models + hardware snapshot so heartbeat reflects freed VRAM.
+				if refreshed, rerr := DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity); rerr == nil && refreshed != nil {
+					ollamaCap = refreshed
+				}
+				hw = a.cfg.HardwareProbe(ctx)
+				EvaluateExternalGPUPressure(hw, ollamaCap, 0)
+			} else if uerr != nil {
+				a.log.Warn("failed to auto-unload idle Ollama models on GPU pressure", "err", uerr)
+			}
+		}
 	}
 	contextsize.AnnotateModels(ollamaCap, hw)
 	return tunnel.Capabilities{
@@ -435,9 +469,9 @@ func (a *Agent) pushCatalogUpdate() {
 	_ = sendControlStream(ysess, tunnel.StreamMCPCatalog, gen, payload)
 }
 
-func (a *Agent) connectOnce(ctx context.Context) (bool, error) {
+func (a *Agent) connectOnce(ctx context.Context, token string) (bool, error) {
 	hdr := http.Header{}
-	hdr.Set("Authorization", "Bearer "+a.cfg.Token)
+	hdr.Set("Authorization", "Bearer "+token)
 
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	ws, resp, err := dialer.DialContext(ctx, a.wsURL, hdr)

@@ -311,3 +311,127 @@ func TestCorrectorErrorPathsDisconnectAuthCrossDeviceAndModeOff(t *testing.T) {
 		}
 	})
 }
+
+func TestCorrectorBalancedOneRepairFitsBudgetAndTighterBudgetExhausts(t *testing.T) {
+	reg := NewRegistry()
+	_ = reg.RegisterBuiltinDeterministicValidators(SchemaOptions{})
+	_ = reg.Register(NewSemanticValidator(NewLLMCriticVerifier(CriticOptions{}), DeterministicClaimExtractor{}, nil))
+
+	ledger := NewEvidenceLedger("proj-1", DefaultEvidenceLimits())
+	_, _ = ledger.Add(EvidenceInput{
+		Kind:                EvidenceKindUserReference,
+		Origin:              OriginCallerReference,
+		RetrievedContent:    "Alpha has 16 GB.",
+		ModelVisibleContent: "Alpha has 16 GB.",
+	})
+
+	t.Run("balanced preset fits verify + repair + revalidate on single-slot scheduler", func(t *testing.T) {
+		sched := &singleSlotAdmission{}
+		genLease, _ := sched.Acquire(context.Background(), nil, RoleGeneration, ModelRef{Model: "llama:8b"})
+		calls := 0
+		res := mockResolver{
+			fn: func(context.Context, AuthContext, ModelResolveRequest) (ResolvedModel, error) {
+				return ResolvedModel{Model: ModelRef{Model: "llama:8b", Family: "llama", ConnectorID: "conn-1"}}, nil
+			},
+		}
+		exec := &mockExecutor{
+			fn: func(_ context.Context, _ AuthContext, req ModelRequest) (ModelResponse, error) {
+				calls++
+				if req.Role == RoleRepair {
+					return ModelResponse{Content: "Alpha has 16 GB [ev-1].", Model: req.Target, InputTokens: 20, OutputTokens: 10}, nil
+				}
+				if strings.Contains(req.Prompt, "64 GB") {
+					return ModelResponse{
+						Content:      `{"verdicts":[{"claim_id":"cl-1","verdict":"contradicted","evidence_ids":["ev-1"],"excerpts":[{"evidence_id":"ev-1","excerpt":"Alpha has 16 GB."}]}]}`,
+						Model:        req.Target,
+						InputTokens:  30,
+						OutputTokens: 15,
+					}, nil
+				}
+				return ModelResponse{
+					Content:      `{"verdicts":[{"claim_id":"cl-1","verdict":"supported","evidence_ids":["ev-1"],"excerpts":[{"evidence_id":"ev-1","excerpt":"Alpha has 16 GB."}]}]}`,
+					Model:        req.Target,
+					InputTokens:  30,
+					OutputTokens: 15,
+				}, nil
+			},
+		}
+		eng, err := NewEngine(reg, WithResolver(res), WithExecutor(exec))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pol, err := ResolvePolicy(PolicyLayers{Request: &PolicyOverride{Mode: ptr(ModeBalanced), Profile: ptr(ProfileFactual)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrector := NewCorrector(eng, res, exec, sched)
+		out, err := corrector.Resolve(context.Background(), CorrectiveRequest{
+			Policy:          pol,
+			ReextractClaims: DeterministicClaimExtractor{},
+			GeneratorLease:  genLease,
+			Input: Input{
+				TurnID:   "t-bal-repair",
+				Prompt:   "Summarize this reference.",
+				Response: "Alpha has 64 GB.",
+				Model:    ModelRef{Model: "llama:8b", Family: "llama", ConnectorID: "conn-1"},
+				Ledger:   ledger,
+				Claims:   []Claim{{ID: "cl-1", Text: "Alpha has 64 GB.", Span: &TextSpan{Start: 0, End: 16}}},
+			},
+		})
+		if err != nil || out.Action != ResolutionRepaired || calls != 3 || sched.active != 0 {
+			t.Fatalf("balanced repair = action:%q calls:%d active:%d err:%v report:%+v", out.Action, calls, sched.active, err, out.FinalReport)
+		}
+	})
+
+	t.Run("tighter budget refuses unvalidated repair and reports exhaustion", func(t *testing.T) {
+		sched := &singleSlotAdmission{}
+		calls := 0
+		res := mockResolver{
+			fn: func(context.Context, AuthContext, ModelResolveRequest) (ResolvedModel, error) {
+				return ResolvedModel{Model: ModelRef{Model: "llama:8b", Family: "llama", ConnectorID: "conn-1"}}, nil
+			},
+		}
+		exec := &mockExecutor{
+			fn: func(_ context.Context, _ AuthContext, req ModelRequest) (ModelResponse, error) {
+				calls++
+				return ModelResponse{
+					Content:      `{"verdicts":[{"claim_id":"cl-1","verdict":"contradicted","evidence_ids":["ev-1"],"excerpts":[{"evidence_id":"ev-1","excerpt":"Alpha has 16 GB."}]}]}`,
+					Model:        req.Target,
+					InputTokens:  30,
+					OutputTokens: 15,
+				}, nil
+			},
+		}
+		eng, err := NewEngine(reg, WithResolver(res), WithExecutor(exec))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pol, err := ResolvePolicy(PolicyLayers{Request: &PolicyOverride{
+			Mode:    ptr(ModeBalanced),
+			Profile: ptr(ProfileFactual),
+			Budget:  &BudgetOverride{MaxModelCalls: ptr(2)}, // 1 for initial verify -> only 1 left, not enough for repair+revalidate (2)
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrector := NewCorrector(eng, res, exec, sched)
+		out, err := corrector.Resolve(context.Background(), CorrectiveRequest{
+			Policy:          pol,
+			ReextractClaims: DeterministicClaimExtractor{},
+			Input: Input{
+				TurnID:   "t-tight-budget",
+				Prompt:   "Summarize this reference.",
+				Response: "Alpha has 64 GB.",
+				Model:    ModelRef{Model: "llama:8b", Family: "llama", ConnectorID: "conn-1"},
+				Ledger:   ledger,
+				Claims:   []Claim{{ID: "cl-1", Text: "Alpha has 64 GB.", Span: &TextSpan{Start: 0, End: 16}}},
+			},
+		})
+		if err != nil || out.Action != ResolutionRejected || !out.FinalReport.BudgetExceeded || calls != 1 || sched.active != 0 {
+			t.Fatalf("tight budget = action:%q exceeded:%v calls:%d active:%d err:%v", out.Action, out.FinalReport.BudgetExceeded, calls, sched.active, err)
+		}
+		if !containsString(out.FinalReport.UncheckedScope, "repair_revalidation_budget_unavailable") {
+			t.Fatalf("expected repair_revalidation_budget_unavailable in UncheckedScope, got %v", out.FinalReport.UncheckedScope)
+		}
+	})
+}

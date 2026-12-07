@@ -40,12 +40,6 @@ func (v *CitationValidator) Validate(ctx context.Context, _ ValidatorContext, in
 
 	res := CheckResult{
 		Validator: ValidatorNameCitation,
-		CheckedScope: []string{
-			"evidence_reference_ids",
-			"quoted_excerpts",
-			"claim_spans",
-			"source_uri_path_match",
-		},
 		UncheckedScope: []string{
 			"semantic_entailment_not_checked_deterministically",
 		},
@@ -57,6 +51,21 @@ func (v *CitationValidator) Validate(ctx context.Context, _ ValidatorContext, in
 
 	// 1. Validate inline [ev-N] references in response text against the ledger.
 	inlineMatches := inlineEvRefRe.FindAllStringSubmatch(in.Response, -1)
+	if len(inlineMatches) > 0 {
+		res.CheckedScope = append(res.CheckedScope, "evidence_reference_ids")
+	}
+	if len(in.Claims) > 0 {
+		res.CheckedScope = append(res.CheckedScope, "claim_spans")
+	}
+	if len(linkedCitationRe.FindAllStringSubmatch(in.Response, -1)) > 0 || len(pathCitationRe.FindAllStringSubmatch(in.Response, -1)) > 0 {
+		res.CheckedScope = append(res.CheckedScope, "source_uri_path_match")
+	}
+	if len(quotedCitationRe.FindAllStringSubmatch(in.Response, -1)) > 0 {
+		res.CheckedScope = append(res.CheckedScope, "quoted_excerpts")
+	}
+	if len(res.CheckedScope) == 0 {
+		res.UncheckedScope = append(res.UncheckedScope, "no_citations_or_claims_to_check")
+	}
 	seenBadInline := make(map[string]bool)
 	for _, m := range inlineMatches {
 		id := m[1]

@@ -87,7 +87,27 @@ paths:
     get:
       operationId: listOwnDevices
       responses:
-        '200': { description: Own devices without token values }
+        '200': { description: Own devices with expires_at (null when expiry_policy is never), without token values }
+    patch:
+      operationId: updateOwnDeviceExpiry
+      description: Set an active owned device's expiry to an RFC3339 date more than five minutes and at most ten years ahead, or 0 for no expiry. No expiry is not recommended. Expired and revoked devices must be re-enrolled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, expires_at]
+              properties:
+                id: { type: string, format: uuid }
+                expires_at:
+                  oneOf:
+                    - { type: string, format: date-time }
+                    - { type: integer, enum: [0] }
+      responses:
+        '204': { description: Expiry updated }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
     delete:
       operationId: revokeOwnDevice
       parameters:
@@ -1550,6 +1570,310 @@ paths:
         - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         '200': { description: Active turn status or SSE replay/reattach stream when stream=1 }
+  /v1/user/onboarding:
+    get:
+      operationId: getUserOnboarding
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Current account onboarding state and auto-prompt eligibility
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '401': { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: patchUserOnboarding
+      security: [{ browserSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OnboardingPatchRequest' }
+      responses:
+        '200':
+          description: Updated onboarding state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409':
+          description: Optimistic concurrency revision conflict or terminal state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingConflict' }
+  /v1/user/onboarding/complete:
+    post:
+      operationId: completeUserOnboarding
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Onboarding marked completed (idempotent if already completed)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409':
+          description: Revision conflict or already skipped
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingConflict' }
+  /v1/user/onboarding/skip:
+    post:
+      operationId: skipUserOnboarding
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Onboarding globally skipped (idempotent if already skipped)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409':
+          description: Revision conflict or already completed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingConflict' }
+  /v1/user/onboarding/reset:
+    post:
+      operationId: resetUserOnboarding
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Onboarding guide progress reset without modifying actual user settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409':
+          description: Revision conflict
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingConflict' }
+  /v1/user/preferences:
+    get:
+      operationId: getUserUIPreferences
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Account-level UI preferences including default start page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserUIPreferences' }
+        '401': { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: updateUserUIPreferences
+      security: [{ browserSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserUIPreferences' }
+      responses:
+        '200':
+          description: Updated UI preferences
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserUIPreferences' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /v1/work/capabilities:
+    get:
+      operationId: getWorkCapabilities
+      security: [{ browserSession: [] }, { appToken: [] }]
+      description: Advertises Work API schema version, enabled status, supported artifact formats, supported workflow modes, and server model-call limit. Coding and review modes appear only when the host has explicitly configured their execution services.
+      responses:
+        '200': { description: Work capability discovery payload }
+  /v1/projects/{projectId}/runs:
+    get:
+      operationId: listProjectRuns
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
+      responses:
+        '200': { description: Paginated list of project workflow runs }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      description: Accepts an optional typed `workflow` selection (`coding` suggest with repo_id, or read-only `review` with repo_id and pr_number). The server validates and persists the selected built-in plan. `max_model_calls` is an optional bounded override.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Deduplicated existing workflow run returned for matching idempotency key }
+        '202': { description: Workflow run accepted and persisted durably }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}:
+    get:
+      operationId: getProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Scoped workflow run, active plan revision, task states, latest attempt summaries, and pending approvals bound to the authenticated principal }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/tasks:
+    get:
+      operationId: listProjectRunTasks
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Task states and attempt lineage for the run }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/events:
+    get:
+      operationId: streamProjectRunEvents
+      security: [{ browserSession: [] }, { appToken: [] }]
+      description: Ordered durable SSE outbox stream with bounded cursor replay and privacy-safe payloads.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+        - { name: after_sequence, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+      responses:
+        '200':
+          description: Server-Sent Events stream of durable workflow outbox events
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/pause:
+    post:
+      operationId: pauseProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Run paused idempotently }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/resume:
+    post:
+      operationId: resumeProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Run reauthorized and resumed }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/cancel:
+    post:
+      operationId: cancelProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Run canceled idempotently with cancellation limitation notice }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/approvals/{approvalId}:
+    post:
+      operationId: decideProjectRunApproval
+      security: [{ browserSession: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+        - { name: approvalId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Single-use approval decision recorded }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/artifacts/{artifactId}/content:
+    get:
+      operationId: downloadProjectRunArtifact
+      security: [{ browserSession: [] }, { appToken: [] }]
+      description: Authenticated attachment download for published artifacts or accepted run deliverable payloads only. Publication does not imply factual certainty.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+        - { name: artifactId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Published artifact bytes with Content-Disposition attachment and X-Content-Type-Options nosniff }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/templates/validate:
+    post:
+      operationId: validateProjectWorkflowTemplate
+      security: [{ browserSession: [] }, { appToken: [] }]
+      description: Authoritative server structural, safety, capability, and DAG validation with zero side effects.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Validation result with canonical content_hash or path-specific errors }
+  /v1/projects/{projectId}/secrets:
+    get:
+      operationId: listProjectSecrets
+      security: [{ browserSession: [] }]
+      description: Lists redacted secret metadata only. Raw credential bytes are never returned.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Redacted secret metadata list }
+    post:
+      operationId: createProjectSecret
+      security: [{ browserSession: [] }]
+      description: Write-only creation of an encrypted credential scoped to project, origin, target, and operations.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '201': { description: Redacted secret metadata (zero secret bytes) }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/secrets/{secretId}:
+    delete:
+      operationId: revokeProjectSecret
+      security: [{ browserSession: [] }]
+      description: Permanently revokes a credential and wipes ciphertext from active memory.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: secretId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Revoked secret metadata }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/event-subscriptions:
+    get:
+      operationId: listProjectEventSubscriptions
+      security: [{ browserSession: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Project event subscriptions (webhook secrets never returned) }
+    post:
+      operationId: upsertProjectEventSubscription
+      security: [{ browserSession: [] }]
+      description: Creates or updates an opt-in (disabled by default) external event subscription.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '201': { description: Saved subscription metadata }
+  /v1/webhooks/github/{subscriptionId}:
+    post:
+      operationId: receiveGitHubWebhook
+      security: []
+      description: Constant-time HMAC-SHA256 verified GitHub webhook receiver with durable delivery deduplication and loop prevention.
+      parameters:
+        - { name: subscriptionId, in: path, required: true, schema: { type: string } }
+      responses:
+        '202': { description: Delivery accepted, deduplicated, or ignored as loop }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     browserSession:
@@ -1592,6 +1916,45 @@ components:
         code: { type: string }
         message: { type: string }
         request_id: { type: string }
+    OnboardingState:
+      type: object
+      required: [user_id, version, status, current_step, completed_steps, skipped_steps, selected_features, guide_eligible, eligible_for_auto_prompt, revision, updated_at]
+      properties:
+        user_id: { type: string }
+        version: { type: integer, minimum: 1 }
+        status: { type: string, enum: [not_started, in_progress, skipped, completed] }
+        current_step: { type: string, enum: [welcome, devices, workspaces, storage-memory, reliability, capabilities, finish] }
+        completed_steps: { type: array, items: { type: string } }
+        skipped_steps: { type: array, items: { type: string } }
+        selected_features: { type: array, items: { type: string } }
+        guide_eligible: { type: boolean }
+        eligible_for_auto_prompt: { type: boolean }
+        revision: { type: integer, format: int64 }
+        updated_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, nullable: true }
+    OnboardingPatchRequest:
+      type: object
+      properties:
+        expected_revision: { type: integer, format: int64 }
+        version: { type: integer, minimum: 1 }
+        status: { type: string, enum: [not_started, in_progress] }
+        current_step: { type: string, enum: [welcome, devices, workspaces, storage-memory, reliability, capabilities, finish] }
+        completed_steps: { type: array, items: { type: string } }
+        skipped_steps: { type: array, items: { type: string } }
+        selected_features: { type: array, items: { type: string } }
+    OnboardingConflict:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string, enum: [revision_conflict, terminal_state] }
+        message: { type: string }
+        state: { $ref: '#/components/schemas/OnboardingState' }
+    UserUIPreferences:
+      type: object
+      required: [start_page]
+      properties:
+        start_page: { type: string, enum: [chat, overview, last_visited] }
+        updated_at: { type: string, format: date-time }
     ConnectorShareRequest:
       type: object
       required: [recipient_user_id, capabilities]

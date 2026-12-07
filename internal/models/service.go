@@ -612,6 +612,19 @@ func (s Service) HandlePullModel(w http.ResponseWriter, r *http.Request) {
 	s.verifyInstalledCapabilities(context.Background(), connectorID, principal, rec, strings.TrimSpace(req.Name))
 }
 
+// RecordPulledModel records model.pull usage and verifies installed capabilities
+// after a pull initiated outside HandlePullModel (for example via the chat pull_model tool).
+func (s Service) RecordPulledModel(ctx context.Context, connectorID string, principal authz.Principal, rec tunnel.ConnectorRecord, modelName string, statusCode int) {
+	modelName = strings.TrimSpace(modelName)
+	if modelName == "" {
+		return
+	}
+	s.Store.RecordUsage(context.Background(), connectorID, modelName, string(principal.Kind), principal.UserID, "model.pull", statusCode)
+	if statusCode >= 200 && statusCode < 300 {
+		s.verifyInstalledCapabilities(ctx, connectorID, principal, rec, modelName)
+	}
+}
+
 func (s Service) verifyInstalledCapabilities(ctx context.Context, connectorID string, principal authz.Principal, rec tunnel.ConnectorRecord, modelName string) {
 	showCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

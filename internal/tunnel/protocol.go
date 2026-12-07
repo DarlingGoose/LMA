@@ -176,26 +176,31 @@ type PluginsCapability struct {
 // DataCapability advertises a user-owned local private data connector without
 // exposing any host filesystem path.
 type DataCapability struct {
-	Healthy          bool  `json:"healthy"`
-	SchemaVersion    int   `json:"schema_version"`
-	EncryptedAtRest  bool  `json:"encrypted_at_rest"`
-	WriterGeneration int64 `json:"writer_generation"`
+	Healthy               bool  `json:"healthy"`
+	SchemaVersion         int   `json:"schema_version"`
+	WorkflowSchemaVersion int   `json:"workflow_schema_version,omitempty"`
+	EncryptedAtRest       bool  `json:"encrypted_at_rest"`
+	WriterGeneration      int64 `json:"writer_generation"`
 }
 
 // HardwareSummary reports owner-visible compute and storage preflight metrics
 // without exposing host filesystem paths. Unavailable fields are marked unknown.
 type HardwareSummary struct {
-	OS                 string `json:"os,omitempty"`
-	Arch               string `json:"arch,omitempty"`
-	CPUCores           int    `json:"cpu_cores,omitempty"`
-	StorageFreeBytes   *int64 `json:"storage_free_bytes,omitempty"`
-	StorageFreeUnknown bool   `json:"storage_free_unknown,omitempty"`
-	RAMTotalBytes      *int64 `json:"ram_total_bytes,omitempty"`
-	RAMAvailableBytes  *int64 `json:"ram_available_bytes,omitempty"`
-	RAMUnknown         bool   `json:"ram_unknown,omitempty"`
-	VRAMTotalBytes     *int64 `json:"vram_total_bytes,omitempty"`
-	VRAMAvailableBytes *int64 `json:"vram_available_bytes,omitempty"`
-	VRAMUnknown        bool   `json:"vram_unknown,omitempty"`
+	OS                    string `json:"os,omitempty"`
+	Arch                  string `json:"arch,omitempty"`
+	CPUCores              int    `json:"cpu_cores,omitempty"`
+	StorageFreeBytes      *int64 `json:"storage_free_bytes,omitempty"`
+	StorageFreeUnknown    bool   `json:"storage_free_unknown,omitempty"`
+	RAMTotalBytes         *int64 `json:"ram_total_bytes,omitempty"`
+	RAMAvailableBytes     *int64 `json:"ram_available_bytes,omitempty"`
+	RAMUnknown            bool   `json:"ram_unknown,omitempty"`
+	VRAMTotalBytes        *int64 `json:"vram_total_bytes,omitempty"`
+	VRAMAvailableBytes    *int64 `json:"vram_available_bytes,omitempty"`
+	VRAMUnknown           bool   `json:"vram_unknown,omitempty"`
+	GPUUtilizationPct     *int   `json:"gpu_utilization_pct,omitempty"`
+	ExternalVRAMUsedBytes *int64 `json:"external_vram_used_bytes,omitempty"`
+	ExternalGPUBusy       bool   `json:"external_gpu_busy,omitempty"`
+	ExternalGPUBusyReason string `json:"external_gpu_busy_reason,omitempty"`
 }
 
 type ModelInfo struct {

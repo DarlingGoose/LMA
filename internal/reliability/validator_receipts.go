@@ -37,6 +37,7 @@ type ActionClaim struct {
 	CallID          string             `json:"call_id,omitempty"`
 	ServerID        string             `json:"server_id,omitempty"`
 	ToolName        string             `json:"tool_name,omitempty"`
+	TargetKind      string             `json:"target_kind,omitempty"`
 	ClaimedSuccess  bool               `json:"claimed_success"`
 	ExpectedIDs     map[string]string  `json:"expected_ids,omitempty"`
 	ExpectedNumbers map[string]float64 `json:"expected_numbers,omitempty"`
@@ -77,11 +78,6 @@ func (v *ToolReceiptValidator) Validate(ctx context.Context, _ ValidatorContext,
 
 	res := CheckResult{
 		Validator: ValidatorNameToolReceipts,
-		CheckedScope: []string{
-			"tool_execution_receipts",
-			"failed_tool_reporting",
-			"structured_identifiers_and_counts",
-		},
 		UncheckedScope: []string{
 			"freeform_unstructured_prose_truth_not_checked",
 		},
@@ -93,7 +89,14 @@ func (v *ToolReceiptValidator) Validate(ctx context.Context, _ ValidatorContext,
 	if len(claims) == 0 && len(receipts) == 0 {
 		res.Status = StatusPassed
 		res.Summary = "no tool receipts or action claims to verify"
+		res.UncheckedScope = append(res.UncheckedScope, "no_tool_receipts_or_action_claims")
 		return res, nil
+	}
+	if len(receipts) > 0 {
+		res.CheckedScope = append(res.CheckedScope, "tool_execution_receipts", "failed_tool_reporting")
+	}
+	if len(claims) > 0 {
+		res.CheckedScope = append(res.CheckedScope, "action_claims", "structured_identifiers_and_counts")
 	}
 
 	var hardIssues []Issue
@@ -305,10 +308,41 @@ func findMatchingReceipts(receipts []ToolReceipt, claim ActionClaim) []ToolRecei
 		if claim.ServerID != "" && r.ServerID != claim.ServerID {
 			continue
 		}
-		if claim.ToolName != "" && r.ToolName != claim.ToolName {
+		if claim.ToolName != "" && !receiptOperationMatches(claim.ToolName, r.ToolName) {
+			continue
+		}
+		if claim.TargetKind == "academic" && !academicReceipt(r) {
 			continue
 		}
 		matched = append(matched, r)
 	}
 	return matched
+}
+
+func academicReceipt(r ToolReceipt) bool {
+	name := strings.ToLower(r.ServerID + "." + r.ToolName)
+	for _, marker := range []string{"arxiv", "pubmed", "crossref", "scholar", "academic", "openalex", "semantic_scholar"} {
+		if strings.Contains(name, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func receiptOperationMatches(operation, tool string) bool {
+	tool = strings.ToLower(tool)
+	switch operation {
+	case "search":
+		return strings.Contains(tool, "search")
+	case "read":
+		return strings.Contains(tool, "read") || strings.Contains(tool, "fetch")
+	case "execute":
+		return strings.Contains(tool, "exec") || strings.Contains(tool, "run")
+	case "write":
+		return strings.Contains(tool, "write") || strings.Contains(tool, "create") || strings.Contains(tool, "update") || strings.Contains(tool, "edit")
+	case "verify":
+		return strings.Contains(tool, "verify")
+	default:
+		return tool == strings.ToLower(operation)
+	}
 }

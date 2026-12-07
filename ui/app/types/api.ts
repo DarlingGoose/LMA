@@ -107,6 +107,20 @@ export interface ConnectorCapabilities {
     os?: string
     arch?: string
   }
+  hardware?: {
+    os?: string
+    arch?: string
+    cpu_cores?: number
+    storage_free_bytes?: number
+    ram_total_bytes?: number
+    ram_available_bytes?: number
+    vram_total_bytes?: number
+    vram_available_bytes?: number
+    gpu_utilization_pct?: number
+    external_vram_used_bytes?: number
+    external_gpu_busy?: boolean
+    external_gpu_busy_reason?: string
+  }
 }
 
 export interface RemoteUpdateResponse {
@@ -129,6 +143,7 @@ export interface ConnectorSummary {
   connected: boolean
   draining?: boolean
   healthy: boolean
+  inference_paused?: boolean
   capacity: number
   active_count: number
   queued_count?: number
@@ -149,6 +164,8 @@ export interface DeviceRecord {
   id: string
   device_name: string
   created_at: string
+  expires_at?: string | null
+  expiry_policy?: 'default' | 'custom' | 'never'
   last_used_at?: string
   revoked_at?: string
 }
@@ -449,8 +466,10 @@ export interface ReliabilityRecord {
   policy_version: string
   mode: ReliabilityMode | string
   profile?: string
+  delivery?: string
   outcome?: string
   failure_action?: string
+  budget_exceeded?: boolean
   checked_scope?: string[]
   unchecked_scope?: string[]
   evidence?: ReliabilityEvidenceMetadata[]
@@ -459,6 +478,23 @@ export interface ReliabilityRecord {
   issue_count?: number
   duration_ms?: number
   error_code?: string
+  planned_checks?: string[]
+  executed_checks?: string[]
+  skipped_checks?: string[]
+  extracted_claims?: number
+  action_claims?: number
+  tool_receipts?: number
+  checked_claims?: number
+  omitted_claims?: number
+  visible_evidence?: number
+  supported_claims?: number
+  contradicted_claims?: number
+  unsupported_claims?: number
+  unknown_claims?: number
+  verifier_model?: string
+  semantic_independent?: boolean
+  model_calls?: number
+  repairs?: number
   recorded_at?: string
 }
 
@@ -537,6 +573,8 @@ export interface ChatMessage {
   actual_route?: ActualRouteInfo
   reliability?: ReliabilityRecord
   provisional?: boolean
+  plugin_suggestions?: Array<{ query?: string; plugins: any[] }>
+  plugin_drafts?: any[]
   created_at?: string
 }
 
@@ -633,4 +671,56 @@ export interface ConnectorFileEntry {
   content_type?: string
   modified_at?: string
   connector_id: string
+}
+
+export type OnboardingStatus = 'not_started' | 'in_progress' | 'skipped' | 'completed'
+
+export type OnboardingStepId =
+  | 'welcome'
+  | 'devices'
+  | 'workspaces'
+  | 'storage-memory'
+  | 'reliability'
+  | 'capabilities'
+  | 'finish'
+
+export type OnboardingFeatureId =
+  | 'ollama-compute'
+  | 'workspaces-projects'
+  | 'local-storage'
+  | 'agent-memory'
+  | 'custom-instructions'
+  | 'reliability-verification'
+  | 'opencode'
+  | 'mcp-tools'
+  | 'plugins'
+  | 'sandboxed-files'
+  | 'external-apps'
+
+export interface OnboardingState {
+  user_id: string
+  version: number
+  status: OnboardingStatus
+  current_step: OnboardingStepId
+  completed_steps: OnboardingStepId[]
+  skipped_steps: OnboardingStepId[]
+  selected_features: OnboardingFeatureId[]
+  guide_eligible: boolean
+  eligible_for_auto_prompt: boolean
+  revision: number
+  updated_at: string
+  completed_at?: string | null
+}
+
+export interface OnboardingConflictResponse {
+  error: 'revision_conflict' | 'terminal_state' | string
+  message: string
+  state?: OnboardingState
+}
+
+export type UserStartPage = 'chat' | 'overview' | 'last_visited'
+
+export interface UserUIPreferences {
+  start_page: UserStartPage
+  updated_at?: string
 }

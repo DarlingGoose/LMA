@@ -92,6 +92,15 @@ export function useWorkspaceContext() {
     await refreshAll()
   }
 
+  function reset() {
+    workspaces.value = []
+    pendingInvitations.value = []
+    projects.value = []
+    activeProjectId.value = ''
+    storageMode.value = null
+    loading.value = false
+  }
+
   return {
     workspaces,
     pendingInvitations,
@@ -106,5 +115,6 @@ export function useWorkspaceContext() {
     refreshStorageMode,
     selectProject,
     respondToWorkspaceInvitation,
+    reset,
   }
 }

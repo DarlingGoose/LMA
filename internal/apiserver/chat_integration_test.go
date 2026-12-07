@@ -39,12 +39,18 @@ func TestChatEngineTwoPodStreamingToolsCompactionMemoryRetentionAndOfflineUnsave
 	// 2. Slow stream ("SLOW_CANCEL_TEST") -> blocks until client cancels, proving upstream cancellation.
 	// 3. Captures system prompt so we can assert global instructions + clearing.
 	var (
-		mu             sync.Mutex
-		capturedSystem []string
-		upstreamCancel = make(chan struct{}, 2)
+		mu                  sync.Mutex
+		capturedSystem      []string
+		chatCalls           int
+		sawGenerationSchema bool
+		sawToolsNoFormat    bool
+		upstreamCancel      = make(chan struct{}, 2)
 	)
 	fakeOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/version":
+			_, _ = w.Write([]byte(`{"version":"0.6.1"}`))
+			return
 		case "/api/tags":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"models":[{"name":"llama3:latest","size":1024}]}`))
@@ -55,6 +61,8 @@ func TestChatEngineTwoPodStreamingToolsCompactionMemoryRetentionAndOfflineUnsave
 			return
 		case "/api/chat":
 			var req struct {
+				Format   json.RawMessage `json:"format"`
+				Tools    []any           `json:"tools"`
 				Messages []struct {
 					Role    string `json:"role"`
 					Content string `json:"content"`
@@ -73,7 +81,14 @@ func TestChatEngineTwoPodStreamingToolsCompactionMemoryRetentionAndOfflineUnsave
 				lastRole = m.Role
 			}
 			mu.Lock()
+			chatCalls++
 			capturedSystem = append(capturedSystem, sysPrompt)
+			if strings.Contains(lastUser, "REL_FIX_SCHEMA") && len(req.Format) > 0 {
+				sawGenerationSchema = true
+			}
+			if strings.Contains(lastUser, "REL_FIX_SCHEMA_TOOLS") && lastRole == "user" && len(req.Tools) > 0 && len(req.Format) == 0 {
+				sawToolsNoFormat = true
+			}
 			mu.Unlock()
 
 			w.Header().Set("Content-Type", "application/x-ndjson")
@@ -94,6 +109,48 @@ func TestChatEngineTwoPodStreamingToolsCompactionMemoryRetentionAndOfflineUnsave
 				case <-time.After(10 * time.Second):
 					return
 				}
+			}
+			if strings.Contains(lastUser, "### Claims to Verify") {
+				_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"{\"verdicts\":[{\"claim_id\":\"cl-1\",\"verdict\":\"supported\",\"evidence_ids\":[\"ev-1\"],\"excerpts\":[{\"evidence_id\":\"ev-1\",\"excerpt\":\"Alpha has 16 GB.\"}]}]}"},"done":true,"prompt_eval_count":30,"eval_count":20}` + "\n"))
+				if fl != nil {
+					fl.Flush()
+				}
+				return
+			}
+			if strings.Contains(sysPrompt, "repair-v1") {
+				_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"Alpha has 16 GB [ev-1]."},"done":true,"prompt_eval_count":30,"eval_count":10}` + "\n"))
+				if fl != nil {
+					fl.Flush()
+				}
+				return
+			}
+			if strings.Contains(lastUser, "REL_FIX_FALSE") {
+				_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"Alpha has 64 GB."},"done":true,"prompt_eval_count":20,"eval_count":10}` + "\n"))
+				if fl != nil {
+					fl.Flush()
+				}
+				return
+			}
+			if strings.Contains(lastUser, "REL_FIX_SCHEMA_TOOLS") && lastRole == "user" {
+				_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"remote-calc__sum","arguments":{"x":19,"y":23}}}]},"done":true,"prompt_eval_count":15,"eval_count":10}` + "\n"))
+				if fl != nil {
+					fl.Flush()
+				}
+				return
+			}
+			if strings.Contains(lastUser, "REL_FIX_SCHEMA") {
+				_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"{\"ok\":true}"},"done":true,"prompt_eval_count":20,"eval_count":10}` + "\n"))
+				if fl != nil {
+					fl.Flush()
+				}
+				return
+			}
+			if strings.Contains(lastUser, "REL_FIX_REFERENCE") {
+				_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"Alpha has 16 GB."},"done":true,"prompt_eval_count":20,"eval_count":10}` + "\n"))
+				if fl != nil {
+					fl.Flush()
+				}
+				return
 			}
 
 			if strings.Contains(lastUser, "USE_SUM_TOOL") && lastRole == "user" {
@@ -254,6 +311,136 @@ func TestChatEngineTwoPodStreamingToolsCompactionMemoryRetentionAndOfflineUnsave
 	}
 	if convID == "" {
 		t.Fatalf("failed to extract conversation_id from SSE:\n%s", sseStr)
+	}
+
+	// Saved preference must affect the actual stream handler and execute a
+	// semantic check on explicitly supplied reference material.
+	status, body = doJSON(http.MethodPut, urlA+"/v1/chat/reliability/preferences", aliceCookies, map[string]any{
+		"scope_kind": "user", "override": map[string]any{"mode": "balanced"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("save balanced preference status=%d body=%s", status, body)
+	}
+	status, body = doJSON(http.MethodPost, urlB+"/v1/chat/stream", aliceCookies, map[string]any{
+		"connector_id": aliceConnID, "model": "llama3:latest",
+		"content": "REL_FIX_REFERENCE: summarize this source.\n```reference\nAlpha has 16 GB.\n```",
+	})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"checked_claims":1`)) || !bytes.Contains(body, []byte(`"semantic"`)) {
+		t.Fatalf("saved Balanced preference did not execute semantic verification: status=%d body=%s", status, body)
+	}
+	status, body = doJSON(http.MethodPost, urlB+"/v1/chat/stream", aliceCookies, map[string]any{
+		"connector_id": aliceConnID, "model": "llama3:latest",
+		"content": "REL_FIX_FALSE: summarize this source.\n```reference\nAlpha has 16 GB.\n```",
+	})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"action":"repaired"`)) || !bytes.Contains(body, []byte(`"content":"Alpha has 16 GB [ev-1]`)) {
+		t.Fatalf("contradicted quantity was not repaired and revalidated: status=%d body=%s", status, body)
+	}
+	status, body = doJSON(http.MethodPut, urlA+"/v1/chat/reliability/preferences", aliceCookies, map[string]any{
+		"scope_kind": "user", "override": map[string]any{"mode": "strict"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("save Strict preference status=%d body=%s", status, body)
+	}
+	status, body = doJSON(http.MethodPost, urlB+"/v1/chat/stream", aliceCookies, map[string]any{
+		"connector_id": aliceConnID, "model": "llama3:latest",
+		"content": "REL_FIX_REFERENCE: summarize this source.\n```reference\nAlpha has 16 GB.\n```",
+	})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"error_code":"model_unavailable"`)) || bytes.Contains(body, []byte(`"content":"Alpha has 16 GB."`)) {
+		t.Fatalf("Strict without independent verifier did not withhold draft: status=%d body=%s", status, body)
+	}
+	status, body = doJSON(http.MethodPut, urlA+"/v1/chat/reliability/preferences", aliceCookies, map[string]any{
+		"scope_kind": "user", "override": map[string]any{"mode": "off"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("restore Off preference status=%d body=%s", status, body)
+	}
+
+	// Handler-level Off and Fast modes must invoke zero additional model calls.
+	mu.Lock()
+	callsBeforeOff := chatCalls
+	mu.Unlock()
+	status, body = doJSON(http.MethodPost, urlB+"/v1/chat/stream", aliceCookies, map[string]any{
+		"connector_id": aliceConnID, "model": "llama3:latest",
+		"content": "REL_FIX_REFERENCE: summarize this source.\n```reference\nAlpha has 16 GB.\n```",
+	})
+	mu.Lock()
+	offDelta := chatCalls - callsBeforeOff
+	mu.Unlock()
+	if status != http.StatusOK || offDelta != 1 || bytes.Contains(body, []byte(`verification_started`)) {
+		t.Fatalf("Off mode made %d model calls or emitted verification events: status=%d body=%s", offDelta, status, body)
+	}
+
+	mu.Lock()
+	callsBeforeFast := chatCalls
+	mu.Unlock()
+	status, body = doJSON(http.MethodPost, urlB+"/v1/chat/stream", aliceCookies, map[string]any{
+		"connector_id": aliceConnID, "model": "llama3:latest", "content": "REL_FIX_SCHEMA",
+		"reliability": map[string]any{"mode": "fast", "schema": map[string]any{"type": "object", "required": []string{"ok"}, "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}}},
+	})
+	mu.Lock()
+	fastDelta := chatCalls - callsBeforeFast
+	gotSchema := sawGenerationSchema
+	mu.Unlock()
+	if status != http.StatusOK || fastDelta != 1 || !gotSchema || !bytes.Contains(body, []byte(`"schema"`)) {
+		t.Fatalf("Fast+schema failed or invoked extra model calls: calls=%d status=%d forwarded=%v body=%s", fastDelta, status, gotSchema, body)
+	}
+
+	// Schema + explicit tools must keep tools working on the tool round (no format)
+	// while still validating the final response against the supplied schema.
+	status, body = doJSON(http.MethodPost, urlB+"/v1/chat/stream", aliceCookies, map[string]any{
+		"connector_id": aliceConnID, "model": "llama3:latest", "content": "REL_FIX_SCHEMA_TOOLS",
+		"allowed_tools": []map[string]any{
+			{"server_id": "remote-calc", "tool_name": "sum", "connector_id": aliceConnID},
+		},
+		"reliability": map[string]any{"mode": "fast", "schema": map[string]any{"type": "object", "required": []string{"ok"}, "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}}},
+	})
+	mu.Lock()
+	gotToolsNoFormat := sawToolsNoFormat
+	mu.Unlock()
+	if status != http.StatusOK || !gotToolsNoFormat || !bytes.Contains(body, []byte(`event: tool_finished`)) || !bytes.Contains(body, []byte(`"validator":"schema"`)) {
+		t.Fatalf("schema+tools broke tool round or skipped schema validation: status=%d sawToolsNoFormat=%v body=%s", status, gotToolsNoFormat, body)
+	}
+
+	// Queued follow-ups use live policy semantics: enqueue while Off, change the
+	// conversation preference to Balanced, then dispatch without a per-turn override
+	// and verify semantic verification runs.
+	status, body = doJSON(http.MethodPost, urlA+"/v1/chat/conversations/"+convID+"/queue", aliceCookies, map[string]any{
+		"content":      "REL_FIX_REFERENCE: follow-up check.\n```reference\nAlpha has 16 GB.\n```",
+		"connector_id": aliceConnID,
+		"model":        "llama3:latest",
+	})
+	if status != http.StatusOK && status != http.StatusCreated {
+		t.Fatalf("enqueue follow-up status=%d body=%s", status, body)
+	}
+	var queuedItem struct {
+		ID      string `json:"id"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(body, &queuedItem); err != nil || queuedItem.ID == "" {
+		t.Fatalf("decode queued follow-up: err=%v body=%s", err, body)
+	}
+	status, body = doJSON(http.MethodPut, urlA+"/v1/chat/reliability/preferences", aliceCookies, map[string]any{
+		"scope_kind": "conversation", "scope_id": convID, "override": map[string]any{"mode": "balanced"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("save conversation balanced preference status=%d body=%s", status, body)
+	}
+	status, body = doJSON(http.MethodDelete, urlA+"/v1/chat/conversations/"+convID+"/queue/"+queuedItem.ID, aliceCookies, nil)
+	if status != http.StatusOK && status != http.StatusNoContent {
+		t.Fatalf("dequeue follow-up status=%d body=%s", status, body)
+	}
+	status, body = doJSON(http.MethodPost, urlB+"/v1/chat/stream", aliceCookies, map[string]any{
+		"conversation_id": convID, "connector_id": aliceConnID, "model": "llama3:latest",
+		"content": queuedItem.Content,
+	})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"checked_claims":1`)) || !bytes.Contains(body, []byte(`"semantic"`)) {
+		t.Fatalf("queued follow-up did not inherit live conversation Balanced preference: status=%d body=%s", status, body)
+	}
+	status, body = doJSON(http.MethodPut, urlA+"/v1/chat/reliability/preferences", aliceCookies, map[string]any{
+		"scope_kind": "conversation", "scope_id": convID, "override": map[string]any{"mode": "off"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("restore conversation Off preference status=%d body=%s", status, body)
 	}
 
 	// Verify global instructions were injected into Ollama prompt.

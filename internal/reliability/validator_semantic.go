@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -124,11 +125,6 @@ func (v *LLMCriticVerifier) Verify(ctx context.Context, vctx ValidatorContext, r
 		result.CoverageLimitations = append(result.CoverageLimitations, fmt.Sprintf("claims_truncated_omitted:%d", result.OmittedClaims))
 	}
 
-	evidenceIndex := make(map[string]EvidenceItem, len(req.Evidence))
-	for _, ev := range req.Evidence {
-		evidenceIndex[ev.ID] = ev
-	}
-
 	for start := 0; start < len(claimsToCheck); start += opts.MaxClaimsPerBatch {
 		if err := ctx.Err(); err != nil {
 			return result, wrapContextError(err)
@@ -149,8 +145,13 @@ func (v *LLMCriticVerifier) Verify(ctx context.Context, vctx ValidatorContext, r
 
 		batchReq := req
 		batchReq.Claims = batch
-		sysPrompt, userPrompt := buildSemanticPrompt(batchReq, opts.MaxPromptBytes, opts.MaxEvidenceBytes)
+		sysPrompt, userPrompt, visibleEvidence := buildSemanticPromptWithManifest(batchReq, opts.MaxPromptBytes, opts.MaxEvidenceBytes)
+		result.VisibleEvidence += len(visibleEvidence)
+		if omittedEv := len(req.Evidence) - len(visibleEvidence); omittedEv > 0 {
+			result.CoverageLimitations = appendUniqueString(result.CoverageLimitations, fmt.Sprintf("omitted_evidence:%d", omittedEv))
+		}
 
+		result.Usage.ModelCalls++
 		resp, err := vctx.Executor.Execute(ctx, vctx.Auth, ModelRequest{
 			Role:               RoleVerification,
 			Target:             resolved.Model,
@@ -167,7 +168,6 @@ func (v *LLMCriticVerifier) Verify(ctx context.Context, vctx ValidatorContext, r
 			return result, err
 		}
 
-		result.Usage.ModelCalls++
 		tokens := resp.TotalTokens()
 		if tokens > 0 {
 			result.Usage.Tokens += tokens
@@ -176,12 +176,14 @@ func (v *LLMCriticVerifier) Verify(ctx context.Context, vctx ValidatorContext, r
 					return result, err
 				}
 			}
+		} else {
+			result.CoverageLimitations = appendUniqueString(result.CoverageLimitations, "unknown_token_usage")
 		}
 		if resp.Model.Model != "" {
 			result.ModelUsed = resp.Model
 		}
 
-		batchVerdicts, batchLimitations := parseAndValidateCriticOutput(resp.Content, batch, evidenceIndex)
+		batchVerdicts, batchLimitations := parseAndValidateCriticOutput(resp.Content, batch, visibleEvidence)
 		result.Verdicts = append(result.Verdicts, batchVerdicts...)
 		result.CheckedClaims += len(batch)
 		for _, lim := range batchLimitations {
@@ -212,9 +214,19 @@ func parseAndValidateCriticOutput(raw string, batch []Claim, evidenceIndex map[s
 	}
 
 	byClaimID := make(map[string]ClaimVerification, len(parsed.Verdicts))
+	expected := make(map[string]bool, len(batch))
+	unknownClaim := false
+	for _, cl := range batch {
+		expected[cl.ID] = true
+	}
 	for _, v := range parsed.Verdicts {
 		id := strings.TrimSpace(v.ClaimID)
 		if id == "" {
+			continue
+		}
+		if !expected[id] {
+			limitations = appendUniqueString(limitations, "verifier_returned_unknown_claim")
+			unknownClaim = true
 			continue
 		}
 		if _, dup := byClaimID[id]; dup {
@@ -228,6 +240,9 @@ func parseAndValidateCriticOutput(raw string, batch []Claim, evidenceIndex map[s
 			continue
 		}
 		byClaimID[id] = v
+	}
+	if unknownClaim {
+		return markBatchUnverifiable(batch, "verifier returned an unknown claim ID"), limitations
 	}
 
 	out := make([]ClaimVerification, 0, len(batch))
@@ -243,31 +258,72 @@ func parseAndValidateCriticOutput(raw string, batch []Claim, evidenceIndex map[s
 			continue
 		}
 
-		// Independently verify that every evidence_id cited by the critic exists in the ledger.
-		if len(evidenceIndex) > 0 {
-			badRef := false
-			for _, evID := range v.EvidenceIDs {
-				if _, exists := evidenceIndex[evID]; !exists {
-					badRef = true
-					break
-				}
+		badRef := false
+		refs := make(map[string]bool, len(v.EvidenceIDs))
+		for _, evID := range v.EvidenceIDs {
+			if _, exists := evidenceIndex[evID]; !exists {
+				badRef = true
 			}
-			for _, ex := range v.Excerpts {
-				if _, exists := evidenceIndex[ex.EvidenceID]; !exists {
-					badRef = true
-					break
-				}
+			refs[evID] = true
+		}
+		if v.Verdict == VerdictSupported || v.Verdict == VerdictContradicted {
+			if len(v.EvidenceIDs) == 0 || len(v.Excerpts) == 0 {
+				badRef = true
 			}
-			if badRef {
-				limitations = appendUniqueString(limitations, "verifier_cited_unknown_evidence")
-				v.Verdict = VerdictUnverifiable
-				v.Reason = "verifier cited unknown evidence ID"
+		}
+		for _, ex := range v.Excerpts {
+			ev, exists := evidenceIndex[ex.EvidenceID]
+			if !exists || !refs[ex.EvidenceID] || strings.TrimSpace(ex.Excerpt) == "" || !strings.Contains(ev.Content, ex.Excerpt) {
+				badRef = true
 			}
+			if (ev.Kind == EvidenceKindUserAssertion || ev.Kind == EvidenceKindMemory || ev.Origin == OriginMemory) && v.Verdict == VerdictSupported {
+				badRef = true
+			}
+		}
+		if badRef {
+			limitations = appendUniqueString(limitations, "verifier_cited_invisible_or_invalid_evidence")
+			v.Verdict = VerdictUnverifiable
+			v.Reason = "verifier cited evidence or an excerpt absent from its visible batch"
+		}
+		if v.Verdict == VerdictSupported && numericContradiction(cl.Text, v.Excerpts) {
+			limitations = appendUniqueString(limitations, "verifier_numeric_contradiction")
+			v.Verdict = VerdictContradicted
+			v.Reason = "claim quantity conflicts with the cited source for the same subject and unit"
 		}
 
 		out = append(out, v)
 	}
 	return out, limitations
+}
+
+var subjectQuantity = regexp.MustCompile(`(?i)\b([\pL][\pL\d_-]*)\s+(?:(?:has|have|is|was|are|were|contains|includes|uses|equals)\s+)?(\d+(?:\.\d+)?)\s*(GB|MB|TB|kg|km|%)\b`)
+
+var quantityStopSubjects = map[string]bool{
+	"has": true, "have": true, "is": true, "was": true, "are": true, "were": true,
+	"the": true, "a": true, "an": true, "of": true, "with": true, "in": true, "to": true,
+	"at": true, "least": true, "most": true, "total": true, "about": true, "around": true,
+	"over": true, "under": true, "than": true, "only": true, "nearly": true, "approximately": true,
+}
+
+// Only compare quantities for the same named subject and unit. Derived totals
+// and unit conversions are left for the semantic verifier.
+func numericContradiction(claim string, excerpts []SupportingExcerpt) bool {
+	for _, cm := range subjectQuantity.FindAllStringSubmatch(claim, -1) {
+		if quantityStopSubjects[strings.ToLower(cm[1])] {
+			continue
+		}
+		for _, ex := range excerpts {
+			for _, em := range subjectQuantity.FindAllStringSubmatch(ex.Excerpt, -1) {
+				if quantityStopSubjects[strings.ToLower(em[1])] {
+					continue
+				}
+				if strings.EqualFold(cm[1], em[1]) && strings.EqualFold(cm[3], em[3]) && cm[2] != em[2] {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func markBatchUnverifiable(batch []Claim, reason string) []ClaimVerification {
@@ -283,15 +339,10 @@ func markBatchUnverifiable(batch []Claim, reason string) []ClaimVerification {
 }
 
 func isIndependentModel(generator ModelRef, resolved ResolvedModel) bool {
-	if resolved.Independent {
-		return true
-	}
 	if generator.Family != "" && resolved.Model.Family != "" {
 		return !strings.EqualFold(generator.Family, resolved.Model.Family)
 	}
-	if generator.Model != "" && resolved.Model.Model != "" {
-		return !strings.EqualFold(generator.Model, resolved.Model.Model)
-	}
+	// Different tags alone do not establish independent model families.
 	return false
 }
 
@@ -325,16 +376,12 @@ func (v *SemanticValidator) Validate(ctx context.Context, vctx ValidatorContext,
 
 	profile := ResolveEffectiveProfile(ctx, vctx.Policy, in, v.Classifier)
 	res := CheckResult{
-		Validator: ValidatorNameSemantic,
-		CheckedScope: []string{
-			"semantic_claim_verification",
-			"profile:" + string(profile),
-			"prompt_version:" + SemanticPromptVersion,
-		},
+		Validator:    ValidatorNameSemantic,
+		CheckedScope: []string{"profile:" + string(profile), "prompt_version:" + SemanticPromptVersion},
 	}
 
 	claims := in.Claims
-	var extractionLimitations []string
+	extractionLimitations := append([]string(nil), in.ClaimCoverageLimitations...)
 	if len(claims) == 0 && v.Extractor != nil {
 		extracted, err := v.Extractor.Extract(ctx, in.Response, in.Ledger)
 		if err != nil {
@@ -346,10 +393,29 @@ func (v *SemanticValidator) Validate(ctx context.Context, vctx ValidatorContext,
 	}
 
 	var evidence []EvidenceItem
+	var expectedScope string
 	if in.Ledger != nil {
 		evidence = in.Ledger.Items()
+		expectedScope = strings.TrimSpace(in.Ledger.Scope())
 	} else {
 		evidence = in.Evidence
+	}
+	if expectedScope == "" && vctx.Auth != nil {
+		expectedScope = strings.TrimSpace(vctx.Auth.ScopeID())
+	}
+	if expectedScope == "" && in.Auth != nil {
+		expectedScope = strings.TrimSpace(in.Auth.ScopeID())
+	}
+	if expectedScope != "" && len(evidence) > 0 {
+		filtered := make([]EvidenceItem, 0, len(evidence))
+		for _, ev := range evidence {
+			if ev.Scope != "" && strings.TrimSpace(ev.Scope) != expectedScope {
+				extractionLimitations = appendUniqueString(extractionLimitations, "cross_scope_evidence_rejected")
+				continue
+			}
+			filtered = append(filtered, ev)
+		}
+		evidence = filtered
 	}
 
 	semRes, err := v.Verifier.Verify(ctx, vctx, SemanticRequest{
@@ -370,6 +436,22 @@ func (v *SemanticValidator) Validate(ctx context.Context, vctx ValidatorContext,
 	}
 	res.Independent = semRes.Independent
 	res.Usage = semRes.Usage
+	if semRes.CheckedClaims > 0 {
+		res.CheckedScope = append(res.CheckedScope, "semantic_claim_verification")
+	}
+	res.CheckedClaims = &semRes.CheckedClaims
+	res.OmittedClaims = &semRes.OmittedClaims
+	res.VisibleEvidence = &semRes.VisibleEvidence
+	supportedCount, contradictedCount, unsupportedCount, unknownCount := 0, 0, 0, 0
+	for _, verdict := range semRes.Verdicts {
+		switch verdict.Verdict {
+		case VerdictSupported: supportedCount++
+		case VerdictContradicted: contradictedCount++
+		case VerdictUnsupported: unsupportedCount++
+		default: unknownCount++
+		}
+	}
+	res.SupportedClaims, res.ContradictedClaims, res.UnsupportedClaims, res.UnknownClaims = &supportedCount, &contradictedCount, &unsupportedCount, &unknownCount
 	res.UncheckedScope = append(res.UncheckedScope, extractionLimitations...)
 	res.UncheckedScope = append(res.UncheckedScope, semRes.CoverageLimitations...)
 	if semRes.OmittedClaims > 0 {
@@ -378,6 +460,11 @@ func (v *SemanticValidator) Validate(ctx context.Context, vctx ValidatorContext,
 
 	var contradicted int
 	var unverifiable int
+	closedSource := profile == ProfileSummary || profile == ProfileExtraction || profile == ProfileTranslation
+	if !closedSource && len(evidence) > 0 {
+		prompt := strings.ToLower(in.Prompt)
+		closedSource = (strings.Contains(prompt, "summarize") || strings.Contains(prompt, "extract") || strings.Contains(prompt, "translate")) && (strings.Contains(prompt, "source") || strings.Contains(prompt, "reference") || strings.Contains(prompt, "document"))
+	}
 	for _, vd := range semRes.Verdicts {
 		switch vd.Verdict {
 		case VerdictSupported:
@@ -401,6 +488,14 @@ func (v *SemanticValidator) Validate(ctx context.Context, vctx ValidatorContext,
 				ClaimID:   vd.ClaimID,
 				Message:   nonEmptyOr(vd.Reason, fmt.Sprintf("claim %s cannot be verified without evidence", vd.ClaimID)),
 			})
+		case VerdictUnsupported:
+			if closedSource {
+				contradicted++
+				res.Issues = append(res.Issues, Issue{Code: "closed_source_unsupported", Severity: SeverityError, Validator: ValidatorNameSemantic, ClaimID: vd.ClaimID, EvidenceIDs: vd.EvidenceIDs, Message: nonEmptyOr(vd.Reason, "claim is unsupported by the supplied source")})
+			} else {
+				unverifiable++
+				res.Issues = append(res.Issues, Issue{Code: "open_domain_unknown", Severity: SeverityWarning, Validator: ValidatorNameSemantic, ClaimID: vd.ClaimID, Message: nonEmptyOr(vd.Reason, "claim is unsupported by available evidence")})
+			}
 		default:
 			unverifiable++
 			res.Issues = append(res.Issues, Issue{
@@ -416,7 +511,7 @@ func (v *SemanticValidator) Validate(ctx context.Context, vctx ValidatorContext,
 
 	if contradicted > 0 {
 		res.Status = StatusFailed
-		res.Summary = fmt.Sprintf("%d claim(s) contradicted by evidence", contradicted)
+		res.Summary = fmt.Sprintf("%d claim(s) failed factual grounding", contradicted)
 		return res, nil
 	}
 	if unverifiable > 0 || semRes.OmittedClaims > 0 || len(semRes.Verdicts) == 0 {

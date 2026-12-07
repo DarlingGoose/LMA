@@ -422,7 +422,9 @@ func TestLiveMariaDBIdentityRBACMultiPodAndOrigins(t *testing.T) {
 	// 4. Cross-user isolation and principal separation.
 	bobDevsResp := doJSON(http.MethodGet, urlA+"/v1/devices", "", bobCookies, "", nil)
 	var bobDevs struct {
-		Items []struct{ ID string `json:"id"` } `json:"items"`
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
 	}
 	_ = json.NewDecoder(bobDevsResp.Body).Decode(&bobDevs)
 	bobDevsResp.Body.Close()
@@ -533,21 +535,62 @@ func TestLiveMariaDBIdentityRBACMultiPodAndOrigins(t *testing.T) {
 	}
 
 	// 8. Device token rotation and revocation across pods.
+	customExpiry := time.Now().UTC().Add(30 * 24 * time.Hour).Truncate(time.Second)
+	bobExpiry := doJSON(http.MethodPatch, urlA+"/v1/devices", "https://lma.darlinggoose.com", bobCookies, "", map[string]any{"id": aliceDevID, "expires_at": 0})
+	bobExpiry.Body.Close()
+	if bobExpiry.StatusCode != http.StatusNotFound {
+		t.Fatalf("another user changed device expiry: status=%d", bobExpiry.StatusCode)
+	}
+	setExpiry := doJSON(http.MethodPatch, urlA+"/v1/devices", "https://lma.darlinggoose.com", aliceCookies, "", map[string]any{"id": aliceDevID, "expires_at": customExpiry.Format(time.RFC3339)})
+	setExpiry.Body.Close()
+	if setExpiry.StatusCode != http.StatusNoContent {
+		t.Fatalf("set custom device expiry: status=%d", setExpiry.StatusCode)
+	}
 	rotResp := doJSON(http.MethodPost, urlA+"/v1/auth/cli/token/rotate", "", nil, aliceToken, nil)
 	var rotBody struct {
 		AccessToken string `json:"access_token"`
 		ConnectorID string `json:"connector_id"`
+		ExpiresAt   string `json:"expires_at"`
 	}
 	_ = json.NewDecoder(rotResp.Body).Decode(&rotBody)
 	rotResp.Body.Close()
 	if rotResp.StatusCode != http.StatusOK || rotBody.ConnectorID != aliceDevID || rotBody.AccessToken == aliceToken || len(rotBody.AccessToken) != 43 {
 		t.Fatalf("token rotation failed: status=%d body=%+v", rotResp.StatusCode, rotBody)
 	}
+	if rotBody.ExpiresAt != customExpiry.Format(time.RFC3339) {
+		t.Fatalf("rotation changed custom expiry: got %q want %q", rotBody.ExpiresAt, customExpiry.Format(time.RFC3339))
+	}
 	if _, _, err := podC.Devices.AuthenticateToken(context.Background(), aliceToken); err == nil {
 		t.Fatal("old device token still accepted on Pod C after rotation")
 	}
 	if devID, userID, err := podC.Devices.AuthenticateToken(context.Background(), rotBody.AccessToken); err != nil || devID != aliceDevID || userID != aliceUser.ID {
 		t.Fatalf("rotated device token not accepted on Pod C: dev=%s user=%s err=%v", devID, userID, err)
+	}
+	noExpiry := doJSON(http.MethodPatch, urlC+"/v1/devices", "https://lma.darlinggoose.com", aliceCookies, "", map[string]any{"id": aliceDevID, "expires_at": 0})
+	noExpiry.Body.Close()
+	if noExpiry.StatusCode != http.StatusNoContent {
+		t.Fatalf("set no expiry: status=%d", noExpiry.StatusCode)
+	}
+	listExpiry := doJSON(http.MethodGet, urlA+"/v1/devices", "", aliceCookies, "", nil)
+	var expiryList struct {
+		Items []struct {
+			ID           string     `json:"id"`
+			ExpiryPolicy string     `json:"expiry_policy"`
+			ExpiresAt    *time.Time `json:"expires_at"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(listExpiry.Body).Decode(&expiryList); err != nil {
+		t.Fatal(err)
+	}
+	listExpiry.Body.Close()
+	foundNoExpiry := false
+	for _, device := range expiryList.Items {
+		if device.ID == aliceDevID && device.ExpiryPolicy == "never" && device.ExpiresAt == nil {
+			foundNoExpiry = true
+		}
+	}
+	if listExpiry.StatusCode != http.StatusOK || !foundNoExpiry {
+		t.Fatalf("device list did not reflect no expiry: %+v", expiryList)
 	}
 
 	// Revoke on Pod C; Pod A immediately rejects the token.

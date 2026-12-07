@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { classifyConnectorState, connectorStateLabel } from '~/composables/useConnectors'
+import { classifyConnectorState, connectorStateLabel } from '~/utils/connectors'
 import type { ConnectorSummary, DeviceRecord, ModelPullPreflight, OllamaModelInfo, RemoteUpdateResponse } from '~/types/api'
 
 const api = useApi()
@@ -32,6 +32,10 @@ const {
 } = useModelPreferences()
 
 const devices = ref<DeviceRecord[]>([])
+const editingExpiryId = ref('')
+const savingExpiryId = ref('')
+const confirmNeverId = ref('')
+const expiryDraft = ref('')
 const selectedConnectorId = ref('')
 const models = ref<OllamaModelInfo[]>([])
 const modelsLoading = ref(false)
@@ -40,6 +44,10 @@ const preflight = ref<ModelPullPreflight | null>(null)
 const pulling = ref(false)
 const updatingConnectorId = ref('')
 const savingContextModel = ref('')
+const pausingConnectorId = ref('')
+const unloadingConnectorId = ref('')
+const benchmarkingModel = ref('')
+const modelSpeeds = reactive<Record<string, number>>({})
 
 // Model list filter & sort controls
 type ModelSortKey = 'name' | 'size' | 'weights' | 'quantization' | 'context' | 'recommended_context' | 'loaded'
@@ -424,6 +432,19 @@ async function loadModels(connectorId: string) {
       `/v1/connectors/${encodeURIComponent(connectorId)}/models`,
     )
     models.value = Array.isArray(res) ? res : (res.items ?? res.models ?? [])
+    try {
+      const sp = await api.request<{ speeds?: Record<string, number> }>(
+        `/v1/connectors/${encodeURIComponent(connectorId)}/speeds`,
+      )
+      for (const k of Object.keys(modelSpeeds)) delete modelSpeeds[k]
+      if (sp?.speeds) {
+        for (const [k, v] of Object.entries(sp.speeds)) {
+          if (typeof v === 'number' && v > 0) modelSpeeds[k] = v
+        }
+      }
+    } catch {
+      // Speed lookup is optional
+    }
   } catch (e) {
     models.value = []
     toast.add({
@@ -452,6 +473,90 @@ async function chooseDefaultModel(modelName: string) {
     toast.add({ title: `Default model set to ${modelName}`, color: 'success' })
   } catch (e) {
     toast.add({ title: 'Failed to set default model', description: String(e), color: 'error' })
+  }
+}
+
+async function toggleInferencePause(c: ConnectorSummary) {
+  const nextPaused = !c.inference_paused
+  pausingConnectorId.value = c.id
+  try {
+    const res = await api.request<{ inference_paused: boolean; unloaded_models?: string[] }>(
+      `/v1/connectors/${encodeURIComponent(c.id)}/inference-pause`,
+      {
+        method: 'POST',
+        body: {
+          paused: nextPaused,
+          unload_models: nextPaused,
+        },
+      },
+    )
+    await refreshConnectors()
+    const unloadedCount = res.unloaded_models?.length ?? 0
+    toast.add({
+      title: nextPaused ? `${c.device_name} paused (Gaming / DND)` : `${c.device_name} resumed for inference`,
+      description: nextPaused
+        ? (unloadedCount > 0
+            ? `Skipped by auto-routing and unloaded ${unloadedCount} model${unloadedCount === 1 ? '' : 's'} from VRAM.`
+            : 'Skipped by auto-routing until resumed.')
+        : 'Available for auto-routing again.',
+      color: nextPaused ? 'warning' : 'success',
+    })
+  } catch (e) {
+    toast.add({ title: 'Failed to update inference pause state', description: String(e), color: 'error' })
+  } finally {
+    pausingConnectorId.value = ''
+  }
+}
+
+async function unloadConnectorModels(c: ConnectorSummary) {
+  unloadingConnectorId.value = c.id
+  try {
+    const res = await api.request<{ unloaded_models?: string[] }>(
+      `/v1/connectors/${encodeURIComponent(c.id)}/unload-models`,
+      {
+        method: 'POST',
+        body: {},
+      },
+    )
+    await refreshConnectors()
+    const n = res.unloaded_models?.length ?? 0
+    toast.add({
+      title: n > 0 ? `Unloaded ${n} model${n === 1 ? '' : 's'} on ${c.device_name}` : `No loaded models on ${c.device_name}`,
+      description: n > 0 ? 'VRAM released.' : undefined,
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({ title: 'Failed to unload models', description: String(e), color: 'error' })
+  } finally {
+    unloadingConnectorId.value = ''
+  }
+}
+
+async function benchmarkModel(modelName: string) {
+  if (!selectedConnectorId.value) return
+  benchmarkingModel.value = modelName
+  try {
+    const res = await api.request<{
+      tokens_per_second: number
+      ttft_ms: number
+      eval_count: number
+      total_ms: number
+    }>(`/v1/connectors/${encodeURIComponent(selectedConnectorId.value)}/benchmark`, {
+      method: 'POST',
+      body: { model: modelName },
+    })
+    if (res.tokens_per_second > 0) {
+      modelSpeeds[modelName] = res.tokens_per_second
+    }
+    toast.add({
+      title: `${modelName}: ${res.tokens_per_second.toFixed(1)} tok/s`,
+      description: `TTFT ${res.ttft_ms}ms · ${res.eval_count} tokens in ${res.total_ms}ms (saved for auto-routing)`,
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({ title: `Benchmark failed for ${modelName}`, description: String(e), color: 'error' })
+  } finally {
+    benchmarkingModel.value = ''
   }
 }
 
@@ -520,6 +625,45 @@ async function revokeDevice(id: string) {
     await Promise.all([loadDevices(), refreshConnectors()])
   } catch (e) {
     toast.add({ title: 'Revoke failed', description: String(e), color: 'error' })
+  }
+}
+
+function expiryLabel(device: DeviceRecord): string {
+  if (device.expiry_policy === 'never') return 'Never expires (not recommended)'
+  if (!device.expires_at) return 'Expiry unavailable'
+  const date = new Date(device.expires_at)
+  if (Number.isNaN(date.getTime())) return 'Expiry unavailable'
+  const label = date.toLocaleString()
+  if (date.getTime() <= Date.now()) return `Expired ${label}`
+  if (date.getTime() - Date.now() < 14 * 24 * 60 * 60 * 1000) return `Expires soon: ${label}`
+  return `Expires ${label}`
+}
+
+function beginEditExpiry(device: DeviceRecord) {
+  editingExpiryId.value = device.id
+  confirmNeverId.value = ''
+  const date = device.expires_at ? new Date(device.expires_at) : new Date(Date.now() + 90 * 24 * 60 * 60 * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  expiryDraft.value = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+async function saveExpiry(id: string, never = false) {
+  const date = never ? null : new Date(expiryDraft.value)
+  if (!never && (!date || Number.isNaN(date.getTime()) || date.getTime() <= Date.now() + 5 * 60 * 1000)) {
+    toast.add({ title: 'Choose a future date', description: 'Expiry must be more than five minutes away.', color: 'error' })
+    return
+  }
+  savingExpiryId.value = id
+  try {
+    await api.request('/v1/devices', { method: 'PATCH', body: { id, expires_at: never ? 0 : date!.toISOString() } })
+    toast.add({ title: never ? 'Device set to never expire' : 'Device expiry updated', color: 'success' })
+    editingExpiryId.value = ''
+    confirmNeverId.value = ''
+    await loadDevices()
+  } catch (e) {
+    toast.add({ title: 'Expiry update failed', description: String(e), color: 'error' })
+  } finally {
+    savingExpiryId.value = ''
   }
 }
 
@@ -619,6 +763,9 @@ onMounted(async () => {
           <p class="text-muted">Keep chats and memories encrypted on your own machine.</p>
         </div>
       </div>
+      <p class="mt-3 text-xs text-muted">
+        Capacity limits concurrent requests, not Linux processes. Start with 1 on a laptop, 2 on a desktop, or 4 on a workstation after checking memory and latency. Set it with <code class="font-mono">lma connect --capacity 1</code>, or use <code class="font-mono">lma service install --capacity 1</code> to start at login.
+      </p>
     </UCard>
 
     <div class="grid gap-6 lg:grid-cols-2">
@@ -690,13 +837,33 @@ onMounted(async () => {
                   </template>
                 </div>
               </div>
-              <UBadge
-                :color="c.connected && c.healthy ? 'success' : 'neutral'"
-                variant="soft"
-                size="xs"
-              >
-                {{ connectorStateLabel(classifyConnectorState(c)) }}
-              </UBadge>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <UBadge
+                  v-if="c.inference_paused"
+                  color="warning"
+                  variant="soft"
+                  size="xs"
+                  title="Paused for inference (Gaming / DND mode) — skipped by auto-routing"
+                >
+                  Gaming / Paused
+                </UBadge>
+                <UBadge
+                  v-if="c.capabilities?.hardware?.external_gpu_busy"
+                  color="warning"
+                  variant="subtle"
+                  size="xs"
+                  :title="c.capabilities.hardware.external_gpu_busy_reason || 'External GPU workload detected'"
+                >
+                  GPU Busy ({{ c.capabilities.hardware.external_gpu_busy_reason || 'external app' }})
+                </UBadge>
+                <UBadge
+                  :color="c.connected && c.healthy ? 'success' : 'neutral'"
+                  variant="soft"
+                  size="xs"
+                >
+                  {{ connectorStateLabel(classifyConnectorState(c)) }}
+                </UBadge>
+              </div>
             </div>
 
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -716,6 +883,28 @@ onMounted(async () => {
                   :icon="preferredConnectorId === c.id ? 'i-lucide-star' : undefined"
                   :label="preferredConnectorId === c.id ? 'Preferred' : 'Set preferred'"
                   @click="setPreferred(c.id)"
+                />
+                <UButton
+                  v-if="!c.shared"
+                  size="xs"
+                  :color="c.inference_paused ? 'warning' : 'neutral'"
+                  :variant="c.inference_paused ? 'solid' : 'outline'"
+                  :icon="c.inference_paused ? 'i-lucide-play' : 'i-lucide-gamepad-2'"
+                  :loading="pausingConnectorId === c.id"
+                  :label="c.inference_paused ? 'Resume inference' : 'Gaming / Pause'"
+                  :title="c.inference_paused ? 'Resume auto-routing to this device' : 'Pause inference routing to this device and unload Ollama models from VRAM'"
+                  @click="toggleInferencePause(c)"
+                />
+                <UButton
+                  v-if="c.connected && !c.shared && (c.capabilities?.ollama?.running_models?.length ?? 0) > 0"
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  icon="i-lucide-cpu"
+                  :loading="unloadingConnectorId === c.id"
+                  label="Unload VRAM"
+                  title="Send keep_alive=0 to Ollama for all currently loaded models on this device"
+                  @click="unloadConnectorModels(c)"
                 />
                 <UButton
                   v-if="c.connected && !c.shared"
@@ -953,6 +1142,26 @@ onMounted(async () => {
                 </div>
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
+                <UBadge
+                  v-if="modelSpeeds[m.name]"
+                  size="xs"
+                  color="success"
+                  variant="subtle"
+                  title="Measured generation speed used by auto-routing"
+                >
+                  {{ modelSpeeds[m.name]?.toFixed(1) }} tok/s
+                </UBadge>
+                <UButton
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  icon="i-lucide-gauge"
+                  :loading="benchmarkingModel === m.name"
+                  :disabled="Boolean(benchmarkingModel)"
+                  label="Benchmark"
+                  title="Run a quick ~48-token speed test and save TPS for auto-routing"
+                  @click="benchmarkModel(m.name)"
+                />
                 <UButton
                   size="xs"
                   :color="defaultModels[selectedConnectorId] === m.name ? 'primary' : 'neutral'"
@@ -1090,14 +1299,30 @@ onMounted(async () => {
               <code class="font-mono text-highlighted" :title="d.id">{{ d.id.slice(0, 8) }}</code>
               <span v-if="d.device_name" class="font-medium text-highlighted truncate">{{ d.device_name }}</span>
               <UBadge v-if="d.revoked_at" color="neutral" variant="subtle" size="xs">Revoked</UBadge>
+              <UBadge v-else-if="d.expires_at && new Date(d.expires_at).getTime() <= Date.now()" color="error" variant="soft" size="xs">Expired</UBadge>
               <UBadge v-else color="success" variant="soft" size="xs">Active</UBadge>
             </div>
             <p class="text-muted">
               Authorized {{ new Date(d.created_at).toLocaleString() }}
               <span class="hidden sm:inline font-mono"> · {{ d.id }}</span>
             </p>
+            <p :class="d.expiry_policy === 'never' || (d.expires_at && new Date(d.expires_at).getTime() - Date.now() < 14 * 24 * 60 * 60 * 1000) ? 'text-warning' : 'text-muted'">
+              {{ expiryLabel(d) }}
+            </p>
+            <div v-if="editingExpiryId === d.id" class="space-y-2 pt-2">
+              <label class="block text-muted" :for="`device-expiry-${d.id}`">New expiry date and time (up to 10 years ahead)</label>
+              <input :id="`device-expiry-${d.id}`" v-model="expiryDraft" type="datetime-local" class="w-full rounded-md border border-default bg-default px-2 py-1.5 text-sm text-default" />
+              <p class="text-muted">No expiry leaves this device credential valid until you revoke it. This is not recommended, especially on shared or unattended machines.</p>
+              <div class="flex flex-wrap gap-2">
+                <UButton size="xs" :loading="savingExpiryId === d.id" @click="saveExpiry(d.id)">Save date</UButton>
+                <UButton v-if="confirmNeverId !== d.id" size="xs" color="warning" variant="outline" @click="confirmNeverId = d.id">Set no expiry (0)</UButton>
+                <UButton v-else size="xs" color="warning" :loading="savingExpiryId === d.id" @click="saveExpiry(d.id, true)">Confirm no expiry</UButton>
+                <UButton size="xs" color="neutral" variant="ghost" @click="editingExpiryId = ''; confirmNeverId = ''">Cancel</UButton>
+              </div>
+            </div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
+            <UButton v-if="!d.revoked_at && (!d.expires_at || new Date(d.expires_at).getTime() > Date.now())" size="xs" color="neutral" variant="soft" label="Edit expiry" @click="beginEditExpiry(d)" />
             <UButton
               v-if="!d.revoked_at"
               size="xs"

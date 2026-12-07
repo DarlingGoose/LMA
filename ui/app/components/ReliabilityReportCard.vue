@@ -13,8 +13,9 @@ const emit = defineEmits<{
 const expanded = ref(false)
 
 const statusMeta = computed(() => {
-  const outcome = props.record.outcome || ''
-  const errCode = props.record.error_code || ''
+  const r = props.record
+  const outcome = r.outcome || ''
+  const errCode = r.error_code || ''
   if (errCode === 'model_unavailable') {
     return {
       label: 'Verifier unavailable',
@@ -23,17 +24,27 @@ const statusMeta = computed(() => {
       failed: true,
     }
   }
+  if (r.budget_exceeded || errCode === 'budget_exhausted') {
+    return {
+      label: 'Budget exhausted',
+      tone: 'text-warning',
+      icon: 'i-lucide-shield-alert',
+      failed: outcome === 'rejected' || outcome === 'error',
+    }
+  }
   switch (outcome) {
-    case 'accepted':
+    case 'accepted': {
+      const semanticRan = (r.checked_claims ?? 0) > 0 && (!r.executed_checks || r.executed_checks.includes('semantic'))
       return {
-        label: 'Policy accepted',
-        tone: 'text-success',
-        icon: 'i-lucide-shield-check',
+        label: semanticRan ? 'Policy accepted' : 'Policy accepted (structural)',
+        tone: semanticRan ? 'text-success' : 'text-muted',
+        icon: semanticRan ? 'i-lucide-shield-check' : 'i-lucide-shield',
         failed: false,
       }
+    }
     case 'accepted_with_warnings':
       return {
-        label: 'Accepted with warnings',
+        label: 'Policy accepted with warnings',
         tone: 'text-warning',
         icon: 'i-lucide-shield-alert',
         failed: false,
@@ -61,7 +72,7 @@ const statusMeta = computed(() => {
       }
     default:
       return {
-        label: `Checked (${props.record.mode})`,
+        label: `Checked (${r.mode})`,
         tone: 'text-muted',
         icon: 'i-lucide-shield',
         failed: false,
@@ -71,6 +82,38 @@ const statusMeta = computed(() => {
 
 const hasUnchecked = computed(() => (props.record.unchecked_scope?.length ?? 0) > 0)
 const evidenceList = computed(() => props.record.evidence ?? [])
+const hasVerdictCounts = computed(() => {
+  const r = props.record
+  return r.supported_claims !== undefined
+    || r.contradicted_claims !== undefined
+    || r.unsupported_claims !== undefined
+    || r.unknown_claims !== undefined
+})
+const coverageSummary = computed(() => {
+  const r = props.record
+  const unchecked = r.unchecked_scope ?? []
+  if (r.error_code === 'model_unavailable') return 'Independent verifier unavailable; factual claims were not checked.'
+  if (r.budget_exceeded || r.error_code === 'budget_exhausted') return 'Verification budget exhausted before completing all checks.'
+  if (unchecked.includes('malformed_verifier_output')) return 'Verifier returned malformed output; factual claims could not be verified.'
+  const nonFactual = unchecked.find(s => s.startsWith('semantic_not_applicable_profile:'))
+  if (nonFactual) return `Non-factual profile (${nonFactual.split(':')[1]}); semantic factual verification not applicable.`
+  if (r.executed_checks && !r.executed_checks.includes('semantic')) return 'Structural checks only; factual accuracy was not assessed.'
+  if (r.checked_claims === undefined) return 'Factual coverage is unknown for this report.'
+  if (r.checked_claims === 0) {
+    if ((r.evidence?.length ?? 0) === 0 && (r.visible_evidence ?? 0) === 0) {
+      return 'No evidence available and no factual claims were checked.'
+    }
+    return 'No factual claims were checked.'
+  }
+  const extracted = r.extracted_claims
+  const count = extracted === undefined ? `${r.checked_claims} extracted claims checked` : `${r.checked_claims} of ${extracted} extracted claims checked`
+  const omitted = r.omitted_claims ? `; ${r.omitted_claims} omitted` : ''
+  const verifier = r.semantic_independent === false ? ' Model-assisted self-check.' : ' Model-assisted verification.'
+  const repaired = (r.repairs ?? 0) > 0 ? ` Repaired (${r.repairs} ${r.repairs === 1 ? 'attempt' : 'attempts'}).` : ''
+  const noEvidence = (r.evidence?.length ?? 0) === 0 && (r.visible_evidence ?? 0) === 0 ? ' No evidence available.' : ''
+  const userOnly = r.evidence?.length && r.evidence.every(ev => ev.kind === 'user_reference')
+  return `${count}${omitted}.${verifier}${repaired}${noEvidence}${userOnly ? ' Checked against user-provided material; external truth is unconfirmed.' : ''}`
+})
 </script>
 
 <template>
@@ -117,10 +160,29 @@ const evidenceList = computed(() => props.record.evidence ?? [])
       </div>
     </div>
 
+    <p class="mt-1 text-[11px] text-toned">{{ coverageSummary }}</p>
+
     <div v-if="expanded" class="mt-2 space-y-2 border-t border-default/50 pt-2 text-[11px] text-muted">
       <p class="text-[11px] text-toned">
         Policy acceptance reflects configured checks only, not universal factual certainty.
       </p>
+
+      <div v-if="record.planned_checks?.length" class="text-[11px] text-toned">
+        Planned: {{ record.planned_checks.join(', ') }}. Executed: {{ record.executed_checks?.join(', ') || 'none' }}.
+        <span v-if="record.skipped_checks?.length">Skipped: {{ record.skipped_checks.join(', ') }}.</span>
+      </div>
+      <div v-if="record.action_claims !== undefined || record.tool_receipts !== undefined" class="text-[11px] text-toned">
+        {{ record.action_claims ?? 'Unknown' }} action claims; {{ record.tool_receipts ?? 'unknown' }} tool receipts examined.
+      </div>
+      <div v-if="hasVerdictCounts" class="text-[11px] text-toned">
+        Verdicts: {{ record.supported_claims ?? 0 }} supported, {{ record.contradicted_claims ?? 0 }} contradicted, {{ record.unsupported_claims ?? 0 }} unsupported, {{ record.unknown_claims ?? 0 }} unknown.
+      </div>
+      <div v-if="record.model_calls !== undefined || record.repairs !== undefined || record.verifier_model || record.visible_evidence !== undefined" class="text-[11px] text-toned">
+        <span v-if="record.verifier_model">Verifier: {{ record.verifier_model }} ({{ record.semantic_independent ? 'independent' : 'self-check' }}). </span>
+        <span v-if="record.visible_evidence !== undefined">Visible evidence: {{ record.visible_evidence }}. </span>
+        <span v-if="record.model_calls !== undefined">Model calls: {{ record.model_calls }}. </span>
+        <span v-if="record.repairs !== undefined">Repairs: {{ record.repairs }}.</span>
+      </div>
 
       <div v-if="record.checked_scope?.length" class="space-y-0.5">
         <div class="font-medium text-highlighted">Checked scope</div>

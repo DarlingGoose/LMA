@@ -54,7 +54,8 @@ func (b *ToolCallBudget) ClampOutput(raw string) string {
 	}
 	if len(raw) > rem {
 		b.totalBytes = b.maxBytes
-		return raw[:rem] + "\n...[truncated to fit turn context budget]"
+		bounded, _ := reliability.TruncateUTF8(raw, rem)
+		return bounded + "\n...[truncated to fit turn context budget]"
 	}
 	b.totalBytes += len(raw)
 	return raw

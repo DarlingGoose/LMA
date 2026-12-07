@@ -163,11 +163,9 @@ func scoreFixtures(
 
 		pol := basePolicy
 		pol.Profile = f.Profile
-		if pol.Mode != ModeOff && len(pol.RequiredValidators) == 0 {
-			pol.RequiredValidators = []string{ValidatorNameCitation, ValidatorNameToolReceipts}
-			if len(f.Schema) > 0 {
-				pol.RequiredValidators = append([]string{ValidatorNameSchema}, pol.RequiredValidators...)
-			}
+		pol, err := PlanResolvedPolicy(pol, len(f.Schema) > 0)
+		if err != nil {
+			return m, cases, err
 		}
 		// Ensure rejected/unverifiable fixtures fail closed under strict/managed evaluation when policy allows.
 		if pol.Mode == ModeFast && pol.OnFailure == FailureActionWarn {

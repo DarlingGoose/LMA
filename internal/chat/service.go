@@ -21,6 +21,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
+	"github.com/DarlingGoose/lma/internal/models"
 	"github.com/DarlingGoose/lma/internal/opencode"
 	"github.com/DarlingGoose/lma/internal/pluginoauth"
 	"github.com/DarlingGoose/lma/internal/reliability"
@@ -40,33 +41,37 @@ const (
 type AuditCallback func(ctx context.Context, actorUserID, operation, scopeKind, scopeID, targetID, decision string, statusCode int)
 
 type Service struct {
-	DataStore            datastore.Service
-	Workspaces           workspace.Store
-	Connectors           tunnel.Store
-	MCPStore             mcp.Store
-	OAuthResolver        *pluginoauth.Resolver
-	Files                *files.Service
-	OpenCode             *opencode.WorkspaceHTTPService
-	ModelContextLookup   func(ctx context.Context, connectorID, modelName string) (mode string, maxTokens int, ok bool)
+	DataStore             datastore.Service
+	Workspaces            workspace.Store
+	Connectors            tunnel.Store
+	MCPStore              mcp.Store
+	OAuthResolver         *pluginoauth.Resolver
+	Files                 *files.Service
+	OpenCode              *opencode.WorkspaceHTTPService
+	ModelContextLookup    func(ctx context.Context, connectorID, modelName string) (mode string, maxTokens int, ok bool)
 	Shares                *shares.Service
 	FollowUps             FollowUpQueueStore
 	ReliabilityPrefs      *ReliabilityPreferencesStore
 	ReliabilityServerCaps *reliability.ServerConstraints
 	Hub                   *tunnel.Hub
-	Policy               authz.Policy
-	SessionUser          func(*http.Request) (*session.UserSessionData, error)
-	Speed                *SpeedTracker
-	ContextBudgetChars   int
-	KeepRecentMessages   int
-	MemoryExtractorModel string
-	OnAudit              AuditCallback
-	OnItemDeleted        func(ctx context.Context, ownerID, itemKind, itemID string)
-	UsernameLookup       func(ctx context.Context, userID string) string
-	Skills               SkillProvider
-	RepoRoot             string
-	WebSearchURL         string
-	WebHTTPClient        *http.Client
-	WebLookupIP          func(string) ([]net.IP, error)
+	Policy                authz.Policy
+	SessionUser           func(*http.Request) (*session.UserSessionData, error)
+	Speed                 *SpeedTracker
+	ContextBudgetChars    int
+	KeepRecentMessages    int
+	MemoryExtractorModel  string
+	OnAudit               AuditCallback
+	OnItemDeleted         func(ctx context.Context, ownerID, itemKind, itemID string)
+	UsernameLookup        func(ctx context.Context, userID string) string
+	Skills                SkillProvider
+	PluginStore           PluginStoreProvider
+	RepoRoot              string
+	WebSearchURL          string
+	OllamaCatalogURL      string
+	ModelEstimator        models.Estimator
+	OnModelPulled         func(ctx context.Context, connectorID string, principal authz.Principal, rec tunnel.ConnectorRecord, modelName string, statusCode int)
+	WebHTTPClient         *http.Client
+	WebLookupIP           func(string) ([]net.IP, error)
 
 	mu               sync.Mutex
 	activeTurns      map[string]activeTurnEntry
@@ -626,14 +631,10 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		} `json:"active_document"`
 		OpenCodeSession *openCodeSessionRef     `json:"opencode_session"`
 		Reliability     *TurnReliabilityRequest `json:"reliability,omitempty"`
+		EphemeralSkills []EphemeralSkill        `json:"ephemeral_skills,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
-		return
-	}
-	relPolicy, relDelivery, relErr := ResolveTurnReliability(req.Reliability, s.ReliabilityServerCaps)
-	if relErr != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_reliability_config", relErr.Error())
 		return
 	}
 	if convPathID := pathVar(r, "conversationId"); convPathID != "" && req.ConversationID == "" {
@@ -657,15 +658,13 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "project_model_forbidden", fmt.Sprintf("model %q is not allowed in project %q", req.Model, proj.Name))
 		return
 	}
-	if s.ReliabilityPrefs != nil {
-		if resolvedPrefs, prefErr := s.resolveScopedPreferences(r.Context(), userID, projID, req.ConversationID, req.Reliability); prefErr != nil {
-			writeErr(w, http.StatusBadRequest, "invalid_reliability_config", prefErr.Error())
-			return
-		} else {
-			relPolicy = resolvedPrefs.Effective
-			relDelivery = resolvedPrefs.EffectiveDeliv
-		}
+	resolvedPrefs, prefErr := s.resolveScopedPreferences(r.Context(), userID, projID, req.ConversationID, req.Reliability)
+	if prefErr != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_reliability_config", prefErr.Error())
+		return
 	}
+	relPolicy := resolvedPrefs.Effective
+	relDelivery := resolvedPrefs.EffectiveDeliv
 
 	// Resolve explicit pin or Auto connector selection with digest/capability & authorization checks.
 	actor := authz.Principal{Kind: authz.BrowserPrincipal, UserID: userID}
@@ -1029,26 +1028,55 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 
 	// Build prompt messages with caller's instructions (never connector owner's!), project instructions, memories, and checkpoint.
 	ollamaMessages, usedRevID := buildPromptMessagesWithNames(proj, conv, userInst, recalledMemories, latestCP, history, req.EphemeralMessages, req.Content, unsaved, userID, speakerNames, workspaceMemberPrompt)
+	priorHistoryCount := 0
+	if unsaved {
+		priorHistoryCount = len(req.EphemeralMessages)
+	} else {
+		uncovered := messagesAfterCheckpoint(history, latestCP)
+		if len(uncovered) > 1 {
+			priorHistoryCount = len(uncovered) - 1
+		}
+	}
+	ephemeralSummary := ""
+	ephemeralSkills := sanitizeEphemeralSkills(req.EphemeralSkills)
 	var userSkills []SkillSummary
+	seenSkillSlugs := make(map[string]bool)
+	for _, es := range ephemeralSkills {
+		seenSkillSlugs[strings.ToLower(es.Slug)] = true
+		userSkills = append(userSkills, SkillSummary{
+			Slug:        es.Slug,
+			Name:        es.Name,
+			Description: es.Description + " (ephemeral test skill)",
+		})
+	}
 	if s.Skills != nil {
 		if list, serr := s.Skills.ListUserSkills(r.Context(), userID); serr == nil && len(list) > 0 {
-			userSkills = list
-			if block := formatAvailableSkillsBlock(userSkills); block != "" {
-				if len(ollamaMessages) > 0 && ollamaMessages[0]["role"] == "system" {
-					cur, _ := ollamaMessages[0]["content"].(string)
-					ollamaMessages[0]["content"] = cur + "\n\n" + block
-				} else {
-					ollamaMessages = append([]map[string]any{{"role": "system", "content": block}}, ollamaMessages...)
+			for _, sk := range list {
+				if !seenSkillSlugs[strings.ToLower(sk.Slug)] {
+					seenSkillSlugs[strings.ToLower(sk.Slug)] = true
+					userSkills = append(userSkills, sk)
 				}
 			}
 		}
 	}
+	if len(userSkills) > 0 {
+		if block := formatAvailableSkillsBlock(userSkills); block != "" {
+			if len(ollamaMessages) > 0 && ollamaMessages[0]["role"] == "system" {
+				cur, _ := ollamaMessages[0]["content"].(string)
+				ollamaMessages[0]["content"] = cur + "\n\n" + block
+			} else {
+				ollamaMessages = append([]map[string]any{{"role": "system", "content": block}}, ollamaMessages...)
+			}
+		}
+	}
+	var authorizedAttachmentContext string
 	if len(req.Attachments) > 0 && len(ollamaMessages) > 0 {
 		last := ollamaMessages[len(ollamaMessages)-1]
 		if role, _ := last["role"].(string); role == "user" {
 			if attachCtx := s.buildAttachmentContext(r.Context(), actor, conv.ID, req.Attachments); attachCtx != "" {
 				cur, _ := last["content"].(string)
 				last["content"] = cur + attachCtx
+				authorizedAttachmentContext = attachCtx
 			}
 			if visionImages := s.collectVisionImagesBase64(r.Context(), actor, conv.ID, req.Attachments); len(visionImages) > 0 {
 				last["images"] = visionImages
@@ -1207,8 +1235,16 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		_, hasListDevices := builtinMap[BuiltinServerID+"__"+BuiltinToolListDevices]
 		_, hasSwitchModel := builtinMap[BuiltinServerID+"__"+BuiltinToolSwitchModel]
 		_, hasSetCtx := builtinMap[BuiltinServerID+"__"+BuiltinToolSetContextSize]
-		if (hasListModels || hasListDevices || hasSwitchModel || hasSetCtx) && len(ollamaMessages) > 0 {
+		_, hasPullModel := builtinMap[BuiltinServerID+"__"+BuiltinToolPullModel]
+		_, hasSearchOllama := builtinMap[BuiltinServerID+"__"+BuiltinToolSearchOllama]
+		if (hasListModels || hasListDevices || hasSwitchModel || hasSetCtx || hasPullModel || hasSearchOllama) && len(ollamaMessages) > 0 {
 			runtimeHint := "You can inspect all online connected devices and their active services (Ollama, Files, Sandboxed Execution, MCP/Plugins, OpenCode, Data) with `lma_builtin__list_devices`, and inspect available Ollama models (including VRAM/RAM, load, and recommended/max context sizes) with `lma_builtin__list_models`. If a task needs more context or a stronger/specialized model on a specific device, explain your recommendation clearly and call `lma_builtin__set_context_size` or `lma_builtin__switch_model` (passing `model`, optional `device`, optional `context_tokens`, and `reason`)."
+			if hasSearchOllama {
+				runtimeHint += " You can search Ollama's local model catalog (and inspect available tags/sizes for a model) using `lma_builtin__search_ollama_models`."
+			}
+			if hasPullModel {
+				runtimeHint += " If the user wants to download/install a new Ollama model onto a connected device, call `lma_builtin__pull_model` (passing `model`, optional `device`, and `reason`); LMA will always prompt the user for explicit approval before downloading."
+			}
 			if ollamaMessages[0]["role"] == "system" {
 				cur, _ := ollamaMessages[0]["content"].(string)
 				ollamaMessages[0]["content"] = cur + "\n\n" + runtimeHint
@@ -1231,6 +1267,17 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				}
 				ollamaTools = append(ollamaTools, loadSkillToolDef())
 			}
+		}
+	}
+	var pluginToolsRegistered bool
+	ollamaTools, toolMap, pluginToolsRegistered = registerPluginTools(ollamaTools, toolMap, deniedTools, s.PluginStore != nil)
+	if pluginToolsRegistered && len(ollamaMessages) > 0 {
+		pluginHint := "When the user asks for an integration, skill, or capability not covered by currently enabled tools, call `lma_plugins__search_store` to search the LMA Plugin Store and present an inline install card. If no suitable plugin exists or the user asks you to create one, call `lma_plugins__draft` with a valid LMA plugin YAML manifest so the user can inspect, download, or test it directly in chat (prefer `kind: skill` for workflow instructions or `kind: command` with `execution_target: sandbox` for safe offline testing). Never claim a plugin was automatically installed."
+		if ollamaMessages[0]["role"] == "system" {
+			cur, _ := ollamaMessages[0]["content"].(string)
+			ollamaMessages[0]["content"] = cur + "\n\n" + pluginHint
+		} else {
+			ollamaMessages = append([]map[string]any{{"role": "system", "content": pluginHint}}, ollamaMessages...)
 		}
 	}
 	attachedByID := make(map[string]datastore.AttachmentRef, len(req.Attachments))
@@ -1456,6 +1503,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	turnCtx, cancelTurn := context.WithCancel(baseExecCtx)
+	if req.Reliability != nil && len(bytes.TrimSpace(req.Reliability.Schema)) > 0 {
+		turnCtx = context.WithValue(turnCtx, generationSchemaKey{}, json.RawMessage(req.Reliability.Schema))
+	}
 	defer cancelTurn()
 	s.registerTurn(turnID, userID, cancelTurn)
 	defer s.unregisterTurn(turnID)
@@ -1506,6 +1556,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		triedConnectors   = []string{activeConnectorID}
 		activeModel       = req.Model
 	)
+	recordUserReferenceEvidence(evidenceLedger, req.Content)
+	recordAttachmentEvidence(evidenceLedger, authorizedAttachmentContext)
 
 	emitAssistantDelta := func(delta string) {
 		if !emittedOutput {
@@ -1537,6 +1589,12 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		// and instruct the model to synthesize a final answer from gathered tool results
 		// instead of exiting with an empty assistant bubble.
 		toolsForRound := ollamaTools
+		// A schema-only turn uses Ollama structured generation directly. Explicitly
+		// requested tools keep their normal tool round; the schema applies to
+		// any later tool-free synthesis round.
+		if req.Reliability != nil && len(bytes.TrimSpace(req.Reliability.Schema)) > 0 && len(req.AllowedTools) == 0 {
+			toolsForRound = nil
+		}
 		if round == MaxToolRounds && len(toolRecords) > 0 {
 			toolsForRound = nil
 			ollamaMessages = append(ollamaMessages, map[string]any{
@@ -1548,9 +1606,14 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		notifyThinking := func() {
 			sendEvent("status", map[string]any{"state": "thinking"})
 		}
+		roundEmittedOutput := false
+		roundEmitDelta := func(delta string) {
+			roundEmittedOutput = true
+			emitAssistantDelta(delta)
+		}
 		roundText, roundThinking, roundToolCalls, roundUsage, streamErr := s.streamOllamaRound(
 			turnCtx, actor, activeConnectorID, activeModel, ollamaMessages, toolsForRound,
-			emitAssistantDelta,
+			roundEmitDelta,
 			notifyThinking, requestedContextTokens,
 		)
 		// If the selected model does not support tool calling and no output was emitted yet,
@@ -1558,9 +1621,149 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		if streamErr != nil && len(ollamaTools) > 0 && !emittedOutput && !errors.Is(turnCtx.Err(), context.Canceled) &&
 			strings.Contains(strings.ToLower(streamErr.Error()), "does not support tools") {
 			ollamaTools = nil
+			toolsForRound = nil
 			roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
 				turnCtx, actor, activeConnectorID, activeModel, ollamaMessages, nil,
-				emitAssistantDelta,
+				roundEmitDelta,
+				notifyThinking, requestedContextTokens,
+			)
+		}
+		// Automatic context-limit recovery: if the model failed because the context window
+		// was too small (and no text has been emitted in this round), step up num_ctx toward
+		// the allowed maximum, or run compaction and retry when already at the maximum.
+		const maxContextRetries = 6
+		compactedOnRetry := false
+		for ctxRetry := 0; ctxRetry < maxContextRetries &&
+			streamErr != nil &&
+			!roundEmittedOutput &&
+			!errors.Is(turnCtx.Err(), context.Canceled) &&
+			isContextLimitError(streamErr, roundEmittedOutput); ctxRetry++ {
+			maxCtx := MaxRetryContextTokens(contextCapTokens, modelMaxTokens)
+			currentCtx := requestedContextTokens
+			if currentCtx <= 0 {
+				currentCtx = modelCtxTokens
+			}
+			if nextCtx := NextContextRetryTokens(currentCtx, maxCtx); nextCtx > 0 {
+				requestedContextTokens = nextCtx
+				modelCtxTokens = nextCtx
+				toolBudget = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
+				sendEvent("status", map[string]any{
+					"state":  "retrying_context",
+					"detail": fmt.Sprintf("Context limit reached; increasing context to %s and retrying", formatTokensShort(nextCtx)),
+				})
+				sendEvent("connection_selected", map[string]any{
+					"connector_id":    activeConnectorID,
+					"device_name":     activeDeviceName,
+					"model":           activeModel,
+					"conversation_id": conv.ID,
+					"unsaved":         unsaved,
+					"context_tokens":  requestedContextTokens,
+				})
+				roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
+					turnCtx, actor, activeConnectorID, activeModel, ollamaMessages, toolsForRound,
+					roundEmitDelta,
+					notifyThinking, requestedContextTokens,
+				)
+				continue
+			}
+
+			// Already at max context size: compact older conversation history and retry.
+			if priorHistoryCount <= 0 {
+				break
+			}
+			sendEvent("status", map[string]any{
+				"state":  "compacting",
+				"detail": "Context limit reached at max size; compacting conversation and retrying",
+			})
+			if !unsaved && backend != nil {
+				// history includes the current user message as its last element, so keepRecent >= 1.
+				keepRecent := 1
+				if !compactedOnRetry && priorHistoryCount > 2 {
+					keepRecent = 3 // keep last 2 prior messages + current user message
+				}
+				older, coveredID := SelectMessagesForCompaction(history, latestCP, keepRecent)
+				if len(older) == 0 || coveredID == "" {
+					break
+				}
+				prevSummary := ""
+				if latestCP != nil {
+					prevSummary = latestCP.Summary
+				}
+				summary := BuildDeterministicSummary(prevSummary, older)
+				savedCP, cpErr := backend.SaveCheckpoint(turnCtx, datastore.CompactionCheckpoint{
+					ConversationID:        conv.ID,
+					ProjectID:             projID,
+					Summary:               summary,
+					CoveredUntilMessageID: coveredID,
+					Reason:                "auto_context_overflow_retry",
+					Model:                 activeModel,
+					ConnectorID:           activeConnectorID,
+				})
+				if cpErr != nil {
+					sendEvent("compaction", map[string]any{
+						"status": "failed",
+						"error":  cpErr.Error(),
+					})
+					break
+				}
+				latestCP = &savedCP
+				sendEvent("compaction", map[string]any{
+					"status":        "applied",
+					"checkpoint_id": savedCP.ID,
+					"version":       savedCP.Version,
+					"reason":        savedCP.Reason,
+					"model":         savedCP.Model,
+					"connector_id":  savedCP.ConnectorID,
+					"checkpoint": map[string]any{
+						"id":                       savedCP.ID,
+						"conversation_id":          savedCP.ConversationID,
+						"revision":                 savedCP.Version,
+						"trigger":                  "auto",
+						"status":                   "completed",
+						"covered_until_message_id": savedCP.CoveredUntilMessageID,
+						"summary":                  savedCP.Summary,
+						"created_at":               savedCP.CreatedAt,
+					},
+				})
+				ollamaMessages, priorHistoryCount = applyCompactionToPromptMessages(ollamaMessages, priorHistoryCount, len(older), prevSummary, summary)
+			} else {
+				keepPrior := 0
+				if !compactedOnRetry && priorHistoryCount > 2 {
+					keepPrior = 2
+				}
+				olderCount := priorHistoryCount - keepPrior
+				if olderCount <= 0 {
+					break
+				}
+				historyStart := 0
+				if len(ollamaMessages) > 0 && ollamaMessages[0]["role"] == "system" {
+					historyStart = 1
+				}
+				olderMsgs := make([]datastore.Message, 0, olderCount)
+				for i := 0; i < olderCount && historyStart+i < len(ollamaMessages); i++ {
+					role, _ := ollamaMessages[historyStart+i]["role"].(string)
+					content, _ := ollamaMessages[historyStart+i]["content"].(string)
+					olderMsgs = append(olderMsgs, datastore.Message{Role: role, Content: content})
+				}
+				prevSummary := ephemeralSummary
+				summary := BuildDeterministicSummary(prevSummary, olderMsgs)
+				ephemeralSummary = summary
+				sendEvent("compaction", map[string]any{
+					"status":       "applied",
+					"reason":       "auto_context_overflow_retry",
+					"model":        activeModel,
+					"connector_id": activeConnectorID,
+				})
+				ollamaMessages, priorHistoryCount = applyCompactionToPromptMessages(ollamaMessages, priorHistoryCount, len(olderMsgs), prevSummary, summary)
+			}
+			compactedOnRetry = true
+			sendEvent("status", map[string]any{
+				"state":  "waiting_for_model",
+				"detail": "Retrying after context compaction",
+			})
+			roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
+				turnCtx, actor, activeConnectorID, activeModel, ollamaMessages, toolsForRound,
+				roundEmitDelta,
 				notifyThinking, requestedContextTokens,
 			)
 		}
@@ -1590,7 +1793,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				})
 				roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
 					turnCtx, actor, activeConnectorID, req.Model, ollamaMessages, toolsForRound,
-					emitAssistantDelta,
+					roundEmitDelta,
 					notifyThinking, requestedContextTokens,
 				)
 			}
@@ -1626,6 +1829,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			} else if errors.Is(streamErr, errModelOutputLimit) {
 				interruptWhy = "output_limit"
 				sendEvent("error", map[string]any{"code": "output_limit", "message": streamErr.Error(), "interrupted": true})
+			} else if isContextLimitError(streamErr, roundEmittedOutput) {
+				interruptWhy = "context_limit"
+				sendEvent("error", map[string]any{"code": "context_limit", "message": streamErr.Error(), "interrupted": true})
 			} else if tunnel.IsCode(streamErr, tunnel.ErrCodeDeadlineExceeded) {
 				interruptWhy = "timeout"
 				sendEvent("error", map[string]any{"code": "deadline_exceeded", "message": streamErr.Error(), "interrupted": true})
@@ -1806,11 +2012,47 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
+			// If this tool is pull_model, resolve the target device and run preflight checks
+			// BEFORE prompting the user for approval so we fail fast on invalid/disallowed/full-disk
+			// requests, short-circuit if already installed, and show device/size info in the prompt.
+			var (
+				pullTargetConn  *tunnel.ConnectorRecord
+				pullModelName   string
+				pullPreflight   map[string]any
+				pullEarlyResult string
+				pullEarlyErr    error
+			)
+			isPullModel := spec.ServerID == BuiltinServerID && spec.ToolName == BuiltinToolPullModel
+			if isPullModel {
+				rawModel, _ := tc.Function.Arguments["model"].(string)
+				rawDevice, _ := tc.Function.Arguments["device"].(string)
+				if strings.TrimSpace(rawDevice) == "" {
+					rawDevice, _ = tc.Function.Arguments["connector_id"].(string)
+				}
+				rec, alreadyInstalled, rerr := s.resolveDeviceForModelPull(turnCtx, actor, proj, activeConnectorID, rawModel, rawDevice)
+				if rerr != nil {
+					pullEarlyErr = rerr
+				} else if alreadyInstalled {
+					pullEarlyResult = fmt.Sprintf("Model %q is already installed on device %q (connector_id=%s). No download needed.",
+						strings.TrimSpace(rawModel), rec.DeviceName, rec.ID)
+				} else {
+					pullTargetConn = rec
+					pullModelName = strings.TrimSpace(rawModel)
+					pfMeta, pfErr := s.preflightPullForApproval(turnCtx, rec, pullModelName)
+					if pfErr != nil {
+						pullEarlyErr = pfErr
+					} else {
+						pullPreflight = pfMeta
+					}
+				}
+			}
+
 			// If this tool requires per-call user approval ("ask" policy), pause and wait for
 			// an explicit decision via POST /v1/chat/tool-approvals/{callId}.
 			approvalKey := spec.ServerID + "::" + spec.ToolName
 			approvalDenied := false
-			if strings.EqualFold(spec.Policy, "ask") && !turnApprovedTools[approvalKey] {
+			needsApproval := (strings.EqualFold(spec.Policy, "ask") && !turnApprovedTools[approvalKey]) || (isPullModel && pullEarlyErr == nil && pullEarlyResult == "")
+			if needsApproval && !(isPullModel && (pullEarlyErr != nil || pullEarlyResult != "")) {
 				approvalArgs := tc.Function.Arguments
 				if spec.ServerID == "lma_sandbox" && len(sandboxAttachedFiles) > 0 {
 					merged := mergeSandboxInputFiles(sandboxAttachedFiles, stringSliceArg(tc.Function.Arguments, "input_files"))
@@ -1819,6 +2061,15 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 						cloned[k] = v
 					}
 					cloned["input_files"] = merged
+					approvalArgs = cloned
+				} else if isPullModel && len(pullPreflight) > 0 {
+					cloned := make(map[string]any, len(tc.Function.Arguments)+len(pullPreflight))
+					for k, v := range tc.Function.Arguments {
+						cloned[k] = v
+					}
+					for k, v := range pullPreflight {
+						cloned[k] = v
+					}
 					approvalArgs = cloned
 				}
 				sendEvent("status", map[string]any{"state": "awaiting_approval", "tool_name": spec.ToolName, "server_id": spec.ServerID})
@@ -1831,7 +2082,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				decision, waitErr := s.waitForToolApproval(turnCtx, userID, callID)
 				if waitErr != nil || (decision != "allow_once" && decision != "allow_chat") {
 					approvalDenied = true
-				} else if decision == "allow_chat" {
+				} else if decision == "allow_chat" && !isPullModel {
 					turnApprovedTools[approvalKey] = true
 				}
 			}
@@ -1950,14 +2201,36 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					toolOut = fmt.Sprintf("Switched active runtime to model %q on device %q (connector_id=%s, context=%s). Continue answering the user's request now.",
 						activeModel, newConn.DeviceName, newConn.ID, formatTokensShort(modelCtxTokens))
 				}
+			} else if isPullModel {
+				if pullEarlyErr != nil {
+					toolErr = pullEarlyErr
+				} else if pullEarlyResult != "" {
+					toolOut = pullEarlyResult
+				} else {
+					toolOut, toolErr = s.runBuiltinPullModel(turnCtx, actor, pullTargetConn, pullModelName, func(detail string) {
+						sendEvent("status", map[string]any{
+							"state":     "pulling_model",
+							"tool_name": spec.ToolName,
+							"server_id": spec.ServerID,
+							"detail":    detail,
+						})
+					})
+				}
 			} else if spec.ServerID == BuiltinServerID {
 				toolOut, toolErr = s.invokeBuiltinTool(turnCtx, builtinToolContext{
-					backend:      backend,
-					projectID:    projID,
-					userID:       userID,
-					unsaved:      unsaved,
-					userTimezone: req.Timezone,
+					backend:         backend,
+					projectID:       projID,
+					userID:          userID,
+					unsaved:         unsaved,
+					userTimezone:    req.Timezone,
+					ephemeralSkills: ephemeralSkills,
 				}, spec, tc.Function.Arguments)
+			} else if spec.ServerID == PluginServerID {
+				var pluginEv *pluginToolEvent
+				toolOut, pluginEv, _, toolErr = s.invokePluginTool(turnCtx, userID, userSkills, spec, tc.Function.Arguments)
+				if toolErr == nil && pluginEv != nil {
+					sendEvent(pluginEv.Event, pluginEv.Payload)
+				}
 			} else if spec.ServerID == "lma_files" && spec.ToolName == "download_image" && s.Files != nil {
 				imgURL, _ := tc.Function.Arguments["url"].(string)
 				fileKey, _ := tc.Function.Arguments["file"].(string)
@@ -2478,6 +2751,8 @@ type ollamaToolCall struct {
 
 var errModelOutputLimit = errors.New("model stopped at its output token limit; ask it to continue or raise the model's output limit")
 
+type generationSchemaKey struct{}
+
 func (s *Service) streamOllamaRound(
 	ctx context.Context,
 	actor authz.Principal,
@@ -2491,6 +2766,13 @@ func (s *Service) streamOllamaRound(
 	opts := ollamaRoundOptions{}
 	if len(numCtx) > 0 && numCtx[0] > 0 {
 		opts.NumCtx = numCtx[0]
+	}
+	// Ollama cannot combine structured format with tool definitions. Apply the
+	// schema on tool-free generation rounds, including final synthesis.
+	if len(tools) == 0 {
+		if schema, ok := ctx.Value(generationSchemaKey{}).(json.RawMessage); ok {
+			opts.Format = schema
+		}
 	}
 	return s.streamOllamaRoundWithOptions(ctx, actor, connectorID, model, messages, tools, onDelta, onThinkingStart, opts)
 }
@@ -2535,14 +2817,17 @@ func (s *Service) streamOllamaRoundWithOptions(
 	}
 
 	var (
-		fullText      strings.Builder
-		fullThinking  strings.Builder
-		notifiedThink bool
-		sawDone       bool
-		doneReason    string
-		toolCalls     []ollamaToolCall
-		usage         *datastore.TurnUsage
-		partial       bytes.Buffer
+		fullText       strings.Builder
+		fullThinking   strings.Builder
+		notifiedThink  bool
+		sawDone        bool
+		doneReason     string
+		toolCalls      []ollamaToolCall
+		usage          *datastore.TurnUsage
+		partial        bytes.Buffer
+		upstreamStatus int
+		upstreamErr    string
+		rawErrBody     strings.Builder
 	)
 
 	processLine := func(line []byte) {
@@ -2551,6 +2836,7 @@ func (s *Service) streamOllamaRoundWithOptions(
 			return
 		}
 		var chunk struct {
+			Error   string `json:"error"`
 			Message struct {
 				Content   string           `json:"content"`
 				Thinking  string           `json:"thinking"`
@@ -2565,7 +2851,16 @@ func (s *Service) streamOllamaRoundWithOptions(
 			TotalDuration   int64  `json:"total_duration"`
 		}
 		if err := json.Unmarshal(line, &chunk); err != nil {
+			if upstreamStatus >= 400 && rawErrBody.Len() < 1024 {
+				if rawErrBody.Len() > 0 {
+					rawErrBody.WriteByte(' ')
+				}
+				rawErrBody.Write(line)
+			}
 			return
+		}
+		if strings.TrimSpace(chunk.Error) != "" {
+			upstreamErr = strings.TrimSpace(chunk.Error)
 		}
 		if chunk.Message.Thinking != "" {
 			fullThinking.WriteString(chunk.Message.Thinking)
@@ -2609,7 +2904,10 @@ func (s *Service) streamOllamaRoundWithOptions(
 			ContentType: "application/json",
 		},
 		Body: wireBody,
-	}, nil, func(chunk []byte) error {
+	}, func(env tunnel.StreamEnvelope) error {
+		upstreamStatus = env.StatusCode
+		return nil
+	}, func(chunk []byte) error {
 		partial.Write(chunk)
 		sc := bufio.NewScanner(&partial)
 		// Parse complete lines, keep trailing incomplete line in partial.
@@ -2631,6 +2929,16 @@ func (s *Service) streamOllamaRoundWithOptions(
 	})
 	if partial.Len() > 0 {
 		processLine(partial.Bytes())
+	}
+	if err == nil && upstreamErr != "" {
+		err = errors.New(upstreamErr)
+	}
+	if err == nil && upstreamStatus >= 400 {
+		if msg := strings.TrimSpace(rawErrBody.String()); msg != "" {
+			err = fmt.Errorf("ollama returned HTTP %d: %s", upstreamStatus, msg)
+		} else {
+			err = fmt.Errorf("ollama returned HTTP %d", upstreamStatus)
+		}
 	}
 	if err == nil && !sawDone {
 		err = errors.New("model stream ended before the final response marker")

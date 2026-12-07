@@ -34,6 +34,7 @@ func NewRootCommand() *cobra.Command {
 	root.AddCommand(newSpeechCommand())
 	root.AddCommand(newDoctorCommand())
 	root.AddCommand(newConnectCommand())
+	root.AddCommand(newServiceCommand())
 	root.AddCommand(newUpdateCommand())
 	root.AddCommand(newEvalCommand())
 	root.AddCommand(newVersionCommand())

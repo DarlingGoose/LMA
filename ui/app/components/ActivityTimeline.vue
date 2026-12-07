@@ -26,7 +26,7 @@ const headlineLabel = computed(() => {
   if (!props.streaming) {
     const toolCount = props.events.filter(e => e.kind === 'tool').length
     const verCount = props.events.filter(e => e.kind === 'verification' || e.kind === 'repair').length
-    if (toolCount > 0 && verCount > 0) return `Used ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'} · verified`
+    if (toolCount > 0 && verCount > 0) return `Used ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'} · checks run`
     if (toolCount > 0) return `Used ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}`
     if (verCount > 0) return `Checked (${verCount} ${verCount === 1 ? 'step' : 'steps'})`
     return `${detailSteps.value.length || props.events.length} ${(detailSteps.value.length || props.events.length) === 1 ? 'step' : 'steps'}`

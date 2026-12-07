@@ -10,6 +10,8 @@ Download the archive for your OS/architecture from GitHub Releases and verify `S
 - **Desktop browser flow**: `lma auth login` (uses `https://lma-api.darlinggoose.com` by default; pass `--server <api-url>` if self-hosting)
 - **Headless server / Kubernetes (RFC 8628)**: `lma auth login --device --profile prod` — open the printed URL on any signed-in device and approve the one-time user code.
 
+Device credentials expire after 90 days by default. **Devices & Models → Authenticated CLI Devices** shows the expiry and lets the owner choose a future date (up to ten years ahead), or `0` for no expiry with an explicit warning. No expiry is not recommended because a copied credential remains usable until revoked. Changing the expiry updates server policy immediately for new connections; active tunnels are rechecked within one minute. It does not replace a connector's token. A token that has expired or been revoked must be re-enrolled with `lma auth login` and the connector restarted. A running connector also keeps its token in memory, so signing in again does not hot reload it; restart `lma-connect.service` after re-enrollment. Docker and Kubernetes connector containers likewise need a restart after credential replacement.
+
 ## 3. Connect Local Services
 
 - **Ollama models**: `lma connect --ollama` (or `lma ollama connect`)
@@ -17,7 +19,23 @@ Download the archive for your OS/architecture from GitHub Releases and verify `S
 - **Sandboxed local files**: `lma files setup` -> `lma files connect` -> inspect local tamper-evident audit with `lma files audit --verify`.
 - **Private local data store**: `lma data setup --encrypt` -> `lma data connect` (or `lma connect --data`). Back up with `lma data backup` and restore with `lma data restore`. Note that backups created before a retention expiry or manual deletion may still contain older data until you rotate or delete those backup files.
 
-## 4. Chat, Routing, Sharing, & Retention
+### Start the Linux connector automatically
+
+After signing in and configuring local services, run `lma service install` (or `lma service install --profile <name> --capacity 1`). This installs a systemd **user** service for `lma connect`, enables it at login, and starts it immediately. It uses the same user credentials and connector configuration as an interactive `lma connect`; no token is copied into the service file. The default capacity is 4 concurrent requests; `--capacity` sets the connector limit and re-running install updates and restarts the service. Check it with `systemctl --user status lma-connect.service` and view logs with `journalctl --user -u lma-connect.service`. Run `lma service remove` to stop and remove it.
+
+The user service starts when that user logs in. If it must start at machine boot before login, an administrator can enable lingering for that account with `loginctl enable-linger <username>`. Keep the installed `lma` binary at the same path: the service points to the binary used for installation. Re-run `lma service install` after moving the binary. This option requires Linux with systemd and a working user service manager; it does not install the hosted API or frontend.
+
+`--capacity` limits concurrent requests on the connector, not Linux processes. For interactive use, run `lma connect --capacity 1` (or `lma ollama connect --capacity 1`). Start with **1** for a CPU-only or single-GPU laptop; use **2** for a desktop with enough memory to hold the model and parallel context; increase to **4** only after measuring memory and latency on a workstation. Keep LMA capacity at or below Ollama's `OLLAMA_NUM_PARALLEL`. The per-device queue policy can further lower `max_active`, but cannot exceed the connector's advertised capacity. See [capacity guidance](CAPACITY_AND_RESIDENCY.md).
+
+## 4. Public Overview, Guided Setup, & Dashboard
+
+- **Public Product Overview (`/about`)**: Anonymous visitors landing on `/` are redirected to `/about`, which explains LMA's four pillars (Compute, Context, Capabilities, Trust), architecture (local inference vs. gateway brokering), deployment options, and registration policy without requiring sign-in or connected hardware.
+- **Resumable Setup Guide (`/onboarding`)**: Newly created accounts are offered an optional, skippable, account-scoped setup guide persisted via `/v1/user/onboarding`. Existing accounts are never forced through first-run setup after upgrades. You can revisit or explicitly **Restart guide** anytime from the account menu; restarting resets guide progress only and never modifies your actual workspaces, devices, memory, reliability, or tool settings.
+- **Authenticated Overview (`/overview`)**: View live connector readiness, permitted model routes, workspaces, pending invitations, memory/storage/reliability status, and recent project conversations — even before connecting a local machine.
+- **Default Start Page**: In **Settings → Appearance & Themes**, choose where ordinary sign-in lands: **Chat** (default), **Overview**, or **Last visited page**. Explicit deep links, invitation links, and navigating directly to `/` always preserve their direct destination.
+- **Defaults & Security Boundaries**: Long-term memory is opt-in with automatic confirmation off by default. Reliability defaults to **Off** until explicitly changed (with **Fast** recommended as a zero-extra-call starting point); existing auth and security guards remain active in all modes. Selecting optional capabilities (OpenCode, MCP tools, plugins, sandboxed files, external apps) in the guide only bookmarks them as pending tasks and never grants permissions, installs plugins, or accesses local paths.
+
+## 5. Chat, Routing, Sharing, & Retention
 
 - **Model & Connector Routing**: Pin a specific connector/model or select `Auto (best permitted)` for verified-digest capacity fallback. Use **Divided work** for multi-model sequential/parallel roles with provenance.
 - **Queued Follow-Ups**: Keep typing while a reply streams to enqueue ordered follow-ups; pause, resume, edit, reorder, or clear at any time.
@@ -25,7 +43,7 @@ Download the archive for your OS/architecture from GitHub Releases and verify `S
 - **External Apps**: Register and authorize OAuth + PKCE apps (such as `jpn-learning`) with per-app model allowlists, daily runtime budgets, and independent custom-instruction visibility.
 - **Retention & Deletion**: Configure separate chat and memory retention periods and run bulk purges in **Settings → Storage & Retention**.
 
-## 5. Supported CLI / API Version Matrix
+## 6. Supported CLI / API Version Matrix
 
 | Component | Protocol / Schema Version | Compatibility |
 | --- | --- | --- |

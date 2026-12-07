@@ -76,6 +76,96 @@ func TestResolveTurnReliabilityValidationAndDefaults(t *testing.T) {
 	if err != nil || polBal.Mode != reliability.ModeBalanced || delBal != DeliveryModeVerifiedOnly {
 		t.Fatalf("balanced default: mode=%q del=%q err=%v", polBal.Mode, delBal, err)
 	}
+	withSchema, _, err := ResolveTurnReliability(&TurnReliabilityRequest{Mode: &fast, Schema: json.RawMessage(`{"type":"object"}`)}, nil)
+	if err != nil || len(withSchema.RequiredValidators) == 0 || withSchema.RequiredValidators[0] != reliability.ValidatorNameSchema {
+		t.Fatalf("schema validator missing: %+v err=%v", withSchema, err)
+	}
+}
+
+func TestSavedBalancedPreferenceRunsSemanticOnFinalizer(t *testing.T) {
+	mode := reliability.ModeBalanced
+	store := &ReliabilityPreferencesStore{}
+	_, err := store.Save(context.Background(), ScopedReliabilityPreference{ScopeKind: "user", ScopeID: "user-1", Override: &reliability.PolicyOverride{Mode: &mode}}, "user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{ReliabilityPrefs: store}
+	resolved, err := svc.resolveScopedPreferences(context.Background(), "user-1", "proj-1", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(resolved.Effective.RequiredValidators, ","), reliability.ValidatorNameSemantic) {
+		t.Fatalf("semantic missing from saved preference: %v", resolved.Effective.RequiredValidators)
+	}
+	ledger := reliability.NewEvidenceLedger("proj-1", reliability.DefaultEvidenceLimits())
+	_, err = ledger.Add(reliability.EvidenceInput{Kind: reliability.EvidenceKindUserReference, Origin: reliability.OriginCallerReference, RetrievedContent: "Alpha has 16 GB.", ModelVisibleContent: "Alpha has 16 GB."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := &fakeRelExecutor{response: `{"verdicts":[{"claim_id":"cl-1","verdict":"supported","evidence_ids":["ev-1"],"excerpts":[{"evidence_id":"ev-1","excerpt":"Alpha has 16 GB."}]}]}`, tokens: 30}
+	coord := NewDefaultFinalizationCoordinator(fakeRelResolver{model: reliability.ModelRef{Model: "qwen:7b", Family: "qwen", ConnectorID: "conn-1"}}, executor, nil)
+	result := coord.Finalize(context.Background(), FinalizeTurnInput{TurnID: "t-saved", Prompt: "Summarize the reference", DraftContent: "Alpha has 16 GB.", Model: "llama:8b", ConnectorID: "conn-1", Policy: resolved.Effective, Delivery: resolved.EffectiveDeliv, Ledger: ledger, Auth: testRelAuth{}})
+	if executor.calls == 0 {
+		t.Fatal("semantic verifier did not execute")
+	}
+	if result.ReliabilityRecord == nil || result.ReliabilityRecord.CheckedClaims == nil || *result.ReliabilityRecord.CheckedClaims != 1 {
+		t.Fatalf("missing actual claim coverage: %+v", result.ReliabilityRecord)
+	}
+	if result.ReliabilityRecord.ExtractedClaims == nil || *result.ReliabilityRecord.ExtractedClaims != 1 || result.ReliabilityRecord.ModelCalls == nil || *result.ReliabilityRecord.ModelCalls == 0 { t.Fatalf("report lacks extraction/model-call counts: %+v", result.ReliabilityRecord) }
+}
+
+func TestFastFabricatedActionHasNoExtraModelCalls(t *testing.T) {
+	mode := reliability.ModeFast
+	policy, err := reliability.ResolvePolicy(reliability.PolicyLayers{Request: &reliability.PolicyOverride{Mode: &mode}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := &fakeRelExecutor{response: "unexpected"}
+	coord := NewDefaultFinalizationCoordinator(nil, executor, nil)
+	result := coord.Finalize(context.Background(), FinalizeTurnInput{TurnID: "t-action", DraftContent: "I have conducted a thorough search of mathematical literature.", Policy: policy, Delivery: DeliveryModeProvisional, Auth: testRelAuth{}})
+	if executor.calls != 0 {
+		t.Fatalf("Fast made %d extra model calls", executor.calls)
+	}
+	if result.ReliabilityRecord == nil || result.ReliabilityRecord.IssueCount == 0 {
+		t.Fatalf("fabricated action was missed: %+v", result.ReliabilityRecord)
+	}
+	foundLimit := false
+	for _, s := range result.ReliabilityRecord.UncheckedScope {
+		if s == "heuristic_extraction_incomplete" {
+			foundLimit = true
+			break
+		}
+	}
+	if !foundLimit {
+		t.Fatalf("Fast mode did not label deterministic extraction limitation: %v", result.ReliabilityRecord.UncheckedScope)
+	}
+}
+
+func TestStrictMissingIndependentVerifierWithholdsCandidate(t *testing.T) {
+	mode := reliability.ModeStrict
+	policy, err := reliability.ResolvePolicy(reliability.PolicyLayers{Request: &reliability.PolicyOverride{Mode: &mode}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := reliability.NewEvidenceLedger("proj-1", reliability.DefaultEvidenceLimits())
+	_, _ = ledger.Add(reliability.EvidenceInput{Kind: reliability.EvidenceKindFetchedDocument, Origin: reliability.OriginTool, RetrievedContent: "Alpha has 16 GB."})
+	coord := NewDefaultFinalizationCoordinator(fakeRelResolver{err: reliability.NewError(reliability.ErrCodeModelUnavailable, "no independent verifier")}, &fakeRelExecutor{}, nil)
+	result := coord.Finalize(context.Background(), FinalizeTurnInput{TurnID: "t-strict", DraftContent: "Alpha has 16 GB.", Model: "llama:8b", ConnectorID: "conn-1", Policy: policy, Delivery: DeliveryModeVerifiedOnly, Ledger: ledger, Auth: testRelAuth{}})
+	if !result.TerminalReject || result.AllowAssistantMemory || strings.Contains(result.FinalContent, "Alpha has 16 GB") {
+		t.Fatalf("Strict candidate leaked: %+v", result)
+	}
+}
+
+func TestRepairReextractsNewFabricatedAction(t *testing.T) {
+	policy, _ := reliability.PresetPolicy(reliability.ModeBalanced)
+	policy.RequiredValidators = []string{reliability.ValidatorNameCitation, reliability.ValidatorNameToolReceipts}
+	policy.OnFailure = reliability.FailureActionRepair
+	policy.Budget.MaxRepairs = 1
+	exec := &fakeRelExecutor{response: "I have conducted a thorough search of mathematical literature.", tokens: 20}
+	coord := NewDefaultFinalizationCoordinator(fakeRelResolver{model: reliability.ModelRef{Model: "llama:8b", ConnectorID: "conn-1"}}, exec, nil)
+	result := coord.Finalize(context.Background(), FinalizeTurnInput{TurnID: "t-new-action", DraftContent: "Invalid [ev-999].", Policy: policy, Delivery: DeliveryModeVerifiedOnly, Auth: testRelAuth{}})
+	if !result.TerminalReject || result.AllowAssistantMemory || strings.Contains(result.FinalContent, "thorough search") { t.Fatalf("newly fabricated repair action accepted: %+v", result) }
+	if exec.calls != 1 { t.Fatalf("repair calls = %d, want 1", exec.calls) }
 }
 
 func TestFinalizationCoordinatorOffModeCompatibility(t *testing.T) {
@@ -211,7 +301,9 @@ func TestFinalizationCoordinatorProvisionalReplacementReconnectAndUsageAggregati
 		t.Fatalf("expected atomic response_replaced event in provisional mode")
 	}
 	if res.Action != reliability.ResolutionRepaired {
-		t.Fatalf("Action = %q, want repaired", res.Action)
+		extracted, _ := (reliability.DeterministicClaimExtractor{}).Extract(context.Background(), exec.response, ledger)
+		check, _ := reliability.NewCitationValidator().Validate(context.Background(), reliability.ValidatorContext{}, reliability.Input{Response: exec.response, Claims: extracted.Claims, Ledger: ledger})
+		t.Fatalf("Action = %q, want repaired; report=%+v citation=%+v", res.Action, res.ReliabilityRecord, check)
 	}
 	if !res.AllowAssistantMemory {
 		t.Fatalf("repaired accepted turn should allow memory")

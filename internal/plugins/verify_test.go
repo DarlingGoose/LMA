@@ -1,6 +1,10 @@
 package plugins
 
-import "testing"
+import (
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
 
 func TestVerifyManifest(t *testing.T) {
 	validCmd := `version: 1
@@ -88,5 +92,27 @@ instructions: |
 	rep = VerifyManifest("go-reviewer", "Reviews Go code for concurrency and error handling", validSkill)
 	if !rep.OK {
 		t.Fatalf("expected valid skill manifest to pass, got checks=%+v", rep.Checks)
+	}
+}
+
+func TestOllamaCatalogPresetVerifiesCleanly(t *testing.T) {
+	var found *Plugin
+	for _, p := range BuiltinPresets() {
+		if p.ID == "ollama-catalog" {
+			cp := p
+			found = &cp
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("expected ollama-catalog preset in BuiltinPresets()")
+	}
+	raw, err := yaml.Marshal(found)
+	if err != nil {
+		t.Fatalf("marshal ollama-catalog preset: %v", err)
+	}
+	rep := VerifyManifest(found.ID, found.Description, string(raw))
+	if !rep.OK {
+		t.Fatalf("expected ollama-catalog preset to pass VerifyManifest, got checks=%+v", rep.Checks)
 	}
 }

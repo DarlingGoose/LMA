@@ -142,12 +142,14 @@ func TestCitationValidatorFabricationMismatchAndAbsentEvidence(t *testing.T) {
 
 	t.Run("valid citation, normalized quote, and matching URL pass", func(t *testing.T) {
 		resp := `According to [Release Notes](https://example.com/release) [` + ev1.ID + `], "Version 2.4 was released on December 6, 2026" [` + ev1.ID + `].`
+		claimText := "Version 2.4 was released on December 6, 2026"
+		claimStart := strings.Index(resp, claimText)
 		res, err := v.Validate(context.Background(), ValidatorContext{}, Input{
 			Response: resp,
 			Ledger:   ledger,
 			Claims: []Claim{{
-				Text:             "Version 2.4 was released on December 6, 2026",
-				Span:             &TextSpan{Start: 0, End: len(resp)},
+				Text:             claimText,
+				Span:             &TextSpan{Start: claimStart, End: claimStart + len(claimText)},
 				CitedEvidenceIDs: []string{ev1.ID},
 				Verdict:          VerdictSupported,
 				SupportingExcerpts: []SupportingExcerpt{

@@ -2,6 +2,8 @@
 import { DOC_GUIDES } from '~/data/docs'
 import { parseContentSegments } from '~/utils/markdown'
 import type { SlashCommandItem } from '~/components/ChatComposer.vue'
+import type { ChatPluginSuggestion } from '~/components/PluginSuggestionCard.vue'
+import type { ChatPluginDraft, EphemeralSkillPayload } from '~/components/PluginDraftCard.vue'
 import type {
   ActivityEventItem,
   AttachmentRef,
@@ -26,7 +28,38 @@ const api = useApi()
 const toast = useToast()
 const { prefs: reliabilityPrefs, fetchPreferences: fetchReliabilityPrefs } = useReliabilityPreferences()
 const turnReliabilityOverride = ref<TurnReliabilityOverride>({})
-const { connectors, activeRoute, refresh: refreshConnectors } = useConnectors()
+const ephemeralSkills = ref<EphemeralSkillPayload[]>([])
+const activeEphemeralSkillSlugs = computed(() => ephemeralSkills.value.map(s => s.slug.toLowerCase()))
+
+function toggleEphemeralSkill(skill: EphemeralSkillPayload) {
+  const key = skill.slug.toLowerCase()
+  const idx = ephemeralSkills.value.findIndex(s => s.slug.toLowerCase() === key)
+  if (idx >= 0) {
+    ephemeralSkills.value.splice(idx, 1)
+    toast.add({ title: `Stopped testing skill "${skill.name}"`, color: 'neutral' })
+  } else {
+    ephemeralSkills.value.push({ ...skill, slug: key })
+    toast.add({
+      title: `Testing skill "${skill.name}" in this chat`,
+      description: 'Active for this browser session only until you save or remove it.',
+      color: 'success',
+    })
+  }
+}
+
+function removeEphemeralSkill(slug: string) {
+  const key = slug.toLowerCase()
+  ephemeralSkills.value = ephemeralSkills.value.filter(s => s.slug.toLowerCase() !== key)
+}
+const {
+  connectors,
+  activeRoute,
+  refresh: refreshConnectors,
+  stale: connectorsStale,
+  loading: connectorsLoading,
+  hasValidSnapshot: connectorsLoaded,
+  discoveryState: connectorDiscoveryState,
+} = useConnectors()
 const { workspaces, projects, activeProject, activeProjectId, isLocalOffline, selectProject, refreshAll: refreshWorkspaces } = useWorkspaceContext()
 const {
   artifact: activeArtifact,
@@ -465,6 +498,8 @@ const defaultBuiltinPolicies: Record<string, ToolPolicyMode> = {
   'builtin::lma_builtin::list_devices': 'allow',
   'builtin::lma_builtin::set_context_size': 'ask',
   'builtin::lma_builtin::switch_model': 'ask',
+  'builtin::lma_builtin::pull_model': 'ask',
+  'builtin::lma_builtin::search_ollama_models': 'ask',
 }
 const builtinToolPolicies = ref<Record<string, ToolPolicyMode>>({ ...defaultBuiltinPolicies })
 const chatSessionApprovedTools = ref<Record<string, boolean>>({})
@@ -1169,6 +1204,24 @@ const builtinTools = [
     connectorId: '',
     label: 'Switch Device / Model',
     description: 'Allow the model to recommend and switch to another connected device or model mid-turn',
+    builtin: true,
+  },
+  {
+    key: 'builtin::lma_builtin::pull_model',
+    serverId: 'lma_builtin',
+    toolName: 'pull_model',
+    connectorId: '',
+    label: 'Pull Ollama Model',
+    description: 'Allow the chat to download and install a new Ollama model onto a connected device (always prompts for your approval first)',
+    builtin: true,
+  },
+  {
+    key: 'builtin::lma_builtin::search_ollama_models',
+    serverId: 'lma_builtin',
+    toolName: 'search_ollama_models',
+    connectorId: '',
+    label: 'Search Ollama Catalog',
+    description: 'Search local models on ollama.com/search?c=local and inspect available tags, sizes, and capabilities',
     builtin: true,
   },
   {
@@ -2448,6 +2501,9 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
       ...(turnReliabilityOverride.value.delivery ? { delivery: turnReliabilityOverride.value.delivery } : {}),
     }
   }
+  if (ephemeralSkills.value.length > 0) {
+    body.ephemeral_skills = ephemeralSkills.value
+  }
 
   if (
     activeArtifact.value
@@ -2511,7 +2567,8 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           if (payload.unsaved && isViewingRun()) {
             unsavedSession.value = true
           }
-          pushRunActivity('connection', 'Connected to model', `${activeRoute.value.connectorName} · ${activeRoute.value.model}`, 'completed')
+          const ctxSuffix = Number(payload.context_tokens) > 0 ? ` · ${formatCompactTokens(Number(payload.context_tokens))} ctx` : ''
+          pushRunActivity('connection', 'Connected to model', `${activeRoute.value.connectorName} · ${activeRoute.value.model}${ctxSuffix}`, 'completed')
         } else if (ev.event === 'status') {
           pushRunActivity('status', String(payload.state || 'working').replace(/_/g, ' '), payload.detail, 'running')
         } else if (ev.event === 'text_delta') {
@@ -2593,6 +2650,36 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             payload.error,
             failed ? 'failed' : 'completed',
           )
+        } else if (ev.event === 'plugin_suggestions') {
+          const list = Array.isArray(payload.plugins) ? (payload.plugins as ChatPluginSuggestion[]) : []
+          if (list.length > 0) {
+            if (!assistantMsg.plugin_suggestions) assistantMsg.plugin_suggestions = []
+            assistantMsg.plugin_suggestions.push({
+              query: typeof payload.query === 'string' ? payload.query : '',
+              plugins: list,
+            })
+            pushRunActivity('status', `Suggested ${list.length} plugin${list.length === 1 ? '' : 's'} from store`, undefined, 'completed')
+          }
+        } else if (ev.event === 'plugin_draft') {
+          if (payload.draft) {
+            const draft = payload.draft as ChatPluginDraft
+            if (!assistantMsg.plugin_drafts) assistantMsg.plugin_drafts = []
+            const existingIdx = assistantMsg.plugin_drafts.findIndex((d: ChatPluginDraft) => d.slug === draft.slug)
+            if (existingIdx >= 0) {
+              assistantMsg.plugin_drafts[existingIdx] = draft
+            } else {
+              assistantMsg.plugin_drafts.push(draft)
+            }
+            if (artifactPanelOpen.value && activeArtifact.value?.id === `plugin-draft:${draft.slug}`) {
+              updateArtifactContent(draft.yaml_manifest, false)
+            }
+            pushRunActivity(
+              'status',
+              draft.verification?.ok ? `Drafted plugin "${draft.name || draft.slug}"` : `Draft "${draft.slug}" needs validation fixes`,
+              undefined,
+              draft.verification?.ok ? 'completed' : 'failed',
+            )
+          }
         } else if (ev.event === 'compaction') {
           const cpStatus = payload.status === 'failed'
             ? 'failed'
@@ -4184,12 +4271,59 @@ onMounted(async () => {
             <BrandMark size="lg" />
           </div>
           <h1 class="text-lg font-semibold text-highlighted">Start a local model chat</h1>
-          <p class="text-xs text-muted">
+          <p v-if="connectorDiscoveryState === 'unreachable'" class="text-xs text-error">
+            Unable to reach connector status right now. Existing conversation history and settings remain available.
+          </p>
+          <p v-else-if="connectorDiscoveryState === 'loading'" class="text-xs text-muted">
+            Checking your authorized connectors and models…
+          </p>
+          <p v-else-if="connectorDiscoveryState === 'empty'" class="text-xs text-muted">
+            No devices are connected yet. Connect a machine running Ollama when you are ready to run local models, or browse workspaces, history, and settings in the meantime.
+          </p>
+          <p v-else-if="connectorDiscoveryState === 'offline'" class="text-xs text-muted">
+            Your registered connectors are currently offline. Bring a machine online to chat, or review past conversations and settings.
+          </p>
+          <p v-else-if="connectorDiscoveryState === 'no_models' || projectFilteredModels.length === 0" class="text-xs text-muted">
+            No permitted Ollama models are currently available on your online connectors. Ensure Ollama is running with a model installed, or check project model allowlists.
+          </p>
+          <p v-else class="text-xs text-muted">
             Select an online Ollama connector and model above. Messages stream directly from your local machine, with optional MCP tools and private local storage.
           </p>
-          <div v-if="onlineConnectors.length === 0" class="pt-2">
-            <UButton to="/devices" color="primary" size="sm" label="Connect a machine" />
+          <div
+            v-if="projectFilteredModels.length === 0 && connectorDiscoveryState !== 'loading'"
+            class="pt-2 flex flex-wrap items-center justify-center gap-2"
+          >
+            <UButton
+              v-if="connectorDiscoveryState === 'unreachable'"
+              color="neutral"
+              variant="outline"
+              size="sm"
+              icon="i-lucide-refresh-cw"
+              label="Retry status"
+              :loading="connectorsLoading"
+              @click="refreshConnectors()"
+            />
+            <UButton to="/devices" color="primary" size="sm" icon="i-lucide-laptop" label="Connect a machine" />
+            <UButton
+              to="/onboarding"
+              color="neutral"
+              variant="outline"
+              size="sm"
+              icon="i-lucide-rocket"
+              label="Setup guide"
+            />
+            <UButton
+              to="/doc/getting-started"
+              color="neutral"
+              variant="ghost"
+              size="sm"
+              icon="i-lucide-book-open"
+              label="Documentation"
+            />
           </div>
+          <p v-if="connectorsStale && connectorsLoaded" class="text-[11px] text-warning">
+            Connector status is stale — showing last known snapshot.
+          </p>
         </div>
 
         <!-- Render messages -->
@@ -4274,6 +4408,21 @@ onMounted(async () => {
               :record="msg.reliability"
               :can-retry="!streaming && msgIdx === messages.length - 1 && msgIdx > 0 && messages[msgIdx - 1]?.role === 'user'"
               @retry="() => { const prev = messages[msgIdx - 1]; if (prev?.content) sendMessage(prev.content) }"
+            />
+            <PluginSuggestionCard
+              v-for="(sugg, sIdx) in (msg.plugin_suggestions || [])"
+              :key="`ps-${msg.id}-${sIdx}`"
+              :query="sugg.query"
+              :plugins="sugg.plugins"
+              @try-prompt="(p) => sendMessage(p)"
+            />
+            <PluginDraftCard
+              v-for="(draft, dIdx) in (msg.plugin_drafts || [])"
+              :key="`pd-${msg.id}-${draft.slug || dIdx}`"
+              :draft="draft"
+              :active-ephemeral-slugs="activeEphemeralSkillSlugs"
+              @toggle-ephemeral-skill="toggleEphemeralSkill"
+              @try-prompt="(p) => sendMessage(p)"
             />
             <p v-if="msg.interrupted && msg.content" class="mt-2 text-xs text-warning">
               {{ msg.interrupt_reason === 'output_limit'
@@ -4578,6 +4727,29 @@ onMounted(async () => {
                 @click="respondToolApproval('allow_chat')"
               />
             </div>
+          </div>
+
+          <div
+            v-if="ephemeralSkills.length > 0"
+            class="mb-2 flex flex-wrap items-center gap-1.5 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-1.5 text-xs"
+          >
+            <UIcon name="i-lucide-flask-conical" class="w-3.5 h-3.5 text-primary shrink-0" />
+            <span class="text-muted font-medium">Testing draft skill{{ ephemeralSkills.length > 1 ? 's' : '' }}:</span>
+            <span
+              v-for="sk in ephemeralSkills"
+              :key="sk.slug"
+              class="inline-flex items-center gap-1 rounded-full bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-primary"
+            >
+              <span>{{ sk.name }}</span>
+              <button
+                type="button"
+                class="hover:text-error cursor-pointer"
+                :title="`Stop testing ${sk.name}`"
+                @click="removeEphemeralSkill(sk.slug)"
+              >
+                ×
+              </button>
+            </span>
           </div>
 
           <ChatComposer

@@ -8,6 +8,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/files"
+	"github.com/DarlingGoose/lma/internal/reliability"
 )
 
 const (
@@ -87,7 +88,8 @@ func (s *Service) buildAttachmentContext(
 		}
 		content := formatFileToolContent(entry, data, truncated)
 		if len(content) > maxInlineAttachChars {
-			content = content[:maxInlineAttachChars] + "\n...(truncated)"
+			content, _ = reliability.TruncateUTF8(content, maxInlineAttachChars)
+			content += "\n...(truncated)"
 		}
 		if strings.TrimSpace(content) != "" {
 			b.WriteString("  Content:\n```\n" + content + "\n```\n")

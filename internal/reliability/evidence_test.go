@@ -233,9 +233,9 @@ func TestValidateClaimsSpanBoundsAndMissingEvidence(t *testing.T) {
 		t.Fatalf("expected truncation coverage limitation to be recorded")
 	}
 
-	// Expect issues for invalid UTF-8 span, missing cited evidence, missing excerpt evidence, and out-of-bounds span.
-	if len(issues) != 4 {
-		t.Fatalf("expected 4 validation issues, got %d: %+v", len(issues), issues)
+	// A span whose bytes do not match claim text is invalid as well.
+	if len(issues) != 5 {
+		t.Fatalf("expected 5 validation issues, got %d: %+v", len(issues), issues)
 	}
 }
 

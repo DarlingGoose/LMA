@@ -18,20 +18,28 @@ type ModelSnapshot struct {
 	Digest       string   `json:"digest,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	Loaded       bool     `json:"loaded"`
+	SizeBytes    int64    `json:"size_bytes,omitempty"`
+	MeasuredTPS  float64  `json:"measured_tps,omitempty"`
 }
 
 type Candidate struct {
-	ConnectorID     string                   `json:"connector_id"`
-	DeviceName      string                   `json:"device_name"`
-	OwnerUserID     string                   `json:"owner_user_id"`
-	Permitted       bool                     `json:"permitted"`
-	Connected       bool                     `json:"connected"`
-	Healthy         bool                     `json:"healthy"`
-	Draining        bool                     `json:"draining"`
-	Capacity        int                      `json:"capacity"`
-	ActiveCount     int                      `json:"active_count"`
-	EstimatedWaitMs int64                    `json:"estimated_wait_ms"`
-	Models          map[string]ModelSnapshot `json:"models,omitempty"`
+	ConnectorID           string                   `json:"connector_id"`
+	DeviceName            string                   `json:"device_name"`
+	OwnerUserID           string                   `json:"owner_user_id"`
+	Permitted             bool                     `json:"permitted"`
+	Connected             bool                     `json:"connected"`
+	Healthy               bool                     `json:"healthy"`
+	Draining              bool                     `json:"draining"`
+	InferencePaused       bool                     `json:"inference_paused,omitempty"`
+	ExternalGPUBusy       bool                     `json:"external_gpu_busy,omitempty"`
+	ExternalGPUBusyReason string                   `json:"external_gpu_busy_reason,omitempty"`
+	VRAMTotalBytes        int64                    `json:"vram_total_bytes,omitempty"`
+	VRAMAvailableBytes    int64                    `json:"vram_available_bytes,omitempty"`
+	StorageFreeBytes      int64                    `json:"storage_free_bytes,omitempty"`
+	Capacity              int                      `json:"capacity"`
+	ActiveCount           int                      `json:"active_count"`
+	EstimatedWaitMs       int64                    `json:"estimated_wait_ms"`
+	Models                map[string]ModelSnapshot `json:"models,omitempty"`
 }
 
 func (c Candidate) HasCapacity() bool {
@@ -187,6 +195,11 @@ func selectPinned(req RouteRequest, modelName, pinnedID string, candidates []Can
 		dec.LoadedSuggestion = findLoadedSuggestion(modelName, 1<<30, candidates)
 		return dec, fmt.Errorf("%w: %s", ErrPinnedUnavailable, dec.Reason)
 	}
+	if target.InferencePaused {
+		dec.Reason = fmt.Sprintf("pinned connector %s (%s) is paused for inference (Gaming/DND mode)", target.DeviceName, target.ConnectorID)
+		dec.LoadedSuggestion = findLoadedSuggestion(modelName, 1<<30, candidates)
+		return dec, fmt.Errorf("%w: %s", ErrPinnedUnavailable, dec.Reason)
+	}
 
 	snap, hasModel := target.HasModel(modelName)
 	if !hasModel {
@@ -272,6 +285,10 @@ func selectAuto(req RouteRequest, modelName string, excluded map[string]bool, ca
 			dec.Rejected = append(dec.Rejected, RejectedCandidate{ConnectorID: c.ConnectorID, DeviceName: c.DeviceName, Reason: "offline_or_draining"})
 			continue
 		}
+		if c.InferencePaused {
+			dec.Rejected = append(dec.Rejected, RejectedCandidate{ConnectorID: c.ConnectorID, DeviceName: c.DeviceName, Reason: "inference_paused"})
+			continue
+		}
 		snap, hasModel := c.HasModel(modelName)
 		if !hasModel {
 			dec.Rejected = append(dec.Rejected, RejectedCandidate{ConnectorID: c.ConnectorID, DeviceName: c.DeviceName, Reason: "model_not_installed"})
@@ -296,6 +313,10 @@ func selectAuto(req RouteRequest, modelName string, excluded map[string]bool, ca
 	rankFn := func(list []scored) {
 		sort.SliceStable(list, func(i, j int) bool {
 			a, b := list[i], list[j]
+			// 0. Strongly prefer devices whose GPU is NOT busy with an external app (e.g. gaming).
+			if a.cand.ExternalGPUBusy != b.cand.ExternalGPUBusy {
+				return !a.cand.ExternalGPUBusy
+			}
 			// 1. Prefer already-loaded model when wait is not worse.
 			if a.snap.Loaded != b.snap.Loaded && a.cand.EstimatedWaitMs <= b.cand.EstimatedWaitMs {
 				return a.snap.Loaded
@@ -304,7 +325,32 @@ func selectAuto(req RouteRequest, modelName string, excluded map[string]bool, ca
 			if a.cand.EstimatedWaitMs != b.cand.EstimatedWaitMs {
 				return a.cand.EstimatedWaitMs < b.cand.EstimatedWaitMs
 			}
-			// 3. Explicit priority order.
+			// 3. Measured tokens/sec (when both have measurements and one is >=15% faster).
+			if a.snap.MeasuredTPS > 0 && b.snap.MeasuredTPS > 0 {
+				if a.snap.MeasuredTPS >= b.snap.MeasuredTPS*1.15 {
+					return true
+				}
+				if b.snap.MeasuredTPS >= a.snap.MeasuredTPS*1.15 {
+					return false
+				}
+			}
+			// 4. VRAM headroom fit for unloaded models (prefer device where model fits in free VRAM).
+			if !a.snap.Loaded && !b.snap.Loaded && a.cand.VRAMAvailableBytes > 0 && b.cand.VRAMAvailableBytes > 0 {
+				aFits := a.snap.SizeBytes > 0 && a.cand.VRAMAvailableBytes >= a.snap.SizeBytes
+				bFits := b.snap.SizeBytes > 0 && b.cand.VRAMAvailableBytes >= b.snap.SizeBytes
+				if aFits != bFits {
+					return aFits
+				}
+				// If one has meaningfully more free VRAM (>=2 GiB more), prefer it when priorities don't differ.
+				const vramTieDelta = int64(2 << 30)
+				if a.cand.VRAMAvailableBytes >= b.cand.VRAMAvailableBytes+vramTieDelta {
+					return true
+				}
+				if b.cand.VRAMAvailableBytes >= a.cand.VRAMAvailableBytes+vramTieDelta {
+					return false
+				}
+			}
+			// 5. Explicit priority order.
 			ra, oka := priorityRank[a.cand.ConnectorID]
 			rb, okb := priorityRank[b.cand.ConnectorID]
 			if oka != okb {
@@ -313,19 +359,19 @@ func selectAuto(req RouteRequest, modelName string, excluded map[string]bool, ca
 			if oka && okb && ra != rb {
 				return ra < rb
 			}
-			// 4. User preferred connector.
+			// 6. User preferred connector.
 			pa := a.cand.ConnectorID == req.PreferredConnectorID
 			pb := b.cand.ConnectorID == req.PreferredConnectorID
 			if pa != pb {
 				return pa
 			}
-			// 5. Owner's own connector before shared connectors.
+			// 7. Owner's own connector before shared connectors.
 			oa := a.cand.OwnerUserID == req.UserID
 			ob := b.cand.OwnerUserID == req.UserID
 			if oa != ob {
 				return oa
 			}
-			// 6. Lower active load ratio.
+			// 8. Lower active load ratio.
 			return a.cand.ActiveCount < b.cand.ActiveCount
 		})
 	}

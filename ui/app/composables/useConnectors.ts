@@ -1,4 +1,10 @@
 import type { ConnectorStatusState, ConnectorSummary } from '~/types/api'
+import {
+  classifyConnectorDiscoveryState,
+  classifyConnectorState,
+  countPermittedModelRoutes,
+  sortConnectorsStable,
+} from '~/utils/connectors'
 
 export interface ActiveChatRoute {
   connectorId: string
@@ -6,42 +12,10 @@ export interface ActiveChatRoute {
   model: string
 }
 
-export function classifyConnectorState(c: ConnectorSummary): ConnectorStatusState {
-  if (!c.connected || !c.healthy) return 'offline'
-  if ((c.queued_count ?? 0) > 0) return 'queued'
-  if (c.capacity > 0 && c.active_count >= c.capacity) return 'at_capacity'
-  if (c.active_count > 0) return 'working'
-  return 'available'
-}
-
-export function connectorStateLabel(state: ConnectorStatusState): string {
-  switch (state) {
-    case 'available':
-      return 'Available'
-    case 'working':
-      return 'Working'
-    case 'at_capacity':
-      return 'At capacity'
-    case 'queued':
-      return 'Queued'
-    case 'offline':
-      return 'Offline'
-  }
-}
-
-function sortConnectorsStable(list: ConnectorSummary[]): ConnectorSummary[] {
-  return [...list].sort((a, b) => {
-    const sharedCmp = Number(Boolean(a.shared)) - Number(Boolean(b.shared))
-    if (sharedCmp !== 0) return sharedCmp
-    const onlineCmp = Number(Boolean(b.connected && b.healthy)) - Number(Boolean(a.connected && a.healthy))
-    if (onlineCmp !== 0) return onlineCmp
-    const connCmp = Number(Boolean(b.connected)) - Number(Boolean(a.connected))
-    if (connCmp !== 0) return connCmp
-    const nameCmp = (a.device_name || a.id).localeCompare(b.device_name || b.id, undefined, { sensitivity: 'base' })
-    if (nameCmp !== 0) return nameCmp
-    return a.id.localeCompare(b.id)
-  })
-}
+// Module-scoped client singleton for SSE and account-generation guarding.
+let sharedEventSource: EventSource | null = null
+let sharedReconnectTimer: ReturnType<typeof setTimeout> | null = null
+let stateGeneration = 0
 
 export function useConnectors() {
   const api = useApi()
@@ -50,33 +24,69 @@ export function useConnectors() {
   const lastUpdatedAt = useState<string | null>('lma-connectors-updated', () => null)
   const activeRoute = useState<ActiveChatRoute | null>('lma-active-chat-route', () => null)
   const loading = useState<boolean>('lma-connectors-loading', () => false)
+  const error = useState<string | null>('lma-connectors-error', () => null)
 
-  let eventSource: EventSource | null = null
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  const hasValidSnapshot = computed(() => lastUpdatedAt.value !== null)
 
   async function refresh(): Promise<ConnectorSummary[]> {
+    const gen = stateGeneration
     loading.value = true
     try {
       const data = await api.request<{ items?: ConnectorSummary[]; connectors?: ConnectorSummary[] } | ConnectorSummary[]>('/v1/connectors')
+      if (gen !== stateGeneration) {
+        return connectors.value
+      }
       const list = sortConnectorsStable(Array.isArray(data) ? data : (data.items ?? data.connectors ?? []))
       connectors.value = list
       stale.value = false
+      error.value = null
       lastUpdatedAt.value = new Date().toISOString()
       return list
-    } catch {
+    } catch (err) {
+      if (gen !== stateGeneration) {
+        return connectors.value
+      }
       stale.value = true
+      error.value = err instanceof Error ? err.message : 'Unable to reach connector status API'
       return connectors.value
     } finally {
-      loading.value = false
+      if (gen === stateGeneration) {
+        loading.value = false
+      }
     }
   }
 
+  function disconnectEvents() {
+    if (sharedReconnectTimer) {
+      clearTimeout(sharedReconnectTimer)
+      sharedReconnectTimer = null
+    }
+    if (sharedEventSource) {
+      sharedEventSource.close()
+      sharedEventSource = null
+    }
+  }
+
+  function reset() {
+    stateGeneration++
+    disconnectEvents()
+    connectors.value = []
+    stale.value = false
+    lastUpdatedAt.value = null
+    activeRoute.value = null
+    loading.value = false
+    error.value = null
+  }
+
   function connectEvents() {
-    if (!import.meta.client || eventSource) return
+    if (!import.meta.client || sharedEventSource) return
+    const gen = stateGeneration
 
     const handleEventData = (raw: string) => {
+      if (gen !== stateGeneration) return
       try {
         const payload = JSON.parse(raw)
+        if (!payload || typeof payload !== 'object') return
         const list = Array.isArray(payload.items)
           ? payload.items
           : Array.isArray(payload.connectors)
@@ -84,7 +94,15 @@ export function useConnectors() {
             : null
         if (list) {
           connectors.value = sortConnectorsStable(list)
-        } else if (payload.connector) {
+          stale.value = false
+          error.value = null
+          lastUpdatedAt.value = new Date().toISOString()
+        } else if (payload.connector && typeof payload.connector === 'object') {
+          // Only apply incremental updates once a valid snapshot exists; otherwise trigger a full refresh.
+          if (lastUpdatedAt.value === null) {
+            void refresh()
+            return
+          }
           const next = [...connectors.value]
           const idx = next.findIndex(c => c.id === payload.connector.id)
           if (idx >= 0) {
@@ -93,62 +111,56 @@ export function useConnectors() {
             next.push(payload.connector)
           }
           connectors.value = sortConnectorsStable(next)
+          stale.value = false
+          error.value = null
+          lastUpdatedAt.value = new Date().toISOString()
         }
-        stale.value = false
-        lastUpdatedAt.value = new Date().toISOString()
       } catch {
         // Ignore malformed SSE heartbeats.
       }
     }
 
     const openStream = () => {
+      if (gen !== stateGeneration) return
       try {
-        eventSource = new EventSource(api.resolveUrl('/v1/connectors/events'), {
+        sharedEventSource = new EventSource(api.resolveUrl('/v1/connectors/events'), {
           withCredentials: true,
         })
 
-        eventSource.onopen = () => {
-          stale.value = false
-        }
-
-        eventSource.addEventListener('connectors.snapshot', (ev) => {
+        // Do not clear stale on open before a valid snapshot is received.
+        sharedEventSource.addEventListener('connectors.snapshot', (ev) => {
           handleEventData((ev as MessageEvent).data)
         })
 
-        eventSource.onmessage = (ev) => {
+        sharedEventSource.onmessage = (ev) => {
           handleEventData(ev.data)
         }
 
-        eventSource.onerror = () => {
-          stale.value = true
-          if (eventSource) {
-            eventSource.close()
-            eventSource = null
+        sharedEventSource.onerror = () => {
+          if (gen !== stateGeneration) {
+            disconnectEvents()
+            return
           }
-          if (!reconnectTimer) {
-            reconnectTimer = setTimeout(() => {
-              reconnectTimer = null
+          stale.value = true
+          if (sharedEventSource) {
+            sharedEventSource.close()
+            sharedEventSource = null
+          }
+          if (!sharedReconnectTimer) {
+            sharedReconnectTimer = setTimeout(() => {
+              sharedReconnectTimer = null
               openStream()
             }, 5000)
           }
         }
       } catch {
-        stale.value = true
+        if (gen === stateGeneration) {
+          stale.value = true
+        }
       }
     }
 
     openStream()
-  }
-
-  function disconnectEvents() {
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = null
-    }
-    if (eventSource) {
-      eventSource.close()
-      eventSource = null
-    }
   }
 
   const aggregate = computed(() => {
@@ -186,15 +198,31 @@ export function useConnectors() {
     }
   })
 
+  const modelSummary = computed(() => countPermittedModelRoutes(connectors.value))
+
+  const discoveryState = computed(() =>
+    classifyConnectorDiscoveryState({
+      connectors: connectors.value,
+      loading: loading.value,
+      stale: stale.value,
+      lastUpdatedAt: lastUpdatedAt.value,
+    }),
+  )
+
   return {
     connectors,
     stale,
     lastUpdatedAt,
+    hasValidSnapshot,
     activeRoute,
     loading,
+    error,
     aggregate,
+    modelSummary,
+    discoveryState,
     refresh,
     connectEvents,
     disconnectEvents,
+    reset,
   }
 }

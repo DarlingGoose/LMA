@@ -189,6 +189,7 @@ func (s Store) SeedOfficialPresets(ctx context.Context) error {
 	}
 	presetTags := map[string][]string{
 		"sysinfo":             {"system", "monitoring", "readonly", "command"},
+		"ollama-catalog":      {"ollama", "models", "catalog", "search", "readonly", "command"},
 		"gpu-monitor":         {"gpu", "nvidia", "hardware", "monitoring", "readonly", "command"},
 		"amd-gpu-monitor":     {"gpu", "amd", "rocm", "hardware", "monitoring", "readonly", "command"},
 		"marp-slides":         {"slides", "powerpoint", "pptx", "pdf", "marp", "presentations", "command"},

@@ -52,20 +52,20 @@ func TestSemanticValidatorOutcomesAndIndependentValidation(t *testing.T) {
 	}
 
 	tests := []struct {
-		name           string
-		criticJSON     string
-		wantStatus     CheckStatus
-		wantCode       string
-		wantUnchecked  string
+		name          string
+		criticJSON    string
+		wantStatus    CheckStatus
+		wantCode      string
+		wantUnchecked string
 	}{
 		{
 			name:       "supported claims pass",
-			criticJSON: `{"verdicts":[{"claim_id":"cl-1","verdict":"supported","evidence_ids":["ev-1"],"reason":"directly stated","diagnostic_confidence":0.95}]}`,
+			criticJSON: `{"verdicts":[{"claim_id":"cl-1","verdict":"supported","evidence_ids":["ev-1"],"excerpts":[{"evidence_id":"ev-1","excerpt":"Tokyo is the capital of Japan."}],"reason":"directly stated","diagnostic_confidence":0.95}]}`,
 			wantStatus: StatusPassed,
 		},
 		{
 			name:       "contradicted claim fails",
-			criticJSON: `{"verdicts":[{"claim_id":"cl-1","verdict":"contradicted","evidence_ids":["ev-1"],"reason":"says Osaka instead of Tokyo"}]}`,
+			criticJSON: `{"verdicts":[{"claim_id":"cl-1","verdict":"contradicted","evidence_ids":["ev-1"],"excerpts":[{"evidence_id":"ev-1","excerpt":"Tokyo is the capital of Japan."}],"reason":"says Osaka instead of Tokyo"}]}`,
 			wantStatus: StatusFailed,
 			wantCode:   "semantic_contradiction",
 		},
@@ -73,7 +73,7 @@ func TestSemanticValidatorOutcomesAndIndependentValidation(t *testing.T) {
 			name:       "neutral/unsupported claim is unverifiable",
 			criticJSON: `{"verdicts":[{"claim_id":"cl-1","verdict":"unsupported","reason":"not mentioned in evidence"}]}`,
 			wantStatus: StatusUnverifiable,
-			wantCode:   "semantic_unverifiable",
+			wantCode:   "open_domain_unknown",
 		},
 		{
 			name:          "malformed verifier JSON is unverifiable, never passed",
@@ -94,7 +94,7 @@ func TestSemanticValidatorOutcomesAndIndependentValidation(t *testing.T) {
 			criticJSON:    `{"verdicts":[{"claim_id":"cl-1","verdict":"supported","evidence_ids":["ev-999"]}]}`,
 			wantStatus:    StatusUnverifiable,
 			wantCode:      "semantic_unverifiable",
-			wantUnchecked: "verifier_cited_unknown_evidence",
+			wantUnchecked: "verifier_cited_invisible_or_invalid_evidence",
 		},
 	}
 

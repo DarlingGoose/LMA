@@ -238,21 +238,15 @@ func (s *Service) resolveScopedPreferences(
 	}
 
 	effective, err := reliability.ResolvePolicy(reliability.PolicyLayers{
-		User:         toPolicyOverride(userPref),
-		Project:      toPolicyOverride(projPref),
-		Conversation: toPolicyOverride(convPref),
-		Request:      reqLayer,
-		Server:       s.ReliabilityServerCaps,
+		User:           toPolicyOverride(userPref),
+		Project:        toPolicyOverride(projPref),
+		Conversation:   toPolicyOverride(convPref),
+		Request:        reqLayer,
+		Server:         s.ReliabilityServerCaps,
+		SchemaProvided: len(strings.TrimSpace(string(reqSchema))) > 0,
 	})
 	if err != nil {
 		return ResolvedReliabilityPreferencesResponse{}, err
-	}
-
-	if effective.Mode != reliability.ModeOff && len(effective.RequiredValidators) == 0 {
-		effective.RequiredValidators = []string{reliability.ValidatorNameCitation, reliability.ValidatorNameToolReceipts}
-		if len(strings.TrimSpace(string(reqSchema))) > 0 {
-			effective.RequiredValidators = append([]string{reliability.ValidatorNameSchema}, effective.RequiredValidators...)
-		}
 	}
 
 	// Delivery inheritance: user -> project -> conversation -> request.
