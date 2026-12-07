@@ -51,6 +51,17 @@ const taskKinds = [
   { label: 'Artifact', value: 'artifact' },
 ]
 
+const capabilityPresets = [
+  { label: 'None (model / pure stage)', value: '' },
+  { label: 'repo.inventory (read-only)', value: 'repo.inventory' },
+  { label: 'coding.session.open (isolated session)', value: 'coding.session.open' },
+  { label: 'coding.file.apply (isolated edit)', value: 'coding.file.apply' },
+  { label: 'coding.session.diff (read-only diff)', value: 'coding.session.diff' },
+  { label: 'verify.check.run (approved sandbox check)', value: 'verify.check.run' },
+  { label: 'git.repo.inspect (read-only repo/PR)', value: 'git.repo.inspect' },
+  { label: 'git.branch.push (approval required, run-owned branch)', value: 'git.branch.push' },
+]
+
 // Advisory local cycle/dependency warning; server validation is authoritative.
 const localWarnings = computed(() => {
   const warnings: string[] = []
@@ -297,11 +308,16 @@ async function validateOnServer() {
                 @update:model-value="v => task.dependencies = String(v).split(',').map(s => s.trim()).filter(Boolean)"
               />
             </UFormField>
+            <UFormField label="Capability (server-authorized at dispatch)">
+              <USelect
+                v-model="task.capability_id"
+                :items="capabilityPresets"
+                value-key="value"
+                label-key="label"
+              />
+            </UFormField>
             <UFormField label="Output Name">
               <UInput v-model="task.output_name" />
-            </UFormField>
-            <UFormField label="Media Type">
-              <UInput v-model="task.media_type" />
             </UFormField>
           </div>
         </div>

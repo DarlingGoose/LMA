@@ -13,6 +13,8 @@ import (
 	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/workflow"
 	"github.com/DarlingGoose/lma/internal/workflow/artifact"
+	"github.com/DarlingGoose/lma/internal/workflow/broker"
+	"github.com/DarlingGoose/lma/internal/workflow/events"
 	"github.com/DarlingGoose/lma/internal/workflow/recovery"
 	"github.com/DarlingGoose/lma/internal/workflow/security"
 	"github.com/google/uuid"
@@ -51,6 +53,8 @@ type ServiceConfig struct {
 	Lifecycle         *recovery.LifecycleController
 	Approvals         *security.ApprovalStore
 	Budgets           *security.DurableBudgetLedger
+	Vault             *broker.SecretVault
+	Webhooks          *events.WebhookReceiver
 	Auth              Authenticator
 	ServerBudgetCap   workflow.Budget
 	ServerConstraints *reliability.ServerConstraints

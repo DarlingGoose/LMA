@@ -1788,6 +1788,71 @@ paths:
         '200': { description: Published artifact bytes with Content-Disposition attachment and X-Content-Type-Options nosniff }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/templates/validate:
+    post:
+      operationId: validateProjectWorkflowTemplate
+      security: [{ browserSession: [] }, { appToken: [] }]
+      description: Authoritative server structural, safety, capability, and DAG validation with zero side effects.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Validation result with canonical content_hash or path-specific errors }
+  /v1/projects/{projectId}/secrets:
+    get:
+      operationId: listProjectSecrets
+      security: [{ browserSession: [] }]
+      description: Lists redacted secret metadata only. Raw credential bytes are never returned.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Redacted secret metadata list }
+    post:
+      operationId: createProjectSecret
+      security: [{ browserSession: [] }]
+      description: Write-only creation of an encrypted credential scoped to project, origin, target, and operations.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '201': { description: Redacted secret metadata (zero secret bytes) }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/secrets/{secretId}:
+    delete:
+      operationId: revokeProjectSecret
+      security: [{ browserSession: [] }]
+      description: Permanently revokes a credential and wipes ciphertext from active memory.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: secretId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Revoked secret metadata }
+        '403': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/event-subscriptions:
+    get:
+      operationId: listProjectEventSubscriptions
+      security: [{ browserSession: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Project event subscriptions (webhook secrets never returned) }
+    post:
+      operationId: upsertProjectEventSubscription
+      security: [{ browserSession: [] }]
+      description: Creates or updates an opt-in (disabled by default) external event subscription.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '201': { description: Saved subscription metadata }
+  /v1/webhooks/github/{subscriptionId}:
+    post:
+      operationId: receiveGitHubWebhook
+      security: []
+      description: Constant-time HMAC-SHA256 verified GitHub webhook receiver with durable delivery deduplication and loop prevention.
+      parameters:
+        - { name: subscriptionId, in: path, required: true, schema: { type: string } }
+      responses:
+        '202': { description: Delivery accepted, deduplicated, or ignored as loop }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     browserSession:

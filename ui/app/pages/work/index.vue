@@ -15,9 +15,31 @@ const {
 
 const objective = ref('')
 const constraintsText = ref('')
+const workMode = ref<'general' | 'coding' | 'review'>('general')
+const codingAutonomy = ref<'read_only' | 'suggest' | 'implement' | 'autonomous'>('suggest')
+const targetRepo = ref('')
+const targetPR = ref('')
 const reliabilityMode = ref<'off' | 'fast' | 'balanced' | 'strict'>('fast')
 const maxModelCalls = ref(20)
 const submitting = ref(false)
+
+const workModeOptions = [
+  { label: 'General Workflow (research, docs, data, repo tasks)', value: 'general' },
+  { label: 'Isolated Coding (patch / implement / test in sandbox)', value: 'coding' },
+  { label: 'Agentic PR Code Review (read-only evidence audit)', value: 'review' },
+]
+
+const autonomyOptions = [
+  { label: 'Read-only (no edits)', value: 'read_only' },
+  { label: 'Suggest (default: unified diff patch only)', value: 'suggest' },
+  { label: 'Implement (approved edits in isolated session)', value: 'implement' },
+  { label: 'Autonomous (bounded edit/test/repair in isolation)', value: 'autonomous' },
+]
+
+watch(workMode, (m) => {
+  if (m === 'review') codingAutonomy.value = 'read_only'
+  else if (m === 'coding') codingAutonomy.value = 'suggest'
+})
 
 const onlineConnectors = computed(() =>
   (connectors.value || []).filter(c => c.connected && !c.draining),
@@ -61,10 +83,15 @@ async function handleSubmit() {
   if (!activeProject.value?.id || !objective.value.trim() || submitting.value) return
   submitting.value = true
   try {
-    const constraints = constraintsText.value
+      const constraints = constraintsText.value
       .split('\n')
       .map(s => s.trim())
       .filter(Boolean)
+    if (workMode.value !== 'general') {
+      constraints.push(`work_mode=${workMode.value}`, `autonomy=${codingAutonomy.value}`)
+      if (targetRepo.value.trim()) constraints.push(`repo=${targetRepo.value.trim()}`)
+      if (workMode.value === 'review' && targetPR.value.trim()) constraints.push(`pr=${targetPR.value.trim()}`)
+    }
     const created = await createRun(activeProject.value.id, {
       objective: objective.value.trim(),
       constraints,
@@ -104,6 +131,9 @@ onMounted(refresh)
         </p>
       </div>
       <div class="flex items-center gap-2">
+        <UButton to="/work/integrations" size="xs" variant="outline" icon="i-lucide-key-round">
+          Integrations &amp; Vault
+        </UButton>
         <UButton to="/work/templates" size="xs" variant="outline" icon="i-lucide-blocks">
           Templates &amp; Builder
         </UButton>
@@ -160,6 +190,36 @@ onMounted(refresh)
       </template>
 
       <form class="space-y-4" @submit.prevent="handleSubmit">
+        <div class="grid gap-4 sm:grid-cols-2">
+          <UFormField label="Workflow Mode">
+            <USelect
+              v-model="workMode"
+              :items="workModeOptions"
+              value-key="value"
+              label-key="label"
+              :disabled="isLocalOffline"
+            />
+          </UFormField>
+          <UFormField v-if="workMode !== 'general'" label="Autonomy Level (remote writes require separate approval)">
+            <USelect
+              v-model="codingAutonomy"
+              :items="autonomyOptions"
+              value-key="value"
+              label-key="label"
+              :disabled="isLocalOffline || workMode === 'review'"
+            />
+          </UFormField>
+        </div>
+
+        <div v-if="workMode !== 'general'" class="grid gap-4 sm:grid-cols-2">
+          <UFormField label="Target Repository (local label or immutable Git repo ID)">
+            <UInput v-model="targetRepo" placeholder="e.g., demo-repo or gh-repo-123456" :disabled="isLocalOffline" />
+          </UFormField>
+          <UFormField v-if="workMode === 'review'" label="Pull Request Number">
+            <UInput v-model="targetPR" placeholder="e.g., 42" :disabled="isLocalOffline" />
+          </UFormField>
+        </div>
+
         <UFormField label="Objective" required>
           <UTextarea
             v-model="objective"

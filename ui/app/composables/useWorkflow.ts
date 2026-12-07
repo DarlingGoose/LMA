@@ -26,6 +26,49 @@ export type WorkflowTaskStatus =
   | 'canceled'
   | 'unknown_effect'
 
+export type CodingAutonomyLevel = 'read_only' | 'suggest' | 'implement' | 'autonomous'
+
+export interface SecretMetadata {
+  schema_version: string
+  id: string
+  owner_principal_id: string
+  project_id: string
+  storage_mode: 'hosted' | 'local'
+  storage_connector_id?: string
+  provider: string
+  allowed_origins: string[]
+  allowed_targets: string[]
+  allowed_operations: string[]
+  version: number
+  policy_version: number
+  key_version: string
+  status: 'active' | 'revoked' | 'expired'
+  expires_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface EventSubscription {
+  id: string
+  project_id: string
+  owner_principal_id: string
+  provider: string
+  repo_immutable_id: string
+  installation_id?: string
+  allowed_events: string[]
+  allowed_actors?: string[]
+  template_id: string
+  template_version: string
+  enabled: boolean
+  allow_auto_comment: boolean
+  allow_fix_command: boolean
+  allow_fork_tests: boolean
+  storage_mode: 'hosted' | 'local'
+  storage_connector_id?: string
+  cooldown_seconds?: number
+  created_at?: string
+}
+
 export interface WorkCapabilities {
   schema_version: string
   enabled: boolean
@@ -302,6 +345,81 @@ export function useWorkflow() {
     events.value = [...events.value, ev]
   }
 
+  async function listSecrets(projectId: string): Promise<SecretMetadata[]> {
+    if (!projectId) return []
+    try {
+      const res = await api.request<{ secrets: SecretMetadata[] }>(`/v1/projects/${encodeURIComponent(projectId)}/secrets`)
+      return Array.isArray(res.secrets) ? res.secrets : []
+    } catch (err) {
+      error.value = extractApiError(err).message
+      return []
+    }
+  }
+
+  async function createSecret(projectId: string, body: {
+    provider: string
+    storage_mode: 'hosted' | 'local'
+    allowed_origins: string[]
+    allowed_targets: string[]
+    allowed_operations: string[]
+    secret_value: string
+  }): Promise<SecretMetadata | null> {
+    if (!projectId) return null
+    error.value = ''
+    try {
+      const res = await api.request<{ secret: SecretMetadata }>(`/v1/projects/${encodeURIComponent(projectId)}/secrets`, {
+        method: 'POST',
+        body: body as unknown as Record<string, unknown>,
+      })
+      return res.secret ?? null
+    } catch (err) {
+      error.value = extractApiError(err).message
+      return null
+    }
+  }
+
+  async function revokeSecret(projectId: string, secretId: string): Promise<boolean> {
+    if (!projectId || !secretId) return false
+    error.value = ''
+    try {
+      await api.request(`/v1/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(secretId)}`, {
+        method: 'DELETE',
+      })
+      return true
+    } catch (err) {
+      error.value = extractApiError(err).message
+      return false
+    }
+  }
+
+  async function listEventSubscriptions(projectId: string): Promise<EventSubscription[]> {
+    if (!projectId) return []
+    try {
+      const res = await api.request<{ subscriptions: EventSubscription[] }>(
+        `/v1/projects/${encodeURIComponent(projectId)}/event-subscriptions`,
+      )
+      return Array.isArray(res.subscriptions) ? res.subscriptions : []
+    } catch (err) {
+      error.value = extractApiError(err).message
+      return []
+    }
+  }
+
+  async function upsertEventSubscription(projectId: string, body: Record<string, unknown>): Promise<EventSubscription | null> {
+    if (!projectId) return null
+    error.value = ''
+    try {
+      const res = await api.request<{ subscription: EventSubscription }>(
+        `/v1/projects/${encodeURIComponent(projectId)}/event-subscriptions`,
+        { method: 'POST', body },
+      )
+      return res.subscription ?? null
+    } catch (err) {
+      error.value = extractApiError(err).message
+      return null
+    }
+  }
+
   return {
     capabilities,
     unsupportedServer,
@@ -323,5 +441,10 @@ export function useWorkflow() {
     decideApproval,
     artifactDownloadUrl,
     appendUniqueEvent,
+    listSecrets,
+    createSecret,
+    revokeSecret,
+    listEventSubscriptions,
+    upsertEventSubscription,
   }
 }
