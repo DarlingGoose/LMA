@@ -1657,6 +1657,137 @@ paths:
               schema: { $ref: '#/components/schemas/UserUIPreferences' }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+  /v1/work/capabilities:
+    get:
+      operationId: getWorkCapabilities
+      security: [{ browserSession: [] }, { appToken: [] }]
+      description: Advertises Work API schema version, enabled status, and supported artifact formats for older client discovery.
+      responses:
+        '200': { description: Work capability discovery payload }
+  /v1/projects/{projectId}/runs:
+    get:
+      operationId: listProjectRuns
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
+      responses:
+        '200': { description: Paginated list of project workflow runs }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Deduplicated existing workflow run returned for matching idempotency key }
+        '202': { description: Workflow run accepted and persisted durably }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}:
+    get:
+      operationId: getProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Scoped workflow run, active plan revision, and task states }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/tasks:
+    get:
+      operationId: listProjectRunTasks
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Task states and attempt lineage for the run }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/events:
+    get:
+      operationId: streamProjectRunEvents
+      security: [{ browserSession: [] }, { appToken: [] }]
+      description: Ordered durable SSE outbox stream with bounded cursor replay and privacy-safe payloads.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+        - { name: after_sequence, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500 } }
+      responses:
+        '200':
+          description: Server-Sent Events stream of durable workflow outbox events
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/pause:
+    post:
+      operationId: pauseProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Run paused idempotently }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/resume:
+    post:
+      operationId: resumeProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Run reauthorized and resumed }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/cancel:
+    post:
+      operationId: cancelProjectRun
+      security: [{ browserSession: [] }, { appToken: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Run canceled idempotently with cancellation limitation notice }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/approvals/{approvalId}:
+    post:
+      operationId: decideProjectRunApproval
+      security: [{ browserSession: [] }]
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+        - { name: approvalId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Single-use approval decision recorded }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/artifacts/{artifactId}/content:
+    get:
+      operationId: downloadProjectRunArtifact
+      security: [{ browserSession: [] }, { appToken: [] }]
+      description: Authenticated attachment download for published verified artifacts only.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+        - { name: artifactId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Published artifact bytes with Content-Disposition attachment and X-Content-Type-Options nosniff }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     browserSession:

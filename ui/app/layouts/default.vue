@@ -7,6 +7,7 @@ const { refresh: refreshConnectors, connectEvents, disconnectEvents, reset: rese
 const { storageMode, isLocalOffline, refreshAll: refreshWorkspaces, reset: resetWorkspaces } = useWorkspaceContext()
 const { reset: resetOnboarding } = useOnboarding()
 const { reset: resetReliability } = useReliabilityPreferences()
+const { reset: resetWorkflow } = useWorkflow()
 const { recordLastVisited, reset: resetUserPrefs } = useUserPreferences()
 
 const mobileNavOpen = ref(false)
@@ -14,6 +15,7 @@ const mobileNavOpen = ref(false)
 const primaryNavItems = [
   { label: 'Overview', to: '/overview', icon: 'i-lucide-layout-dashboard' },
   { label: 'Chat', to: '/', icon: 'i-lucide-message-square' },
+  { label: 'Work', to: '/work', icon: 'i-lucide-workflow' },
   { label: 'Devices', to: '/devices', icon: 'i-lucide-laptop' },
   { label: 'Files', to: '/files', icon: 'i-lucide-folder-open' },
   { label: 'Workspaces', to: '/workspaces', icon: 'i-lucide-layers' },
@@ -35,6 +37,9 @@ const isToolsActive = computed(() => toolNavItems.some(item => isNavActive(item.
 const isMoreActive = computed(() => moreNavItems.some(item => isNavActive(item.to)))
 
 function isNavActive(to: string): boolean {
+  if (to === '/work') {
+    return route.path === '/work' || route.path.startsWith('/work/')
+  }
   if (to === '/workspaces') {
     return route.path === '/workspaces' || route.path.startsWith('/workspaces/')
   }
@@ -73,6 +78,7 @@ async function initAuthenticatedState() {
     resetWorkspaces()
     resetOnboarding()
     resetReliability()
+    resetWorkflow()
     resetUserPrefs()
   }
   initializedForUserId = currentUserId
