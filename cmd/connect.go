@@ -390,8 +390,9 @@ func newConnectCommand() *cobra.Command {
 				EnableOllama:      enableOllama,
 				OllamaURL:         v.GetString("ollama-url"),
 				AllowRemoteOllama: v.GetBool("allow-remote-ollama"),
-				MaxRAMPercent:     maxRAMPct,
-				MaxVRAMPercent:    maxVRAMPct,
+				MaxRAMPercent:              maxRAMPct,
+				MaxVRAMPercent:             maxVRAMPct,
+				DisableAutoUnloadOnGPUBusy: !v.GetBool("auto-unload-on-gpu-busy"),
 				FileSandbox:              sb,
 				MCPManager:               mgr,
 				WebMCP:                   webSrv,
@@ -443,6 +444,7 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().Bool("allow-remote-ollama", false, "allow connecting to a non-loopback Ollama URL")
 	cmd.Flags().Int("max-ram-percent", 90, "reject new inference when host RAM usage reaches this percent (1-100, 0=unlimited)")
 	cmd.Flags().Int("max-vram-percent", 90, "reject new inference when host GPU VRAM usage reaches this percent (1-100, 0=unlimited)")
+	cmd.Flags().Bool("auto-unload-on-gpu-busy", true, "automatically unload idle Ollama models when an external app (e.g. game) uses significant GPU/VRAM")
 	cmd.Flags().Bool("files", false, "enable sandboxed local files connector (auto-enabled when ~/.config/lma/files.yaml exists)")
 	cmd.Flags().String("files-config", "", "optional path to files.yaml")
 	cmd.Flags().Bool("mcp", false, "enable local MCP connector (auto-enabled when ~/.config/lma/mcp.yaml exists)")
@@ -466,7 +468,7 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().Int("capacity", 4, "maximum concurrent streams handled by this connector")
 	cmd.Flags().Duration("heartbeat-interval", 5*time.Second, "capability and health heartbeat interval")
 	for _, key := range []string{
-		"ollama", "ollama-url", "allow-remote-ollama", "max-ram-percent", "max-vram-percent",
+		"ollama", "ollama-url", "allow-remote-ollama", "max-ram-percent", "max-vram-percent", "auto-unload-on-gpu-busy",
 		"files", "files-config",
 		"mcp", "mcp-config",
 		"data", "data-config",

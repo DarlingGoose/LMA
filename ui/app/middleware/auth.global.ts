@@ -1,3 +1,5 @@
+import { sanitizePostAuthRedirect } from '~/utils/routing'
+
 export default defineNuxtRouteMiddleware(async (to) => {
   // Never intercept unmatched routes or backend API paths.
   if (to.matched.length === 0 || to.path.startsWith('/v1/') || to.path === '/user' || to.path.startsWith('/user/')) {
@@ -22,13 +24,21 @@ export default defineNuxtRouteMiddleware(async (to) => {
     || to.path.startsWith('/docs/')
     || to.path === '/workspaces/join'
 
+  // Anonymous visitors landing on "/" see the canonical public overview (/about).
+  if (!user.value && to.path === '/') {
+    return navigateTo('/about')
+  }
+
   if (!user.value && !isLoginPage && !isPublicPage) {
+    const safeRedirect = sanitizePostAuthRedirect(to.fullPath)
     return navigateTo({
       path: '/login',
-      query: to.fullPath !== '/' ? { redirect: to.fullPath } : undefined,
+      query: safeRedirect ? { redirect: safeRedirect } : undefined,
     })
   }
+
   if (user.value && isLoginPage) {
-    return navigateTo('/')
+    const safeRedirect = sanitizePostAuthRedirect(to.query.redirect)
+    return navigateTo(safeRedirect || '/')
   }
 })

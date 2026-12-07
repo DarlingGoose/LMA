@@ -18,6 +18,17 @@ const {
 } = useNotifications()
 const { manualTimezone, browserTimezone, effectiveTimezone, timezoneOptions, setTimezone } = useUserTimezone()
 const { storageMode, activeProjectId, refreshStorageMode } = useWorkspaceContext()
+const { prefs: uiPrefs, saving: savingStartPage, fetchPreferences: fetchUiPrefs, saveStartPage } = useUserPreferences()
+
+async function handleStartPageChange(value: string) {
+  if (value !== 'chat' && value !== 'overview' && value !== 'last_visited') return
+  const res = await saveStartPage(value)
+  if (res) {
+    toast.add({ title: 'Start page updated', color: 'success' })
+  } else {
+    toast.add({ title: 'Could not save start page', color: 'error' })
+  }
+}
 
 type SettingsTab = 'appearance' | 'instructions' | 'reliability' | 'memory' | 'storage' | 'sharing' | 'integrations' | 'invites'
 const activeTab = ref<SettingsTab>('appearance')
@@ -1335,6 +1346,7 @@ onMounted(async () => {
     loadAdminInvites(),
     loadPurgePreview(),
     loadReliabilityPrefs(),
+    fetchUiPrefs(),
   ])
 })
 </script>
@@ -1412,6 +1424,30 @@ onMounted(async () => {
               label="Remove"
               @click="removeAvatar"
             />
+          </div>
+        </div>
+      </UCard>
+
+      <UCard class="lma-panel">
+        <div class="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 class="text-sm font-semibold text-highlighted">Start Page After Sign-in</h2>
+            <p class="text-xs text-muted">
+              Choose where ordinary sign-in takes you. Direct links and navigating to <code class="font-mono">/</code> directly always preserve their normal behavior.
+            </p>
+          </div>
+          <div class="flex items-center gap-2">
+            <select
+              :value="uiPrefs.start_page"
+              :disabled="savingStartPage"
+              aria-label="Default start page after sign-in"
+              class="rounded-md border border-default bg-default px-2.5 py-1.5 text-xs text-default"
+              @change="handleStartPageChange(($event.target as HTMLSelectElement).value)"
+            >
+              <option value="chat">Chat (default)</option>
+              <option value="overview">Overview dashboard</option>
+              <option value="last_visited">Last visited page (this browser)</option>
+            </select>
           </div>
         </div>
       </UCard>

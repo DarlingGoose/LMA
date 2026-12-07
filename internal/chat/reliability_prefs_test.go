@@ -2,9 +2,11 @@ package chat
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/DarlingGoose/credentials/session"
@@ -98,5 +100,60 @@ func TestReliabilityPreferencesInheritanceServerCapsAndValidation(t *testing.T) 
 	svc.HandleSaveReliabilityPreferences(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for exact strategy without verifier_model, got %d", badRec.Code)
+	}
+}
+
+func TestResolveScopedPreferencesSchemaAndServerPolicy(t *testing.T) {
+	ctx := context.Background()
+	store := &ReliabilityPreferencesStore{}
+	bal := reliability.ModeBalanced
+	creative := reliability.ProfileCreative
+	if _, err := store.Save(ctx, ScopedReliabilityPreference{
+		ScopeKind: "user",
+		ScopeID:   "u1",
+		Override:  &reliability.PolicyOverride{Mode: &bal},
+	}, "u1"); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &Service{ReliabilityPrefs: store}
+	resolved, err := svc.resolveScopedPreferences(ctx, "u1", "proj-1", "conv-1", &TurnReliabilityRequest{
+		Schema: json.RawMessage(`{"type":"object"}`),
+	})
+	if err != nil {
+		t.Fatalf("resolveScopedPreferences with schema: %v", err)
+	}
+	want := []string{
+		reliability.ValidatorNameSchema,
+		reliability.ValidatorNameCitation,
+		reliability.ValidatorNameToolReceipts,
+		reliability.ValidatorNameSemantic,
+	}
+	if !reflect.DeepEqual(resolved.Effective.RequiredValidators, want) {
+		t.Fatalf("RequiredValidators = %v, want %v", resolved.Effective.RequiredValidators, want)
+	}
+
+	// Saved non-factual creative profile under server-disabled model verification
+	// remains valid even when the request re-specifies Balanced mode.
+	if _, err := store.Save(ctx, ScopedReliabilityPreference{
+		ScopeKind: "project",
+		ScopeID:   "proj-creative",
+		Override:  &reliability.PolicyOverride{Profile: &creative},
+	}, "u1"); err != nil {
+		t.Fatal(err)
+	}
+	allowModel := false
+	svc.ReliabilityServerCaps = &reliability.ServerConstraints{
+		AllowModelVerification: &allowModel,
+	}
+	resolvedCreative, err := svc.resolveScopedPreferences(ctx, "u1", "proj-creative", "conv-1", &TurnReliabilityRequest{
+		Mode: &bal,
+	})
+	if err != nil {
+		t.Fatalf("creative profile under disabled model verification failed: %v", err)
+	}
+	wantCreative := []string{reliability.ValidatorNameCitation, reliability.ValidatorNameToolReceipts}
+	if !reflect.DeepEqual(resolvedCreative.Effective.RequiredValidators, wantCreative) {
+		t.Fatalf("creative RequiredValidators = %v, want %v", resolvedCreative.Effective.RequiredValidators, wantCreative)
 	}
 }

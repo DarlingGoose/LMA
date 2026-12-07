@@ -657,6 +657,57 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 	return out
 }
 
+// RenderCommandToolArgs validates typed parameters, substitutes {{param}} slots
+// without shell interpolation, and enforces dynamic-arg / allow / deny patterns.
+func RenderCommandToolArgs(tool CommandToolSpec, args map[string]any) ([]string, error) {
+	resolvedParams := make(map[string]string, len(tool.Parameters))
+	for pname, pspec := range tool.Parameters {
+		val, err := validateParamValue(pname, pspec, args[pname])
+		if err != nil {
+			return nil, err
+		}
+		resolvedParams[pname] = val
+	}
+
+	// Substitute {{param}} directly into argv slots (no shell interpretation!).
+	finalArgs := make([]string, 0, len(tool.Args))
+	for _, rawArg := range tool.Args {
+		var subErr error
+		expanded := reArgToken.ReplaceAllStringFunc(rawArg, func(tok string) string {
+			m := reArgToken.FindStringSubmatch(tok)
+			if len(m) < 2 {
+				return tok
+			}
+			v, exists := resolvedParams[m[1]]
+			if !exists {
+				subErr = fmt.Errorf("undeclared parameter %q in args template", m[1])
+				return ""
+			}
+			return v
+		})
+		if subErr != nil {
+			return nil, subErr
+		}
+		finalArgs = append(finalArgs, expanded)
+	}
+	if tool.AllowDynamicArgs {
+		dynArgs, derr := extractDynamicArgs(args["args"])
+		if derr != nil {
+			return nil, derr
+		}
+		if verr := ValidateDynamicArgs(tool, dynArgs); verr != nil {
+			return nil, verr
+		}
+		finalArgs = append(finalArgs, dynArgs...)
+	} else if len(tool.DenyPatterns) > 0 || len(tool.AllowPatterns) > 0 {
+		// Also enforce allow_patterns / deny_patterns on parameterized commands (e.g. {{script}}).
+		if verr := ValidateCommandPatterns(tool, finalArgs); verr != nil {
+			return nil, verr
+		}
+	}
+	return finalArgs, nil
+}
+
 func (r *CommandRunner) CallMCP(ctx context.Context, serverID, toolName string, args map[string]any) (mcp.CallResponse, error) {
 	return r.CallMCPWithAuth(ctx, serverID, toolName, args, nil)
 }
@@ -680,50 +731,9 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 		return mcp.CallResponse{}, fmt.Errorf("unknown tool %q in plugin %q", toolName, serverID)
 	}
 
-	resolvedParams := make(map[string]string, len(tool.Parameters))
-	for pname, pspec := range tool.Parameters {
-		val, err := validateParamValue(pname, pspec, args[pname])
-		if err != nil {
-			return mcp.CallResponse{}, err
-		}
-		resolvedParams[pname] = val
-	}
-
-	// Substitute {{param}} directly into argv slots (no shell interpretation!).
-	finalArgs := make([]string, 0, len(tool.Args))
-	for _, rawArg := range tool.Args {
-		var subErr error
-		expanded := reArgToken.ReplaceAllStringFunc(rawArg, func(tok string) string {
-			m := reArgToken.FindStringSubmatch(tok)
-			if len(m) < 2 {
-				return tok
-			}
-			v, exists := resolvedParams[m[1]]
-			if !exists {
-				subErr = fmt.Errorf("undeclared parameter %q in args template", m[1])
-				return ""
-			}
-			return v
-		})
-		if subErr != nil {
-			return mcp.CallResponse{}, subErr
-		}
-		finalArgs = append(finalArgs, expanded)
-	}
-	if tool.AllowDynamicArgs {
-		dynArgs, derr := extractDynamicArgs(args["args"])
-		if derr != nil {
-			return mcp.CallResponse{}, derr
-		}
-		if verr := ValidateDynamicArgs(*tool, dynArgs); verr != nil {
-			return mcp.CallResponse{}, verr
-		}
-		finalArgs = append(finalArgs, dynArgs...)
-	} else if len(tool.DenyPatterns) > 0 || len(tool.AllowPatterns) > 0 {
-		// Also enforce allow_patterns / deny_patterns on parameterized commands (e.g. {{script}}).
-		if verr := ValidateCommandPatterns(*tool, finalArgs); verr != nil {
-			return mcp.CallResponse{}, verr
-		}
+	finalArgs, err := RenderCommandToolArgs(*tool, args)
+	if err != nil {
+		return mcp.CallResponse{}, err
 	}
 
 	timeoutSec := tool.TimeoutSeconds
@@ -1095,6 +1105,129 @@ func BuiltinPresets() []Plugin {
 					Args:           []string{"-h"},
 					TimeoutSeconds: 5,
 					ReadOnly:       true,
+				},
+			},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "ollama-catalog",
+			Name:        "Ollama Local Model Catalog",
+			Description: "Search local models on ollama.com/search?c=local and extract clean model names, capabilities, sizes, downloads, and pullable tags from the HTML.",
+			Kind:        "command",
+			Enabled:     true,
+			Dependencies: []DependencySpec{
+				{Name: "python3", Description: "Python 3 standard library for fetching and parsing Ollama catalog HTML"},
+			},
+			ExamplePrompts: []string{
+				"Search Ollama for the newest local coding models with tool support.",
+				"List available tags and download sizes for qwen4 on Ollama.",
+			},
+			Tools: []CommandToolSpec{
+				{
+					Name:           "search_local_models",
+					Description:    "Search https://ollama.com/search?c=local and return clean extracted model names, capabilities, parameter sizes, downloads, and descriptions.",
+					Command:        "python3",
+					Args: []string{
+						"-c",
+						`import sys, re, html, urllib.request, urllib.parse
+q, cap, sort, size, lim = (sys.argv[1:6] + ["", "", "", "", "10"])[:5]
+params = [("c", "local")]
+if q.strip(): params.append(("q", q.strip()))
+if cap.strip() in ("tools", "thinking", "vision", "embedding", "decision"): params.append(("c", cap.strip()))
+if sort.strip() in ("popular", "newest", "name", "context"): params.append(("o", sort.strip()))
+if size.strip() in ("8", "16", "32", "64", "over64"): params.append(("s", size.strip()))
+try: max_n = max(1, min(25, int(lim or "10")))
+except ValueError: max_n = 10
+url = "https://ollama.com/search?" + urllib.parse.urlencode(params)
+req = urllib.request.Request(url, headers={"User-Agent": "LMA-OllamaCatalog/1.0"})
+body = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "replace")
+strip = lambda s: re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
+items = re.findall(r'<li[^>]*>\s*<a[^>]*href="(/library/[^"]+)"[^>]*>(.*?)</a>\s*</li>', body, re.S)
+if not items:
+    print("No local Ollama models found for:", url); sys.exit(0)
+print(f"Ollama local models ({url}):\n")
+for i, (href, inner) in enumerate(items[:max_n], 1):
+    h2 = re.search(r"<h2[^>]*>(.*?)</h2>", inner, re.S)
+    name = strip(h2.group(1)) if h2 else href.removeprefix("/library/")
+    caps = list(dict.fromkeys(strip(x) for x in re.findall(r"bg-indigo-50[^>]*>([^<]+)</span>", inner)))
+    sizes = list(dict.fromkeys(strip(x) for x in re.findall(r"bg-\[#ddf4ff\][^>]*>([^<]+)</span>", inner)))
+    dl = re.search(r'title="([0-9,]+\s+downloads)"[^>]*>.*?<span[^>]*>([^<]+)</span>', inner, re.S)
+    tags = re.search(r">(\d+\s+tags?)</span>", inner)
+    upd = re.search(r'title="(Updated [^"]+)"', inner)
+    desc = re.search(r'<p[^>]*class="[^"]*line-clamp[^"]*"[^>]*>(.*?)</p>', inner, re.S)
+    meta = []
+    if sizes: meta.append("sizes: " + ", ".join(sizes))
+    if caps: meta.append("capabilities: " + ", ".join(caps))
+    if dl: meta.append(strip(dl.group(2)) + " pulls")
+    if tags: meta.append(strip(tags.group(1)))
+    if upd: meta.append(upd.group(1))
+    print(f"{i}. {name}" + (f" ({' | '.join(meta)})" if meta else ""))
+    if desc: print("   " + strip(desc.group(1)))
+    print("   https://ollama.com" + href)
+`,
+						"{{query}}",
+						"{{capability}}",
+						"{{sort}}",
+						"{{size}}",
+						"{{limit}}",
+					},
+					TimeoutSeconds: 20,
+					ReadOnly:       true,
+					Parameters: map[string]ParamSpec{
+						"query":      {Type: "string", Description: "Optional search keywords (e.g. qwen4, llama, coding)", Default: ""},
+						"capability": {Type: "string", Description: "Optional capability filter", Default: "", Enum: []string{"", "tools", "thinking", "vision", "embedding", "decision"}},
+						"sort":       {Type: "string", Description: "Sort order", Default: "popular", Enum: []string{"popular", "newest", "name", "context"}},
+						"size":       {Type: "string", Description: "Optional max download size in GB", Default: "", Enum: []string{"", "8", "16", "32", "64", "over64"}},
+						"limit":      {Type: "integer", Description: "Maximum models to return (1-25)", Default: "10"},
+					},
+				},
+				{
+					Name:           "model_tags",
+					Description:    "List pullable tags, download sizes, and context windows for a specific model on https://ollama.com/library/<model>/tags.",
+					Command:        "python3",
+					Args: []string{
+						"-c",
+						`import sys, re, html, urllib.request
+model = (sys.argv[1] if len(sys.argv) > 1 else "").strip().removeprefix("/library/").split(":")[0]
+try: max_n = max(1, min(30, int(sys.argv[2] if len(sys.argv) > 2 else "15")))
+except ValueError: max_n = 15
+if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$", model) or ".." in model:
+    print("Invalid model name:", model); sys.exit(1)
+url = f"https://ollama.com/library/{model}/tags"
+req = urllib.request.Request(url, headers={"User-Agent": "LMA-OllamaCatalog/1.0"})
+body = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "replace")
+strip = lambda s: re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
+blocks = body.split("hidden md:flex")[1:]
+if not blocks:
+    print("No tags found at", url); sys.exit(0)
+print(f"Tags for {model} ({url}):\n")
+seen = set()
+n = 0
+for blk in blocks:
+    blk = blk.split("</section>")[0].split('<div class="group px-4 py-3"')[0]
+    m = re.search(r'<a[^>]*href="/library/([^"]+)"[^>]*>([^<]+)</a>', blk, re.S)
+    if not m: continue
+    tag = strip(m.group(2))
+    if not tag or tag in seen: continue
+    seen.add(tag)
+    cols = [strip(c) for c in re.findall(r'<(?:p|div)[^>]*class="[^"]*col-span-2[^"]*"[^>]*>(.*?)</(?:p|div)>', blk, re.S)]
+    parts = []
+    if len(cols) > 0 and cols[0]: parts.append("size=" + cols[0])
+    if len(cols) > 1 and cols[1]: parts.append("context=" + cols[1])
+    if len(cols) > 2 and cols[2]: parts.append("input=" + cols[2])
+    n += 1
+    print(f"{n}. {tag}" + (f" ({', '.join(parts)})" if parts else ""))
+    if n >= max_n: break
+`,
+						"{{model}}",
+						"{{limit}}",
+					},
+					TimeoutSeconds: 20,
+					ReadOnly:       true,
+					Parameters: map[string]ParamSpec{
+						"model": {Type: "string", Description: "Exact Ollama model slug (e.g. qwen4, qwen3.8, llama3.2)", Required: true},
+						"limit": {Type: "integer", Description: "Maximum tags to return (1-30)", Default: "15"},
+					},
 				},
 			},
 		},

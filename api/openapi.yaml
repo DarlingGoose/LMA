@@ -1550,6 +1550,113 @@ paths:
         - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         '200': { description: Active turn status or SSE replay/reattach stream when stream=1 }
+  /v1/user/onboarding:
+    get:
+      operationId: getUserOnboarding
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Current account onboarding state and auto-prompt eligibility
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '401': { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: patchUserOnboarding
+      security: [{ browserSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OnboardingPatchRequest' }
+      responses:
+        '200':
+          description: Updated onboarding state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409':
+          description: Optimistic concurrency revision conflict or terminal state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingConflict' }
+  /v1/user/onboarding/complete:
+    post:
+      operationId: completeUserOnboarding
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Onboarding marked completed (idempotent if already completed)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409':
+          description: Revision conflict or already skipped
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingConflict' }
+  /v1/user/onboarding/skip:
+    post:
+      operationId: skipUserOnboarding
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Onboarding globally skipped (idempotent if already skipped)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409':
+          description: Revision conflict or already completed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingConflict' }
+  /v1/user/onboarding/reset:
+    post:
+      operationId: resetUserOnboarding
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Onboarding guide progress reset without modifying actual user settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingState' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409':
+          description: Revision conflict
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OnboardingConflict' }
+  /v1/user/preferences:
+    get:
+      operationId: getUserUIPreferences
+      security: [{ browserSession: [] }]
+      responses:
+        '200':
+          description: Account-level UI preferences including default start page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserUIPreferences' }
+        '401': { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: updateUserUIPreferences
+      security: [{ browserSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserUIPreferences' }
+      responses:
+        '200':
+          description: Updated UI preferences
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserUIPreferences' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     browserSession:
@@ -1592,6 +1699,45 @@ components:
         code: { type: string }
         message: { type: string }
         request_id: { type: string }
+    OnboardingState:
+      type: object
+      required: [user_id, version, status, current_step, completed_steps, skipped_steps, selected_features, guide_eligible, eligible_for_auto_prompt, revision, updated_at]
+      properties:
+        user_id: { type: string }
+        version: { type: integer, minimum: 1 }
+        status: { type: string, enum: [not_started, in_progress, skipped, completed] }
+        current_step: { type: string, enum: [welcome, devices, workspaces, storage-memory, reliability, capabilities, finish] }
+        completed_steps: { type: array, items: { type: string } }
+        skipped_steps: { type: array, items: { type: string } }
+        selected_features: { type: array, items: { type: string } }
+        guide_eligible: { type: boolean }
+        eligible_for_auto_prompt: { type: boolean }
+        revision: { type: integer, format: int64 }
+        updated_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, nullable: true }
+    OnboardingPatchRequest:
+      type: object
+      properties:
+        expected_revision: { type: integer, format: int64 }
+        version: { type: integer, minimum: 1 }
+        status: { type: string, enum: [not_started, in_progress] }
+        current_step: { type: string, enum: [welcome, devices, workspaces, storage-memory, reliability, capabilities, finish] }
+        completed_steps: { type: array, items: { type: string } }
+        skipped_steps: { type: array, items: { type: string } }
+        selected_features: { type: array, items: { type: string } }
+    OnboardingConflict:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string, enum: [revision_conflict, terminal_state] }
+        message: { type: string }
+        state: { $ref: '#/components/schemas/OnboardingState' }
+    UserUIPreferences:
+      type: object
+      required: [start_page]
+      properties:
+        start_page: { type: string, enum: [chat, overview, last_visited] }
+        updated_at: { type: string, format: date-time }
     ConnectorShareRequest:
       type: object
       required: [recipient_user_id, capabilities]

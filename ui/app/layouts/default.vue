@@ -3,13 +3,16 @@ import { GITHUB_REPO_URL } from '~/data/docs'
 
 const route = useRoute()
 const { user, logout } = useAuth()
-const { refresh: refreshConnectors, connectEvents, disconnectEvents } = useConnectors()
-const { storageMode, isLocalOffline, refreshAll: refreshWorkspaces } = useWorkspaceContext()
+const { refresh: refreshConnectors, connectEvents, disconnectEvents, reset: resetConnectors } = useConnectors()
+const { storageMode, isLocalOffline, refreshAll: refreshWorkspaces, reset: resetWorkspaces } = useWorkspaceContext()
+const { reset: resetOnboarding } = useOnboarding()
+const { reset: resetReliability } = useReliabilityPreferences()
+const { recordLastVisited, reset: resetUserPrefs } = useUserPreferences()
 
 const mobileNavOpen = ref(false)
-const onboardingOpen = useState<boolean>('lma-onboarding-open', () => false)
 
 const primaryNavItems = [
+  { label: 'Overview', to: '/overview', icon: 'i-lucide-layout-dashboard' },
   { label: 'Chat', to: '/', icon: 'i-lucide-message-square' },
   { label: 'Devices', to: '/devices', icon: 'i-lucide-laptop' },
   { label: 'Files', to: '/files', icon: 'i-lucide-folder-open' },
@@ -46,7 +49,8 @@ const accountMenuItems = computed(() => [
     { label: user.value?.username ? `Signed in as ${user.value.username}` : 'Account', disabled: true },
   ],
   [
-    { label: 'Setup guide', icon: 'i-lucide-rocket', onSelect: () => { onboardingOpen.value = true } },
+    { label: 'Setup guide', icon: 'i-lucide-rocket', to: '/onboarding' },
+    { label: 'Overview', icon: 'i-lucide-layout-dashboard', to: '/overview' },
     { label: 'Settings', icon: 'i-lucide-settings', to: '/settings' },
     { label: 'Custom instructions', icon: 'i-lucide-sliders-horizontal', to: '/settings?tab=instructions' },
     { label: 'Sharing & Apps', icon: 'i-lucide-share-2', to: '/settings?tab=sharing' },
@@ -59,46 +63,53 @@ const accountMenuItems = computed(() => [
   ],
 ])
 
-function dismissOnboarding() {
-  if (import.meta.client && user.value?.id) {
-    try {
-      localStorage.setItem(`lma-onboarding-dismissed:${user.value.id}`, '1')
-    } catch {
-      // Ignore storage failures.
-    }
-  }
-}
-
 let initializedForUserId = ''
 
 async function initAuthenticatedState() {
-  if (!user.value || initializedForUserId === user.value.id) return
-  initializedForUserId = user.value.id
-  const list = await refreshConnectors()
-  await refreshWorkspaces()
-  connectEvents()
-  try {
-    const dismissed = localStorage.getItem(`lma-onboarding-dismissed:${user.value.id}`) === '1'
-    if (!dismissed && list.length === 0) {
-      onboardingOpen.value = true
-    }
-  } catch {
-    // Ignore storage failures.
+  const currentUserId = user.value?.id || ''
+  if (!currentUserId || initializedForUserId === currentUserId) return
+  if (initializedForUserId && initializedForUserId !== currentUserId) {
+    resetConnectors()
+    resetWorkspaces()
+    resetOnboarding()
+    resetReliability()
+    resetUserPrefs()
   }
+  initializedForUserId = currentUserId
+  await refreshConnectors()
+  if (user.value?.id !== currentUserId) return
+  await refreshWorkspaces()
+  if (user.value?.id !== currentUserId) return
+  connectEvents()
 }
 
 onMounted(async () => {
   await initAuthenticatedState()
+  if (user.value?.id) {
+    recordLastVisited(user.value.id, route.fullPath)
+  }
 })
 
 watch(
   () => user.value?.id,
-  async (id) => {
+  async (id, prevId) => {
+    if (prevId && id !== prevId) {
+      initializedForUserId = ''
+      resetConnectors()
+      resetWorkspaces()
+      resetOnboarding()
+      resetReliability()
+      resetUserPrefs()
+    }
     if (id) {
       await initAuthenticatedState()
     } else {
       initializedForUserId = ''
-      disconnectEvents()
+      resetConnectors()
+      resetWorkspaces()
+      resetOnboarding()
+      resetReliability()
+      resetUserPrefs()
     }
   },
 )
@@ -107,8 +118,11 @@ onBeforeUnmount(() => {
   disconnectEvents()
 })
 
-watch(() => route.path, () => {
+watch(() => route.fullPath, (fullPath) => {
   mobileNavOpen.value = false
+  if (user.value?.id) {
+    recordLastVisited(user.value.id, fullPath)
+  }
 })
 </script>
 
@@ -262,10 +276,5 @@ watch(() => route.path, () => {
     <main class="flex-1 flex flex-col min-h-0">
       <slot />
     </main>
-
-    <OnboardingChecklist
-      v-model:open="onboardingOpen"
-      @dismiss="dismissOnboarding"
-    />
   </div>
 </template>

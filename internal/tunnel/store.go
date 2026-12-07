@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,7 @@ type ConnectorRecord struct {
 	Connected       bool
 	Draining        bool
 	Healthy         bool
+	InferencePaused bool
 	OwnerPodID      string
 	OwnerPeerURL    string
 	Capacity        int
@@ -45,6 +47,7 @@ type SanitizedConnector struct {
 	Generation      int64         `json:"generation"`
 	Connected       bool          `json:"connected"`
 	Healthy         bool          `json:"healthy"`
+	InferencePaused bool          `json:"inference_paused,omitempty"`
 	Capacity        int           `json:"capacity"`
 	ActiveCount     int           `json:"active_count"`
 	Capabilities    Capabilities  `json:"capabilities"`
@@ -63,6 +66,7 @@ func (r ConnectorRecord) Sanitize() SanitizedConnector {
 		Generation:      r.Generation,
 		Connected:       r.Connected && !r.Draining,
 		Healthy:         r.Healthy && r.Connected && !r.Draining,
+		InferencePaused: r.InferencePaused,
 		Capacity:        r.Capacity,
 		ActiveCount:     r.ActiveCount,
 		Capabilities:    r.Capabilities,
@@ -101,6 +105,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		connected TINYINT(1) NOT NULL DEFAULT 0,
 		draining TINYINT(1) NOT NULL DEFAULT 0,
 		healthy TINYINT(1) NOT NULL DEFAULT 0,
+		inference_paused TINYINT(1) NOT NULL DEFAULT 0,
 		owner_pod_id VARCHAR(128) NOT NULL DEFAULT '',
 		owner_peer_url VARCHAR(255) NOT NULL DEFAULT '',
 		capacity INT NOT NULL DEFAULT 2,
@@ -117,6 +122,12 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
 	if err != nil {
 		return fmt.Errorf("migrate connectors: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE lma_connectors ADD COLUMN inference_paused TINYINT(1) NOT NULL DEFAULT 0`); err != nil {
+		low := strings.ToLower(err.Error())
+		if !strings.Contains(low, "duplicate column") && !strings.Contains(low, "1060") {
+			return fmt.Errorf("migrate connectors inference_paused: %w", err)
+		}
 	}
 	return nil
 }
@@ -305,6 +316,20 @@ func (s Store) MarkPodDraining(ctx context.Context, podID string) error {
 	return err
 }
 
+// SetInferencePaused sets or clears the owner-controlled Gaming/DND inference
+// pause flag on a connector without disconnecting Files/MCP services.
+func (s Store) SetInferencePaused(ctx context.Context, connectorID string, paused bool) error {
+	if s.DB == nil {
+		return errors.New("connector store database is nil")
+	}
+	p := 0
+	if paused {
+		p = 1
+	}
+	_, err := s.DB.ExecContext(ctx, `UPDATE lma_connectors SET inference_paused=?, updated_at=? WHERE id=?`, p, time.Now().UTC(), connectorID)
+	return err
+}
+
 // MarkRevoked marks a connector revoked and offline in lma_connectors.
 func (s Store) MarkRevoked(ctx context.Context, connectorID string) error {
 	now := time.Now().UTC()
@@ -338,12 +363,12 @@ func (s Store) CleanupStale(ctx context.Context) (int64, error) {
 
 func scanConnector(scanner interface{ Scan(...any) error }) (ConnectorRecord, error) {
 	var rec ConnectorRecord
-	var connected, draining, healthy int8
+	var connected, draining, healthy, inferencePaused int8
 	var capsJSON, tasksJSON string
 	var lastHB, leaseExp, connAt, revokedAt, devRevokedAt sql.NullTime
 	err := scanner.Scan(
 		&rec.ID, &rec.OwnerUserID, &rec.DeviceName, &rec.ClientVersion, &rec.ProtocolVersion,
-		&rec.Generation, &connected, &draining, &healthy, &rec.OwnerPodID, &rec.OwnerPeerURL,
+		&rec.Generation, &connected, &draining, &healthy, &inferencePaused, &rec.OwnerPodID, &rec.OwnerPeerURL,
 		&rec.Capacity, &rec.ActiveCount, &capsJSON, &tasksJSON,
 		&lastHB, &leaseExp, &connAt, &rec.UpdatedAt, &revokedAt, &devRevokedAt,
 	)
@@ -353,6 +378,7 @@ func scanConnector(scanner interface{ Scan(...any) error }) (ConnectorRecord, er
 	rec.Connected = connected != 0
 	rec.Draining = draining != 0
 	rec.Healthy = healthy != 0
+	rec.InferencePaused = inferencePaused != 0
 	if lastHB.Valid {
 		t := lastHB.Time.UTC()
 		rec.LastHeartbeatAt = &t
@@ -383,7 +409,7 @@ func scanConnector(scanner interface{ Scan(...any) error }) (ConnectorRecord, er
 
 const selectConnectorCols = `
 	SELECT c.id, c.owner_user_id, c.device_name, c.client_version, c.protocol_version,
-	       c.generation, c.connected, c.draining, c.healthy, c.owner_pod_id, c.owner_peer_url,
+	       c.generation, c.connected, c.draining, c.healthy, c.inference_paused, c.owner_pod_id, c.owner_peer_url,
 	       c.capacity, c.active_count, c.capabilities_json, c.tasks_json,
 	       c.last_heartbeat_at, c.lease_expires_at, c.connected_at, c.updated_at, c.revoked_at,
 	       d.revoked_at

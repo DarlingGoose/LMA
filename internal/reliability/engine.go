@@ -135,6 +135,15 @@ func (e *Engine) Evaluate(ctx context.Context, policy Policy, in Input) (Report,
 	if err != nil {
 		return e.finishError(ctx, report, meta, nil, err)
 	}
+	for _, check := range plan {
+		report.PlannedChecks = append(report.PlannedChecks, check.Name)
+	}
+	claimCount := len(in.Claims)
+	report.ExtractedClaims = &claimCount
+	if containsString(policy.RequiredValidators, ValidatorNameToolReceipts) || containsString(policy.OptionalValidators, ValidatorNameToolReceipts) {
+		actions, receipts := len(extractActionClaims(in)), len(extractToolReceipts(in))
+		report.ActionClaims, report.ToolReceipts = &actions, &receipts
+	}
 
 	tracker := NewBudgetTracker(policy.Budget, e.clock)
 	evalCtx, cancel := tracker.WithDeadline(ctx)
@@ -173,6 +182,13 @@ func (e *Engine) Evaluate(ctx context.Context, policy Policy, in Input) (Report,
 	}
 
 	report.Checks = results
+	for _, result := range results {
+		if result.Status == StatusSkipped {
+			report.SkippedChecks = append(report.SkippedChecks, result.Validator)
+		} else {
+			report.ExecutedChecks = append(report.ExecutedChecks, result.Validator)
+		}
+	}
 	report.Usage = tracker.Usage()
 	report.BudgetExceeded = tracker.Exceeded()
 
@@ -180,6 +196,12 @@ func (e *Engine) Evaluate(ctx context.Context, policy Policy, in Input) (Report,
 	report.CheckedScope = checkedScope
 	report.UncheckedScope = uncheckedScope
 	report.Issues = issues
+	if (policy.Mode == ModeBalanced || policy.Mode == ModeStrict) && !semanticApplicable(policy.Profile) {
+		report.UncheckedScope = appendUniqueString(report.UncheckedScope, "semantic_not_applicable_profile:"+string(policy.Profile))
+	}
+	for _, lim := range in.ClaimCoverageLimitations {
+		report.UncheckedScope = appendUniqueString(report.UncheckedScope, lim)
+	}
 
 	outcome, failureAction, evalErr := decideOutcome(ctx, policy, results, tracker)
 	report.Outcome = outcome

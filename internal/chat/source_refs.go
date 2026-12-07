@@ -18,10 +18,47 @@ type sourceRef struct {
 }
 
 var (
-	searchResultRef = regexp.MustCompile(`(?m)^\d+\. \*\*(.+?)\*\*\s*\n\s*URL: (https?://\S+)`)
-	docResultRef    = regexp.MustCompile(`(?m)^\d+\. \*\*([^*]+)\*\*`)
-	urlLineRef      = regexp.MustCompile(`(?m)^\s*URL: (https?://\S+)`)
+	searchResultRef        = regexp.MustCompile(`(?m)^\d+\. \*\*(.+?)\*\*\s*\n\s*URL: (https?://\S+)`)
+	docResultRef           = regexp.MustCompile(`(?m)^\d+\. \*\*([^*]+)\*\*`)
+	urlLineRef             = regexp.MustCompile(`(?m)^\s*URL: (https?://\S+)`)
+	userReferenceBlock     = regexp.MustCompile("(?s)```(?:reference|source|document)\\s*\\n(.*?)\\n```")
+	attachmentContentBlock = regexp.MustCompile("(?s)  Content:\\n```\\n(.*?)\\n```")
 )
+
+// Explicitly fenced source material is already visible in the user's current
+// prompt. Ordinary assertions and previous assistant text are never promoted.
+func recordUserReferenceEvidence(ledger *reliability.EvidenceLedger, prompt string) {
+	if ledger == nil {
+		return
+	}
+	for _, match := range userReferenceBlock.FindAllStringSubmatch(prompt, 16) {
+		content := match[1]
+		if strings.TrimSpace(content) == "" {
+			continue
+		}
+		_, _ = ledger.Add(reliability.EvidenceInput{
+			Kind:                reliability.EvidenceKindUserReference,
+			Origin:              reliability.OriginCallerReference,
+			Title:               "User-provided reference",
+			RetrievedContent:    content,
+			ModelVisibleContent: content,
+		})
+	}
+}
+
+// Only successfully read attachment text is evidentiary. Attachment labels,
+// denied reads, and image placeholders are not source content.
+func recordAttachmentEvidence(ledger *reliability.EvidenceLedger, visibleContext string) {
+	if ledger == nil {
+		return
+	}
+	for _, match := range attachmentContentBlock.FindAllStringSubmatch(visibleContext, 16) {
+		if strings.TrimSpace(match[1]) == "" {
+			continue
+		}
+		_, _ = ledger.Add(reliability.EvidenceInput{Kind: reliability.EvidenceKindFile, Origin: reliability.OriginCallerReference, Title: "Authorized attachment excerpt", RetrievedContent: match[1], ModelVisibleContent: match[1]})
+	}
+}
 
 func sourceRefsFromTool(serverID, toolName string, args map[string]any, output string) []sourceRef {
 	var refs []sourceRef
@@ -120,7 +157,7 @@ func recordToolEvidence(
 	args map[string]any,
 	rawOutput, modelVisibleOutput string,
 ) []reliability.EvidenceItem {
-	if ledger == nil {
+	if ledger == nil || strings.TrimSpace(modelVisibleOutput) == "" {
 		return nil
 	}
 	now := time.Now().UTC()
@@ -130,6 +167,11 @@ func recordToolEvidence(
 		matches := searchResultRef.FindAllStringSubmatch(rawOutput, 10)
 		if len(matches) > 0 {
 			for _, hit := range matches {
+				// A result truncated away before generation cannot support the
+				// assistant's claims or a later critic verdict.
+				if !strings.Contains(modelVisibleOutput, hit[0]) {
+					continue
+				}
 				item, err := ledger.Add(reliability.EvidenceInput{
 					Kind:                reliability.EvidenceKindSearchSnippet,
 					Origin:              reliability.OriginTool,
@@ -141,7 +183,7 @@ func recordToolEvidence(
 					ToolCallID:          callID,
 					RetrievedAt:         now,
 					RetrievedContent:    hit[0],
-					ModelVisibleContent: modelVisibleOutput,
+					ModelVisibleContent: hit[0],
 				})
 				if err == nil {
 					added = append(added, item)
@@ -272,13 +314,42 @@ func buildReliabilityRecord(
 		rec.PolicyVersion = report.PolicyVersion
 		rec.Mode = string(report.Mode)
 		rec.Profile = string(report.Profile)
+		rec.Delivery = string(report.Delivery)
 		rec.Outcome = string(report.Outcome)
 		rec.FailureAction = string(report.FailureAction)
+		rec.BudgetExceeded = report.BudgetExceeded
 		rec.CheckedScope = append([]string(nil), report.CheckedScope...)
 		rec.UncheckedScope = append([]string(nil), report.UncheckedScope...)
 		rec.IssueCount = len(report.Issues)
 		rec.DurationMS = report.DurationMS
 		rec.ErrorCode = string(report.ErrorCode)
+		rec.PlannedChecks = append([]string(nil), report.PlannedChecks...)
+		rec.ExecutedChecks = append([]string(nil), report.ExecutedChecks...)
+		rec.SkippedChecks = append([]string(nil), report.SkippedChecks...)
+		rec.ExtractedClaims = report.ExtractedClaims
+		rec.ActionClaims = report.ActionClaims
+		rec.ToolReceipts = report.ToolReceipts
+		if report.ExtractedClaims != nil {
+			rec.ClaimCount = *report.ExtractedClaims
+		}
+		modelCalls, repairs := report.Usage.ModelCalls, report.Usage.Repairs
+		rec.ModelCalls, rec.Repairs = &modelCalls, &repairs
+		for _, check := range report.Checks {
+			if check.Validator == reliability.ValidatorNameSemantic {
+				rec.CheckedClaims = check.CheckedClaims
+				rec.OmittedClaims = check.OmittedClaims
+				rec.VisibleEvidence = check.VisibleEvidence
+				rec.SupportedClaims = check.SupportedClaims
+				rec.ContradictedClaims = check.ContradictedClaims
+				rec.UnsupportedClaims = check.UnsupportedClaims
+				rec.UnknownClaims = check.UnknownClaims
+				if check.ModelUsed != nil {
+					rec.VerifierModel = check.ModelUsed.Model
+				}
+				independent := check.Independent
+				rec.SemanticIndependent = &independent
+			}
+		}
 	}
 	if ledger != nil {
 		items := ledger.Items()

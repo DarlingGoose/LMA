@@ -45,6 +45,8 @@ type SupportingExcerpt struct {
 type Claim struct {
 	ID                 string              `json:"id"`
 	Text               string              `json:"text"`
+	Category           string              `json:"category,omitempty"`
+	ExtractionMethod   string              `json:"extraction_method,omitempty"`
 	Span               *TextSpan           `json:"span,omitempty"`
 	CitedEvidenceIDs   []string            `json:"cited_evidence_ids,omitempty"`
 	MissingEvidenceIDs []string            `json:"missing_evidence_ids,omitempty"`
@@ -89,10 +91,21 @@ func ValidateClaims(response string, extracted ClaimExtractionResult, ledger *Ev
 	for i, cl := range extracted.Claims {
 		id := strings.TrimSpace(cl.ID)
 		if id == "" {
-			id = fmt.Sprintf("cl-%d", i+1)
+			for suffix := i + 1; ; suffix++ {
+				candidate := fmt.Sprintf("cl-%d", suffix)
+				if _, exists := seenIDs[candidate]; !exists { id = candidate; break }
+			}
 		}
 		if _, dup := seenIDs[id]; dup {
-			id = fmt.Sprintf("cl-%d", i+1)
+			out.CoverageLimitations = appendUniqueString(out.CoverageLimitations, "duplicate_claim_ids")
+			issues = append(issues, Issue{Code: "duplicate_claim_id", Severity: SeverityWarning, ClaimID: id, Message: "extractor returned a duplicate claim ID"})
+			for suffix := i + 1; ; suffix++ {
+				candidate := fmt.Sprintf("cl-%d", suffix)
+				if _, exists := seenIDs[candidate]; !exists {
+					id = candidate
+					break
+				}
+			}
 		}
 		seenIDs[id] = struct{}{}
 		cl.ID = id
@@ -108,7 +121,8 @@ func ValidateClaims(response string, extracted ClaimExtractionResult, ledger *Ev
 		}
 
 		if cl.Span != nil {
-			if !validUTF8Span(response, *cl.Span) {
+			if !validUTF8Span(response, *cl.Span) || response[cl.Span.Start:cl.Span.End] != cl.Text {
+				out.CoverageLimitations = appendUniqueString(out.CoverageLimitations, "invalid_claim_spans")
 				issues = append(issues, Issue{
 					Code:     "invalid_claim_span",
 					Severity: SeverityWarning,

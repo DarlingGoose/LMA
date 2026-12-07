@@ -1,3 +1,5 @@
+import { sanitizePostAuthRedirect } from '~/utils/routing'
+
 export default defineNuxtPlugin(async () => {
   const route = useRoute()
   const { user, authLoaded, fetchUser } = useAuth()
@@ -16,12 +18,19 @@ export default defineNuxtPlugin(async () => {
     || path.startsWith('/docs/')
     || path === '/workspaces/join'
 
+  if (!user.value && path === '/') {
+    await navigateTo('/about')
+    return
+  }
+
   if (!user.value && !isLoginPage && !isPublicPage) {
+    const safeRedirect = sanitizePostAuthRedirect(route.fullPath)
     await navigateTo({
       path: '/login',
-      query: route.fullPath !== '/' ? { redirect: route.fullPath } : undefined,
+      query: safeRedirect ? { redirect: safeRedirect } : undefined,
     })
   } else if (user.value && isLoginPage) {
-    await navigateTo('/')
+    const safeRedirect = sanitizePostAuthRedirect(route.query.redirect)
+    await navigateTo(safeRedirect || '/')
   }
 })

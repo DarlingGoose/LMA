@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { classifyConnectorState, connectorStateLabel } from '~/composables/useConnectors'
+import { classifyConnectorState, connectorStateLabel } from '~/utils/connectors'
 import type { ConnectorStatusState } from '~/types/api'
 
-const { connectors, stale, aggregate, activeRoute, refresh } = useConnectors()
+const { connectors, stale, hasValidSnapshot, loading, aggregate, activeRoute, refresh } = useConnectors()
 
 function badgeColor(state: ConnectorStatusState): 'success' | 'primary' | 'warning' | 'error' | 'neutral' {
   switch (state) {
@@ -18,7 +18,16 @@ function badgeColor(state: ConnectorStatusState): 'success' | 'primary' | 'warni
   }
 }
 
+const isUnreachable = computed(() => !hasValidSnapshot.value && stale.value)
+const isInitialLoading = computed(() => !hasValidSnapshot.value && !stale.value)
+
 const statusAnnouncement = computed(() => {
+  if (isUnreachable.value) {
+    return 'Connector status unavailable'
+  }
+  if (isInitialLoading.value) {
+    return 'Checking connector status'
+  }
   const agg = aggregate.value
   const base = `${agg.online} of ${agg.total} connectors online, status ${connectorStateLabel(agg.headlineState)}`
   return stale.value ? `${base}, connection status is stale` : base
@@ -48,9 +57,12 @@ const statusAnnouncement = computed(() => {
           aria-hidden="true"
         />
         <span class="hidden sm:inline text-xs font-medium">
-          {{ connectorStateLabel(aggregate.headlineState) }}
+          <template v-if="isUnreachable">Unavailable</template>
+          <template v-else-if="isInitialLoading">Checking…</template>
+          <template v-else>{{ connectorStateLabel(aggregate.headlineState) }}</template>
         </span>
         <UBadge
+          v-if="hasValidSnapshot"
           :color="badgeColor(aggregate.headlineState)"
           variant="soft"
           size="xs"
@@ -58,7 +70,15 @@ const statusAnnouncement = computed(() => {
           {{ aggregate.online }}/{{ aggregate.total }}
         </UBadge>
         <UBadge
-          v-if="stale"
+          v-if="isUnreachable"
+          color="error"
+          variant="subtle"
+          size="xs"
+        >
+          Error
+        </UBadge>
+        <UBadge
+          v-else-if="stale"
           color="warning"
           variant="subtle"
           size="xs"
@@ -98,7 +118,24 @@ const statusAnnouncement = computed(() => {
             </p>
           </div>
 
-          <div v-if="connectors.length === 0" class="py-4 text-center text-xs text-muted">
+          <div v-if="isUnreachable" class="py-4 text-center text-xs text-muted space-y-2">
+            <p class="text-error font-medium">Unable to load connector status.</p>
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-refresh-cw"
+              label="Retry"
+              :loading="loading"
+              @click="refresh()"
+            />
+          </div>
+
+          <div v-else-if="isInitialLoading" class="py-4 text-center text-xs text-muted">
+            Checking authorized connectors…
+          </div>
+
+          <div v-else-if="connectors.length === 0" class="py-4 text-center text-xs text-muted">
             No authorized connectors yet.
             <NuxtLink to="/devices" class="block mt-1 text-primary underline">
               Connect a local machine

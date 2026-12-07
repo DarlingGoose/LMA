@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { GITHUB_REPO_URL } from '~/data/docs'
+import { resolvePostAuthDestination, sanitizePostAuthRedirect } from '~/utils/routing'
 
 definePageMeta({
   layout: 'auth',
 })
 
 const route = useRoute()
-const { login, register, verifyTotp, registrationPolicy, fetchRegistrationPolicy } = useAuth()
+const { user, login, register, verifyTotp, registrationPolicy, registrationPolicyStatus, fetchRegistrationPolicy } = useAuth()
+const { fetchState: fetchOnboardingState } = useOnboarding()
+const { fetchPreferences: fetchUserPrefs, getLastVisited } = useUserPreferences()
 const { activeTheme, themes, setTheme } = useTheme()
 
 const hasInviteParam = computed(() =>
@@ -58,8 +61,7 @@ watch(
 )
 
 const redirectTarget = computed(() => {
-  const q = route.query.redirect
-  return typeof q === 'string' && q.startsWith('/') ? q : '/'
+  return sanitizePostAuthRedirect(route.query.redirect) || '/'
 })
 
 const highlights = [
@@ -92,18 +94,51 @@ const quickGuides = [
   { label: 'Local Private Data', to: '/doc/private-data', icon: 'i-lucide-hard-drive' },
 ]
 
+async function navigateAfterAuth() {
+  const safeExplicit = sanitizePostAuthRedirect(route.query.redirect)
+  if (safeExplicit && safeExplicit !== '/') {
+    await navigateTo(safeExplicit)
+    return
+  }
+
+  let onboardingEligible = false
+  let startPage: 'chat' | 'overview' | 'last_visited' = 'chat'
+  try {
+    const [onbRes, prefRes] = await Promise.allSettled([
+      fetchOnboardingState(true),
+      fetchUserPrefs(true),
+    ])
+    if (onbRes.status === 'fulfilled' && onbRes.value) {
+      onboardingEligible = Boolean(onbRes.value.eligible_for_auto_prompt)
+    }
+    if (prefRes.status === 'fulfilled' && prefRes.value?.start_page) {
+      startPage = prefRes.value.start_page
+    }
+  } catch {
+    // Onboarding/preference lookup errors must never block access to LMA.
+  }
+
+  const dest = resolvePostAuthDestination({
+    explicitRedirect: safeExplicit,
+    onboardingEligible,
+    startPage,
+    lastVisitedPath: getLastVisited(user.value?.id),
+  })
+  await navigateTo(dest)
+}
+
 async function handleSubmit() {
   errorMessage.value = ''
   submitting.value = true
   try {
     if (mode.value === 'totp') {
       await verifyTotp(totpCode.value.trim(), challengeToken.value)
-      await navigateTo(redirectTarget.value)
+      await navigateAfterAuth()
       return
     }
     if (mode.value === 'register') {
       await register(username.value.trim(), password.value, inviteCode.value, discoverable.value)
-      await navigateTo(redirectTarget.value)
+      await navigateAfterAuth()
       return
     }
     const result = await login(username.value.trim(), password.value)
@@ -112,7 +147,7 @@ async function handleSubmit() {
       mode.value = 'totp'
       return
     }
-    await navigateTo(redirectTarget.value)
+    await navigateAfterAuth()
   } catch (e) {
     errorMessage.value = e instanceof Error ? e.message : 'Authentication failed. Check your credentials.'
   } finally {
@@ -173,17 +208,17 @@ async function handleSubmit() {
                 New to Local Model Anywhere?
               </p>
               <p class="text-xs text-muted">
-                Read how LMA works or browse the starter guides before signing in.
+                Explore the architecture, capabilities, and self-hosting options before signing in.
               </p>
             </div>
             <UButton
-              to="/doc"
+              to="/about"
               color="primary"
               variant="soft"
               size="sm"
               icon="i-lucide-info"
               trailing-icon="i-lucide-arrow-right"
-              label="About &amp; Docs"
+              label="Product overview"
             />
           </div>
 
@@ -339,7 +374,13 @@ async function handleSubmit() {
                 :label="mode === 'register' ? 'Create account' : 'Sign in'"
               />
 
-              <div v-if="registrationPolicy.registration_enabled" class="text-center text-xs text-muted pt-1">
+              <p
+                v-if="registrationPolicyStatus === 'error'"
+                class="text-center text-xs text-muted pt-1"
+              >
+                Unable to verify server registration policy. You can still sign in with an existing account.
+              </p>
+              <div v-else-if="registrationPolicy.registration_enabled" class="text-center text-xs text-muted pt-1">
                 <button
                   type="button"
                   class="text-primary hover:underline focus-visible:outline-2 focus-visible:outline-primary rounded"
@@ -374,11 +415,11 @@ async function handleSubmit() {
           </div>
 
           <NuxtLink
-            to="/doc"
+            to="/about"
             class="inline-flex items-center gap-1 text-primary hover:underline focus-visible:outline-2 focus-visible:outline-primary rounded"
           >
-            <UIcon name="i-lucide-book-open" class="size-3.5" />
-            <span>About &amp; Guides</span>
+            <UIcon name="i-lucide-info" class="size-3.5" />
+            <span>About LMA</span>
           </NuxtLink>
         </div>
       </section>

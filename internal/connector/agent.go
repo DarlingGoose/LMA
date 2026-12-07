@@ -54,11 +54,12 @@ type AgentConfig struct {
 	OnConnected       func(generation int64)
 
 	// Optional Ollama service.
-	EnableOllama      bool
-	OllamaURL         string
-	AllowRemoteOllama bool
-	MaxRAMPercent     int // 1..100 ceiling; 0 = unlimited
-	MaxVRAMPercent    int // 1..100 ceiling; 0 = unlimited
+	EnableOllama               bool
+	OllamaURL                  string
+	AllowRemoteOllama          bool
+	MaxRAMPercent              int  // 1..100 ceiling; 0 = unlimited
+	MaxVRAMPercent             int  // 1..100 ceiling; 0 = unlimited
+	DisableAutoUnloadOnGPUBusy bool // when false (default), auto-unloads idle Ollama models when external GPU pressure is detected
 
 	// Optional MCP service.
 	MCPManager *mcp.Manager
@@ -392,6 +393,28 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	var hw *tunnel.HardwareSummary
 	if a.cfg.EnableOllama {
 		hw = a.cfg.HardwareProbe(ctx)
+		activeReqs := int(a.active.Load())
+		EvaluateExternalGPUPressure(hw, ollamaCap, activeReqs)
+		if hw != nil && hw.ExternalGPUBusy && activeReqs == 0 && ollamaCap != nil && len(ollamaCap.RunningModels) > 0 && !a.cfg.DisableAutoUnloadOnGPUBusy {
+			names := make([]string, 0, len(ollamaCap.RunningModels))
+			for _, rm := range ollamaCap.RunningModels {
+				names = append(names, rm.Name)
+			}
+			if unloaded, uerr := UnloadOllamaModels(ctx, a.probeHTTP, a.ollamaURL.String(), names); unloaded > 0 {
+				a.log.Info("auto-unloaded idle Ollama models due to external GPU pressure",
+					"reason", hw.ExternalGPUBusyReason,
+					"unloaded", unloaded,
+				)
+				// Refresh running models + hardware snapshot so heartbeat reflects freed VRAM.
+				if refreshed, rerr := DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity); rerr == nil && refreshed != nil {
+					ollamaCap = refreshed
+				}
+				hw = a.cfg.HardwareProbe(ctx)
+				EvaluateExternalGPUPressure(hw, ollamaCap, 0)
+			} else if uerr != nil {
+				a.log.Warn("failed to auto-unload idle Ollama models on GPU pressure", "err", uerr)
+			}
+		}
 	}
 	contextsize.AnnotateModels(ollamaCap, hw)
 	return tunnel.Capabilities{

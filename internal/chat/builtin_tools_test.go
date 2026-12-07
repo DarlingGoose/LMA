@@ -260,3 +260,105 @@ func TestFetchLinkPreviewOpenGraphAndSSRF(t *testing.T) {
 		t.Fatalf("unexpected link preview: %+v", lp)
 	}
 }
+
+func TestBuiltinPullModelPolicyAndValidation(t *testing.T) {
+	svc := &Service{}
+	defs, byName := svc.resolveBuiltinTools([]allowedToolSpec{
+		{ServerID: BuiltinServerID, ToolName: BuiltinToolPullModel, Policy: "allow"},
+		{ServerID: BuiltinServerID, ToolName: BuiltinToolSearchOllama, Policy: "ask"},
+	})
+	if len(defs) != 2 {
+		t.Fatalf("expected 2 tool defs, got %d", len(defs))
+	}
+	pullSpec, ok := byName[BuiltinServerID+"__"+BuiltinToolPullModel]
+	if !ok {
+		t.Fatalf("expected %s in map", BuiltinServerID+"__"+BuiltinToolPullModel)
+	}
+	if pullSpec.Policy != "ask" {
+		t.Fatalf("expected pull_model to enforce policy=ask even when allow is requested, got %q", pullSpec.Policy)
+	}
+	if _, err := validatePullModelName("qwen4:35b-a3b"); err != nil {
+		t.Fatalf("expected valid model name, got %v", err)
+	}
+	for _, bad := range []string{"", "qwen4; rm -rf /", "../etc/passwd", "model?x=1"} {
+		if _, err := validatePullModelName(bad); err == nil {
+			t.Fatalf("expected invalid model name %q to be rejected", bad)
+		}
+	}
+}
+
+func TestBuiltinSearchOllamaModelsHTMLParsing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/search":
+			if got := r.URL.Query()["c"]; len(got) == 0 || got[0] != "local" {
+				t.Errorf("expected c=local query param, got %v", got)
+			}
+			_, _ = w.Write([]byte(`<html><body><ul role="list">
+<li class="border-t">
+  <a href="/library/qwen4">
+    <div><h2 title="qwen4"><span>qwen4</span></h2><span title="Updated December 3, 2026">2d</span></div>
+    <div><span class="bg-indigo-50 text-indigo-600">vision</span><span class="bg-indigo-50 text-indigo-600">tools</span><span class="bg-indigo-50 text-indigo-600">thinking</span></div>
+    <p class="mt-1 line-clamp-2">Qwen 4 is Alibaba&#39;s newest open model for coding and agents.</p>
+    <div>
+      <span title="464,841 downloads"><span>464.8K</span></span>
+      <span><span>7 tags</span></span>
+      <span class="bg-[#ddf4ff] text-blue-600">35b</span>
+    </div>
+  </a>
+</li>
+</ul></body></html>`))
+		case "/library/qwen4/tags":
+			_, _ = w.Write([]byte(`<html><body>
+<span id="summary-content">Qwen 4 is Alibaba&#39;s newest open model.</span>
+<span class="bg-indigo-50 text-indigo-600">tools</span>
+<div class="group px-4 py-3">
+  <div class="hidden md:flex flex-col">
+    <div class="grid grid-cols-12">
+      <span><a href="/library/qwen4:35b-a3b">qwen4:35b-a3b</a></span>
+      <p class="col-span-2 text-neutral-500">36GB - 37GB</p>
+      <p class="col-span-2 text-neutral-500">1M</p>
+      <div class="col-span-2 text-neutral-500">Text, Image</div>
+    </div>
+    <div class="flex"><span class="font-mono">459a8d86cc84</span>&nbsp;·&nbsp;3 days ago</div>
+  </div>
+</div>
+</body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	svc := &Service{
+		OllamaCatalogURL: srv.URL,
+		WebHTTPClient:    srv.Client(),
+	}
+
+	searchOut, err := svc.invokeBuiltinTool(context.Background(), builtinToolContext{}, allowedToolSpec{
+		ServerID: BuiltinServerID,
+		ToolName: BuiltinToolSearchOllama,
+	}, map[string]any{"query": "qwen4", "capability": "tools", "sort": "newest"})
+	if err != nil {
+		t.Fatalf("search_ollama_models failed: %v", err)
+	}
+	for _, want := range []string{"**qwen4**", "vision, tools, thinking", "35b", "464.8K pulls", "7 tags", "Alibaba's newest open model"} {
+		if !strings.Contains(searchOut, want) {
+			t.Fatalf("expected search output to contain %q, got:\n%s", want, searchOut)
+		}
+	}
+
+	tagsOut, err := svc.invokeBuiltinTool(context.Background(), builtinToolContext{}, allowedToolSpec{
+		ServerID: BuiltinServerID,
+		ToolName: BuiltinToolSearchOllama,
+	}, map[string]any{"model": "qwen4"})
+	if err != nil {
+		t.Fatalf("search_ollama_models (tags mode) failed: %v", err)
+	}
+	for _, want := range []string{"`qwen4:35b-a3b`", "size=36GB - 37GB", "context=1M", "input=Text, Image", "3 days ago"} {
+		if !strings.Contains(tagsOut, want) {
+			t.Fatalf("expected tags output to contain %q, got:\n%s", want, tagsOut)
+		}
+	}
+}

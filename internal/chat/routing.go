@@ -58,10 +58,18 @@ func (s *Service) buildRoutingCandidates(ctx context.Context, actor authz.Princi
 				if !shareAll && !shareAllowed[strings.ToLower(strings.TrimSpace(m.Name))] {
 					continue
 				}
+				var measuredTPS float64
+				if s.Speed != nil {
+					if avg, n := s.Speed.RollingAverage(rec.ID, m.Name); n > 0 {
+						measuredTPS = avg
+					}
+				}
 				modelsMap[m.Name] = routing.ModelSnapshot{
-					Name:   m.Name,
-					Digest: m.Digest,
-					Loaded: loadedSet[m.Name],
+					Name:        m.Name,
+					Digest:      m.Digest,
+					Loaded:      loadedSet[m.Name],
+					SizeBytes:   m.Size,
+					MeasuredTPS: measuredTPS,
 				}
 			}
 		}
@@ -69,18 +77,41 @@ func (s *Service) buildRoutingCandidates(ctx context.Context, actor authz.Princi
 		if capVal <= 0 {
 			capVal = 1
 		}
+		var vramTotal, vramAvail, storageFree int64
+		var extBusy bool
+		var extBusyReason string
+		if rec.Capabilities.Hardware != nil {
+			hw := rec.Capabilities.Hardware
+			if hw.VRAMTotalBytes != nil {
+				vramTotal = *hw.VRAMTotalBytes
+			}
+			if hw.VRAMAvailableBytes != nil {
+				vramAvail = *hw.VRAMAvailableBytes
+			}
+			if hw.StorageFreeBytes != nil {
+				storageFree = *hw.StorageFreeBytes
+			}
+			extBusy = hw.ExternalGPUBusy
+			extBusyReason = hw.ExternalGPUBusyReason
+		}
 		candidates = append(candidates, routing.Candidate{
-			ConnectorID:     rec.ID,
-			DeviceName:      rec.DeviceName,
-			OwnerUserID:     rec.OwnerUserID,
-			Permitted:       permitted,
-			Connected:       rec.Connected,
-			Healthy:         rec.Healthy,
-			Draining:        rec.Draining,
-			Capacity:        capVal,
-			ActiveCount:     rec.ActiveCount,
-			EstimatedWaitMs: int64(rec.ActiveCount * 400),
-			Models:          modelsMap,
+			ConnectorID:           rec.ID,
+			DeviceName:            rec.DeviceName,
+			OwnerUserID:           rec.OwnerUserID,
+			Permitted:             permitted,
+			Connected:             rec.Connected,
+			Healthy:               rec.Healthy,
+			Draining:              rec.Draining,
+			InferencePaused:       rec.InferencePaused,
+			ExternalGPUBusy:       extBusy,
+			ExternalGPUBusyReason: extBusyReason,
+			VRAMTotalBytes:        vramTotal,
+			VRAMAvailableBytes:    vramAvail,
+			StorageFreeBytes:      storageFree,
+			Capacity:              capVal,
+			ActiveCount:           rec.ActiveCount,
+			EstimatedWaitMs:       int64(rec.ActiveCount * 400),
+			Models:                modelsMap,
 		})
 	}
 	return candidates, nil

@@ -1,5 +1,10 @@
 package chat
 
+import (
+	"errors"
+	"strings"
+)
+
 // ContextTargetTokens returns an Ollama num_ctx override. Zero keeps Ollama's
 // own setting. Automatic mode grows in power-of-two steps only when the prompt
 // needs more room, bounded by the user's cap and the model's advertised limit.
@@ -34,4 +39,150 @@ func ContextTargetTokens(mode string, maxTokens, allocated, supported, estimated
 		target = maxTokens
 	}
 	return target
+}
+
+// MaxRetryContextTokens returns the upper bound for automatic context-size
+// retries, bounded by the configured/recommended cap, the model's advertised
+// maximum (when known), and the hard safety ceiling (262144).
+func MaxRetryContextTokens(capTokens, supportedTokens int) int {
+	maxTokens := capTokens
+	if maxTokens <= 0 {
+		maxTokens = supportedTokens
+	}
+	if maxTokens < 4096 {
+		maxTokens = 8192
+	}
+	if maxTokens > 262144 {
+		maxTokens = 262144
+	}
+	if supportedTokens > 0 && maxTokens > supportedTokens {
+		maxTokens = supportedTokens
+	}
+	return maxTokens
+}
+
+// NextContextRetryTokens returns the next larger power-of-two num_ctx target
+// after a context-limit failure, or 0 if currentTokens is already at or above
+// maxTokens.
+func NextContextRetryTokens(currentTokens, maxTokens int) int {
+	if maxTokens <= 0 {
+		return 0
+	}
+	base := currentTokens
+	if base <= 0 {
+		base = 4096
+	}
+	if base >= maxTokens {
+		return 0
+	}
+	next := 4096
+	for next <= base && next < maxTokens {
+		next *= 2
+	}
+	if next > maxTokens {
+		next = maxTokens
+	}
+	if next <= currentTokens {
+		return 0
+	}
+	return next
+}
+
+// isContextLimitError reports whether err indicates the model ran out of
+// context window space (e.g., prompt exceeded num_ctx or hit length before
+// emitting any assistant text). Memory/VRAM OOM errors return false so we do
+// not worsen memory pressure by increasing num_ctx.
+func isContextLimitError(err error, emittedOutput bool) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errModelOutputLimit) {
+		return !emittedOutput
+	}
+	msg := strings.ToLower(err.Error())
+	// Exclude GPU/RAM out-of-memory errors; increasing context would make them worse.
+	if strings.Contains(msg, "out of memory") ||
+		strings.Contains(msg, "cuda oom") ||
+		strings.Contains(msg, "insufficient vram") ||
+		strings.Contains(msg, "insufficient memory") {
+		return false
+	}
+	contextPhrases := []string{
+		"context length",
+		"context_length_exceeded",
+		"context window",
+		"context size",
+		"exceeds context",
+		"exceed context",
+		"prompt is too long",
+		"prompt too long",
+		"input is too long",
+		"input too long",
+		"input length exceeds",
+		"too many tokens",
+		"token limit",
+		"num_ctx",
+		"n_ctx",
+		"out of context",
+		"not enough context",
+		"context overflow",
+		"context full",
+		"context too small",
+	}
+	for _, phrase := range contextPhrases {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyCompactionToPromptMessages updates the system prompt's compaction
+// summary and drops the oldest olderCount prior-history messages from msgs,
+// preserving system hints, the current user message, attachments, and any
+// in-turn tool call/result messages.
+func applyCompactionToPromptMessages(
+	msgs []map[string]any,
+	priorHistoryCount int,
+	olderCount int,
+	prevSummary string,
+	newSummary string,
+) ([]map[string]any, int) {
+	if len(msgs) == 0 || olderCount <= 0 || priorHistoryCount <= 0 {
+		return msgs, priorHistoryCount
+	}
+	if olderCount > priorHistoryCount {
+		olderCount = priorHistoryCount
+	}
+	historyStart := 0
+	if role, _ := msgs[0]["role"].(string); role == "system" {
+		historyStart = 1
+	}
+	if historyStart+olderCount > len(msgs) {
+		return msgs, priorHistoryCount
+	}
+
+	const cpPrefix = "Conversation summary up to previous checkpoint:\n"
+	trimmedNew := strings.TrimSpace(newSummary)
+	if historyStart == 1 {
+		sysContent, _ := msgs[0]["content"].(string)
+		trimmedPrev := strings.TrimSpace(prevSummary)
+		if trimmedPrev != "" && strings.Contains(sysContent, cpPrefix+trimmedPrev) {
+			sysContent = strings.Replace(sysContent, cpPrefix+trimmedPrev, cpPrefix+trimmedNew, 1)
+		} else if trimmedNew != "" {
+			if strings.TrimSpace(sysContent) != "" {
+				sysContent += "\n\n"
+			}
+			sysContent += cpPrefix + trimmedNew
+		}
+		msgs[0]["content"] = sysContent
+	} else if trimmedNew != "" {
+		msgs = append([]map[string]any{{"role": "system", "content": cpPrefix + trimmedNew}}, msgs...)
+		historyStart = 1
+	}
+
+	updated := make([]map[string]any, 0, len(msgs)-olderCount)
+	updated = append(updated, msgs[:historyStart]...)
+	updated = append(updated, msgs[historyStart+olderCount:]...)
+	return updated, priorHistoryCount - olderCount
 }

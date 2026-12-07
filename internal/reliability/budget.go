@@ -123,9 +123,12 @@ func (t *BudgetTracker) WithDeadline(ctx context.Context) (context.Context, cont
 		return ctx, func() {}
 	}
 	t.mu.Lock()
-	deadline := t.startedAt.Add(t.limits.MaxDuration)
+	remaining := t.startedAt.Add(t.limits.MaxDuration).Sub(t.clock().UTC())
 	t.mu.Unlock()
-	return context.WithDeadline(ctx, deadline)
+	if remaining < 0 {
+		remaining = 0
+	}
+	return context.WithTimeout(ctx, remaining)
 }
 
 // CheckDuration verifies that elapsed turn time has not exceeded MaxDuration.

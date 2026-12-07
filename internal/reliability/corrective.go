@@ -188,6 +188,18 @@ func (c *Corrector) Resolve(ctx context.Context, req CorrectiveRequest) (Correct
 			res.FinalReport.BudgetExceeded = true
 			return res, err
 		}
+		// A repaired candidate must be evaluated again. Do not spend the last
+		// model call on repair when semantic revalidation is required.
+		neededCalls := 1
+		if containsString(req.Policy.RequiredValidators, ValidatorNameSemantic) {
+			neededCalls++
+		}
+		if tracker.Remaining().MaxModelCalls < neededCalls {
+			res.Action = ResolutionRejected
+			res.FinalReport.BudgetExceeded = true
+			res.FinalReport.UncheckedScope = appendUniqueString(res.FinalReport.UncheckedScope, "repair_revalidation_budget_unavailable")
+			return res, nil
+		}
 		if err := tracker.ConsumeRepairs(1); err != nil {
 			// Max repair attempts reached: never silently accept failed checks.
 			res.Action = ResolutionRejected
@@ -288,10 +300,25 @@ func (c *Corrector) Resolve(ctx context.Context, req CorrectiveRequest) (Correct
 			}
 			validated, _ := ValidateClaims(repairedResp, extracted, repairedInput.Ledger)
 			repairedInput.Claims = validated.Claims
+			repairedInput.ClaimCoverageLimitations = validated.CoverageLimitations
+			repairedInput.Metadata = make(map[string]any, len(currentInput.Metadata))
+			for k, v := range currentInput.Metadata {
+				if k != MetadataKeyActionClaims {
+					repairedInput.Metadata[k] = v
+				}
+			}
+			repairedInput.Metadata[MetadataKeyActionClaims] = ExtractCompletedActions(validated.Claims)
 		} else {
 			// Clear stale claims from the previous draft so validators don't
 			// confuse old claim verdicts with the newly repaired text.
 			repairedInput.Claims = nil
+			repairedInput.ClaimCoverageLimitations = []string{"repaired_claims_not_extracted"}
+			if repairedInput.Metadata != nil {
+				delete(repairedInput.Metadata, MetadataKeyActionClaims)
+			}
+		}
+		if repairUsage.Tokens == 0 {
+			repairedInput.ClaimCoverageLimitations = appendUniqueString(repairedInput.ClaimCoverageLimitations, "unknown_token_usage")
 		}
 
 		// Revalidate repaired content under remaining cumulative budget.
@@ -374,6 +401,9 @@ func (c *Corrector) evaluateWithAdmission(
 	evalPolicy := policy
 	if tracker != nil {
 		evalPolicy.Budget = tracker.Remaining()
+		// Evidence is ingested once for the turn and reused unchanged during
+		// repair verification; do not charge the same ledger a second time.
+		evalPolicy.Budget.MaxEvidenceBytes = policy.Budget.MaxEvidenceBytes
 	}
 	rep, err := c.engine.Evaluate(ctx, evalPolicy, in)
 	if tracker != nil {
@@ -382,6 +412,9 @@ func (c *Corrector) evaluateWithAdmission(
 		}
 		if rep.Usage.Tokens > 0 {
 			_ = tracker.ConsumeTokens(rep.Usage.Tokens)
+		}
+		if tracker.Usage().EvidenceBytes == 0 && rep.Usage.EvidenceBytes > 0 {
+			_ = tracker.ConsumeEvidenceBytes(rep.Usage.EvidenceBytes)
 		}
 	}
 	return rep, err

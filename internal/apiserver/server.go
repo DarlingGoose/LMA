@@ -252,6 +252,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := MigrateOnboardingState(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := plugins.MigrateStore(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -675,6 +679,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			}
 			return rec.ContextMode, rec.ContextMaxTokens, true
 		},
+		OnModelPulled: modelSvc.RecordPulledModel,
 		Shares:           &shareSvc,
 		FollowUps:        followUpStore,
 		ReliabilityPrefs: &chat.ReliabilityPreferencesStore{DB: db},
@@ -684,7 +689,8 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
 		},
 		Speed: chat.NewSpeedTracker(),
-		Skills: chatSkillAdapter{store: skillStore},
+		Skills:      chatSkillAdapter{store: skillStore},
+		PluginStore: chatPluginStoreAdapter{store: plugins.Store{DB: db}},
 		OnItemDeleted: func(ctx context.Context, ownerID, itemKind, itemID string) {
 			_ = itemShareStore.CloseForDeletedItem(ctx, ownerID, itemKind, itemID)
 		},
@@ -763,6 +769,13 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/user/registration-policy", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandlePolicy},
 		&mserve.Endpoint{Path: "/user/register", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: registrationSvc.HandleRegister},
 		&mserve.Endpoint{Path: "/v1/user/privacy", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: privacySvc.HandleUpdatePrivacy},
+		&mserve.Endpoint{Path: "/v1/user/onboarding", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: (OnboardingService{DB: db}).HandleGet},
+		&mserve.Endpoint{Path: "/v1/user/onboarding", Methods: []string{http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: (OnboardingService{DB: db}).HandlePatch},
+		&mserve.Endpoint{Path: "/v1/user/onboarding/complete", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: (OnboardingService{DB: db}).HandleComplete},
+		&mserve.Endpoint{Path: "/v1/user/onboarding/skip", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: (OnboardingService{DB: db}).HandleSkip},
+		&mserve.Endpoint{Path: "/v1/user/onboarding/reset", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: (OnboardingService{DB: db}).HandleReset},
+		&mserve.Endpoint{Path: "/v1/user/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: (OnboardingService{DB: db}).HandleGetUIPreferences},
+		&mserve.Endpoint{Path: "/v1/user/preferences", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: (OnboardingService{DB: db}).HandleUpdateUIPreferences},
 		&mserve.Endpoint{Path: "/v1/users/search", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: privacySvc.HandleSearchUsers},
 		&mserve.Endpoint{Path: "/v1/admin/invites", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: registrationSvc.HandleListInvites},
 		&mserve.Endpoint{Path: "/v1/admin/invites", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: registrationSvc.HandleCreateInvite},
@@ -825,6 +838,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/update", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: hub.HandleRemoteUpdate},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/prefer", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetPreferred},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/default-model", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetDefaultModel},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/inference-pause", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSetInferencePaused},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/unload-models", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUnloadModels},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/benchmark", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleBenchmarkModel},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/speeds", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetConnectorSpeeds},
 		&mserve.Endpoint{Path: "/v1/models/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleGetPreferences},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleListModels},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/models/context", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetModelContext},
@@ -976,6 +993,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/retention/purge", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleBulkPurge},
 		&mserve.Endpoint{Path: "/v1/chat/reliability/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetReliabilityPreferences},
 		&mserve.Endpoint{Path: "/v1/chat/reliability/preferences", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveReliabilityPreferences},
+		&mserve.Endpoint{Path: "/v1/chat/plugins/test-draft", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleTestPluginDraft},
 		&mserve.Endpoint{Path: tunnel.PeerForwardPath, Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Internal: true, Handler: hub.HandlePeerForward},
 		&mserve.Endpoint{Path: "/v1/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: auditStore.ListHandler(policy, keys)},
 		&mserve.Endpoint{Path: "/v1/info/version", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: buildinfo.Handler},
@@ -1117,6 +1135,40 @@ func (a chatSkillAdapter) GetUserSkill(ctx context.Context, userID, slug string)
 		Description:  sk.Description,
 		Instructions: sk.Instructions,
 	}, nil
+}
+
+type chatPluginStoreAdapter struct {
+	store plugins.Store
+}
+
+func (a chatPluginStoreAdapter) SearchPlugins(ctx context.Context, query, kind, tag string, limit int) ([]chat.PluginStoreItem, error) {
+	items, _, err := a.store.List(ctx, plugins.StoreListFilter{
+		Query: query,
+		Kind:  kind,
+		Tag:   tag,
+		Sort:  "popular",
+		Limit: limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]chat.PluginStoreItem, 0, len(items))
+	for _, it := range items {
+		out = append(out, chat.PluginStoreItem{
+			ID:             it.ID,
+			Slug:           it.Slug,
+			Name:           it.Name,
+			Description:    it.Description,
+			Kind:           it.Kind,
+			Tags:           it.Tags,
+			YAMLManifest:   it.YAMLManifest,
+			ManifestSHA256: it.ManifestSHA256,
+			AuthorUsername: it.AuthorUsername,
+			TrustTier:      it.TrustTier,
+			InstallCount:   it.InstallCount,
+		})
+	}
+	return out, nil
 }
 
 // isAllowedOrigin accepts either the configured browser UI origin (PublicURL)

@@ -37,10 +37,13 @@ const (
 	BuiltinToolListDevices    = "list_devices"
 	BuiltinToolSetContextSize = "set_context_size"
 	BuiltinToolSwitchModel    = "switch_model"
+	BuiltinToolPullModel      = "pull_model"
+	BuiltinToolSearchOllama   = "search_ollama_models"
 
-	defaultWebSearchURL = "https://html.duckduckgo.com/html/"
-	maxWebResponseBytes = 512 << 10
-	maxDocReadBytes     = 8 << 10
+	defaultWebSearchURL     = "https://html.duckduckgo.com/html/"
+	defaultOllamaCatalogURL = "https://ollama.com"
+	maxWebResponseBytes     = 512 << 10
+	maxDocReadBytes         = 8 << 10
 )
 
 // SkillSummary is the lightweight metadata injected into the system prompt
@@ -66,11 +69,12 @@ type SkillProvider interface {
 }
 
 type builtinToolContext struct {
-	backend      datastore.Backend
-	projectID    string
-	userID       string
-	unsaved      bool
-	userTimezone string
+	backend         datastore.Backend
+	projectID       string
+	userID          string
+	unsaved         bool
+	userTimezone    string
+	ephemeralSkills []EphemeralSkill
 }
 
 func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string]any, map[string]allowedToolSpec) {
@@ -383,6 +387,65 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 					},
 				},
 			})
+
+		case BuiltinToolPullModel:
+			alias := BuiltinServerID + "__" + BuiltinToolPullModel
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			// Pulling a new model always requires explicit per-call user approval.
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolPullModel,
+				Policy:   "ask",
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Pull (download and install) a new Ollama model onto a connected device after explicit user approval. Use lma_builtin__search_ollama_models to verify model names/tags and lma_builtin__list_models to inspect connected devices first.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"model":  map[string]any{"type": "string", "description": "Exact Ollama model name or tag to pull (e.g. 'qwen4', 'qwen3.8:27b', 'llama3.2:3b')."},
+							"device": map[string]any{"type": "string", "description": "Optional target device name or connector_id (defaults to the current chat device if manageable)."},
+							"reason": map[string]any{"type": "string", "description": "Short explanation shown to the user for why this model should be pulled."},
+						},
+						"required": []string{"model"},
+					},
+				},
+			})
+
+		case BuiltinToolSearchOllama:
+			alias := BuiltinServerID + "__" + BuiltinToolSearchOllama
+			if seen[alias] {
+				continue
+			}
+			seen[alias] = true
+			byName[alias] = allowedToolSpec{
+				ServerID: BuiltinServerID,
+				ToolName: BuiltinToolSearchOllama,
+				Policy:   spec.Policy,
+			}
+			defs = append(defs, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        alias,
+					"description": "Search Ollama's local model catalog (https://ollama.com/search?c=local) and extract clean model names, descriptions, capabilities, sizes, downloads, and tags — or inspect all pullable tags and download sizes for a specific model.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"query":       map[string]any{"type": "string", "description": "Optional search keywords (e.g. 'qwen4', 'coding', 'vision'). Leave empty to list top local models."},
+							"model":       map[string]any{"type": "string", "description": "Optional exact model slug (e.g. 'qwen4', 'qwen3.8') to list its specific pullable tags, download sizes, and context windows."},
+							"capability":  map[string]any{"type": "string", "description": "Optional capability filter: tools, thinking, vision, embedding, or decision."},
+							"sort":        map[string]any{"type": "string", "description": "Optional sort order: popular, newest, name, or context (default: popular)."},
+							"max_size_gb": map[string]any{"type": "string", "description": "Optional download size filter: 8, 16, 32, 64, or over64."},
+							"max_results": map[string]any{"type": "integer", "description": "Maximum number of models or tags to return (1-20, default 10)."},
+						},
+					},
+				},
+			})
 		}
 	}
 	return defs, byName
@@ -396,6 +459,8 @@ func (s *Service) invokeBuiltinTool(ctx context.Context, bctx builtinToolContext
 		return s.runBuiltinWebSearch(ctx, args)
 	case BuiltinToolWebFetch:
 		return s.runBuiltinWebFetch(ctx, args)
+	case BuiltinToolSearchOllama:
+		return s.runBuiltinSearchOllama(ctx, args)
 	case BuiltinToolCurrentTime:
 		return s.runBuiltinCurrentTime(bctx, args)
 	case BuiltinToolChatSearch:
@@ -429,15 +494,27 @@ func loadSkillToolDef() map[string]any {
 }
 
 func (s *Service) runBuiltinLoadSkill(ctx context.Context, bctx builtinToolContext, args map[string]any) (string, error) {
-	if s.Skills == nil || strings.TrimSpace(bctx.userID) == "" {
-		return "No skills are currently enabled.", nil
-	}
 	id, _ := args["id"].(string)
 	id = strings.TrimSpace(id)
 	if id == "" {
-		list, err := s.Skills.ListUserSkills(ctx, bctx.userID)
-		if err != nil {
-			return "", err
+		var list []SkillSummary
+		seen := make(map[string]bool)
+		for _, es := range bctx.ephemeralSkills {
+			seen[strings.ToLower(es.Slug)] = true
+			list = append(list, SkillSummary{
+				Slug:        es.Slug,
+				Name:        es.Name,
+				Description: es.Description + " (ephemeral test skill)",
+			})
+		}
+		if s.Skills != nil && strings.TrimSpace(bctx.userID) != "" {
+			if saved, err := s.Skills.ListUserSkills(ctx, bctx.userID); err == nil {
+				for _, sk := range saved {
+					if !seen[strings.ToLower(sk.Slug)] {
+						list = append(list, sk)
+					}
+				}
+			}
 		}
 		if len(list) == 0 {
 			return "No skills are currently enabled.", nil
@@ -448,6 +525,15 @@ func (s *Service) runBuiltinLoadSkill(ctx context.Context, bctx builtinToolConte
 			fmt.Fprintf(&sb, "- %s (%s): %s\n", sk.Slug, sk.Name, sk.Description)
 		}
 		return sb.String(), nil
+	}
+	// Check session-scoped ephemeral test skills first so users can test drafts in-chat.
+	for _, es := range bctx.ephemeralSkills {
+		if strings.EqualFold(es.Slug, id) {
+			return fmt.Sprintf("<skill id=%q name=%q ephemeral=\"true\">\n%s\n</skill>", es.Slug, es.Name, es.Instructions), nil
+		}
+	}
+	if s.Skills == nil || strings.TrimSpace(bctx.userID) == "" {
+		return "", fmt.Errorf("skill %q not found or disabled", id)
 	}
 	detail, err := s.Skills.GetUserSkill(ctx, bctx.userID, id)
 	if err != nil {
@@ -971,6 +1057,362 @@ func unwrapDDGURL(raw string) string {
 		return uddg
 	}
 	return raw
+}
+
+// --- Built-in Ollama local model catalog search ---
+
+type ollamaCatalogEntry struct {
+	Name         string
+	URL          string
+	Description  string
+	Capabilities []string
+	Sizes        []string
+	Downloads    string
+	TagCount     string
+	Updated      string
+}
+
+type ollamaTagEntry struct {
+	Name    string
+	Size    string
+	Context string
+	Input   string
+	Updated string
+}
+
+var (
+	reOllamaListItem   = regexp.MustCompile(`(?is)<li[^>]*>\s*<a[^>]*href="(/library/[^"]+)"[^>]*>(.*?)</a>\s*</li>`)
+	reOllamaH2         = regexp.MustCompile(`(?is)<h2[^>]*>(.*?)</h2>`)
+	reOllamaUpdated    = regexp.MustCompile(`(?is)title="(Updated [^"]+)"[^>]*>([^<]*)</span>`)
+	reOllamaDownloads  = regexp.MustCompile(`(?is)title="([0-9,]+\s+downloads)"[^>]*>.*?<span[^>]*>([^<]+)</span>`)
+	reOllamaTagsCount  = regexp.MustCompile(`(?is)>(\d+\s+tags?)</span>`)
+	reOllamaCapBadge   = regexp.MustCompile(`(?is)bg-indigo-50[^>]*>([^<]+)</span>`)
+	reOllamaSizeBadge  = regexp.MustCompile(`(?is)bg-\[#ddf4ff\][^>]*>([^<]+)</span>`)
+	reOllamaDescP      = regexp.MustCompile(`(?is)<p[^>]*class="[^"]*line-clamp[^"]*"[^>]*>(.*?)</p>`)
+	reOllamaSummary    = regexp.MustCompile(`(?is)<span[^>]*id="summary-content"[^>]*>(.*?)</span>`)
+	reOllamaTagLink    = regexp.MustCompile(`(?is)<a[^>]*href="/library/([^"]+)"[^>]*>([^<]+)</a>`)
+	reOllamaTagCols    = regexp.MustCompile(`(?is)<(?:p|div)[^>]*class="[^"]*col-span-2[^"]*"[^>]*>(.*?)</(?:p|div)>`)
+	reOllamaTagUpdated = regexp.MustCompile(`(?is)</span>\s*(?:&nbsp;|&#160;|\s)*(?:·|&middot;|&#183;)\s*(?:&nbsp;|&#160;|\s)*([^<\n]+)`)
+	reOllamaModelSlug  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$`)
+)
+
+func (s *Service) runBuiltinSearchOllama(ctx context.Context, args map[string]any) (string, error) {
+	baseURL := strings.TrimRight(strings.TrimSpace(s.OllamaCatalogURL), "/")
+	if baseURL == "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(os.Getenv("LMA_OLLAMA_CATALOG_URL")), "/")
+	}
+	if baseURL == "" {
+		baseURL = defaultOllamaCatalogURL
+	}
+
+	maxResults := 10
+	if rawMax, ok := args["max_results"]; ok {
+		switch v := rawMax.(type) {
+		case float64:
+			maxResults = int(v)
+		case int:
+			maxResults = v
+		}
+	}
+	if maxResults < 1 {
+		maxResults = 1
+	}
+	if maxResults > 20 {
+		maxResults = 20
+	}
+
+	modelSlug, _ := args["model"].(string)
+	modelSlug = strings.TrimSpace(strings.TrimPrefix(modelSlug, "/library/"))
+	if idx := strings.Index(modelSlug, ":"); idx > 0 {
+		modelSlug = modelSlug[:idx]
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	client := s.WebHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 12 * time.Second}
+	}
+
+	// Mode 1: Inspect specific model's tags on /library/<model>/tags.
+	if modelSlug != "" {
+		if !reOllamaModelSlug.MatchString(modelSlug) || strings.Contains(modelSlug, "..") {
+			return "", fmt.Errorf("invalid Ollama model slug %q", modelSlug)
+		}
+		targetURL := fmt.Sprintf("%s/library/%s/tags", baseURL, modelSlug)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; LMA-OllamaCatalog/1.0)")
+		req.Header.Set("Accept", "text/html,*/*;q=0.5")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("ollama catalog request failed: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return fmt.Sprintf("Model %q was not found on Ollama (%s).", modelSlug, targetURL), nil
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", fmt.Errorf("ollama catalog returned HTTP %d", resp.StatusCode)
+		}
+		rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxWebResponseBytes))
+		if err != nil {
+			return "", fmt.Errorf("read ollama tags page: %w", err)
+		}
+		summary, caps, tags := parseOllamaTagsHTML(string(rawBytes), maxResults)
+		if len(tags) == 0 {
+			return fmt.Sprintf("No pullable tags found for %q at %s.", modelSlug, targetURL), nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Ollama model %q (%s)\n", modelSlug, targetURL)
+		if summary != "" {
+			fmt.Fprintf(&b, "Summary: %s\n", summary)
+		}
+		if len(caps) > 0 {
+			fmt.Fprintf(&b, "Capabilities: %s\n", strings.Join(caps, ", "))
+		}
+		fmt.Fprintf(&b, "\nAvailable tags (%d shown):\n", len(tags))
+		for i, t := range tags {
+			var parts []string
+			if t.Size != "" {
+				parts = append(parts, "size="+t.Size)
+			}
+			if t.Context != "" {
+				parts = append(parts, "context="+t.Context)
+			}
+			if t.Input != "" {
+				parts = append(parts, "input="+t.Input)
+			}
+			if t.Updated != "" {
+				parts = append(parts, "updated="+t.Updated)
+			}
+			if len(parts) > 0 {
+				fmt.Fprintf(&b, "%d. `%s` (%s)\n", i+1, t.Name, strings.Join(parts, ", "))
+			} else {
+				fmt.Fprintf(&b, "%d. `%s`\n", i+1, t.Name)
+			}
+		}
+		return strings.TrimSpace(b.String()), nil
+	}
+
+	// Mode 2: Search https://ollama.com/search?c=local
+	query, _ := args["query"].(string)
+	query = strings.TrimSpace(query)
+	capability, _ := args["capability"].(string)
+	capability = strings.ToLower(strings.TrimSpace(capability))
+	sortOrder, _ := args["sort"].(string)
+	sortOrder = strings.ToLower(strings.TrimSpace(sortOrder))
+	maxSize, _ := args["max_size_gb"].(string)
+	maxSize = strings.ToLower(strings.TrimSpace(maxSize))
+
+	u, err := url.Parse(baseURL + "/search")
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Add("c", "local")
+	if query != "" {
+		q.Set("q", query)
+	}
+	switch capability {
+	case "tools", "thinking", "vision", "embedding", "decision":
+		q.Add("c", capability)
+	}
+	switch sortOrder {
+	case "popular", "newest", "name", "context":
+		q.Set("o", sortOrder)
+	}
+	switch maxSize {
+	case "8", "16", "32", "64", "over64":
+		q.Set("s", maxSize)
+	}
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; LMA-OllamaCatalog/1.0)")
+	req.Header.Set("Accept", "text/html,*/*;q=0.5")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("ollama catalog search failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("ollama catalog returned HTTP %d", resp.StatusCode)
+	}
+
+	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxWebResponseBytes))
+	if err != nil {
+		return "", fmt.Errorf("read ollama catalog response: %w", err)
+	}
+
+	entries := parseOllamaSearchHTML(string(rawBytes), baseURL, maxResults)
+	if len(entries) == 0 {
+		if query != "" {
+			return fmt.Sprintf("No local Ollama models matched %q (%s).", query, u.String()), nil
+		}
+		return fmt.Sprintf("No local Ollama models found (%s).", u.String()), nil
+	}
+
+	var b strings.Builder
+	if query != "" {
+		fmt.Fprintf(&b, "Ollama local models matching %q (%s):\n\n", query, u.String())
+	} else {
+		fmt.Fprintf(&b, "Ollama local models (%s):\n\n", u.String())
+	}
+	for i, e := range entries {
+		var meta []string
+		if len(e.Sizes) > 0 {
+			meta = append(meta, "sizes: "+strings.Join(e.Sizes, ", "))
+		}
+		if len(e.Capabilities) > 0 {
+			meta = append(meta, "capabilities: "+strings.Join(e.Capabilities, ", "))
+		}
+		if e.Downloads != "" {
+			meta = append(meta, e.Downloads+" pulls")
+		}
+		if e.TagCount != "" {
+			meta = append(meta, e.TagCount)
+		}
+		if e.Updated != "" {
+			meta = append(meta, e.Updated)
+		}
+		fmt.Fprintf(&b, "%d. **%s**", i+1, e.Name)
+		if len(meta) > 0 {
+			fmt.Fprintf(&b, " (%s)", strings.Join(meta, " · "))
+		}
+		b.WriteString("\n")
+		if e.Description != "" {
+			fmt.Fprintf(&b, "   %s\n", e.Description)
+		}
+		fmt.Fprintf(&b, "   URL: %s\n\n", e.URL)
+	}
+	b.WriteString("Tip: Call `lma_builtin__search_ollama_models` with `model: \"<name>\"` to see exact pullable tags & download sizes before calling `lma_builtin__pull_model`.")
+	return strings.TrimSpace(b.String()), nil
+}
+
+func parseOllamaSearchHTML(body, baseURL string, maxResults int) []ollamaCatalogEntry {
+	matches := reOllamaListItem.FindAllStringSubmatch(body, maxResults*2)
+	out := make([]ollamaCatalogEntry, 0, min(len(matches), maxResults))
+	seen := make(map[string]bool)
+	for _, m := range matches {
+		if len(out) >= maxResults {
+			break
+		}
+		href := strings.TrimSpace(m[1])
+		inner := m[2]
+		name := ""
+		if hm := reOllamaH2.FindStringSubmatch(inner); len(hm) > 1 {
+			name = stripHTML(hm[1])
+		}
+		if name == "" {
+			name = strings.TrimPrefix(href, "/library/")
+		}
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+
+		entry := ollamaCatalogEntry{
+			Name: name,
+			URL:  strings.TrimRight(baseURL, "/") + href,
+		}
+		if um := reOllamaUpdated.FindStringSubmatch(inner); len(um) > 2 {
+			if full := strings.TrimSpace(um[1]); full != "" {
+				entry.Updated = full
+			} else {
+				entry.Updated = stripHTML(um[2])
+			}
+		}
+		if dm := reOllamaDownloads.FindStringSubmatch(inner); len(dm) > 2 {
+			entry.Downloads = stripHTML(dm[2])
+		}
+		if tm := reOllamaTagsCount.FindStringSubmatch(inner); len(tm) > 1 {
+			entry.TagCount = stripHTML(tm[1])
+		}
+		if pm := reOllamaDescP.FindStringSubmatch(inner); len(pm) > 1 {
+			entry.Description = stripHTML(pm[1])
+		}
+		capSeen := make(map[string]bool)
+		for _, cm := range reOllamaCapBadge.FindAllStringSubmatch(inner, -1) {
+			c := stripHTML(cm[1])
+			if c != "" && !capSeen[c] {
+				capSeen[c] = true
+				entry.Capabilities = append(entry.Capabilities, c)
+			}
+		}
+		sizeSeen := make(map[string]bool)
+		for _, sm := range reOllamaSizeBadge.FindAllStringSubmatch(inner, -1) {
+			sz := stripHTML(sm[1])
+			if sz != "" && !sizeSeen[sz] {
+				sizeSeen[sz] = true
+				entry.Sizes = append(entry.Sizes, sz)
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func parseOllamaTagsHTML(body string, maxResults int) (summary string, caps []string, tags []ollamaTagEntry) {
+	if sm := reOllamaSummary.FindStringSubmatch(body); len(sm) > 1 {
+		summary = stripHTML(sm[1])
+	}
+	capSeen := make(map[string]bool)
+	for _, cm := range reOllamaCapBadge.FindAllStringSubmatch(body, 16) {
+		c := stripHTML(cm[1])
+		if c != "" && !capSeen[c] {
+			capSeen[c] = true
+			caps = append(caps, c)
+		}
+	}
+
+	seen := make(map[string]bool)
+	parts := strings.Split(body, "hidden md:flex")
+	for _, block := range parts[1:] {
+		if len(tags) >= maxResults {
+			break
+		}
+		if endIdx := strings.Index(block, "</section>"); endIdx >= 0 {
+			block = block[:endIdx]
+		}
+		if nextIdx := strings.Index(block, `<div class="group px-4 py-3"`); nextIdx >= 0 {
+			block = block[:nextIdx]
+		}
+		lm := reOllamaTagLink.FindStringSubmatch(block)
+		if len(lm) < 3 {
+			continue
+		}
+		tagName := stripHTML(lm[2])
+		if tagName == "" || seen[tagName] {
+			continue
+		}
+		seen[tagName] = true
+
+		entry := ollamaTagEntry{Name: tagName}
+		cols := reOllamaTagCols.FindAllStringSubmatch(block, 4)
+		if len(cols) >= 1 {
+			entry.Size = stripHTML(cols[0][1])
+		}
+		if len(cols) >= 2 {
+			entry.Context = stripHTML(cols[1][1])
+		}
+		if len(cols) >= 3 {
+			entry.Input = stripHTML(cols[2][1])
+		}
+		if um := reOllamaTagUpdated.FindStringSubmatch(block); len(um) > 1 {
+			entry.Updated = stripHTML(um[1])
+		}
+		tags = append(tags, entry)
+	}
+	return summary, caps, tags
 }
 
 func connectorHasService(rec tunnel.ConnectorRecord, name string) bool {

@@ -352,15 +352,10 @@ func resolveManagedPolicy(req ManagedInferenceRequest) (reliability.Policy, erro
 		Server: &reliability.ServerConstraints{
 			AllowCrossDeviceTransfer: &allowCross,
 		},
+		SchemaProvided: len(bytes.TrimSpace(req.Schema)) > 0,
 	})
 	if err != nil {
 		return reliability.Policy{}, err
-	}
-	if pol.Mode != reliability.ModeOff && len(pol.RequiredValidators) == 0 {
-		pol.RequiredValidators = []string{reliability.ValidatorNameCitation}
-		if len(bytes.TrimSpace(req.Schema)) > 0 {
-			pol.RequiredValidators = append([]string{reliability.ValidatorNameSchema}, pol.RequiredValidators...)
-		}
 	}
 	return pol, nil
 }

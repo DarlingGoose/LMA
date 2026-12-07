@@ -91,12 +91,12 @@ func PresetPolicy(mode Mode) (Policy, error) {
 			AllowCrossDeviceTransfer:   false,
 			AllowSameModelFallback:     true,
 			Budget: Budget{
-				MaxModelCalls:    2,
+				MaxModelCalls:    5,
 				MaxRepairs:       1,
-				MaxTokens:        4096,
+				MaxTokens:        8192,
 				MaxEvidenceBytes: 512 * 1024,
-				MaxDuration:      15 * time.Second,
-				MaxConcurrency:   2,
+				MaxDuration:      120 * time.Second,
+				MaxConcurrency:   1,
 			},
 		}, nil
 	case ModeStrict:
@@ -251,6 +251,8 @@ type PolicyLayers struct {
 	Conversation *PolicyOverride
 	Request      *PolicyOverride
 	Server       *ServerConstraints
+	// SchemaProvided selects the structural validator for a schema-bearing turn.
+	SchemaProvided bool
 }
 
 // ResolvePolicy merges configuration layers in strict precedence order and
@@ -262,6 +264,7 @@ func ResolvePolicy(layers PolicyLayers) (Policy, error) {
 	}
 
 	policy := DefaultPolicy()
+	validatorListsExplicit := false
 	ordered := []*PolicyOverride{
 		layers.Defaults,
 		layers.User,
@@ -277,11 +280,24 @@ func ResolvePolicy(layers PolicyLayers) (Policy, error) {
 		if err := layer.Validate(); err != nil {
 			return Policy{}, err
 		}
+		if layer.Mode != nil && *layer.Mode != policy.Mode {
+			validatorListsExplicit = false // a mode switch starts a new preset
+		}
+		if layer.RequiredValidators != nil || layer.OptionalValidators != nil {
+			validatorListsExplicit = true
+		}
 		if err := applyOverride(&policy, layer); err != nil {
 			return Policy{}, err
 		}
 	}
-
+	if layers.Server != nil {
+		if err := applyServerConstraints(&policy, layers.Server); err != nil {
+			return Policy{}, err
+		}
+	}
+	if err := resolveValidatorPlan(&policy, validatorListsExplicit, layers.SchemaProvided); err != nil {
+		return Policy{}, err
+	}
 	if layers.Server != nil {
 		if err := applyServerConstraints(&policy, layers.Server); err != nil {
 			return Policy{}, err
@@ -293,6 +309,61 @@ func ResolvePolicy(layers PolicyLayers) (Policy, error) {
 		return Policy{}, err
 	}
 	return policy, nil
+}
+
+// resolveValidatorPlan is the single managed-mode plan selection point. An
+// explicit empty list is meaningful; schema and Strict factual checks are
+// policy requirements and cannot be removed by an override.
+func resolveValidatorPlan(p *Policy, explicit, schema bool) error {
+	if p.Mode == ModeOff {
+		p.RequiredValidators = nil
+		p.OptionalValidators = nil
+		return nil
+	}
+	if !explicit {
+		p.RequiredValidators = []string{ValidatorNameCitation, ValidatorNameToolReceipts}
+	}
+	if schema {
+		p.RequiredValidators = mergeUnique([]string{ValidatorNameSchema}, p.RequiredValidators)
+	}
+	applicable := semanticApplicable(p.Profile)
+	if applicable && (p.Mode == ModeBalanced && !explicit || p.Mode == ModeStrict) {
+		p.RequiredValidators = mergeUnique(p.RequiredValidators, []string{ValidatorNameSemantic})
+	}
+	p.OptionalValidators = subtractStrings(p.OptionalValidators, p.RequiredValidators)
+	if containsString(p.RequiredValidators, ValidatorNameSemantic) || containsString(p.OptionalValidators, ValidatorNameSemantic) {
+		if !p.AllowModelVerification {
+			return NewError(ErrCodeInvalidConfig, "semantic verification is required but model verification is disabled")
+		}
+	}
+	return nil
+}
+
+func semanticApplicable(profile Profile) bool {
+	return profile == ProfileGeneral || profile == ProfileFactual || profile == ProfileSummary || profile == ProfileExtraction || profile == ProfileTranslation
+}
+
+// PlanResolvedPolicy applies the same validator defaults to a policy already
+// resolved by a caller (for example a fixture runner). Non-nil lists are
+// treated as explicit selections, including explicit empty selections.
+func PlanResolvedPolicy(policy Policy, schemaProvided bool) (Policy, error) {
+	explicit := policy.RequiredValidators != nil || policy.OptionalValidators != nil
+	if err := resolveValidatorPlan(&policy, explicit, schemaProvided); err != nil {
+		return Policy{}, err
+	}
+	if err := policy.Validate(); err != nil {
+		return Policy{}, err
+	}
+	return policy, nil
+}
+
+func containsString(names []string, name string) bool {
+	for _, n := range names {
+		if n == name {
+			return true
+		}
+	}
+	return false
 }
 
 func applyOverride(p *Policy, o *PolicyOverride) error {
@@ -382,8 +453,14 @@ func applyServerConstraints(p *Policy, s *ServerConstraints) error {
 	}
 
 	if s.AllowModelVerification != nil && !*s.AllowModelVerification {
+		if p.Mode == ModeStrict && containsString(p.RequiredValidators, ValidatorNameSemantic) {
+			return NewError(ErrCodeInvalidConfig, "Strict factual verification conflicts with server-disabled model verification")
+		}
 		p.AllowModelVerification = false
 		p.RequireIndependentVerifier = false
+	}
+	if !p.AllowModelVerification && (containsString(p.RequiredValidators, ValidatorNameSemantic) || containsString(p.OptionalValidators, ValidatorNameSemantic)) {
+		return NewError(ErrCodeInvalidConfig, "semantic verification conflicts with server model verification policy")
 	}
 
 	if s.AllowCrossDeviceTransfer != nil && !*s.AllowCrossDeviceTransfer {

@@ -358,6 +358,7 @@ func (s RegistrationService) HandleRegister(w http.ResponseWriter, r *http.Reque
 	if rec.status >= 200 && rec.status < 300 && s.Users != nil {
 		if created, err := s.Users.GetUserByUsername(r.Context(), username); err == nil && created != nil {
 			_ = SetUserDiscoverable(r.Context(), s.DB, created.ID, created.Username, req.Discoverable)
+			_ = InitNewAccountOnboarding(r.Context(), s.DB, created.ID)
 		}
 	}
 

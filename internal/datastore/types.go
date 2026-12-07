@@ -70,20 +70,39 @@ type EvidenceMetadata struct {
 // ReliabilityRecord stores per-turn reliability metadata within the conversation's
 // selected hosted or local datastore boundary.
 type ReliabilityRecord struct {
-	PolicyVersion   string             `json:"policy_version"`
-	Mode            string             `json:"mode"`
-	Profile         string             `json:"profile,omitempty"`
-	Outcome         string             `json:"outcome,omitempty"`
-	FailureAction   string             `json:"failure_action,omitempty"`
-	CheckedScope    []string           `json:"checked_scope,omitempty"`
-	UncheckedScope  []string           `json:"unchecked_scope,omitempty"`
-	Evidence        []EvidenceMetadata `json:"evidence,omitempty"`
-	FailedToolCalls int                `json:"failed_tool_calls,omitempty"`
-	ClaimCount      int                `json:"claim_count,omitempty"`
-	IssueCount      int                `json:"issue_count,omitempty"`
-	DurationMS      int64              `json:"duration_ms,omitempty"`
-	ErrorCode       string             `json:"error_code,omitempty"`
-	RecordedAt      time.Time          `json:"recorded_at,omitempty"`
+	PolicyVersion       string             `json:"policy_version"`
+	Mode                string             `json:"mode"`
+	Profile             string             `json:"profile,omitempty"`
+	Delivery            string             `json:"delivery,omitempty"`
+	Outcome             string             `json:"outcome,omitempty"`
+	FailureAction       string             `json:"failure_action,omitempty"`
+	BudgetExceeded      bool               `json:"budget_exceeded,omitempty"`
+	CheckedScope        []string           `json:"checked_scope,omitempty"`
+	UncheckedScope      []string           `json:"unchecked_scope,omitempty"`
+	Evidence            []EvidenceMetadata `json:"evidence,omitempty"`
+	FailedToolCalls     int                `json:"failed_tool_calls,omitempty"`
+	ClaimCount          int                `json:"claim_count,omitempty"`
+	IssueCount          int                `json:"issue_count,omitempty"`
+	DurationMS          int64              `json:"duration_ms,omitempty"`
+	ErrorCode           string             `json:"error_code,omitempty"`
+	PlannedChecks       []string           `json:"planned_checks,omitempty"`
+	ExecutedChecks      []string           `json:"executed_checks,omitempty"`
+	SkippedChecks       []string           `json:"skipped_checks,omitempty"`
+	ExtractedClaims     *int               `json:"extracted_claims,omitempty"`
+	ActionClaims        *int               `json:"action_claims,omitempty"`
+	ToolReceipts        *int               `json:"tool_receipts,omitempty"`
+	CheckedClaims       *int               `json:"checked_claims,omitempty"`
+	OmittedClaims       *int               `json:"omitted_claims,omitempty"`
+	VisibleEvidence     *int               `json:"visible_evidence,omitempty"`
+	SupportedClaims     *int               `json:"supported_claims,omitempty"`
+	ContradictedClaims  *int               `json:"contradicted_claims,omitempty"`
+	UnsupportedClaims   *int               `json:"unsupported_claims,omitempty"`
+	UnknownClaims       *int               `json:"unknown_claims,omitempty"`
+	VerifierModel       string             `json:"verifier_model,omitempty"`
+	SemanticIndependent *bool              `json:"semantic_independent,omitempty"`
+	ModelCalls          *int               `json:"model_calls,omitempty"`
+	Repairs             *int               `json:"repairs,omitempty"`
+	RecordedAt          time.Time          `json:"recorded_at,omitempty"`
 }
 
 type TurnUsage struct {
@@ -177,7 +196,7 @@ type MemoryRecord struct {
 	ID                   string     `json:"id"`
 	ProjectID            string     `json:"project_id"`
 	OwnerUserID          string     `json:"owner_user_id"`
-	Status               string     `json:"status"` // candidate | confirmed | forgotten
+	Status               string     `json:"status"`             // candidate | confirmed | forgotten
 	Category             string     `json:"category,omitempty"` // general | preference | fact | project | workflow
 	Content              string     `json:"content"`
 	Tags                 []string   `json:"tags,omitempty"`

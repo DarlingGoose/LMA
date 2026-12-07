@@ -20,6 +20,7 @@ const (
 	EvidenceKindFile             EvidenceKind = "file"
 	EvidenceKindStructuredResult EvidenceKind = "structured_result"
 	EvidenceKindUserAssertion    EvidenceKind = "user_assertion"
+	EvidenceKindUserReference    EvidenceKind = "user_reference"
 	EvidenceKindMemory           EvidenceKind = "memory"
 	EvidenceKindExecutionReceipt EvidenceKind = "execution_receipt"
 )
@@ -32,6 +33,7 @@ func (k EvidenceKind) Valid() bool {
 		EvidenceKindFile,
 		EvidenceKindStructuredResult,
 		EvidenceKindUserAssertion,
+		EvidenceKindUserReference,
 		EvidenceKindMemory,
 		EvidenceKindExecutionReceipt:
 		return true
@@ -98,6 +100,7 @@ type FailedToolCall struct {
 type EvidenceInput struct {
 	Kind                EvidenceKind
 	Origin              EvidenceOrigin
+	Scope               string
 	SourceURI           string
 	SourcePath          string
 	Title               string
@@ -183,6 +186,9 @@ func (l *EvidenceLedger) Add(in EvidenceInput) (EvidenceItem, error) {
 	}
 	if !in.Origin.ValidForLedger() {
 		return EvidenceItem{}, NewError(ErrCodeInvalidConfig, fmt.Sprintf("invalid evidence origin %q", in.Origin))
+	}
+	if scope := strings.TrimSpace(in.Scope); scope != "" && l.scope != "" && scope != l.scope {
+		return EvidenceItem{}, NewError(ErrCodeAuthDenied, fmt.Sprintf("evidence scope %q does not match ledger scope %q", scope, l.scope))
 	}
 
 	sanitizedURI := ""

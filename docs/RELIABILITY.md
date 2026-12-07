@@ -88,13 +88,19 @@ Required validators cannot be silently skipped: a skipped required check fails c
 ## Chat and Streaming Integration
 
 - `chat.TurnFinalizationCoordinator` (`internal/chat/reliability_coordinator.go`) runs post-generation reliability evaluation before message persistence and memory capture without expanding `HandleStreamTurn`.
+- Managed mode validator plans are resolved after scoped preferences. Fast schedules deterministic citation and receipt checks; Balanced schedules semantic checks for general and grounded profiles; Strict requires them for those profiles. Schema-bearing turns schedule a structural check. An explicit empty list remains distinct from an omitted list, except for mandatory schema and Strict factual checks. Server-disabled model verification yields a configuration conflict when a required semantic check is selected.
+- Chat extracts bounded verbatim claim spans and completed first-person action assertions before validation, and extracts again after repair. The deterministic extractor reports incomplete recall; zero extracted claims is not a factual pass. Explicit fenced `reference`, `source`, or `document` blocks in the current prompt enter the turn ledger as user references. Successfully read attachment excerpts enter separately; denied attachment labels and error text do not. Other user assertions and prior assistant responses do not become independent evidence.
+- The critic validates IDs and excerpts against the exact UTF-8-safe text serialized into each verifier batch. Excerpt matching is byte-exact after ledger truncation; whitespace or Unicode normalization is not applied. A source excerpt must be present and cited for a supported or contradicted verdict. A user reference establishes fidelity to supplied material, not independent external truth.
+- Persisted reports add optional planned/executed/skipped checks and actual claim/evidence counters. Older reports without counters display unknown coverage. UI policy acceptance remains separate from factual assessment.
 - `streamOllamaRoundWithOptions` accepts typed `ollamaRoundOptions` (`NumCtx`, `Temperature`, `MaxTokens`, `Format`) while keeping `streamOllamaRound` backward-compatible for all existing callers.
+- A schema-only chat turn sends Ollama `format` during generation. When the caller explicitly enables tools, tool rounds retain their definitions and the schema validator still checks the final response; Ollama format is sent on a tool-free synthesis round when one occurs.
 - Delivery modes:
   - `live`: streams deltas immediately, then emits post-hoc verification report (and `response_replaced` if repaired).
   - `provisional`: tags draft deltas with `provisional: true`, emits atomic `response_replaced` on repair/rejection, and strips stale provisional deltas from `ActiveTurnStream` replay buffers for reconnecting clients.
   - `verified_only`: buffers candidate output (bounded by `MaxVerifiedBufferBytes = 512 KiB`) and emits `text_delta` only if policy accepts the result; rejected candidates never leak to `text_delta`, final assistant answers, or memory.
 - Versioned SSE events (`version: 1`): `verification_started`, `verification_check`, `repair_started`, `verification_finished`, and `response_replaced`. In `ModeOff`, zero reliability SSE events are emitted.
 - Interrupted turns never silently become verified; assistant-derived memory capture is gated on accepted outcomes; follow-up queues pause on terminal reject or interruption.
+- Queued follow-ups use live policy semantics: the UI sends each queued item as a new turn and the server resolves its scoped preferences at dispatch time. A later preference change therefore applies to waiting follow-ups; no policy snapshot is stored in queue items.
 
 ## Evaluation, Telemetry, and Adaptive Routing
 
@@ -108,3 +114,21 @@ Required validators cannot be silently skipped: a skipped required check fails c
   go run . eval run --split held_out --mode fast --json
   ```
 - **Benchmark status**: Live multi-model benchmarks against local Ollama models are **unrun**; default chat policy remains `ModeOff` until quality and latency gates are evaluated and explicitly approved.
+- **Current limits**: Deterministic extraction is conservative and cannot prove complete claim recall. Model-assisted entailment remains fallible for paraphrases and derived arithmetic. User-supplied references have no independent truth guarantee. The evaluation fixture suite is a smoke and regression tool, not a statistically significant accuracy estimate.
+
+## Corrective integration test status & release gate (2026-12-07)
+
+- **CI regression suite**:
+  - `internal/chat/reliability_regressions_test.go` covers all 15 `REL-FIX-07` production-path fixtures (saved Balanced preference, Strict without independent verifier, infrastructure total contradiction/repair, qualified inference, fabricated academic search repair, failed tool claim without replay, conflicting references, false Go 1.24 GC premise with and without release notes, fabricated critic excerpt, repair adding a new false claim, budget exhaustion, Fast/Off zero extra calls, verified-only non-leak + legacy report compatibility, and cancellation/single-slot admission cleanup).
+  - `internal/apiserver/chat_integration_test.go` exercises MariaDB-backed HTTP streaming with saved Balanced/Strict/Off preferences, Fast+schema forwarding, schema+tools compatibility, and queued follow-ups inheriting live conversation preferences.
+- **Release gate**:
+  - All deterministic production-path regression fixtures and MariaDB API integration tests pass with zero P0 leakage, deadlock, or leaked admission leases.
+  - Reports and UI (`ReliabilityReportCard.vue`) honestly distinguish policy acceptance from factual assessment, surface planned/executed/skipped checks, verdict counts, self-check vs. independent verification, budget exhaustion, and legacy unknown coverage.
+  - Default chat policy remains `ModeOff` until an opt-in real-model comparison (e.g., a 4B-class and 9B-class local Ollama model across `off`, `fast`, and `balanced` on fresh conversations, recording exact digest, quantization, context, sampling settings, prompt version, hardware, false acceptance, false rejection, abstention, latency, and tokens) demonstrates net improvement without unacceptable false rejection or latency.
+- **Opt-in local model evaluation**:
+  - Run deterministic fixture baselines offline (no internet or model download required):
+    ```bash
+    go test -race ./internal/reliability/... ./internal/chat/...
+    go run . eval run --split held_out --mode fast --json
+    ```
+  - For live local Ollama comparison, start a local Ollama connector with the target models (e.g., 4B-class and 9B-class), record `ollama show <model>` digest/quantization and hardware details, run identical prompts in fresh conversations under `off`, `fast`, and `balanced`, and keep evaluation prompts/results separate from private user conversations. No live real-model comparison was executed in this change.

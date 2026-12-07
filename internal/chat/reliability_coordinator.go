@@ -71,27 +71,12 @@ func ResolveTurnReliability(req *TurnReliabilityRequest, server *reliability.Ser
 		Profile: req.Profile,
 	}
 	pol, err := reliability.ResolvePolicy(reliability.PolicyLayers{
-		Request: reqOverride,
-		Server:  server,
+		Request:        reqOverride,
+		Server:         server,
+		SchemaProvided: len(strings.TrimSpace(string(req.Schema))) > 0,
 	})
 	if err != nil {
 		return reliability.Policy{}, "", err
-	}
-
-	// Wire default deterministic validators for managed modes when none explicitly set.
-	if pol.Mode != reliability.ModeOff && len(pol.RequiredValidators) == 0 {
-		switch pol.Mode {
-		case reliability.ModeFast:
-			pol.RequiredValidators = []string{reliability.ValidatorNameCitation, reliability.ValidatorNameToolReceipts}
-			if len(strings.TrimSpace(string(req.Schema))) > 0 {
-				pol.RequiredValidators = append([]string{reliability.ValidatorNameSchema}, pol.RequiredValidators...)
-			}
-		case reliability.ModeBalanced, reliability.ModeStrict:
-			pol.RequiredValidators = []string{reliability.ValidatorNameCitation, reliability.ValidatorNameToolReceipts}
-			if len(strings.TrimSpace(string(req.Schema))) > 0 {
-				pol.RequiredValidators = append([]string{reliability.ValidatorNameSchema}, pol.RequiredValidators...)
-			}
-		}
 	}
 
 	del, err := streamDeliveryForPolicy(pol, req.Delivery)
@@ -317,7 +302,7 @@ type TurnFinalizationCoordinator struct {
 func NewDefaultFinalizationCoordinator(resolver reliability.ModelResolver, executor reliability.ModelExecutor, admission reliability.AdmissionController) *TurnFinalizationCoordinator {
 	reg := reliability.NewRegistry()
 	_ = reg.RegisterBuiltinDeterministicValidators(reliability.SchemaOptions{})
-	_ = reg.Register(reliability.NewSemanticValidator(reliability.NewLLMCriticVerifier(reliability.CriticOptions{}), nil, nil))
+	_ = reg.Register(reliability.NewSemanticValidator(reliability.NewLLMCriticVerifier(reliability.CriticOptions{}), reliability.DeterministicClaimExtractor{}, nil))
 	return &TurnFinalizationCoordinator{
 		Registry:  reg,
 		Resolver:  resolver,
@@ -383,11 +368,12 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 	}
 
 	emit("verification_started", map[string]any{
-		"version":  ReliabilityEventVersion,
-		"turn_id":  in.TurnID,
-		"mode":     in.Policy.Mode,
-		"profile":  in.Policy.Profile,
-		"delivery": in.Delivery,
+		"version":        ReliabilityEventVersion,
+		"turn_id":        in.TurnID,
+		"mode":           in.Policy.Mode,
+		"profile":        in.Policy.Profile,
+		"delivery":       in.Delivery,
+		"planned_checks": append(append([]string(nil), in.Policy.RequiredValidators...), in.Policy.OptionalValidators...),
 	})
 
 	obs := sseReliabilityObserver{turnID: in.TurnID, sendEvent: emit}
@@ -410,9 +396,17 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 			Error:       tr.Error,
 		})
 	}
+	extractor := reliability.DeterministicClaimExtractor{}
+	extracted, extractErr := extractor.Extract(ctx, in.DraftContent, in.Ledger)
+	if extractErr != nil {
+		emit("verification_finished", map[string]any{"version": ReliabilityEventVersion, "turn_id": in.TurnID, "error_code": reliability.CodeOf(extractErr)})
+		return FinalizeTurnResult{TerminalReject: true, Action: reliability.ResolutionError, FinalContent: rejectedNotice(reliability.ResolutionError, reliability.CodeOf(extractErr))}
+	}
+	validated, _ := reliability.ValidateClaims(in.DraftContent, extracted, in.Ledger)
 
 	corrOut, corrErr := corrector.Resolve(ctx, reliability.CorrectiveRequest{
-		Policy: in.Policy,
+		Policy:          in.Policy,
+		ReextractClaims: extractor,
 		Input: reliability.Input{
 			TurnID:   in.TurnID,
 			Prompt:   in.Prompt,
@@ -423,10 +417,13 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 				ConnectorID: in.ConnectorID,
 				Family:      routing.ModelFamily(in.Model),
 			},
-			Schema: in.Schema,
-			Ledger: in.Ledger,
+			Schema:                   in.Schema,
+			Claims:                   validated.Claims,
+			ClaimCoverageLimitations: validated.CoverageLimitations,
+			Ledger:                   in.Ledger,
 			Metadata: map[string]any{
 				reliability.MetadataKeyToolReceipts: receipts,
+				reliability.MetadataKeyActionClaims: reliability.ExtractCompletedActions(validated.Claims),
 			},
 			Auth: in.Auth,
 		},
@@ -515,6 +512,10 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 	if errCode == "" && corrErr != nil {
 		errCode = reliability.CodeOf(corrErr)
 	}
+	var checkedClaims, omittedClaims *int
+	for _, check := range corrOut.FinalReport.Checks {
+		if check.Validator == reliability.ValidatorNameSemantic { checkedClaims, omittedClaims = check.CheckedClaims, check.OmittedClaims }
+	}
 
 	emit("verification_finished", map[string]any{
 		"version":              ReliabilityEventVersion,
@@ -528,10 +529,20 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 		"budget_exceeded":      corrOut.FinalReport.BudgetExceeded,
 		"fallback_unavailable": corrOut.FallbackUnavailable,
 		"error_code":           errCode,
+		"planned_checks":       corrOut.FinalReport.PlannedChecks,
+		"executed_checks":      corrOut.FinalReport.ExecutedChecks,
+		"skipped_checks":       corrOut.FinalReport.SkippedChecks,
+		"extracted_claims":     corrOut.FinalReport.ExtractedClaims,
+		"checked_claims":       checkedClaims,
+		"omitted_claims":       omittedClaims,
 	})
 
 	combinedUsage := mergeTurnUsage(in.GenerationUsage, corrOut.TotalUsage)
 	rec := buildReliabilityRecord(&corrOut.FinalReport, in.Ledger, nil, in.PersistPolicy)
+	if rec != nil {
+		modelCalls, repairs := corrOut.TotalUsage.ModelCalls, corrOut.TotalUsage.Repairs
+		rec.ModelCalls, rec.Repairs = &modelCalls, &repairs
+	}
 
 	pauseReason := ""
 	if terminalReject {
