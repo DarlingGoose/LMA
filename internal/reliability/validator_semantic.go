@@ -72,7 +72,10 @@ func (v *LLMCriticVerifier) Verify(ctx context.Context, vctx ValidatorContext, r
 
 	// For open-domain claims with no evidence (outside creative instruction compliance),
 	// report unknown instead of mistaking model agreement for factual proof.
+	// SubstantiveEvaluation remains false because zero critic model calls ran.
 	if len(req.Evidence) == 0 && req.Profile != ProfileCreative {
+		result.SubstantiveEvaluation = false
+		result.EvaluatedClaims = 0
 		result.CoverageLimitations = append(result.CoverageLimitations, "no_evidence_for_open_domain_claims")
 		for _, cl := range req.Claims {
 			result.Verdicts = append(result.Verdicts, ClaimVerification{
@@ -186,6 +189,8 @@ func (v *LLMCriticVerifier) Verify(ctx context.Context, vctx ValidatorContext, r
 		batchVerdicts, batchLimitations := parseAndValidateCriticOutput(resp.Content, batch, visibleEvidence)
 		result.Verdicts = append(result.Verdicts, batchVerdicts...)
 		result.CheckedClaims += len(batch)
+		result.EvaluatedClaims += len(batch)
+		result.SubstantiveEvaluation = true
 		for _, lim := range batchLimitations {
 			result.CoverageLimitations = appendUniqueString(result.CoverageLimitations, lim)
 		}
@@ -436,22 +441,57 @@ func (v *SemanticValidator) Validate(ctx context.Context, vctx ValidatorContext,
 	}
 	res.Independent = semRes.Independent
 	res.Usage = semRes.Usage
-	if semRes.CheckedClaims > 0 {
+	substantive := semRes.SubstantiveEvaluation
+	if !substantive && semRes.Usage.ModelCalls > 0 {
+		substantive = true
+	}
+	res.SubstantiveEvaluation = &substantive
+	if semRes.CheckedClaims > 0 && substantive {
 		res.CheckedScope = append(res.CheckedScope, "semantic_claim_verification")
 	}
 	res.CheckedClaims = &semRes.CheckedClaims
+	evaluatedClaims := semRes.EvaluatedClaims
+	if evaluatedClaims == 0 && substantive {
+		evaluatedClaims = semRes.CheckedClaims
+	}
+	res.EvaluatedClaims = &evaluatedClaims
 	res.OmittedClaims = &semRes.OmittedClaims
 	res.VisibleEvidence = &semRes.VisibleEvidence
-	supportedCount, contradictedCount, unsupportedCount, unknownCount := 0, 0, 0, 0
+	supportedCount, contradictedCount, unsupportedCount, unknownCount, ambiguousCount, unverifiableCount := 0, 0, 0, 0, 0, 0
 	for _, verdict := range semRes.Verdicts {
 		switch verdict.Verdict {
-		case VerdictSupported: supportedCount++
-		case VerdictContradicted: contradictedCount++
-		case VerdictUnsupported: unsupportedCount++
-		default: unknownCount++
+		case VerdictSupported:
+			supportedCount++
+		case VerdictContradicted:
+			contradictedCount++
+		case VerdictUnsupported:
+			unsupportedCount++
+		case VerdictAmbiguous:
+			ambiguousCount++
+		case VerdictUnverifiable:
+			unverifiableCount++
+		default:
+			unknownCount++
 		}
 	}
-	res.SupportedClaims, res.ContradictedClaims, res.UnsupportedClaims, res.UnknownClaims = &supportedCount, &contradictedCount, &unsupportedCount, &unknownCount
+	res.SupportedClaims = &supportedCount
+	res.ContradictedClaims = &contradictedCount
+	res.UnsupportedClaims = &unsupportedCount
+	res.UnknownClaims = &unknownCount
+	res.AmbiguousClaims = &ambiguousCount
+	res.UnverifiableClaims = &unverifiableCount
+	if len(evidence) == 0 && profile != ProfileCreative {
+		res.NoEvidenceReason = "no_source"
+	} else if len(evidence) > 0 {
+		allUserRefs := true
+		for _, ev := range evidence {
+			if ev.Kind != EvidenceKindUserReference && ev.Kind != EvidenceKindUserAssertion {
+				allUserRefs = false
+				break
+			}
+		}
+		res.SourceFidelityOnly = allUserRefs
+	}
 	res.UncheckedScope = append(res.UncheckedScope, extractionLimitations...)
 	res.UncheckedScope = append(res.UncheckedScope, semRes.CoverageLimitations...)
 	if semRes.OmittedClaims > 0 {

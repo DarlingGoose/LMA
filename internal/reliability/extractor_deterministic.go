@@ -15,6 +15,7 @@ var sentenceBoundary = regexp.MustCompile(`[.!?]+(?:\s|$)|[。！？]+|\n+`)
 var factualSignal = regexp.MustCompile(`(?i)\b(?:is|are|was|were|has|have|contains|includes|equals|total|supports|removed|added)\b|\d|\[[A-Za-z0-9_-]+\]`)
 var completedAction = regexp.MustCompile(`(?i)^I\s+(?:have\s+|had\s+)?(?:conducted\s+(?:a\s+)?(?:thorough\s+)?|performed\s+(?:a\s+)?)?(searched|search|read|executed|ran|created|updated|verified|modified|wrote|fetched)\b|^I've\s+(searched|read|executed|run|created|updated|verified|modified|written|fetched)\b`)
 var actionExclusion = regexp.MustCompile(`(?i)^I\s+(?:would|will|could|might|may|should|did\s+not|didn't|have\s+not|haven't|won't|can't|cannot|wouldn't|couldn't|shouldn't|never)\b`)
+var quotedPremiseRefutation = regexp.MustCompile(`(?i)^(?:the\s+(?:prompt|user|question)\s+(?:claims|states|asks|suggests|says)|you\s+(?:claimed|stated|asked|suggested|said)|contrary\s+to\s+the\s+claim)\b`)
 var extractedCitation = regexp.MustCompile(`\[(ev-\d+)\]`)
 var multiQuantity = regexp.MustCompile(`(?i)[\pL][\pL\d_-]*\s+(?:(?:has|is)\s+)?\d+(?:\.\d+)?\s*(?:GB|MB|TB)\b`)
 
@@ -48,6 +49,26 @@ func (DeterministicClaimExtractor) Extract(ctx context.Context, response string,
 		left := strings.Index(segment, trimmed)
 		candidate := strings.TrimLeft(trimmed, "-*• ")
 		if !inFence && trimmed != "" && left >= 0 && !strings.HasPrefix(trimmed, ">") && !strings.HasPrefix(trimmed, "//") && !isQuotedSegment(candidate) && !actionExclusion.MatchString(candidate) && (factualSignal.MatchString(trimmed) || completedAction.MatchString(candidate)) {
+			// If a sentence quotes/attributes a false premise and then corrects it
+			// after a semicolon or ", but "/" — ", extract only the candidate's
+			// actual corrective assertion rather than the quoted false premise.
+			if quotedPremiseRefutation.MatchString(candidate) {
+				if corrText, corrRel, ok := extractRefutationTail(trimmed); ok {
+					if len(out.Claims) == maxClaims {
+						out.Truncated = true
+						out.OmittedCount++
+					} else if factualSignal.MatchString(corrText) {
+						pos := start + left + corrRel
+						cl := Claim{ID: fmt.Sprintf("cl-%d", len(out.Claims)+1), Text: corrText, Category: "factual", ExtractionMethod: "deterministic-v1", Span: &TextSpan{Start: pos, End: pos + len(corrText)}}
+						for _, citation := range extractedCitation.FindAllStringSubmatch(corrText, -1) {
+							cl.CitedEvidenceIDs = append(cl.CitedEvidenceIDs, citation[1])
+						}
+						out.Claims = append(out.Claims, cl)
+					}
+					start = boundary[1]
+					continue
+				}
+			}
 			if matches := multiQuantity.FindAllStringIndex(trimmed, -1); len(matches) > 1 {
 				for _, match := range matches {
 					if len(out.Claims) == maxClaims {
@@ -95,6 +116,30 @@ func isQuotedSegment(s string) bool {
 		(strings.HasPrefix(s, "“") && strings.HasSuffix(s, "”")) ||
 		(strings.HasPrefix(s, `'`) && strings.HasSuffix(s, `'`)) ||
 		(strings.HasPrefix(s, "`") && strings.HasSuffix(s, "`"))
+}
+
+// extractRefutationTail returns the corrective assertion following a quoted/
+// attributed false premise (e.g. `The prompt claims "...", which is false; Go 1.24 retains GC.`),
+// preserving the exact byte offset within trimmed.
+func extractRefutationTail(trimmed string) (string, int, bool) {
+	lower := strings.ToLower(trimmed)
+	for _, sep := range []string{"; ", ", but ", ", however ", " — ", " - ", ": "} {
+		if idx := strings.Index(lower, sep); idx >= 0 {
+			tailStart := idx + len(sep)
+			tail := strings.TrimSpace(trimmed[tailStart:])
+			if tail != "" {
+				rel := strings.Index(trimmed[tailStart:], tail)
+				return tail, tailStart + rel, true
+			}
+		}
+	}
+	// If the entire sentence is merely quoting the prompt's false premise with
+	// a negation ("The prompt claims that X, which is false."), skip extracting
+	// the quoted false premise as the candidate's own factual assertion.
+	if strings.Contains(lower, "false") || strings.Contains(lower, "incorrect") || strings.Contains(lower, "inaccurate") || strings.Contains(lower, "not true") {
+		return "", 0, true
+	}
+	return "", 0, false
 }
 
 // ExtractCompletedActions only emits confident first-person completed actions.

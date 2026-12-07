@@ -142,6 +142,8 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_auto_confirm TINYINT(1) NOT NULL DEFAULT 0`,
 		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_extractor_model VARCHAR(255) NOT NULL DEFAULT ''`,
 		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS memory_embedding_model VARCHAR(255) NOT NULL DEFAULT ''`,
+		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS stats_opt_in TINYINT(1) NOT NULL DEFAULT 0`,
+		`ALTER TABLE lma_retention_policies ADD COLUMN IF NOT EXISTS stats_overview_widget TINYINT(1) NOT NULL DEFAULT 1`,
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS category VARCHAR(32) NOT NULL DEFAULT 'general'`,
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS embedding_json LONGTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS reliability_json MEDIUMTEXT NULL`,
@@ -155,6 +157,45 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			updated_at DATETIME(6) NOT NULL,
 			PRIMARY KEY (user_id, integration_key),
 			INDEX idx_oauth_cred_user (user_id, updated_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_usage_model_rollups (
+			user_id VARCHAR(36) NOT NULL,
+			project_id VARCHAR(36) NOT NULL,
+			bucket_day CHAR(10) NOT NULL,
+			model VARCHAR(128) NOT NULL,
+			connector_id VARCHAR(36) NOT NULL,
+			turns BIGINT NOT NULL DEFAULT 0,
+			interrupted_turns BIGINT NOT NULL DEFAULT 0,
+			prompt_tokens BIGINT NOT NULL DEFAULT 0,
+			eval_tokens BIGINT NOT NULL DEFAULT 0,
+			eval_duration_ns BIGINT NOT NULL DEFAULT 0,
+			load_duration_ns BIGINT NOT NULL DEFAULT 0,
+			total_duration_ns BIGINT NOT NULL DEFAULT 0,
+			compactions BIGINT NOT NULL DEFAULT 0,
+			reliability_checked BIGINT NOT NULL DEFAULT 0,
+			reliability_repairs BIGINT NOT NULL DEFAULT 0,
+			reliability_issues BIGINT NOT NULL DEFAULT 0,
+			updated_at DATETIME(6) NOT NULL,
+			PRIMARY KEY (user_id, project_id, bucket_day, model, connector_id),
+			INDEX idx_usage_model_user_day (user_id, bucket_day),
+			INDEX idx_usage_model_user_proj_day (user_id, project_id, bucket_day)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_usage_tool_rollups (
+			user_id VARCHAR(36) NOT NULL,
+			project_id VARCHAR(36) NOT NULL,
+			bucket_day CHAR(10) NOT NULL,
+			server_id VARCHAR(128) NOT NULL,
+			tool_name VARCHAR(128) NOT NULL,
+			connector_id VARCHAR(36) NOT NULL,
+			call_count BIGINT NOT NULL DEFAULT 0,
+			success_count BIGINT NOT NULL DEFAULT 0,
+			failure_count BIGINT NOT NULL DEFAULT 0,
+			total_duration_ms BIGINT NOT NULL DEFAULT 0,
+			last_error VARCHAR(255) NOT NULL DEFAULT '',
+			updated_at DATETIME(6) NOT NULL,
+			PRIMARY KEY (user_id, project_id, bucket_day, server_id, tool_name, connector_id),
+			INDEX idx_usage_tool_user_day (user_id, bucket_day),
+			INDEX idx_usage_tool_user_proj_day (user_id, project_id, bucket_day)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range stmts {
@@ -720,14 +761,14 @@ func (s HostedStore) ForgetMemory(ctx context.Context, projectID, memoryID strin
 func (s HostedStore) GetRetentionPolicy(ctx context.Context, userID string) (RetentionPolicy, error) {
 	var pol RetentionPolicy
 	var chatDays, memDays sql.NullInt64
-	var optIn, autoConfirm int
+	var optIn, autoConfirm, statsOptIn, statsOverview int
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, memory_embedding_model, updated_at
+		`SELECT user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, memory_embedding_model, stats_opt_in, stats_overview_widget, updated_at
 		 FROM lma_retention_policies WHERE user_id=?`,
 		userID,
-	).Scan(&pol.UserID, &chatDays, &memDays, &optIn, &autoConfirm, &pol.MemoryExtractorModel, &pol.MemoryEmbeddingModel, &pol.UpdatedAt)
+	).Scan(&pol.UserID, &chatDays, &memDays, &optIn, &autoConfirm, &pol.MemoryExtractorModel, &pol.MemoryEmbeddingModel, &statsOptIn, &statsOverview, &pol.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return RetentionPolicy{UserID: userID}, nil
+		return RetentionPolicy{UserID: userID, StatsOverviewWidget: true}, nil
 	}
 	if err != nil {
 		return RetentionPolicy{}, err
@@ -742,14 +783,16 @@ func (s HostedStore) GetRetentionPolicy(ctx context.Context, userID string) (Ret
 	}
 	pol.MemoryOptIn = optIn != 0
 	pol.MemoryAutoConfirm = autoConfirm != 0
+	pol.StatsOptIn = statsOptIn != 0
+	pol.StatsOverviewWidget = statsOverview != 0
 	return pol, nil
 }
 
 func (s HostedStore) SaveRetentionPolicy(ctx context.Context, pol RetentionPolicy) (RetentionPolicy, error) {
 	pol.UpdatedAt = time.Now().UTC()
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT INTO lma_retention_policies (user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, memory_embedding_model, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?)
+		`INSERT INTO lma_retention_policies (user_id, chat_retention_days, memory_retention_days, memory_opt_in, memory_auto_confirm, memory_extractor_model, memory_embedding_model, stats_opt_in, stats_overview_widget, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?)
 		 ON DUPLICATE KEY UPDATE
 		   chat_retention_days=VALUES(chat_retention_days),
 		   memory_retention_days=VALUES(memory_retention_days),
@@ -757,8 +800,10 @@ func (s HostedStore) SaveRetentionPolicy(ctx context.Context, pol RetentionPolic
 		   memory_auto_confirm=VALUES(memory_auto_confirm),
 		   memory_extractor_model=VALUES(memory_extractor_model),
 		   memory_embedding_model=VALUES(memory_embedding_model),
+		   stats_opt_in=VALUES(stats_opt_in),
+		   stats_overview_widget=VALUES(stats_overview_widget),
 		   updated_at=VALUES(updated_at)`,
-		pol.UserID, pol.ChatRetentionDays, pol.MemoryRetentionDays, boolToInt(pol.MemoryOptIn), boolToInt(pol.MemoryAutoConfirm), pol.MemoryExtractorModel, pol.MemoryEmbeddingModel, pol.UpdatedAt,
+		pol.UserID, pol.ChatRetentionDays, pol.MemoryRetentionDays, boolToInt(pol.MemoryOptIn), boolToInt(pol.MemoryAutoConfirm), pol.MemoryExtractorModel, pol.MemoryEmbeddingModel, boolToInt(pol.StatsOptIn), boolToInt(pol.StatsOverviewWidget), pol.UpdatedAt,
 	)
 	if err != nil {
 		return RetentionPolicy{}, err
@@ -1175,4 +1220,210 @@ func scanHostedMemory(r scanner) (MemoryRecord, error) {
 		m.ConfirmedAt = &t
 	}
 	return m, nil
+}
+
+func (s HostedStore) RecordUsageTurn(ctx context.Context, ev UsageTurnEvent) error {
+	ev.UserID = strings.TrimSpace(ev.UserID)
+	ev.ProjectID = strings.TrimSpace(ev.ProjectID)
+	if ev.UserID == "" {
+		return ErrInvalidInput
+	}
+	day := UsageBucketDay(ev.OccurredAt)
+	now := time.Now().UTC()
+	model := strings.TrimSpace(ev.Model)
+	connID := strings.TrimSpace(ev.ConnectorID)
+
+	turns := int64(1)
+	if ev.CompactionCount > 0 && model == "" && ev.PromptTokens == 0 && ev.EvalTokens == 0 && len(ev.ToolCalls) == 0 {
+		turns = 0
+	}
+	interrupted := int64(0)
+	if ev.Interrupted {
+		interrupted = 1
+	}
+	relChecked := int64(0)
+	if ev.ReliabilityChecked {
+		relChecked = 1
+	}
+
+	if turns > 0 || ev.CompactionCount > 0 || ev.PromptTokens > 0 || ev.EvalTokens > 0 || ev.TotalDurationNS > 0 {
+		_, err := s.DB.ExecContext(ctx,
+			`INSERT INTO lma_usage_model_rollups
+				(user_id, project_id, bucket_day, model, connector_id, turns, interrupted_turns, prompt_tokens, eval_tokens, eval_duration_ns, load_duration_ns, total_duration_ns, compactions, reliability_checked, reliability_repairs, reliability_issues, updated_at)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			 ON DUPLICATE KEY UPDATE
+				turns = turns + VALUES(turns),
+				interrupted_turns = interrupted_turns + VALUES(interrupted_turns),
+				prompt_tokens = prompt_tokens + VALUES(prompt_tokens),
+				eval_tokens = eval_tokens + VALUES(eval_tokens),
+				eval_duration_ns = eval_duration_ns + VALUES(eval_duration_ns),
+				load_duration_ns = load_duration_ns + VALUES(load_duration_ns),
+				total_duration_ns = total_duration_ns + VALUES(total_duration_ns),
+				compactions = compactions + VALUES(compactions),
+				reliability_checked = reliability_checked + VALUES(reliability_checked),
+				reliability_repairs = reliability_repairs + VALUES(reliability_repairs),
+				reliability_issues = reliability_issues + VALUES(reliability_issues),
+				updated_at = VALUES(updated_at)`,
+			ev.UserID, ev.ProjectID, day, model, connID,
+			turns, interrupted, ev.PromptTokens, ev.EvalTokens,
+			ev.EvalDurationNS, ev.LoadDurationNS, ev.TotalDurationNS,
+			ev.CompactionCount, relChecked, ev.ReliabilityRepairs, ev.ReliabilityIssues, now,
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, tc := range ev.ToolCalls {
+		toolName := strings.TrimSpace(tc.ToolName)
+		if toolName == "" {
+			continue
+		}
+		serverID := strings.TrimSpace(tc.ServerID)
+		tcConnID := strings.TrimSpace(tc.ConnectorID)
+		if tcConnID == "" {
+			tcConnID = connID
+		}
+		failed := IsToolCallFailure(tc)
+		var succ, fail int64
+		var lastErr string
+		if failed {
+			fail = 1
+			lastErr = truncateUsageError(tc.Error)
+			if lastErr == "" {
+				lastErr = truncateUsageError(tc.Status)
+			}
+		} else {
+			succ = 1
+		}
+		durMS := tc.DurationMS
+		if durMS < 0 {
+			durMS = 0
+		}
+		_, err := s.DB.ExecContext(ctx,
+			`INSERT INTO lma_usage_tool_rollups
+				(user_id, project_id, bucket_day, server_id, tool_name, connector_id, call_count, success_count, failure_count, total_duration_ms, last_error, updated_at)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+			 ON DUPLICATE KEY UPDATE
+				call_count = call_count + VALUES(call_count),
+				success_count = success_count + VALUES(success_count),
+				failure_count = failure_count + VALUES(failure_count),
+				total_duration_ms = total_duration_ms + VALUES(total_duration_ms),
+				last_error = IF(VALUES(last_error) <> '', VALUES(last_error), last_error),
+				updated_at = VALUES(updated_at)`,
+			ev.UserID, ev.ProjectID, day, serverID, toolName, tcConnID,
+			int64(1), succ, fail, durMS, lastErr, now,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s HostedStore) GetUsageStats(ctx context.Context, q UsageStatsQuery) (UsageStatsReport, error) {
+	q.UserID = strings.TrimSpace(q.UserID)
+	q.ProjectID = strings.TrimSpace(q.ProjectID)
+	if q.UserID == "" {
+		return UsageStatsReport{}, ErrInvalidInput
+	}
+
+	buildWhere := func() (string, []any) {
+		var clauses []string
+		var args []any
+		clauses = append(clauses, "user_id=?")
+		args = append(args, q.UserID)
+		if q.ProjectID != "" {
+			clauses = append(clauses, "project_id=?")
+			args = append(args, q.ProjectID)
+		}
+		if q.FromDay != "" {
+			clauses = append(clauses, "bucket_day>=?")
+			args = append(args, q.FromDay)
+		}
+		if q.ToDay != "" {
+			clauses = append(clauses, "bucket_day<=?")
+			args = append(args, q.ToDay)
+		}
+		return strings.Join(clauses, " AND "), args
+	}
+
+	where, args := buildWhere()
+	mRows, err := s.DB.QueryContext(ctx,
+		`SELECT user_id, project_id, bucket_day, model, connector_id, turns, interrupted_turns, prompt_tokens, eval_tokens, eval_duration_ns, load_duration_ns, total_duration_ns, compactions, reliability_checked, reliability_repairs, reliability_issues, updated_at
+		 FROM lma_usage_model_rollups WHERE `+where,
+		args...,
+	)
+	if err != nil {
+		return UsageStatsReport{}, err
+	}
+	defer mRows.Close()
+	var modelRollups []UsageModelRollup
+	for mRows.Next() {
+		var r UsageModelRollup
+		if err := mRows.Scan(
+			&r.UserID, &r.ProjectID, &r.BucketDay, &r.Model, &r.ConnectorID,
+			&r.Turns, &r.InterruptedTurns, &r.PromptTokens, &r.EvalTokens,
+			&r.EvalDurationNS, &r.LoadDurationNS, &r.TotalDurationNS,
+			&r.Compactions, &r.ReliabilityChecked, &r.ReliabilityRepairs, &r.ReliabilityIssues,
+			&r.UpdatedAt,
+		); err != nil {
+			return UsageStatsReport{}, err
+		}
+		modelRollups = append(modelRollups, r)
+	}
+	if err := mRows.Err(); err != nil {
+		return UsageStatsReport{}, err
+	}
+
+	tRows, err := s.DB.QueryContext(ctx,
+		`SELECT user_id, project_id, bucket_day, server_id, tool_name, connector_id, call_count, success_count, failure_count, total_duration_ms, last_error, updated_at
+		 FROM lma_usage_tool_rollups WHERE `+where,
+		args...,
+	)
+	if err != nil {
+		return UsageStatsReport{}, err
+	}
+	defer tRows.Close()
+	var toolRollups []UsageToolRollup
+	for tRows.Next() {
+		var r UsageToolRollup
+		if err := tRows.Scan(
+			&r.UserID, &r.ProjectID, &r.BucketDay, &r.ServerID, &r.ToolName, &r.ConnectorID,
+			&r.CallCount, &r.SuccessCount, &r.FailureCount, &r.TotalDurationMS, &r.LastError,
+			&r.UpdatedAt,
+		); err != nil {
+			return UsageStatsReport{}, err
+		}
+		toolRollups = append(toolRollups, r)
+	}
+	if err := tRows.Err(); err != nil {
+		return UsageStatsReport{}, err
+	}
+
+	return BuildUsageStatsReport(q, modelRollups, toolRollups), nil
+}
+
+func (s HostedStore) ClearUsageStats(ctx context.Context, userID, projectID string) error {
+	userID = strings.TrimSpace(userID)
+	projectID = strings.TrimSpace(projectID)
+	if userID == "" {
+		return ErrInvalidInput
+	}
+	if projectID != "" {
+		if _, err := s.DB.ExecContext(ctx, `DELETE FROM lma_usage_model_rollups WHERE user_id=? AND project_id=?`, userID, projectID); err != nil {
+			return err
+		}
+		if _, err := s.DB.ExecContext(ctx, `DELETE FROM lma_usage_tool_rollups WHERE user_id=? AND project_id=?`, userID, projectID); err != nil {
+			return err
+		}
+		return nil
+	}
+	if _, err := s.DB.ExecContext(ctx, `DELETE FROM lma_usage_model_rollups WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	if _, err := s.DB.ExecContext(ctx, `DELETE FROM lma_usage_tool_rollups WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	return nil
 }

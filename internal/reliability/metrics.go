@@ -13,6 +13,10 @@ type MetricsSnapshot struct {
 	ErrorsByCode             map[string]int64 `json:"errors_by_code"`
 	BudgetExceededTotal      int64            `json:"budget_exceeded_total"`
 	LatencyBucketsMS         map[string]int64 `json:"latency_buckets_ms"`
+	RetrievalByReason        map[string]int64 `json:"retrieval_by_reason,omitempty"`
+	RetrievalToolCallsTotal  int64            `json:"retrieval_tool_calls_total,omitempty"`
+	RetrievalFailuresTotal   int64            `json:"retrieval_failures_total,omitempty"`
+	ToolAvailabilityByReason map[string]int64 `json:"tool_availability_by_reason,omitempty"`
 }
 
 // MetricsObserver implements Observer with privacy-safe, bounded-label operational metrics.
@@ -23,6 +27,10 @@ type MetricsObserver struct {
 	errorsByCode             map[string]int64
 	budgetExceededTotal      int64
 	latencyBucketsMS         map[string]int64
+	retrievalByReason        map[string]int64
+	retrievalToolCallsTotal  int64
+	retrievalFailuresTotal   int64
+	toolAvailabilityByReason map[string]int64
 }
 
 // NewMetricsObserver creates a concurrency-safe MetricsObserver.
@@ -31,6 +39,8 @@ func NewMetricsObserver() *MetricsObserver {
 		evaluationsByModeOutcome: make(map[string]int64),
 		checksByValidatorStatus:  make(map[string]int64),
 		errorsByCode:             make(map[string]int64),
+		retrievalByReason:        make(map[string]int64),
+		toolAvailabilityByReason: make(map[string]int64),
 		latencyBucketsMS: map[string]int64{
 			"le_50":   0,
 			"le_250":  0,
@@ -80,6 +90,28 @@ func (m *MetricsObserver) OnEvaluationComplete(_ context.Context, meta EventMeta
 	}
 }
 
+// RecordRetrieval records privacy-safe bounded-label retrieval counters.
+func (m *MetricsObserver) RecordRetrieval(summary *RetrievalSummary) {
+	if m == nil || summary == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.retrievalByReason[boundedRetrievalReason(summary.Reason)]++
+	m.retrievalToolCallsTotal += int64(summary.ToolCalls)
+	m.retrievalFailuresTotal += int64(summary.Failures)
+}
+
+// RecordToolAvailability records privacy-safe bounded-label tool availability counters.
+func (m *MetricsObserver) RecordToolAvailability(summary *ToolAvailabilitySummary) {
+	if m == nil || summary == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.toolAvailabilityByReason[boundedToolAvailabilityReason(summary.Reason)]++
+}
+
 // Snapshot returns an isolated copy of current operational counters.
 func (m *MetricsObserver) Snapshot() MetricsSnapshot {
 	m.mu.Lock()
@@ -90,6 +122,31 @@ func (m *MetricsObserver) Snapshot() MetricsSnapshot {
 		ErrorsByCode:             cloneMap(m.errorsByCode),
 		BudgetExceededTotal:      m.budgetExceededTotal,
 		LatencyBucketsMS:         cloneMap(m.latencyBucketsMS),
+		RetrievalByReason:        cloneMap(m.retrievalByReason),
+		RetrievalToolCallsTotal:  m.retrievalToolCallsTotal,
+		RetrievalFailuresTotal:   m.retrievalFailuresTotal,
+		ToolAvailabilityByReason: cloneMap(m.toolAvailabilityByReason),
+	}
+}
+
+func boundedRetrievalReason(reason string) string {
+	switch reason {
+	case "acquired", "closed_source", "retrieval_disabled", "retrieval_denied", "no_eligible_tool",
+		"empty_results", "budget_exhausted", "retrieval_error", "unavailable_offline",
+		"no_evidence_gaps", "non_factual_profile", "canceled":
+		return reason
+	default:
+		return "other"
+	}
+}
+
+func boundedToolAvailabilityReason(reason string) string {
+	switch reason {
+	case "not_requested", "disabled", "unauthorized", "unavailable_offline",
+		"model_lacks_tool_calling", "exposed_not_invoked", "invocation_attempted_failed", "success":
+		return reason
+	default:
+		return "other"
 	}
 }
 

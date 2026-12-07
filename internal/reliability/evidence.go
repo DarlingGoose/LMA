@@ -47,17 +47,18 @@ func (k EvidenceKind) Valid() bool {
 type EvidenceOrigin string
 
 const (
-	OriginTool            EvidenceOrigin = "tool"
-	OriginCallerReference EvidenceOrigin = "caller_reference"
-	OriginUser            EvidenceOrigin = "user"
-	OriginMemory          EvidenceOrigin = "memory"
-	OriginModelOutput     EvidenceOrigin = "model_output"
+	OriginTool              EvidenceOrigin = "tool"
+	OriginVerifierRetrieval EvidenceOrigin = "verifier_retrieval"
+	OriginCallerReference   EvidenceOrigin = "caller_reference"
+	OriginUser              EvidenceOrigin = "user"
+	OriginMemory            EvidenceOrigin = "memory"
+	OriginModelOutput       EvidenceOrigin = "model_output"
 )
 
 // ValidForLedger reports whether o may be recorded as independent evidence.
 func (o EvidenceOrigin) ValidForLedger() bool {
 	switch o {
-	case OriginTool, OriginCallerReference, OriginUser, OriginMemory:
+	case OriginTool, OriginVerifierRetrieval, OriginCallerReference, OriginUser, OriginMemory:
 		return true
 	default:
 		return false
@@ -98,8 +99,10 @@ type FailedToolCall struct {
 // EvidenceInput is the raw input to EvidenceLedger.Add before server-side
 // ID assignment, sanitization, hashing, and UTF-8-safe bounding.
 type EvidenceInput struct {
+	Alias               string
 	Kind                EvidenceKind
 	Origin              EvidenceOrigin
+	GeneratorVisible    *bool
 	Scope               string
 	SourceURI           string
 	SourcePath          string
@@ -136,6 +139,7 @@ type EvidenceLedger struct {
 	clock        func() time.Time
 	items        []EvidenceItem
 	byID         map[string]int
+	aliasToID    map[string]string
 	dedupKeyToID map[string]string
 	failedCalls  []FailedToolCall
 	totalBytes   int
@@ -162,6 +166,7 @@ func NewEvidenceLedger(scope string, limits EvidenceLimits) *EvidenceLedger {
 		limits:       limits,
 		clock:        time.Now,
 		byID:         make(map[string]int),
+		aliasToID:    make(map[string]string),
 		dedupKeyToID: make(map[string]string),
 	}
 }
@@ -234,16 +239,57 @@ func (l *EvidenceLedger) Add(in EvidenceInput) (EvidenceItem, error) {
 	}
 	modelHash := sha256Hex(modelVisible)
 
+	sanitizedAlias := sanitizeAlias(in.Alias)
 	dedupKey := fmt.Sprintf("%s|%s|%s|%s", in.Kind, sanitizedURI, sanitizedPath, contentHash)
 	if existingID, ok := l.dedupKeyToID[dedupKey]; ok {
-		return l.items[l.byID[existingID]], nil
+		existing := l.items[l.byID[existingID]]
+		if sanitizedAlias != "" {
+			key := strings.ToLower(sanitizedAlias)
+			if _, exists := l.aliasToID[key]; !exists {
+				l.aliasToID[key] = existingID
+			}
+		}
+		return existing, nil
 	}
 
 	id := fmt.Sprintf("ev-%d", len(l.items)+1)
+	if sanitizedAlias != "" {
+		baseKey := strings.ToLower(sanitizedAlias)
+		if _, exists := l.aliasToID[baseKey]; exists {
+			// Deterministic collision handling: preserve caller label with a
+			// unique suffix while server-generated ID remains authoritative.
+			for suffix := 2; ; suffix++ {
+				candidate := fmt.Sprintf("%s#%d", sanitizedAlias, suffix)
+				candKey := strings.ToLower(candidate)
+				if _, taken := l.aliasToID[candKey]; !taken {
+					sanitizedAlias = candidate
+					l.aliasToID[candKey] = id
+					break
+				}
+			}
+		} else {
+			l.aliasToID[baseKey] = id
+		}
+	}
+
+	var genVisible *bool
+	if in.GeneratorVisible != nil {
+		v := *in.GeneratorVisible
+		genVisible = &v
+	} else if in.Origin == OriginVerifierRetrieval {
+		v := false
+		genVisible = &v
+	} else {
+		v := true
+		genVisible = &v
+	}
+
 	item := EvidenceItem{
 		ID:                  id,
+		Alias:               sanitizedAlias,
 		Kind:                in.Kind,
 		Origin:              in.Origin,
+		GeneratorVisible:    genVisible,
 		Scope:               l.scope,
 		SourceURI:           sanitizedURI,
 		SourcePath:          sanitizedPath,
@@ -269,6 +315,35 @@ func (l *EvidenceLedger) Add(in EvidenceInput) (EvidenceItem, error) {
 	l.items = append(l.items, item)
 	l.totalBytes += item.ContentBytes
 	return item, nil
+}
+
+// ResolveAlias maps a caller-supplied reference alias (case-insensitive) to its
+// authoritative server-generated ledger ID.
+func (l *EvidenceLedger) ResolveAlias(alias string) (string, bool) {
+	if l == nil {
+		return "", false
+	}
+	key := strings.ToLower(sanitizeAlias(alias))
+	if key == "" {
+		return "", false
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	id, ok := l.aliasToID[key]
+	return id, ok
+}
+
+func sanitizeAlias(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)
+	s = strings.TrimSpace(s)
+	if len(s) > 64 {
+		s, _ = TruncateUTF8(s, 64)
+	}
+	return s
 }
 
 // AddCallerReference records caller-supplied reference material with explicit

@@ -55,6 +55,7 @@ func newServeCommand() *cobra.Command {
 				BootstrapAdminUsername:     flags.GetString("bootstrap-admin-username"),
 				BootstrapAdminPassword:     flags.GetString("bootstrap-admin-password"),
 				BootstrapAdminPasswordFile: flags.GetString("bootstrap-admin-password-file"),
+				WorkEnabled:                flags.GetBool("work-enabled"),
 			})
 		},
 	}
@@ -80,11 +81,13 @@ func newServeCommand() *cobra.Command {
 	cmd.Flags().String("bootstrap-admin-username", "", "optional initial platform admin username created on startup if missing")
 	cmd.Flags().String("bootstrap-admin-password", "", "password for the bootstrap admin (prefer LMA_BOOTSTRAP_ADMIN_PASSWORD)")
 	cmd.Flags().String("bootstrap-admin-password-file", "", "path to file containing the bootstrap admin password")
+	cmd.Flags().Bool("work-enabled", true, "enable versioned Work workflow API endpoints")
 	for _, key := range []string{
 		"config", "listen", "public-url", "db-dsn", "rbac-database", "oauth-database",
 		"session-secret", "peer-secret", "pod-id", "peer-url",
 		"registration-mode", "allowed-usernames",
 		"bootstrap-admin-username", "bootstrap-admin-password", "bootstrap-admin-password-file",
+		"work-enabled",
 	} {
 		_ = flags.BindPFlag(key, cmd.Flags().Lookup(key))
 	}

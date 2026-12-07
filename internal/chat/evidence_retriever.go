@@ -1,0 +1,422 @@
+package chat
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
+
+	"github.com/DarlingGoose/lma/internal/reliability"
+	"github.com/google/uuid"
+)
+
+// ParseVerifierMCPReadTools parses a comma-separated server-owned allowlist of
+// MCP read-only retrieval tools (e.g. "docs__search=search,docs__fetch=fetch").
+// Only "search" and "fetch" actions are accepted; unknown entries are ignored.
+func ParseVerifierMCPReadTools(raw string) map[string]reliability.RetrievalAction {
+	out := make(map[string]reliability.RetrievalAction)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		alias := strings.TrimSpace(parts[0])
+		action := reliability.RetrievalAction(strings.ToLower(strings.TrimSpace(parts[1])))
+		if alias == "" || !strings.Contains(alias, "__") {
+			continue
+		}
+		if action != reliability.RetrievalActionSearch && action != reliability.RetrievalActionFetch {
+			continue
+		}
+		out[alias] = action
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// TrustedReadOnlyMCPCapability represents a server-verified, explicitly
+// authorized read-only MCP retrieval tool. Tool names or untrusted MCP hints
+// alone are never sufficient for authorization.
+type TrustedReadOnlyMCPCapability struct {
+	ServerID    string
+	ToolName    string
+	ConnectorID string
+	Action      reliability.RetrievalAction // RetrievalActionSearch or RetrievalActionFetch
+	Invoke      func(ctx context.Context, args map[string]any) (string, error)
+}
+
+// chatEvidenceRetriever adapts LMA's existing authorized built-in web tools
+// and explicitly trusted read-only MCP capabilities to reliability.EvidenceRetriever.
+// Unattended verifier-driven retrieval requires explicit "allow" policy (never
+// "ask", "deny", or "off") and strict scope/SSRF validation.
+type chatEvidenceRetriever struct {
+	svc                   *Service
+	tools                 map[string]allowedToolSpec
+	defs                  []map[string]any
+	deniedTools           map[string]bool
+	projectAllowedServers []string
+	activeConnectorID     string
+	trustedMCP            []TrustedReadOnlyMCPCapability
+	offline               bool
+}
+
+func (r chatEvidenceRetriever) Retrieve(ctx context.Context, auth reliability.AuthContext, req reliability.RetrievalRequest) (reliability.RetrievalResult, error) {
+	adapter := &ChatEvidenceRetriever{
+		Service:        r.svc,
+		AllowedSpecs:   r.tools,
+		DeniedTools:    r.deniedTools,
+		TrustedMCP:     r.trustedMCP,
+		Offline:        r.offline,
+		AllowRetrieval: true,
+		RequireAllow:   true,
+	}
+	return adapter.Retrieve(ctx, auth, req)
+}
+
+// ChatEvidenceRetriever implements reliability.EvidenceRetriever using LMA's
+// existing authorized built-in web_search/web_fetch handlers and explicitly
+// trusted read-only MCP capabilities. It operates independently of generator
+// native tool-calling support.
+type ChatEvidenceRetriever struct {
+	Service        *Service
+	AllowedSpecs   map[string]allowedToolSpec
+	DeniedTools    map[string]bool
+	TrustedMCP     []TrustedReadOnlyMCPCapability
+	Offline        bool
+	AllowRetrieval bool
+	RequireAllow   bool // When true, only policy=="allow" grants unattended retrieval ("ask" does not).
+
+	inProgress atomic.Bool
+}
+
+// Retrieve executes bounded, authorized read-only retrieval queries.
+func (r *ChatEvidenceRetriever) Retrieve(ctx context.Context, auth reliability.AuthContext, req reliability.RetrievalRequest) (reliability.RetrievalResult, error) {
+	var out reliability.RetrievalResult
+	if r == nil {
+		out.DeniedReason = "no_eligible_tool"
+		return out, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return out, reliability.WrapError(reliability.ErrCodeCanceled, "retrieval canceled", err)
+	}
+	// Prevent recursive verification/retrieval loops.
+	if !r.inProgress.CompareAndSwap(false, true) {
+		out.DeniedReason = "retrieval_denied"
+		return out, nil
+	}
+	defer r.inProgress.Store(false)
+
+	if req.ClosedSource {
+		out.DeniedReason = "closed_source"
+		return out, nil
+	}
+	// Enforce project/turn scope boundary: missing or cross-project grants fail closed.
+	if auth == nil || strings.TrimSpace(auth.ScopeID()) == "" || strings.TrimSpace(req.Scope) == "" || strings.TrimSpace(auth.ScopeID()) != strings.TrimSpace(req.Scope) {
+		out.DeniedReason = "unauthorized"
+		return out, nil
+	}
+	if r.Offline {
+		out.DeniedReason = "unavailable_offline"
+		return out, nil
+	}
+	if !r.AllowRetrieval {
+		out.DeniedReason = "retrieval_denied"
+		return out, nil
+	}
+
+	canWebSearch := r.isBuiltinAuthorized(BuiltinToolWebSearch)
+	canWebFetch := r.isBuiltinAuthorized(BuiltinToolWebFetch)
+	mcpSearch := r.findAuthorizedMCP(reliability.RetrievalActionSearch)
+	mcpFetch := r.findAuthorizedMCP(reliability.RetrievalActionFetch)
+
+	if !canWebSearch && !canWebFetch && mcpSearch == nil && mcpFetch == nil {
+		if r.anyRetrievalDenied() {
+			out.DeniedReason = "retrieval_denied"
+		} else {
+			out.DeniedReason = "no_eligible_tool"
+		}
+		return out, nil
+	}
+
+	maxCalls := req.MaxToolCalls
+	if maxCalls <= 0 {
+		out.DeniedReason = "budget_exhausted"
+		return out, nil
+	}
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = 16 * 1024
+	}
+	usedBytes := 0
+	noEligibleAny := false
+
+	for _, q := range req.Queries {
+		if out.ToolCallsUsed >= maxCalls || usedBytes >= maxBytes {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return out, reliability.WrapError(reliability.ErrCodeCanceled, "retrieval canceled", err)
+		}
+
+		switch q.Action {
+		case reliability.RetrievalActionFetch:
+			targetURL := strings.TrimSpace(q.URL)
+			if targetURL == "" {
+				continue
+			}
+			callID := "ret-" + uuid.NewString()
+			if canWebFetch && r.Service != nil {
+				out.ToolCallsUsed++
+				raw, err := r.Service.runBuiltinWebFetch(ctx, map[string]any{
+					"url":       targetURL,
+					"max_chars": min(maxBytes-usedBytes, 8000),
+				})
+				if err != nil {
+					out.Failures = append(out.Failures, reliability.RetrievalFailure{
+						CallID:       callID,
+						ServerID:     BuiltinServerID,
+						ToolName:     BuiltinToolWebFetch,
+						AttemptedURI: targetURL,
+						ReasonCode:   "fetch_failed",
+						Error:        err.Error(),
+					})
+					continue
+				}
+				bounded, _ := reliability.TruncateUTF8(raw, maxBytes-usedBytes)
+				if strings.TrimSpace(bounded) != "" {
+					usedBytes += len(bounded)
+					out.Observations = append(out.Observations, reliability.RetrievalObservation{
+						Kind:       reliability.EvidenceKindFetchedDocument,
+						Title:      extractTitleLine(bounded),
+						SourceURI:  targetURL,
+						ServerID:   BuiltinServerID,
+						ToolName:   BuiltinToolWebFetch,
+						ToolCallID: callID,
+						Content:    bounded,
+					})
+				}
+			} else if mcpFetch != nil {
+				if r.Service != nil {
+					if _, verr := r.Service.validatePublicWebURL(targetURL); verr != nil {
+						out.Failures = append(out.Failures, reliability.RetrievalFailure{
+							CallID:       callID,
+							ServerID:     mcpFetch.ServerID,
+							ToolName:     mcpFetch.ToolName,
+							ConnectorID:  mcpFetch.ConnectorID,
+							AttemptedURI: targetURL,
+							ReasonCode:   "ssrf_blocked",
+							Error:        verr.Error(),
+						})
+						continue
+					}
+				}
+				out.ToolCallsUsed++
+				raw, err := mcpFetch.Invoke(ctx, map[string]any{"url": targetURL})
+				if err != nil {
+					out.Failures = append(out.Failures, reliability.RetrievalFailure{
+						CallID:       callID,
+						ServerID:     mcpFetch.ServerID,
+						ToolName:     mcpFetch.ToolName,
+						ConnectorID:  mcpFetch.ConnectorID,
+						AttemptedURI: targetURL,
+						ReasonCode:   "mcp_fetch_failed",
+						Error:        err.Error(),
+					})
+					continue
+				}
+				bounded, _ := reliability.TruncateUTF8(raw, maxBytes-usedBytes)
+				if strings.TrimSpace(bounded) != "" {
+					usedBytes += len(bounded)
+					out.Observations = append(out.Observations, reliability.RetrievalObservation{
+						Kind:        reliability.EvidenceKindFetchedDocument,
+						Title:       extractTitleLine(bounded),
+						SourceURI:   targetURL,
+						ConnectorID: mcpFetch.ConnectorID,
+						ServerID:    mcpFetch.ServerID,
+						ToolName:    mcpFetch.ToolName,
+						ToolCallID:  callID,
+						Content:     bounded,
+					})
+				}
+			} else {
+				noEligibleAny = true
+			}
+
+		case reliability.RetrievalActionSearch:
+			queryStr := reliability.SanitizeSearchQuery(q.Query)
+			if queryStr == "" {
+				continue
+			}
+			callID := "ret-" + uuid.NewString()
+			if canWebSearch && r.Service != nil {
+				out.ToolCallsUsed++
+				raw, err := r.Service.runBuiltinWebSearch(ctx, map[string]any{
+					"query":       queryStr,
+					"max_results": 3,
+				})
+				if err != nil {
+					out.Failures = append(out.Failures, reliability.RetrievalFailure{
+						CallID:     callID,
+						ServerID:   BuiltinServerID,
+						ToolName:   BuiltinToolWebSearch,
+						ReasonCode: "search_failed",
+						Error:      err.Error(),
+					})
+					continue
+				}
+				obs := parseSearchObservations(raw, callID, BuiltinServerID, BuiltinToolWebSearch, "", maxBytes-usedBytes)
+				for _, o := range obs {
+					usedBytes += len(o.Content)
+					out.Observations = append(out.Observations, o)
+				}
+			} else if mcpSearch != nil {
+				out.ToolCallsUsed++
+				raw, err := mcpSearch.Invoke(ctx, map[string]any{"query": queryStr, "max_results": 3})
+				if err != nil {
+					out.Failures = append(out.Failures, reliability.RetrievalFailure{
+						CallID:      callID,
+						ServerID:    mcpSearch.ServerID,
+						ToolName:    mcpSearch.ToolName,
+						ConnectorID: mcpSearch.ConnectorID,
+						ReasonCode:  "mcp_search_failed",
+						Error:       err.Error(),
+					})
+					continue
+				}
+				obs := parseSearchObservations(raw, callID, mcpSearch.ServerID, mcpSearch.ToolName, mcpSearch.ConnectorID, maxBytes-usedBytes)
+				for _, o := range obs {
+					usedBytes += len(o.Content)
+					out.Observations = append(out.Observations, o)
+				}
+			} else {
+				noEligibleAny = true
+			}
+
+		default:
+			// Reject any unknown/non-read-only action (fail closed).
+			out.Failures = append(out.Failures, reliability.RetrievalFailure{
+				ReasonCode: "disallowed_action",
+				Error:      fmt.Sprintf("disallowed retrieval action %q", q.Action),
+			})
+		}
+	}
+
+	if out.ToolCallsUsed == 0 && noEligibleAny && out.DeniedReason == "" {
+		out.DeniedReason = "no_eligible_tool"
+	}
+	return out, nil
+}
+
+func (r *ChatEvidenceRetriever) isBuiltinAuthorized(toolName string) bool {
+	alias := BuiltinServerID + "__" + toolName
+	if r.DeniedTools[alias] {
+		return false
+	}
+	spec, ok := r.AllowedSpecs[alias]
+	if !ok {
+		return false
+	}
+	pol := strings.ToLower(strings.TrimSpace(spec.Policy))
+	if r.RequireAllow {
+		return pol == "allow"
+	}
+	return pol != "deny" && pol != "off"
+}
+
+func (r *ChatEvidenceRetriever) anyRetrievalDenied() bool {
+	if r.DeniedTools[BuiltinServerID+"__"+BuiltinToolWebSearch] || r.DeniedTools[BuiltinServerID+"__"+BuiltinToolWebFetch] {
+		return true
+	}
+	return false
+}
+
+func (r *ChatEvidenceRetriever) findAuthorizedMCP(action reliability.RetrievalAction) *TrustedReadOnlyMCPCapability {
+	for i := range r.TrustedMCP {
+		cap := &r.TrustedMCP[i]
+		if cap.Action != action || cap.Invoke == nil {
+			continue
+		}
+		alias := cap.ServerID + "__" + cap.ToolName
+		if r.DeniedTools[alias] {
+			continue
+		}
+		spec, ok := r.AllowedSpecs[alias]
+		if !ok {
+			continue
+		}
+		pol := strings.ToLower(strings.TrimSpace(spec.Policy))
+		if r.RequireAllow {
+			if pol != "allow" {
+				continue
+			}
+		} else if pol == "deny" || pol == "off" {
+			continue
+		}
+		return cap
+	}
+	return nil
+}
+
+func parseSearchObservations(raw, callID, serverID, toolName, connectorID string, maxBytes int) []reliability.RetrievalObservation {
+	if maxBytes <= 0 || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	// Preserve search results as EvidenceKindSearchSnippet (never promoted to full documents).
+	matches := searchResultRef.FindAllStringSubmatchIndex(raw, 5)
+	if len(matches) == 0 {
+		if strings.HasPrefix(strings.TrimSpace(raw), "No web search results found") {
+			return nil
+		}
+		bounded, _ := reliability.TruncateUTF8(strings.TrimSpace(raw), maxBytes)
+		if bounded == "" {
+			return nil
+		}
+		return []reliability.RetrievalObservation{{
+			Kind:        reliability.EvidenceKindSearchSnippet,
+			Title:       "Web search snippet",
+			ConnectorID: connectorID,
+			ServerID:    serverID,
+			ToolName:    toolName,
+			ToolCallID:  callID,
+			Content:     bounded,
+		}}
+	}
+
+	var out []reliability.RetrievalObservation
+	used := 0
+	for i, idx := range matches {
+		if used >= maxBytes {
+			break
+		}
+		start := idx[0]
+		end := len(raw)
+		if i+1 < len(matches) {
+			end = matches[i+1][0]
+		}
+		block := strings.TrimSpace(raw[start:end])
+		title := strings.TrimSpace(raw[idx[2]:idx[3]])
+		uri := strings.TrimSpace(raw[idx[4]:idx[5]])
+		bounded, _ := reliability.TruncateUTF8(block, maxBytes-used)
+		if strings.TrimSpace(bounded) == "" {
+			continue
+		}
+		used += len(bounded)
+		out = append(out, reliability.RetrievalObservation{
+			Kind:        reliability.EvidenceKindSearchSnippet,
+			Title:       title,
+			SourceURI:   uri,
+			ConnectorID: connectorID,
+			ServerID:    serverID,
+			ToolName:    toolName,
+			ToolCallID:  callID,
+			Content:     bounded,
+		})
+	}
+	return out
+}

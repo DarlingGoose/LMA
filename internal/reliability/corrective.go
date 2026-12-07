@@ -56,11 +56,13 @@ type AttemptRecord struct {
 // CorrectiveRequest supplies the initial draft, policy, and optional active
 // generator lease to Corrector.Resolve.
 type CorrectiveRequest struct {
-	Policy          Policy
-	Input           Input
-	GeneratorLease  AdmissionLease
-	ReextractClaims ClaimExtractor
-	AllowEscalation bool
+	Policy           Policy
+	Input            Input
+	GeneratorLease   AdmissionLease
+	ReextractClaims  ClaimExtractor
+	Retriever        EvidenceRetriever
+	ToolAvailability *ToolAvailabilitySummary
+	AllowEscalation  bool
 }
 
 // CorrectiveResult contains the final response, policy action, final report,
@@ -148,6 +150,30 @@ func (c *Corrector) Resolve(ctx context.Context, req CorrectiveRequest) (Correct
 
 	currentInput := req.Input
 	attemptNum := 0
+	seenQueries := make(map[string]bool)
+	retrievalSummary := &RetrievalSummary{
+		Policy: req.Policy.Retrieval,
+	}
+	if retrievalSummary.Policy == "" {
+		retrievalSummary.Policy = RetrievalDisabled
+	}
+
+	// Bounded verifier-driven active evidence acquisition (opt-in, read-only,
+	// works even when generator cannot perform native tool calling).
+	if req.Policy.Mode != ModeFast && req.Policy.Mode != ModeOff {
+		c.runActiveRetrieval(runCtx, req.Policy, &currentInput, tracker, req.Retriever, seenQueries, retrievalSummary)
+	}
+
+	finalizeReport := func() {
+		attachReportDiagnostics(&res.FinalReport, retrievalSummary, req.ToolAvailability, tracker)
+		u := tracker.Usage()
+		res.TotalUsage.RetrievalRounds = u.RetrievalRounds
+		res.TotalUsage.RetrievalToolCalls = u.RetrievalToolCalls
+		res.TotalUsage.RetrievalBytes = u.RetrievalBytes
+		res.FinalReport.Usage.RetrievalRounds = u.RetrievalRounds
+		res.FinalReport.Usage.RetrievalToolCalls = u.RetrievalToolCalls
+		res.FinalReport.Usage.RetrievalBytes = u.RetrievalBytes
+	}
 
 	// Initial evaluation.
 	attemptNum++
@@ -169,11 +195,13 @@ func (c *Corrector) Resolve(ctx context.Context, req CorrectiveRequest) (Correct
 		if CodeOf(evalErr) == ErrCodeModelUnavailable {
 			res.FallbackUnavailable = true
 		}
+		finalizeReport()
 		return res, evalErr
 	}
 
 	if action, done := terminalActionForOutcome(rep.Outcome); done {
 		res.Action = action
+		finalizeReport()
 		return res, nil
 	}
 
@@ -321,6 +349,12 @@ func (c *Corrector) Resolve(ctx context.Context, req CorrectiveRequest) (Correct
 			repairedInput.ClaimCoverageLimitations = appendUniqueString(repairedInput.ClaimCoverageLimitations, "unknown_token_usage")
 		}
 
+		// Optionally retrieve for genuinely new uncovered claims introduced by
+		// repair, strictly within the remaining cumulative turn budget.
+		if req.Policy.Mode != ModeFast && req.Policy.Mode != ModeOff && req.Policy.Retrieval != RetrievalDisabled && req.Retriever != nil {
+			c.runActiveRetrieval(runCtx, req.Policy, &repairedInput, tracker, req.Retriever, seenQueries, retrievalSummary)
+		}
+
 		// Revalidate repaired content under remaining cumulative budget.
 		attemptNum++
 		revalPolicy := req.Policy
@@ -340,6 +374,7 @@ func (c *Corrector) Resolve(ctx context.Context, req CorrectiveRequest) (Correct
 
 		if revalErr != nil {
 			res.Action = mapErrorToResolution(revalErr)
+			finalizeReport()
 			return res, revalErr
 		}
 
@@ -354,16 +389,20 @@ func (c *Corrector) Resolve(ctx context.Context, req CorrectiveRequest) (Correct
 			} else {
 				res.Action = ResolutionRepaired
 			}
+			finalizeReport()
 			return res, nil
 		case OutcomeAcceptedWithWarnings:
 			res.FinalResponse = repairedResp
 			res.Action = ResolutionWarned
+			finalizeReport()
 			return res, nil
 		case OutcomeAbstained:
 			res.Action = ResolutionAbstained
+			finalizeReport()
 			return res, nil
 		case OutcomeRejected:
 			res.Action = ResolutionRejected
+			finalizeReport()
 			return res, nil
 		}
 	}
@@ -374,6 +413,7 @@ func (c *Corrector) Resolve(ctx context.Context, req CorrectiveRequest) (Correct
 	} else {
 		res.Action = ResolutionRejected
 	}
+	finalizeReport()
 	return res, nil
 }
 
@@ -525,4 +565,310 @@ func accumulateUsage(dst *Usage, add Usage) {
 	dst.Tokens += add.Tokens
 	dst.EvidenceBytes += add.EvidenceBytes
 	dst.DurationMS += add.DurationMS
+	dst.RetrievalRounds += add.RetrievalRounds
+	dst.RetrievalToolCalls += add.RetrievalToolCalls
+	dst.RetrievalBytes += add.RetrievalBytes
+}
+
+func (c *Corrector) runActiveRetrieval(
+	ctx context.Context,
+	policy Policy,
+	in *Input,
+	tracker *BudgetTracker,
+	retriever EvidenceRetriever,
+	seenQueries map[string]bool,
+	summary *RetrievalSummary,
+) {
+	if in == nil || summary == nil {
+		return
+	}
+	profile := in.Profile
+	if profile == "" {
+		profile = policy.Profile
+	}
+	if profile == ProfileCreative {
+		summary.Reason = "non_factual_profile"
+		return
+	}
+	if IsClosedSourcePrompt(in.Prompt) || profile == ProfileSummary || profile == ProfileExtraction || profile == ProfileTranslation {
+		summary.Reason = "closed_source"
+		return
+	}
+	var existing []EvidenceItem
+	if in.Ledger != nil {
+		existing = in.Ledger.Items()
+	} else {
+		existing = in.Evidence
+	}
+	gaps := AssessEvidenceGaps(in.Claims, existing, profile)
+	if len(gaps) == 0 {
+		if summary.Reason == "" {
+			summary.Reason = "no_evidence_gaps"
+		}
+		return
+	}
+	summary.Eligible = true
+
+	if policy.Retrieval == "" || policy.Retrieval == RetrievalDisabled {
+		summary.Reason = "retrieval_disabled"
+		return
+	}
+	if retriever == nil {
+		summary.Reason = "no_eligible_tool"
+		return
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			summary.Reason = "canceled"
+			return
+		}
+		if err := tracker.CheckDuration(); err != nil {
+			summary.Reason = "budget_exhausted"
+			return
+		}
+		rem := tracker.Remaining()
+		if rem.MaxRetrievalRounds <= 0 || rem.MaxRetrievalToolCalls <= 0 || rem.MaxRetrievalEvidenceBytes <= 0 {
+			if summary.Results == 0 {
+				summary.Reason = "budget_exhausted"
+			}
+			return
+		}
+
+		if in.Ledger != nil {
+			existing = in.Ledger.Items()
+		} else {
+			existing = in.Evidence
+		}
+		gaps = AssessEvidenceGaps(in.Claims, existing, profile)
+		maxQ := min(rem.MaxRetrievalToolCalls, 3)
+		planned := PlanRetrievalQueries(in.Prompt, gaps, maxQ)
+		// A search snippet can locate a source but is not the source document.
+		// Spend one remaining call to fetch an eligible result before accepting
+		// topical snippet overlap as sufficient retrieval coverage.
+		hasRetrievedDocument := false
+		for _, ev := range existing {
+			if ev.Origin == OriginVerifierRetrieval && ev.Kind == EvidenceKindFetchedDocument {
+				hasRetrievedDocument = true
+				break
+			}
+		}
+		if summary.Results > 0 && rem.MaxRetrievalToolCalls > 0 && !hasRetrievedDocument {
+			for _, ev := range existing {
+				if ev.Kind != EvidenceKindSearchSnippet || ev.Origin != OriginVerifierRetrieval || ev.SourceURI == "" {
+					continue
+				}
+				uri, ok := SanitizeSourceURL(ev.SourceURI)
+				if !ok || seenQueries["fetch:"+strings.ToLower(uri)] {
+					continue
+				}
+				planned = append([]RetrievalQuery{{Action: RetrievalActionFetch, URL: uri, Priority: 90}}, planned...)
+				break
+			}
+		}
+		if len(planned) == 0 {
+			return
+		}
+		if len(planned) > maxQ {
+			planned = planned[:maxQ]
+		}
+		var fresh []RetrievalQuery
+		for _, q := range planned {
+			key := string(q.Action) + ":" + strings.ToLower(strings.TrimSpace(q.URL+q.Query))
+			if seenQueries[key] {
+				continue
+			}
+			seenQueries[key] = true
+			fresh = append(fresh, q)
+		}
+		if len(fresh) == 0 {
+			return
+		}
+
+		if err := tracker.ConsumeRetrievalRounds(1); err != nil {
+			if summary.Results == 0 {
+				summary.Reason = "budget_exhausted"
+			}
+			return
+		}
+		summary.Rounds++
+		summary.Attempts += len(fresh)
+
+		scope := ""
+		if in.Ledger != nil {
+			scope = in.Ledger.Scope()
+		} else if in.Auth != nil {
+			scope = in.Auth.ScopeID()
+		}
+
+		retRes, err := retriever.Retrieve(ctx, in.Auth, RetrievalRequest{
+			TurnID:       in.TurnID,
+			Scope:        scope,
+			Policy:       policy.Retrieval,
+			Queries:      fresh,
+			MaxToolCalls: rem.MaxRetrievalToolCalls,
+			MaxBytes:     rem.MaxRetrievalEvidenceBytes,
+			AlreadySeen:  seenQueries,
+		})
+		if retRes.ToolCallsUsed > 0 {
+			summary.ToolCalls += retRes.ToolCallsUsed
+			_ = tracker.ConsumeRetrievalToolCalls(retRes.ToolCallsUsed)
+		}
+		if in.Ledger == nil && (len(retRes.Observations) > 0 || len(retRes.Failures) > 0) {
+			in.Ledger = NewEvidenceLedger(scope, DefaultEvidenceLimits())
+		}
+		for _, fail := range retRes.Failures {
+			summary.Failures++
+			if in.Ledger != nil {
+				in.Ledger.RecordFailedCall(FailedToolCall{
+					CallID:      fail.CallID,
+					ServerID:    fail.ServerID,
+					ToolName:    fail.ToolName,
+					ConnectorID: fail.ConnectorID,
+					Error:       fail.ReasonCode,
+				})
+			}
+		}
+		if err != nil {
+			summary.Failures++
+			if summary.Results == 0 {
+				if CodeOf(err) == ErrCodeAuthDenied {
+					summary.Reason = "retrieval_denied"
+				} else if CodeOf(err) == ErrCodeCanceled || CodeOf(err) == ErrCodeDeadlineExceeded {
+					summary.Reason = "canceled"
+				} else {
+					summary.Reason = "retrieval_error"
+				}
+			}
+			return
+		}
+		if retRes.DeniedReason != "" {
+			if summary.Results == 0 {
+				summary.Reason = retRes.DeniedReason
+			}
+			return
+		}
+
+		addedThisRound := 0
+		for _, obs := range retRes.Observations {
+			if strings.TrimSpace(obs.Content) == "" {
+				continue
+			}
+			remBytes := tracker.Remaining().MaxRetrievalEvidenceBytes
+			if remBytes <= 0 {
+				if summary.Results == 0 {
+					summary.Reason = "budget_exhausted"
+				}
+				break
+			}
+			bounded, _ := TruncateUTF8(obs.Content, remBytes)
+			if strings.TrimSpace(bounded) == "" {
+				continue
+			}
+			kind := obs.Kind
+			if !kind.Valid() {
+				kind = EvidenceKindSearchSnippet
+			}
+			genVis := false
+			item, addErr := in.Ledger.Add(EvidenceInput{
+				Kind:                kind,
+				Origin:              OriginVerifierRetrieval,
+				GeneratorVisible:    &genVis,
+				Scope:               scope,
+				Title:               obs.Title,
+				SourceURI:           obs.SourceURI,
+				SourcePath:          obs.SourcePath,
+				ConnectorID:         obs.ConnectorID,
+				ServerID:            obs.ServerID,
+				ToolName:            obs.ToolName,
+				ToolCallID:          obs.ToolCallID,
+				RetrievedContent:    bounded,
+				ModelVisibleContent: bounded,
+			})
+			if addErr != nil {
+				if CodeOf(addErr) == ErrCodeBudgetExhausted {
+					summary.Reason = "budget_exhausted"
+					break
+				}
+				continue
+			}
+			_ = tracker.ConsumeRetrievalBytes(item.ContentBytes)
+			summary.Results++
+			summary.BytesAcquired += item.ContentBytes
+			summary.EvidenceIDs = appendUniqueString(summary.EvidenceIDs, item.ID)
+			addedThisRound++
+		}
+
+		if addedThisRound == 0 {
+			if summary.Results == 0 {
+				if summary.Failures > 0 {
+					summary.Reason = "retrieval_error"
+				} else {
+					summary.Reason = "empty_results"
+				}
+			}
+			return
+		}
+		summary.Reason = "acquired"
+	}
+}
+
+func attachReportDiagnostics(rep *Report, retrieval *RetrievalSummary, toolAvail *ToolAvailabilitySummary, tracker *BudgetTracker) {
+	if rep == nil {
+		return
+	}
+	if retrieval != nil && (retrieval.Policy != RetrievalDisabled || retrieval.Eligible || retrieval.Attempts > 0 || retrieval.Reason != "") {
+		cp := *retrieval
+		cp.EvidenceIDs = append([]string(nil), retrieval.EvidenceIDs...)
+		rep.Retrieval = &cp
+	}
+	if toolAvail != nil {
+		cp := *toolAvail
+		cp.ExposedTools = append([]string(nil), toolAvail.ExposedTools...)
+		rep.ToolAvailability = &cp
+	}
+	for _, ch := range rep.Checks {
+		if ch.Validator == ValidatorNameSemantic {
+			if ch.SubstantiveEvaluation != nil {
+				v := *ch.SubstantiveEvaluation
+				rep.SubstantiveEvaluation = &v
+			}
+			if ch.SourceFidelityOnly {
+				rep.SourceFidelityOnly = true
+			}
+			if ch.NoEvidenceReason != "" {
+				rep.NoEvidenceReason = ch.NoEvidenceReason
+			}
+		}
+	}
+	if rep.NoEvidenceReason != "" && retrieval != nil && retrieval.Reason != "" {
+		switch retrieval.Reason {
+		case "closed_source", "retrieval_disabled", "retrieval_denied", "no_eligible_tool", "empty_results", "budget_exhausted", "retrieval_error", "unavailable_offline":
+			rep.NoEvidenceReason = retrieval.Reason
+		}
+	}
+	if tracker != nil && tracker.Exceeded() {
+		rep.BudgetExceeded = true
+	}
+	rep.Issues = deduplicateIssues(rep.Issues)
+}
+
+func deduplicateIssues(issues []Issue) []Issue {
+	if len(issues) <= 1 {
+		return issues
+	}
+	seen := make(map[string]bool, len(issues))
+	out := make([]Issue, 0, len(issues))
+	for _, iss := range issues {
+		key := iss.Validator + "|" + iss.Code + "|" + iss.ClaimID + "|" + iss.Path
+		if iss.ClaimID == "" && iss.Path == "" {
+			key += "|" + iss.Message
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, iss)
+	}
+	return out
 }

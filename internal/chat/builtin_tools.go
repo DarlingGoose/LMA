@@ -89,6 +89,9 @@ func (s *Service) resolveBuiltinTools(requested []allowedToolSpec) ([]map[string
 		if spec.ServerID != BuiltinServerID {
 			continue
 		}
+		if pol := strings.ToLower(strings.TrimSpace(spec.Policy)); pol == "deny" || pol == "off" {
+			continue
+		}
 		switch spec.ToolName {
 		case BuiltinToolDocsSearch:
 			alias := BuiltinServerID + "__" + BuiltinToolDocsSearch

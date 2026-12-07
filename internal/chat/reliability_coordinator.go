@@ -43,11 +43,12 @@ func (d StreamDeliveryMode) Valid() bool {
 // TurnReliabilityRequest is the optional per-turn reliability configuration
 // accepted on HandleStreamTurn. Omitted fields inherit defaults (ModeOff).
 type TurnReliabilityRequest struct {
-	Mode                 *reliability.Mode    `json:"mode,omitempty"`
-	Profile              *reliability.Profile `json:"profile,omitempty"`
-	Delivery             StreamDeliveryMode   `json:"delivery,omitempty"`
-	Schema               json.RawMessage      `json:"schema,omitempty"`
-	StoreEvidenceContent bool                 `json:"store_evidence_content,omitempty"`
+	Mode                 *reliability.Mode            `json:"mode,omitempty"`
+	Profile              *reliability.Profile         `json:"profile,omitempty"`
+	Delivery             StreamDeliveryMode           `json:"delivery,omitempty"`
+	Schema               json.RawMessage              `json:"schema,omitempty"`
+	StoreEvidenceContent bool                         `json:"store_evidence_content,omitempty"`
+	Retrieval            *reliability.RetrievalPolicy `json:"retrieval,omitempty"`
 }
 
 // ResolveTurnReliability resolves the effective Policy and StreamDeliveryMode
@@ -67,8 +68,9 @@ func ResolveTurnReliability(req *TurnReliabilityRequest, server *reliability.Ser
 	}
 
 	reqOverride := &reliability.PolicyOverride{
-		Mode:    req.Mode,
-		Profile: req.Profile,
+		Mode:      req.Mode,
+		Profile:   req.Profile,
+		Retrieval: req.Retrieval,
 	}
 	pol, err := reliability.ResolvePolicy(reliability.PolicyLayers{
 		Request:        reqOverride,
@@ -255,25 +257,28 @@ func (o sseReliabilityObserver) OnEvaluationComplete(context.Context, reliabilit
 
 // FinalizeTurnInput supplies turn state to TurnFinalizationCoordinator.Finalize.
 type FinalizeTurnInput struct {
-	TurnID          string
-	ProjectID       string
-	Prompt          string
-	DraftContent    string
-	Model           string
-	ConnectorID     string
-	Policy          reliability.Policy
-	Delivery        StreamDeliveryMode
-	Schema          json.RawMessage
-	Ledger          *reliability.EvidenceLedger
-	LegacyRefs      []sourceRef
-	ToolRecords     []datastore.ToolCallRecord
-	GenerationUsage *datastore.TurnUsage
-	Interrupted     bool
-	InterruptReason string
-	PersistPolicy   datastore.ReliabilityPersistencePolicy
-	Auth            reliability.AuthContext
-	SendEvent       func(event string, payload map[string]any)
-	ActiveStream    *ActiveTurnStream
+	TurnID           string
+	ProjectID        string
+	Prompt           string
+	DraftContent     string
+	Model            string
+	ConnectorID      string
+	Policy           reliability.Policy
+	Delivery         StreamDeliveryMode
+	Schema           json.RawMessage
+	Ledger           *reliability.EvidenceLedger
+	CallerReferences []CallerReference
+	LegacyRefs       []sourceRef
+	ToolRecords      []datastore.ToolCallRecord
+	GenerationUsage  *datastore.TurnUsage
+	Interrupted      bool
+	InterruptReason  string
+	PersistPolicy    datastore.ReliabilityPersistencePolicy
+	Auth             reliability.AuthContext
+	SendEvent        func(event string, payload map[string]any)
+	ActiveStream     *ActiveTurnStream
+	ToolAvailability *reliability.ToolAvailabilitySummary
+	Retriever        reliability.EvidenceRetriever
 }
 
 // FinalizeTurnResult is the authoritative post-verification turn result.
@@ -295,6 +300,7 @@ type TurnFinalizationCoordinator struct {
 	Resolver  reliability.ModelResolver
 	Executor  reliability.ModelExecutor
 	Admission reliability.AdmissionController
+	Retriever reliability.EvidenceRetriever
 }
 
 // NewDefaultFinalizationCoordinator constructs a coordinator with built-in
@@ -396,6 +402,17 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 			Error:       tr.Error,
 		})
 	}
+	if in.Ledger == nil && len(in.CallerReferences) > 0 {
+		in.Ledger = reliability.NewEvidenceLedger(in.ProjectID, reliability.DefaultEvidenceLimits())
+	}
+	if len(in.CallerReferences) > 0 {
+		recordCallerReferences(in.Ledger, in.CallerReferences)
+	}
+	retriever := in.Retriever
+	if retriever == nil {
+		retriever = c.Retriever
+	}
+
 	extractor := reliability.DeterministicClaimExtractor{}
 	extracted, extractErr := extractor.Extract(ctx, in.DraftContent, in.Ledger)
 	if extractErr != nil {
@@ -405,8 +422,10 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 	validated, _ := reliability.ValidateClaims(in.DraftContent, extracted, in.Ledger)
 
 	corrOut, corrErr := corrector.Resolve(ctx, reliability.CorrectiveRequest{
-		Policy:          in.Policy,
-		ReextractClaims: extractor,
+		Policy:           in.Policy,
+		ReextractClaims:  extractor,
+		Retriever:        retriever,
+		ToolAvailability: in.ToolAvailability,
 		Input: reliability.Input{
 			TurnID:   in.TurnID,
 			Prompt:   in.Prompt,
@@ -514,10 +533,12 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 	}
 	var checkedClaims, omittedClaims *int
 	for _, check := range corrOut.FinalReport.Checks {
-		if check.Validator == reliability.ValidatorNameSemantic { checkedClaims, omittedClaims = check.CheckedClaims, check.OmittedClaims }
+		if check.Validator == reliability.ValidatorNameSemantic {
+			checkedClaims, omittedClaims = check.CheckedClaims, check.OmittedClaims
+		}
 	}
 
-	emit("verification_finished", map[string]any{
+	finishedPayload := map[string]any{
 		"version":              ReliabilityEventVersion,
 		"turn_id":              in.TurnID,
 		"mode":                 in.Policy.Mode,
@@ -535,7 +556,23 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 		"extracted_claims":     corrOut.FinalReport.ExtractedClaims,
 		"checked_claims":       checkedClaims,
 		"omitted_claims":       omittedClaims,
-	})
+	}
+	if corrOut.FinalReport.SubstantiveEvaluation != nil {
+		finishedPayload["substantive_evaluation"] = *corrOut.FinalReport.SubstantiveEvaluation
+	}
+	if corrOut.FinalReport.NoEvidenceReason != "" {
+		finishedPayload["no_evidence_reason"] = corrOut.FinalReport.NoEvidenceReason
+	}
+	if corrOut.FinalReport.SourceFidelityOnly {
+		finishedPayload["source_fidelity_only"] = true
+	}
+	if corrOut.FinalReport.Retrieval != nil {
+		finishedPayload["retrieval"] = corrOut.FinalReport.Retrieval
+	}
+	if corrOut.FinalReport.ToolAvailability != nil {
+		finishedPayload["tool_availability"] = corrOut.FinalReport.ToolAvailability
+	}
+	emit("verification_finished", finishedPayload)
 
 	combinedUsage := mergeTurnUsage(in.GenerationUsage, corrOut.TotalUsage)
 	rec := buildReliabilityRecord(&corrOut.FinalReport, in.Ledger, nil, in.PersistPolicy)

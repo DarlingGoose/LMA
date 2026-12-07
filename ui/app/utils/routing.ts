@@ -16,6 +16,7 @@ const DISALLOWED_REDIRECT_EXACT = new Set([
 
 const SAFE_LAST_VISITED_PREFIXES = [
   '/overview',
+  '/stats',
   '/devices',
   '/files',
   '/workspaces',

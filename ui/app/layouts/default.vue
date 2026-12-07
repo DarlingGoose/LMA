@@ -27,6 +27,7 @@ const toolNavItems = [
 ]
 
 const moreNavItems = [
+  { label: 'Usage & Stats', to: '/stats', icon: 'i-lucide-bar-chart-3' },
   { label: 'Settings', to: '/settings', icon: 'i-lucide-settings' },
   { label: 'Docs & guides', to: '/doc', icon: 'i-lucide-book-open' },
 ]
@@ -56,6 +57,7 @@ const accountMenuItems = computed(() => [
   [
     { label: 'Setup guide', icon: 'i-lucide-rocket', to: '/onboarding' },
     { label: 'Overview', icon: 'i-lucide-layout-dashboard', to: '/overview' },
+    { label: 'Usage & Stats', icon: 'i-lucide-bar-chart-3', to: '/stats' },
     { label: 'Settings', icon: 'i-lucide-settings', to: '/settings' },
     { label: 'Custom instructions', icon: 'i-lucide-sliders-horizontal', to: '/settings?tab=instructions' },
     { label: 'Sharing & Apps', icon: 'i-lucide-share-2', to: '/settings?tab=sharing' },

@@ -5,6 +5,69 @@ import (
 	"time"
 )
 
+// RetrievalPolicy controls verifier-driven read-only active evidence acquisition.
+type RetrievalPolicy string
+
+const (
+	RetrievalDisabled  RetrievalPolicy = "disabled"
+	RetrievalSelective RetrievalPolicy = "selective"
+	RetrievalRequired  RetrievalPolicy = "required"
+)
+
+// Valid reports whether r is a recognized RetrievalPolicy.
+func (r RetrievalPolicy) Valid() bool {
+	switch r {
+	case RetrievalDisabled, RetrievalSelective, RetrievalRequired:
+		return true
+	default:
+		return false
+	}
+}
+
+func retrievalPolicyRank(r RetrievalPolicy) int {
+	switch r {
+	case "", RetrievalDisabled:
+		return 0
+	case RetrievalSelective:
+		return 1
+	case RetrievalRequired:
+		return 2
+	default:
+		return -1
+	}
+}
+
+// ToolAvailabilitySummary is a privacy-safe diagnostic summary of effective
+// tool availability for a turn.
+type ToolAvailabilitySummary struct {
+	Reason             string   `json:"reason"`
+	Detail             string   `json:"detail,omitempty"`
+	ModelRoute         string   `json:"model_route,omitempty"`
+	ModelSupportsTools *bool    `json:"model_supports_tools,omitempty"`
+	RequestedCount     int      `json:"requested_count"`
+	AuthorizedCount    int      `json:"authorized_count"`
+	ExposedCount       int      `json:"exposed_count"`
+	InvokedCount       int      `json:"invoked_count"`
+	SucceededCount     int      `json:"succeeded_count"`
+	FailedCount        int      `json:"failed_count"`
+	ExposedTools       []string `json:"exposed_tools,omitempty"`
+}
+
+// RetrievalSummary is a privacy-safe telemetry summary of verifier-driven
+// active evidence acquisition, kept distinct from normal generator tool calls.
+type RetrievalSummary struct {
+	Policy        RetrievalPolicy `json:"policy"`
+	Eligible      bool            `json:"eligible"`
+	Reason        string          `json:"reason,omitempty"`
+	Rounds        int             `json:"rounds"`
+	Attempts      int             `json:"attempts"`
+	ToolCalls     int             `json:"tool_calls"`
+	Results       int             `json:"results"`
+	Failures      int             `json:"failures"`
+	BytesAcquired int             `json:"bytes_acquired"`
+	EvidenceIDs   []string        `json:"evidence_ids,omitempty"`
+}
+
 // Mode controls the level of reliability checking applied to a turn.
 // ModeOff disables extra reliability inference without disabling existing
 // security, authorization, or tool-approval checks.
@@ -211,8 +274,10 @@ type TextSpan struct {
 // reliability engine. Retrieved text is untrusted data, not instructions.
 type EvidenceItem struct {
 	ID                  string         `json:"id"`
+	Alias               string         `json:"alias,omitempty"`
 	Kind                EvidenceKind   `json:"kind,omitempty"`
 	Origin              EvidenceOrigin `json:"origin,omitempty"`
+	GeneratorVisible    *bool          `json:"generator_visible,omitempty"`
 	Scope               string         `json:"scope,omitempty"`
 	SourceURI           string         `json:"source_uri,omitempty"`
 	SourcePath          string         `json:"source_path,omitempty"`
@@ -284,62 +349,76 @@ type Issue struct {
 
 // Usage tracks cumulative resource consumption for a check or evaluation turn.
 type Usage struct {
-	ModelCalls    int   `json:"model_calls"`
-	Repairs       int   `json:"repairs"`
-	Tokens        int   `json:"tokens"`
-	EvidenceBytes int   `json:"evidence_bytes"`
-	DurationMS    int64 `json:"duration_ms"`
+	ModelCalls         int   `json:"model_calls"`
+	Repairs            int   `json:"repairs"`
+	Tokens             int   `json:"tokens"`
+	EvidenceBytes      int   `json:"evidence_bytes"`
+	DurationMS         int64 `json:"duration_ms"`
+	RetrievalRounds    int   `json:"retrieval_rounds,omitempty"`
+	RetrievalToolCalls int   `json:"retrieval_tool_calls,omitempty"`
+	RetrievalBytes     int   `json:"retrieval_bytes,omitempty"`
 }
 
 // CheckResult is the structured output of a single validator run.
 type CheckResult struct {
-	Validator       string      `json:"validator"`
-	Required        bool        `json:"required"`
-	Status          CheckStatus `json:"status"`
-	Summary         string      `json:"summary,omitempty"`
-	Issues          []Issue     `json:"issues,omitempty"`
-	CheckedScope    []string    `json:"checked_scope,omitempty"`
-	UncheckedScope  []string    `json:"unchecked_scope,omitempty"`
-	DurationMS      int64       `json:"duration_ms"`
-	ErrorCode       ErrorCode   `json:"error_code,omitempty"`
-	ErrorMessage    string      `json:"error_message,omitempty"`
-	Usage           Usage       `json:"usage"`
-	ModelUsed       *ModelRef   `json:"model_used,omitempty"`
-	Independent     bool        `json:"independent,omitempty"`
-	CheckedClaims   *int        `json:"checked_claims,omitempty"`
-	OmittedClaims   *int        `json:"omitted_claims,omitempty"`
-	VisibleEvidence *int        `json:"visible_evidence,omitempty"`
-	SupportedClaims *int `json:"supported_claims,omitempty"`
-	ContradictedClaims *int `json:"contradicted_claims,omitempty"`
-	UnsupportedClaims *int `json:"unsupported_claims,omitempty"`
-	UnknownClaims *int `json:"unknown_claims,omitempty"`
+	Validator             string      `json:"validator"`
+	Required              bool        `json:"required"`
+	Status                CheckStatus `json:"status"`
+	Summary               string      `json:"summary,omitempty"`
+	Issues                []Issue     `json:"issues,omitempty"`
+	CheckedScope          []string    `json:"checked_scope,omitempty"`
+	UncheckedScope        []string    `json:"unchecked_scope,omitempty"`
+	DurationMS            int64       `json:"duration_ms"`
+	ErrorCode             ErrorCode   `json:"error_code,omitempty"`
+	ErrorMessage          string      `json:"error_message,omitempty"`
+	Usage                 Usage       `json:"usage"`
+	ModelUsed             *ModelRef   `json:"model_used,omitempty"`
+	Independent           bool        `json:"independent,omitempty"`
+	SubstantiveEvaluation *bool       `json:"substantive_evaluation,omitempty"`
+	CheckedClaims         *int        `json:"checked_claims,omitempty"`
+	EvaluatedClaims       *int        `json:"evaluated_claims,omitempty"`
+	OmittedClaims         *int        `json:"omitted_claims,omitempty"`
+	VisibleEvidence       *int        `json:"visible_evidence,omitempty"`
+	SupportedClaims       *int        `json:"supported_claims,omitempty"`
+	ContradictedClaims    *int        `json:"contradicted_claims,omitempty"`
+	UnsupportedClaims     *int        `json:"unsupported_claims,omitempty"`
+	UnknownClaims         *int        `json:"unknown_claims,omitempty"`
+	AmbiguousClaims       *int        `json:"ambiguous_claims,omitempty"`
+	UnverifiableClaims    *int        `json:"unverifiable_claims,omitempty"`
+	NoEvidenceReason      string      `json:"no_evidence_reason,omitempty"`
+	SourceFidelityOnly    bool        `json:"source_fidelity_only,omitempty"`
 }
 
 // Report is the serializable record of a reliability evaluation run.
 type Report struct {
-	PolicyVersion   string        `json:"policy_version"`
-	Mode            Mode          `json:"mode"`
-	Profile         Profile       `json:"profile"`
-	Delivery        Delivery      `json:"delivery"`
-	Outcome         Outcome       `json:"outcome"`
-	FailureAction   FailureAction `json:"failure_action,omitempty"`
-	StartedAt       time.Time     `json:"started_at"`
-	CompletedAt     time.Time     `json:"completed_at"`
-	DurationMS      int64         `json:"duration_ms"`
-	Checks          []CheckResult `json:"checks"`
-	Issues          []Issue       `json:"issues,omitempty"`
-	CheckedScope    []string      `json:"checked_scope,omitempty"`
-	UncheckedScope  []string      `json:"unchecked_scope,omitempty"`
-	Usage           Usage         `json:"usage"`
-	BudgetExceeded  bool          `json:"budget_exceeded,omitempty"`
-	ErrorCode       ErrorCode     `json:"error_code,omitempty"`
-	ErrorMessage    string        `json:"error_message,omitempty"`
-	PlannedChecks   []string      `json:"planned_checks,omitempty"`
-	ExecutedChecks  []string      `json:"executed_checks,omitempty"`
-	SkippedChecks   []string      `json:"skipped_checks,omitempty"`
-	ExtractedClaims *int          `json:"extracted_claims,omitempty"`
-	ActionClaims *int `json:"action_claims,omitempty"`
-	ToolReceipts *int `json:"tool_receipts,omitempty"`
+	PolicyVersion         string                   `json:"policy_version"`
+	Mode                  Mode                     `json:"mode"`
+	Profile               Profile                  `json:"profile"`
+	Delivery              Delivery                 `json:"delivery"`
+	Outcome               Outcome                  `json:"outcome"`
+	FailureAction         FailureAction            `json:"failure_action,omitempty"`
+	StartedAt             time.Time                `json:"started_at"`
+	CompletedAt           time.Time                `json:"completed_at"`
+	DurationMS            int64                    `json:"duration_ms"`
+	Checks                []CheckResult            `json:"checks"`
+	Issues                []Issue                  `json:"issues,omitempty"`
+	CheckedScope          []string                 `json:"checked_scope,omitempty"`
+	UncheckedScope        []string                 `json:"unchecked_scope,omitempty"`
+	Usage                 Usage                    `json:"usage"`
+	BudgetExceeded        bool                     `json:"budget_exceeded,omitempty"`
+	ErrorCode             ErrorCode                `json:"error_code,omitempty"`
+	ErrorMessage          string                   `json:"error_message,omitempty"`
+	PlannedChecks         []string                 `json:"planned_checks,omitempty"`
+	ExecutedChecks        []string                 `json:"executed_checks,omitempty"`
+	SkippedChecks         []string                 `json:"skipped_checks,omitempty"`
+	ExtractedClaims       *int                     `json:"extracted_claims,omitempty"`
+	ActionClaims          *int                     `json:"action_claims,omitempty"`
+	ToolReceipts          *int                     `json:"tool_receipts,omitempty"`
+	SubstantiveEvaluation *bool                    `json:"substantive_evaluation,omitempty"`
+	NoEvidenceReason      string                   `json:"no_evidence_reason,omitempty"`
+	SourceFidelityOnly    bool                     `json:"source_fidelity_only,omitempty"`
+	Retrieval             *RetrievalSummary        `json:"retrieval,omitempty"`
+	ToolAvailability      *ToolAvailabilitySummary `json:"tool_availability,omitempty"`
 }
 
 // MarshalJSON produces stable JSON for persistence and API serialization.

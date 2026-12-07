@@ -253,6 +253,24 @@ func HandleLocalRPC(ctx context.Context, store *LocalStore, raw []byte) []byte {
 		if err = json.Unmarshal(req.Payload, &in); err == nil {
 			err = store.DeleteOAuthCredential(ctx, in.UserID, in.IntegrationKey)
 		}
+	case "record_usage_turn":
+		var in UsageTurnEvent
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			err = store.RecordUsageTurn(ctx, in)
+		}
+	case "get_usage_stats":
+		var in UsageStatsQuery
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.GetUsageStats(ctx, in)
+		}
+	case "clear_usage_stats":
+		var in struct {
+			UserID    string `json:"user_id"`
+			ProjectID string `json:"project_id"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			err = store.ClearUsageStats(ctx, in.UserID, in.ProjectID)
+		}
 	default:
 		return encodeRPCError("unsupported_op", "unknown data operation")
 	}
@@ -560,5 +578,22 @@ func (r RemoteStore) DeleteOAuthCredential(ctx context.Context, userID, integrat
 	return r.call(ctx, "delete_oauth_credential", authz.ChatWrite, map[string]string{
 		"user_id":         userID,
 		"integration_key": integrationKey,
+	}, nil)
+}
+
+func (r RemoteStore) RecordUsageTurn(ctx context.Context, ev UsageTurnEvent) error {
+	return r.call(ctx, "record_usage_turn", authz.ChatWrite, ev, nil)
+}
+
+func (r RemoteStore) GetUsageStats(ctx context.Context, q UsageStatsQuery) (UsageStatsReport, error) {
+	var out UsageStatsReport
+	err := r.call(ctx, "get_usage_stats", authz.ChatRead, q, &out)
+	return out, err
+}
+
+func (r RemoteStore) ClearUsageStats(ctx context.Context, userID, projectID string) error {
+	return r.call(ctx, "clear_usage_stats", authz.ChatWrite, map[string]string{
+		"user_id":    userID,
+		"project_id": projectID,
 	}, nil)
 }

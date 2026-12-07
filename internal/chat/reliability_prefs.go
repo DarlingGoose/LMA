@@ -230,8 +230,9 @@ func (s *Service) resolveScopedPreferences(
 			return ResolvedReliabilityPreferencesResponse{}, reliability.NewError(reliability.ErrCodeInvalidConfig, fmt.Sprintf("invalid stream delivery mode %q", reqOverride.Delivery))
 		}
 		reqLayer = &reliability.PolicyOverride{
-			Mode:    reqOverride.Mode,
-			Profile: reqOverride.Profile,
+			Mode:      reqOverride.Mode,
+			Profile:   reqOverride.Profile,
+			Retrieval: reqOverride.Retrieval,
 		}
 		reqDelivery = reqOverride.Delivery
 		reqSchema = reqOverride.Schema

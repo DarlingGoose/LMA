@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/DarlingGoose/lma/internal/reliability"
 )
 
 const CurrentSchemaVersion = 1
@@ -52,8 +54,10 @@ type ReliabilityPersistencePolicy struct {
 // evidence entry. Content is omitted unless explicitly enabled by retention policy.
 type EvidenceMetadata struct {
 	ID                string    `json:"id"`
+	Alias             string    `json:"alias,omitempty"`
 	Kind              string    `json:"kind"`
 	Origin            string    `json:"origin,omitempty"`
+	GeneratorVisible  *bool     `json:"generator_visible,omitempty"`
 	SourceURI         string    `json:"source_uri,omitempty"`
 	SourcePath        string    `json:"source_path,omitempty"`
 	Title             string    `json:"title,omitempty"`
@@ -70,39 +74,47 @@ type EvidenceMetadata struct {
 // ReliabilityRecord stores per-turn reliability metadata within the conversation's
 // selected hosted or local datastore boundary.
 type ReliabilityRecord struct {
-	PolicyVersion       string             `json:"policy_version"`
-	Mode                string             `json:"mode"`
-	Profile             string             `json:"profile,omitempty"`
-	Delivery            string             `json:"delivery,omitempty"`
-	Outcome             string             `json:"outcome,omitempty"`
-	FailureAction       string             `json:"failure_action,omitempty"`
-	BudgetExceeded      bool               `json:"budget_exceeded,omitempty"`
-	CheckedScope        []string           `json:"checked_scope,omitempty"`
-	UncheckedScope      []string           `json:"unchecked_scope,omitempty"`
-	Evidence            []EvidenceMetadata `json:"evidence,omitempty"`
-	FailedToolCalls     int                `json:"failed_tool_calls,omitempty"`
-	ClaimCount          int                `json:"claim_count,omitempty"`
-	IssueCount          int                `json:"issue_count,omitempty"`
-	DurationMS          int64              `json:"duration_ms,omitempty"`
-	ErrorCode           string             `json:"error_code,omitempty"`
-	PlannedChecks       []string           `json:"planned_checks,omitempty"`
-	ExecutedChecks      []string           `json:"executed_checks,omitempty"`
-	SkippedChecks       []string           `json:"skipped_checks,omitempty"`
-	ExtractedClaims     *int               `json:"extracted_claims,omitempty"`
-	ActionClaims        *int               `json:"action_claims,omitempty"`
-	ToolReceipts        *int               `json:"tool_receipts,omitempty"`
-	CheckedClaims       *int               `json:"checked_claims,omitempty"`
-	OmittedClaims       *int               `json:"omitted_claims,omitempty"`
-	VisibleEvidence     *int               `json:"visible_evidence,omitempty"`
-	SupportedClaims     *int               `json:"supported_claims,omitempty"`
-	ContradictedClaims  *int               `json:"contradicted_claims,omitempty"`
-	UnsupportedClaims   *int               `json:"unsupported_claims,omitempty"`
-	UnknownClaims       *int               `json:"unknown_claims,omitempty"`
-	VerifierModel       string             `json:"verifier_model,omitempty"`
-	SemanticIndependent *bool              `json:"semantic_independent,omitempty"`
-	ModelCalls          *int               `json:"model_calls,omitempty"`
-	Repairs             *int               `json:"repairs,omitempty"`
-	RecordedAt          time.Time          `json:"recorded_at,omitempty"`
+	PolicyVersion         string                               `json:"policy_version"`
+	Mode                  string                               `json:"mode"`
+	Profile               string                               `json:"profile,omitempty"`
+	Delivery              string                               `json:"delivery,omitempty"`
+	Outcome               string                               `json:"outcome,omitempty"`
+	FailureAction         string                               `json:"failure_action,omitempty"`
+	BudgetExceeded        bool                                 `json:"budget_exceeded,omitempty"`
+	CheckedScope          []string                             `json:"checked_scope,omitempty"`
+	UncheckedScope        []string                             `json:"unchecked_scope,omitempty"`
+	Evidence              []EvidenceMetadata                   `json:"evidence,omitempty"`
+	FailedToolCalls       int                                  `json:"failed_tool_calls,omitempty"`
+	ClaimCount            int                                  `json:"claim_count,omitempty"`
+	IssueCount            int                                  `json:"issue_count,omitempty"`
+	DurationMS            int64                                `json:"duration_ms,omitempty"`
+	ErrorCode             string                               `json:"error_code,omitempty"`
+	PlannedChecks         []string                             `json:"planned_checks,omitempty"`
+	ExecutedChecks        []string                             `json:"executed_checks,omitempty"`
+	SkippedChecks         []string                             `json:"skipped_checks,omitempty"`
+	ExtractedClaims       *int                                 `json:"extracted_claims,omitempty"`
+	ActionClaims          *int                                 `json:"action_claims,omitempty"`
+	ToolReceipts          *int                                 `json:"tool_receipts,omitempty"`
+	CheckedClaims         *int                                 `json:"checked_claims,omitempty"`
+	OmittedClaims         *int                                 `json:"omitted_claims,omitempty"`
+	VisibleEvidence       *int                                 `json:"visible_evidence,omitempty"`
+	SupportedClaims       *int                                 `json:"supported_claims,omitempty"`
+	ContradictedClaims    *int                                 `json:"contradicted_claims,omitempty"`
+	UnsupportedClaims     *int                                 `json:"unsupported_claims,omitempty"`
+	UnknownClaims         *int                                 `json:"unknown_claims,omitempty"`
+	VerifierModel         string                               `json:"verifier_model,omitempty"`
+	SemanticIndependent   *bool                                `json:"semantic_independent,omitempty"`
+	ModelCalls            *int                                 `json:"model_calls,omitempty"`
+	Repairs               *int                                 `json:"repairs,omitempty"`
+	Retrieval             *reliability.RetrievalSummary        `json:"retrieval,omitempty"`
+	ToolAvailability      *reliability.ToolAvailabilitySummary `json:"tool_availability,omitempty"`
+	SubstantiveEvaluation *bool                                `json:"substantive_evaluation,omitempty"`
+	NoEvidenceReason      string                               `json:"no_evidence_reason,omitempty"`
+	SourceFidelityOnly    bool                                 `json:"source_fidelity_only,omitempty"`
+	EvaluatedClaims       *int                                 `json:"evaluated_claims,omitempty"`
+	AmbiguousClaims       *int                                 `json:"ambiguous_claims,omitempty"`
+	UnverifiableClaims    *int                                 `json:"unverifiable_claims,omitempty"`
+	RecordedAt            time.Time                            `json:"recorded_at,omitempty"`
 }
 
 type TurnUsage struct {
@@ -217,7 +229,150 @@ type RetentionPolicy struct {
 	MemoryAutoConfirm    bool      `json:"memory_auto_confirm"`
 	MemoryExtractorModel string    `json:"memory_extractor_model,omitempty"`
 	MemoryEmbeddingModel string    `json:"memory_embedding_model,omitempty"`
+	StatsOptIn           bool      `json:"stats_opt_in"`
+	StatsOverviewWidget  bool      `json:"stats_overview_widget"`
 	UpdatedAt            time.Time `json:"updated_at"`
+}
+
+// UsageTurnEvent is a compact, privacy-preserving usage record written only
+// when the user has opted into usage stats (RetentionPolicy.StatsOptIn == true).
+// Events are folded into daily rollups inside the user's selected datastore.
+type UsageTurnEvent struct {
+	UserID             string           `json:"user_id"`
+	ProjectID          string           `json:"project_id"`
+	OccurredAt         time.Time        `json:"occurred_at"`
+	Model              string           `json:"model,omitempty"`
+	ConnectorID        string           `json:"connector_id,omitempty"`
+	Interrupted        bool             `json:"interrupted,omitempty"`
+	PromptTokens       int64            `json:"prompt_tokens,omitempty"`
+	EvalTokens         int64            `json:"eval_tokens,omitempty"`
+	EvalDurationNS     int64            `json:"eval_duration_ns,omitempty"`
+	LoadDurationNS     int64            `json:"load_duration_ns,omitempty"`
+	TotalDurationNS    int64            `json:"total_duration_ns,omitempty"`
+	CompactionCount    int64            `json:"compaction_count,omitempty"`
+	ReliabilityChecked bool             `json:"reliability_checked,omitempty"`
+	ReliabilityRepairs int64            `json:"reliability_repairs,omitempty"`
+	ReliabilityIssues  int64            `json:"reliability_issues,omitempty"`
+	ToolCalls          []ToolCallRecord `json:"tool_calls,omitempty"`
+}
+
+type UsageModelRollup struct {
+	UserID             string    `json:"user_id"`
+	ProjectID          string    `json:"project_id"`
+	BucketDay          string    `json:"bucket_day"` // YYYY-MM-DD (UTC)
+	Model              string    `json:"model"`
+	ConnectorID        string    `json:"connector_id"`
+	Turns              int64     `json:"turns"`
+	InterruptedTurns   int64     `json:"interrupted_turns"`
+	PromptTokens       int64     `json:"prompt_tokens"`
+	EvalTokens         int64     `json:"eval_tokens"`
+	EvalDurationNS     int64     `json:"eval_duration_ns"`
+	LoadDurationNS     int64     `json:"load_duration_ns"`
+	TotalDurationNS    int64     `json:"total_duration_ns"`
+	Compactions        int64     `json:"compactions"`
+	ReliabilityChecked int64     `json:"reliability_checked"`
+	ReliabilityRepairs int64     `json:"reliability_repairs"`
+	ReliabilityIssues  int64     `json:"reliability_issues"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+type UsageToolRollup struct {
+	UserID          string    `json:"user_id"`
+	ProjectID       string    `json:"project_id"`
+	BucketDay       string    `json:"bucket_day"` // YYYY-MM-DD (UTC)
+	ServerID        string    `json:"server_id"`
+	ToolName        string    `json:"tool_name"`
+	ConnectorID     string    `json:"connector_id"`
+	CallCount       int64     `json:"call_count"`
+	SuccessCount    int64     `json:"success_count"`
+	FailureCount    int64     `json:"failure_count"`
+	TotalDurationMS int64     `json:"total_duration_ms"`
+	LastError       string    `json:"last_error,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type UsageStatsQuery struct {
+	UserID    string `json:"user_id"`
+	ProjectID string `json:"project_id,omitempty"` // empty = all projects for user
+	FromDay   string `json:"from_day,omitempty"`   // YYYY-MM-DD inclusive
+	ToDay     string `json:"to_day,omitempty"`     // YYYY-MM-DD inclusive
+}
+
+type UsageSummaryTotals struct {
+	Turns              int64   `json:"turns"`
+	InterruptedTurns   int64   `json:"interrupted_turns"`
+	PromptTokens       int64   `json:"prompt_tokens"`
+	EvalTokens         int64   `json:"eval_tokens"`
+	TotalTokens        int64   `json:"total_tokens"`
+	EvalDurationNS     int64   `json:"eval_duration_ns"`
+	LoadDurationNS     int64   `json:"load_duration_ns"`
+	TotalDurationNS    int64   `json:"total_duration_ns"`
+	AvgTokensPerSecond float64 `json:"avg_tokens_per_second"`
+	ToolCalls          int64   `json:"tool_calls"`
+	ToolSuccesses      int64   `json:"tool_successes"`
+	ToolFailures       int64   `json:"tool_failures"`
+	Compactions        int64   `json:"compactions"`
+	ReliabilityChecked int64   `json:"reliability_checked"`
+	ReliabilityRepairs int64   `json:"reliability_repairs"`
+	ReliabilityIssues  int64   `json:"reliability_issues"`
+}
+
+type UsageDailyPoint struct {
+	Day             string `json:"day"`
+	Turns           int64  `json:"turns"`
+	PromptTokens    int64  `json:"prompt_tokens"`
+	EvalTokens      int64  `json:"eval_tokens"`
+	TotalTokens     int64  `json:"total_tokens"`
+	TotalDurationNS int64  `json:"total_duration_ns"`
+	ToolCalls       int64  `json:"tool_calls"`
+	ToolFailures    int64  `json:"tool_failures"`
+}
+
+type UsageModelSummary struct {
+	Model              string  `json:"model"`
+	Turns              int64   `json:"turns"`
+	InterruptedTurns   int64   `json:"interrupted_turns"`
+	PromptTokens       int64   `json:"prompt_tokens"`
+	EvalTokens         int64   `json:"eval_tokens"`
+	TotalTokens        int64   `json:"total_tokens"`
+	EvalDurationNS     int64   `json:"eval_duration_ns"`
+	LoadDurationNS     int64   `json:"load_duration_ns"`
+	TotalDurationNS    int64   `json:"total_duration_ns"`
+	AvgTokensPerSecond float64 `json:"avg_tokens_per_second"`
+}
+
+type UsageDeviceSummary struct {
+	ConnectorID        string  `json:"connector_id"`
+	Turns              int64   `json:"turns"`
+	TotalTokens        int64   `json:"total_tokens"`
+	EvalDurationNS     int64   `json:"eval_duration_ns"`
+	TotalDurationNS    int64   `json:"total_duration_ns"`
+	AvgTokensPerSecond float64 `json:"avg_tokens_per_second"`
+}
+
+type UsageToolSummary struct {
+	ServerID        string  `json:"server_id"`
+	ToolName        string  `json:"tool_name"`
+	CallCount       int64   `json:"call_count"`
+	SuccessCount    int64   `json:"success_count"`
+	FailureCount    int64   `json:"failure_count"`
+	FailureRate     float64 `json:"failure_rate"`
+	AvgDurationMS   float64 `json:"avg_duration_ms"`
+	TotalDurationMS int64   `json:"total_duration_ms"`
+	LastError       string  `json:"last_error,omitempty"`
+}
+
+type UsageStatsReport struct {
+	Range       string               `json:"range,omitempty"`
+	ProjectID   string               `json:"project_id,omitempty"`
+	FromDay     string               `json:"from_day,omitempty"`
+	ToDay       string               `json:"to_day,omitempty"`
+	Totals      UsageSummaryTotals   `json:"totals"`
+	Daily       []UsageDailyPoint    `json:"daily"`
+	Models      []UsageModelSummary  `json:"models"`
+	Tools       []UsageToolSummary   `json:"tools"`
+	Devices     []UsageDeviceSummary `json:"devices"`
+	GeneratedAt time.Time            `json:"generated_at"`
 }
 
 type SearchQuery struct {
@@ -354,4 +509,8 @@ type Backend interface {
 	ListOAuthCredentials(ctx context.Context, userID string) ([]OAuthCredential, error)
 	UpsertOAuthCredential(ctx context.Context, cred OAuthCredential, expectedVersion int64) (OAuthCredential, error)
 	DeleteOAuthCredential(ctx context.Context, userID, integrationKey string) error
+
+	RecordUsageTurn(ctx context.Context, ev UsageTurnEvent) error
+	GetUsageStats(ctx context.Context, q UsageStatsQuery) (UsageStatsReport, error)
+	ClearUsageStats(ctx context.Context, userID, projectID string) error
 }

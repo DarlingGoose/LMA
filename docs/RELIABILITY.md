@@ -116,6 +116,43 @@ Required validators cannot be silently skipped: a skipped required check fails c
 - **Benchmark status**: Live multi-model benchmarks against local Ollama models are **unrun**; default chat policy remains `ModeOff` until quality and latency gates are evaluated and explicitly approved.
 - **Current limits**: Deterministic extraction is conservative and cannot prove complete claim recall. Model-assisted entailment remains fallible for paraphrases and derived arithmetic. User-supplied references have no independent truth guarantee. The evaluation fixture suite is a smoke and regression tool, not a statistically significant accuracy estimate.
 
+## Active Evidence Acquisition and Tool Availability Diagnostics (`REL-NEXT-01`)
+
+- **Tool availability diagnostics (`internal/chat/tool_diagnostics.go`)**:
+  - Every managed chat turn records privacy-safe capability diagnostics (`ToolAvailabilityDiagnostics` / `ToolAvailabilitySummary`) distinguishing `not_requested`, `disabled`, `unauthorized`, `unavailable_offline`, `model_lacks_tool_calling`, `exposed_not_invoked`, `invocation_attempted_failed`, and `success`.
+  - Runtime diagnostics are derived strictly from actual tool resolution, provider acceptance/rejection (`does not support tools`), and real dispatch outcomes — never inferred from assistant prose.
+  - `resolveBuiltinTools` enforces explicit `deny` and `off` policies; `SelectInitialTools` preserves authorized `web_fetch`/`web_search` definitions when prompts include URLs, domains, or web-lookup cues, even under small context windows.
+- **Extended source ingestion (`internal/chat/source_refs.go`, `internal/reliability/evidence.go`)**:
+  - Preserves existing fenced `reference`/`source`/`document` blocks and authorized attachment excerpts, and adds explicit structured `references` (`CallerReference`) on chat requests plus conservative parsing of clearly designated plain-prose reference labels (`[E1] ...`, `Source A: ...`, `Reference 1: ...`, and explicitly framed `Document:`/`Content:` pairs).
+  - Caller labels are stored as sanitized `Alias` metadata mapped deterministically to server-generated ledger IDs (`ev-1`, `ev-2`, ...), with deterministic collision handling (`E1#2`). Bare user assertions, blockquotes, fenced code examples, and prior assistant text are never promoted to authoritative evidence.
+- **Bounded active evidence acquisition (`internal/reliability/acquisition.go`, `internal/reliability/corrective.go`, `internal/chat/evidence_retriever.go`)**:
+  - Opt-in `RetrievalPolicy` (`disabled` default, `selective`, `required`) configurable via scoped preferences (`user`/`project`/`conversation`) and per-turn overrides, subject to `ServerConstraints` (`AllowExternalRetrieval`, `MaxRetrieval`, `MaxBudget`). `ModeOff` and `ModeFast` always clamp retrieval to `disabled`.
+  - Preset cumulative retrieval ceilings (opt-in): Balanced (`2` rounds, `3` tool calls, `16 KiB` new evidence), Strict (`4` rounds, `8` tool calls, `64 KiB` new evidence), tracked cumulatively in `BudgetTracker` across initial verification and post-repair revalidation without reset.
+  - Operates independently of generator native tool-calling support: when a small local model lacks tool calling (`model_lacks_tool_calling`), the orchestrator executes authorized read-only retrieval directly while the semantic critic remains strictly tool-free (`AllowTools: false`).
+  - Unattended verifier-driven retrieval requires explicit `allow` policy (never `ask`, `deny`, or `off`), enforces project/turn scope boundaries, respects closed-source/no-browse instructions (`IsClosedSourcePrompt`), applies `validatePublicWebURL` SSRF/DNS/redirect guards, redacts secrets/PII/private IPs from search queries (`SanitizeSearchQuery`), and requires server-owned classification for MCP read-only tools (`LMA_VERIFIER_MCP_READ_TOOLS="server__tool=search,server__fetch=fetch"`).
+  - Post-generation retrieved evidence is tagged with `OriginVerifierRetrieval` and `GeneratorVisible: false` (`critic-only` in UI) so reports never pretend the generator saw post-generation sources.
+- **Honest reporting and UI (`internal/reliability/validator_semantic.go`, `ui/app/components/ReliabilityReportCard.vue`)**:
+  - Distinguishes verdict assignment (`CheckedClaims`) from substantive model evaluation (`SubstantiveEvaluation`, `EvaluatedClaims`). A zero-model-call no-evidence early return is never labeled as a model-assisted self-check; reports surface `NoEvidenceReason`, `SourceFidelityOnly`, `Retrieval`, and `ToolAvailability` summaries while preserving unknown-coverage display for legacy reports.
+- **Configuration example (opt-in Balanced with selective retrieval)**:
+  ```json
+  {
+    "model": "qwen2.5:3b",
+    "content": "What changed in Go 1.24?",
+    "allowed_tools": [
+      { "server_id": "lma_builtin", "tool_name": "web_search", "policy": "allow" },
+      { "server_id": "lma_builtin", "tool_name": "web_fetch", "policy": "allow" }
+    ],
+    "reliability": {
+      "mode": "balanced",
+      "profile": "factual",
+      "retrieval": "selective"
+    }
+  }
+  ```
+
+- **Manual local check**: Set Reliability to Balanced and Active evidence retrieval to Selective in Settings. In the chat Tools menu set Web Search and Web Page Fetch to Auto, select an online local model, then ask a dated release or API question. Inspect the `tool_availability` SSE event, the final reliability card's retrieval calls and evidence IDs, and the critic check. Repeat with both web tools Off, then with a model that rejects native tool definitions. The latter should still retrieve through the orchestration path when retrieval and web tools remain explicitly allowed. An MCP read capability additionally needs an operator classification such as `LMA_VERIFIER_MCP_READ_TOOLS="docs__search=search,docs__fetch=fetch"`, a current workspace grant, an Allow selection, a server tool policy allowing unattended use, and a registered read-only tool without confirmation or destructive hint.
+- **Remaining limits**: Search snippets are labeled as snippets; a promising public result may be fetched within the remaining call budget. Heuristic claim extraction and topical gap detection cannot prove complete factual coverage. MCP read-only hints are untrusted until combined with the operator classification and current grants. No live Ollama hardware or public-provider accuracy benchmark was run for this task. The full chat API integration suite uses local test infrastructure; real remote MCP behavior still requires an operator-side manual check.
+
 ## Corrective integration test status & release gate (2026-12-07)
 
 - **CI regression suite**:

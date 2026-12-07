@@ -97,6 +97,15 @@ watch(() => activeProjectId.value, (id, prevId) => {
         :label="hasOpenCode ? 'Coding session' : 'Set up OpenCode'"
       />
       <UButton to="/settings" size="xs" color="neutral" variant="outline" icon="i-lucide-settings" label="Settings" />
+      <UButton
+        v-if="retention?.stats_opt_in"
+        to="/stats"
+        size="xs"
+        color="neutral"
+        variant="outline"
+        icon="i-lucide-bar-chart-3"
+        label="Usage stats"
+      />
     </div>
 
     <!-- Getting started checklist -->
@@ -106,6 +115,9 @@ watch(() => activeProjectId.value, (id, prevId) => {
       @hide="hideChecklist"
       @show="showChecklist"
     />
+
+    <!-- Optional workspace usage stats card -->
+    <OverviewUsageCard :retention="retention" />
 
     <!-- Main dashboard grid -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
