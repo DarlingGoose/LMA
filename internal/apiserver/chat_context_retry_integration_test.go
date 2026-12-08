@@ -72,10 +72,11 @@ func TestChatAutoRetryOnContextLimitIncreaseAndCompact(t *testing.T) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 
-			var sysPrompt, lastUser string
+			var lastUser string
+			hasSummaryReference := false
 			for _, m := range req.Messages {
-				if m.Role == "system" {
-					sysPrompt = m.Content
+				if m.Role == "assistant" && strings.Contains(m.Content, "[COMPACTED CONVERSATION REFERENCE") {
+					hasSummaryReference = true
 				}
 				if m.Role == "user" {
 					lastUser = m.Content
@@ -95,9 +96,9 @@ func TestChatAutoRetryOnContextLimitIncreaseAndCompact(t *testing.T) {
 				return
 			}
 
-			// Scenario 2: Already at max context (8192); require compaction so <= 4 messages remain.
+			// Scenario 2: Already at max context (8192); require compacted history.
 			if strings.Contains(lastUser, "NEED_COMPACT_AT_MAX") {
-				if len(req.Messages) > 4 || !strings.Contains(sysPrompt, "Conversation summary up to previous checkpoint:") {
+				if len(req.Messages) > 5 || !hasSummaryReference {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusBadRequest)
 					_, _ = w.Write([]byte(`{"error":"prompt is too long for context window"}`))
@@ -105,9 +106,9 @@ func TestChatAutoRetryOnContextLimitIncreaseAndCompact(t *testing.T) {
 				}
 			}
 
-			// Scenario 3: Require BOTH num_ctx >= 8192 AND compaction (<= 4 messages).
+			// Scenario 3: Require BOTH num_ctx >= 8192 AND compacted history.
 			if strings.Contains(lastUser, "NEED_GROW_THEN_COMPACT") {
-				if req.Options.NumCtx < 8192 || len(req.Messages) > 4 || !strings.Contains(sysPrompt, "Conversation summary up to previous checkpoint:") {
+				if req.Options.NumCtx < 8192 || len(req.Messages) > 5 || !hasSummaryReference {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusBadRequest)
 					_, _ = w.Write([]byte(`{"error":"context length exceeded"}`))

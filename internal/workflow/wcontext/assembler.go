@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/contextsize"
 	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/tunnel"
@@ -20,11 +21,14 @@ const (
 // TokenBudget defines explicit token reservations for a model call so mandatory
 // system/schema/tool/output tokens are never starved.
 type TokenBudget struct {
-	TotalContextTokens int `json:"total_context_tokens"`
-	ReserveSystem      int `json:"reserve_system"`
-	ReserveSchema      int `json:"reserve_schema"`
-	ReserveTools       int `json:"reserve_tools"`
-	ReserveOutput      int `json:"reserve_output"`
+	Model                  string  `json:"model,omitempty"`
+	TotalContextTokens     int     `json:"total_context_tokens"`
+	EffectiveContextTokens int     `json:"effective_context_tokens,omitempty"`
+	ReserveSystem          int     `json:"reserve_system"`
+	ReserveSchema          int     `json:"reserve_schema"`
+	ReserveTools           int     `json:"reserve_tools"`
+	ReserveOutput          int     `json:"reserve_output"`
+	SafetyMargin           float64 `json:"safety_margin,omitempty"`
 }
 
 // BudgetForModel derives a conservative TokenBudget using internal/contextsize.
@@ -47,6 +51,7 @@ func BudgetForModel(caps *tunnel.Capabilities, modelName string, reserveSystem, 
 		reserveOutput = 1024
 	}
 	return TokenBudget{
+		Model:              modelName,
 		TotalContextTokens: total,
 		ReserveSystem:      reserveSystem,
 		ReserveSchema:      reserveSchema,
@@ -58,11 +63,22 @@ func BudgetForModel(caps *tunnel.Capabilities, modelName string, reserveSystem, 
 // AvailableInputTokens returns the tokens available for objective, constraints,
 // ancestor outputs, evidence, and working memory.
 func (b TokenBudget) AvailableInputTokens() int {
-	avail := b.TotalContextTokens - b.ReserveSystem - b.ReserveSchema - b.ReserveTools - b.ReserveOutput
-	if avail < 0 {
+	window := b.TotalContextTokens
+	if b.EffectiveContextTokens > 0 {
+		window = b.EffectiveContextTokens
+	}
+	margin := b.SafetyMargin
+	if margin == 0 {
+		margin = .05
+	}
+	budget, err := compaction.Calculate(b.Model, compaction.Policy{
+		EffectiveWindow: window, AdvertisedWindow: b.TotalContextTokens,
+		OutputReservation: b.ReserveOutput, SafetyMargin: margin,
+	}, compaction.Parts{MessageFormattingTokens: b.ReserveSystem + b.ReserveSchema + b.ReserveTools}, compaction.DefaultCounters)
+	if err != nil {
 		return 0
 	}
-	return avail
+	return budget.HistoryCapacity
 }
 
 // AssembleRequest supplies scoped inputs for assembling a single task's context.
@@ -102,13 +118,7 @@ func NeutralizeUntrusted(label, content string) string {
 	return fmt.Sprintf("%s source=%q>>>\n%s\n%s", untrustedOpenTag, label, safe, untrustedCloseTag)
 }
 
-func estimateTokens(s string) int {
-	if len(s) == 0 {
-		return 0
-	}
-	// Conservative ~4 bytes/token heuristic.
-	return (len(s) + 3) / 4
-}
+func estimateTokens(s string) int { return compaction.ConservativeCounter{}.Count(s) }
 
 // Assemble constructs a compact, grounded, injection-safe context strictly
 // scoped to req.Task. Mandatory objective and constraints are NEVER silently

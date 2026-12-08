@@ -15,6 +15,7 @@ const props = defineProps<{
   disabled?: boolean
   pendingFollowUps: PendingFollowUp[]
   queuePaused?: boolean
+  queueAvailable?: boolean
   draftAttachments: AttachmentRef[]
   effectiveInstructionsPreview?: string
   prefillPrompt?: string
@@ -221,6 +222,7 @@ function handleSubmit() {
   }
 
   if (props.streaming) {
+    if (!props.queueAvailable) return
     emit('queueFollowUp', text)
   } else {
     emit('send', text)
@@ -405,6 +407,7 @@ async function handleTrayUpload(ev: Event) {
 
 defineExpose({
   focus: () => textareaRef.value?.focus(),
+  restoreDraft: (text: string) => { draft.value = text },
 })
 </script>
 
@@ -478,7 +481,7 @@ defineExpose({
                 color="neutral"
                 variant="ghost"
                 icon="i-lucide-arrow-up"
-                :disabled="idx === 0"
+                :disabled="idx === 0 || item.status === 'sending'"
                 aria-label="Move follow-up earlier"
                 @click="emit('moveFollowUp', idx, -1)"
               />
@@ -487,7 +490,7 @@ defineExpose({
                 color="neutral"
                 variant="ghost"
                 icon="i-lucide-arrow-down"
-                :disabled="idx === pendingFollowUps.length - 1"
+                :disabled="idx === pendingFollowUps.length - 1 || item.status === 'sending'"
                 aria-label="Move follow-up later"
                 @click="emit('moveFollowUp', idx, 1)"
               />
@@ -496,6 +499,7 @@ defineExpose({
                 color="neutral"
                 variant="ghost"
                 icon="i-lucide-pencil"
+                :disabled="item.status === 'sending'"
                 aria-label="Edit queued follow-up"
                 @click="startEdit(item)"
               />
@@ -504,6 +508,7 @@ defineExpose({
                 color="error"
                 variant="ghost"
                 icon="i-lucide-trash-2"
+                :disabled="item.status === 'sending'"
                 aria-label="Remove queued follow-up"
                 @click="emit('removeFollowUp', item.id)"
               />
@@ -761,7 +766,7 @@ defineExpose({
           enterkeyhint="send"
           :disabled="disabled"
           :placeholder="streaming
-            ? 'Queue follow-up…'
+            ? (queueAvailable ? 'Queue follow-up…' : 'Queue unavailable while storage is offline')
             : 'Message your local model…'"
           aria-label="Chat message composer"
           class="flex-1 w-full resize-none bg-transparent py-1 sm:py-0 text-base sm:text-sm leading-snug text-default placeholder:text-dimmed focus:outline-none max-h-32 overflow-y-auto sm:min-h-[2.75rem]"
@@ -787,7 +792,7 @@ defineExpose({
             type="submit"
             color="primary"
             size="xs"
-            :disabled="!draft.trim() || disabled"
+            :disabled="!draft.trim() || disabled || (streaming && !queueAvailable)"
             :icon="streaming ? 'i-lucide-list-plus' : 'i-lucide-arrow-up'"
             :aria-label="streaming ? 'Queue follow-up' : 'Send message'"
             class="rounded-full"
@@ -888,7 +893,7 @@ defineExpose({
             type="submit"
             color="primary"
             size="sm"
-            :disabled="!draft.trim() || disabled"
+            :disabled="!draft.trim() || disabled || (streaming && !queueAvailable)"
             :icon="streaming ? 'i-lucide-list-plus' : 'i-lucide-send'"
             :label="streaming ? 'Queue follow-up' : 'Send'"
           />

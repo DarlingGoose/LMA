@@ -38,6 +38,8 @@ type localSnapshot struct {
 	Conversations     map[string]Conversation           `json:"conversations"`
 	Messages          map[string][]Message              `json:"messages"`
 	Checkpoints       map[string][]CompactionCheckpoint `json:"checkpoints"`
+	CheckpointHeads   map[string]string                 `json:"checkpoint_heads,omitempty"`
+	ToolOutputs       map[string]ToolOutputArtifact     `json:"tool_outputs,omitempty"`
 	Instructions      map[string]UserInstructions       `json:"instructions"`
 	Memories          map[string]MemoryRecord           `json:"memories"`
 	Retention         map[string]RetentionPolicy        `json:"retention"`
@@ -52,6 +54,8 @@ func newEmptySnapshot() localSnapshot {
 		Conversations:     make(map[string]Conversation),
 		Messages:          make(map[string][]Message),
 		Checkpoints:       make(map[string][]CompactionCheckpoint),
+		CheckpointHeads:   make(map[string]string),
+		ToolOutputs:       make(map[string]ToolOutputArtifact),
 		Instructions:      make(map[string]UserInstructions),
 		Memories:          make(map[string]MemoryRecord),
 		Retention:         make(map[string]RetentionPolicy),
@@ -64,14 +68,14 @@ func newEmptySnapshot() localSnapshot {
 // LocalStore is a single-writer, ACID, optionally AES-256-GCM encrypted local
 // private data store owned by the user's CLI process.
 type LocalStore struct {
-	mu           sync.RWMutex
-	storageDir   string
-	dbPath       string
-	lockPath     string
-	encKey       []byte
-	data         localSnapshot
-	searchIndex  map[string]map[string]struct{} // token -> set of "convID|msgID"
-	closed       bool
+	mu          sync.RWMutex
+	storageDir  string
+	dbPath      string
+	lockPath    string
+	encKey      []byte
+	data        localSnapshot
+	searchIndex map[string]map[string]struct{} // token -> set of "convID|msgID"
+	closed      bool
 }
 
 func OpenLocalStore(storageDir string, encKey []byte) (*LocalStore, error) {
@@ -546,6 +550,12 @@ func (ls *LocalStore) deleteConversationLocked(convID string) DeleteReport {
 	delete(ls.data.Conversations, convID)
 	delete(ls.data.Messages, convID)
 	delete(ls.data.Checkpoints, convID)
+	for id, output := range ls.data.ToolOutputs {
+		if output.ConversationID == convID {
+			delete(ls.data.ToolOutputs, id)
+		}
+	}
+	delete(ls.data.CheckpointHeads, convID)
 	for id, mem := range ls.data.Memories {
 		if mem.SourceConversationID == convID && !mem.RetainOnChatDelete {
 			delete(ls.data.Memories, id)
@@ -752,17 +762,31 @@ func (ls *LocalStore) SaveCheckpoint(_ context.Context, cp CompactionCheckpoint)
 	existing := ls.data.Checkpoints[cp.ConversationID]
 	for _, e := range existing {
 		if e.CoveredUntilMessageID != "" && e.CoveredUntilMessageID == cp.CoveredUntilMessageID {
+			if ls.data.CheckpointHeads == nil {
+				ls.data.CheckpointHeads = make(map[string]string)
+			}
+			ls.data.CheckpointHeads[cp.ConversationID] = e.ID
+			if err := ls.saveLocked(); err != nil {
+				return CompactionCheckpoint{}, err
+			}
 			return e, nil
 		}
 	}
 	if cp.ID == "" {
 		cp.ID = uuid.NewString()
 	}
+	if cp.FormatVersion == 0 {
+		cp.FormatVersion = 1
+	}
 	cp.Version = len(existing) + 1
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = time.Now().UTC()
 	}
 	ls.data.Checkpoints[cp.ConversationID] = append(existing, cp)
+	if ls.data.CheckpointHeads == nil {
+		ls.data.CheckpointHeads = make(map[string]string)
+	}
+	ls.data.CheckpointHeads[cp.ConversationID] = cp.ID
 	if err := ls.saveLocked(); err != nil {
 		return CompactionCheckpoint{}, err
 	}
@@ -780,6 +804,94 @@ func (ls *LocalStore) ListCheckpoints(_ context.Context, projectID, convID strin
 	out := make([]CompactionCheckpoint, len(cps))
 	copy(out, cps)
 	return out, nil
+}
+
+func (ls *LocalStore) GetActiveCheckpoint(_ context.Context, projectID, convID string) (*CompactionCheckpoint, error) {
+	ls.mu.RLock()
+	defer ls.mu.RUnlock()
+	conv, ok := ls.data.Conversations[convID]
+	if !ok || conv.ProjectID != projectID {
+		return nil, ErrNotFound
+	}
+	cps := ls.data.Checkpoints[convID]
+	if len(cps) == 0 {
+		return nil, nil
+	}
+	head := ls.data.CheckpointHeads[convID]
+	if head != "" {
+		for _, cp := range cps {
+			if cp.ID == head {
+				copy := cp
+				return &copy, nil
+			}
+		}
+	}
+	copy := cps[len(cps)-1]
+	return &copy, nil
+}
+
+func (ls *LocalStore) SaveToolOutput(_ context.Context, output ToolOutputArtifact) (ToolOutputArtifact, error) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	conv, ok := ls.data.Conversations[output.ConversationID]
+	if !ok || conv.ProjectID != output.ProjectID || output.CallID == "" {
+		return ToolOutputArtifact{}, ErrInvalidInput
+	}
+	if output.ID == "" {
+		output.ID = uuid.NewString()
+	}
+	if output.CreatedAt.IsZero() {
+		output.CreatedAt = time.Now().UTC()
+	}
+	if ls.data.ToolOutputs == nil {
+		ls.data.ToolOutputs = make(map[string]ToolOutputArtifact)
+	}
+	if _, exists := ls.data.ToolOutputs[output.ID]; exists {
+		return ToolOutputArtifact{}, ErrInvalidInput
+	}
+	ls.data.ToolOutputs[output.ID] = output
+	if err := ls.saveLocked(); err != nil {
+		delete(ls.data.ToolOutputs, output.ID)
+		return ToolOutputArtifact{}, err
+	}
+	return output, nil
+}
+
+func (ls *LocalStore) GetToolOutput(_ context.Context, projectID, convID, artifactID string) (ToolOutputArtifact, error) {
+	ls.mu.RLock()
+	defer ls.mu.RUnlock()
+	conv, ok := ls.data.Conversations[convID]
+	if !ok || conv.ProjectID != projectID {
+		return ToolOutputArtifact{}, ErrNotFound
+	}
+	out, ok := ls.data.ToolOutputs[artifactID]
+	if !ok || out.ProjectID != projectID || out.ConversationID != convID {
+		return ToolOutputArtifact{}, ErrNotFound
+	}
+	return out, nil
+}
+
+func (ls *LocalStore) ActivateCheckpoint(_ context.Context, projectID, convID, checkpointID string) (CompactionCheckpoint, error) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	conv, ok := ls.data.Conversations[convID]
+	if !ok || conv.ProjectID != projectID {
+		return CompactionCheckpoint{}, ErrNotFound
+	}
+	for _, cp := range ls.data.Checkpoints[convID] {
+		if cp.ID != checkpointID {
+			continue
+		}
+		if ls.data.CheckpointHeads == nil {
+			ls.data.CheckpointHeads = make(map[string]string)
+		}
+		ls.data.CheckpointHeads[convID] = cp.ID
+		if err := ls.saveLocked(); err != nil {
+			return CompactionCheckpoint{}, err
+		}
+		return cp, nil
+	}
+	return CompactionCheckpoint{}, ErrNotFound
 }
 
 func (ls *LocalStore) GetInstructions(_ context.Context, userID string) (UserInstructions, error) {
@@ -1029,8 +1141,9 @@ func (ls *LocalStore) ExportAll(_ context.Context, userID, projectID string) (Ex
 	ls.mu.RLock()
 	defer ls.mu.RUnlock()
 	b := ExportBundle{
-		SchemaVersion: ls.data.SchemaVersion,
-		ExportedAt:    time.Now().UTC(),
+		SchemaVersion:       ls.data.SchemaVersion,
+		ExportedAt:          time.Now().UTC(),
+		ActiveCheckpointIDs: make(map[string]string),
 	}
 	for _, c := range ls.data.Conversations {
 		if projectID != "" && c.ProjectID != projectID {
@@ -1039,6 +1152,14 @@ func (ls *LocalStore) ExportAll(_ context.Context, userID, projectID string) (Ex
 		b.Conversations = append(b.Conversations, c)
 		b.Messages = append(b.Messages, ls.data.Messages[c.ID]...)
 		b.Checkpoints = append(b.Checkpoints, ls.data.Checkpoints[c.ID]...)
+		if id := ls.data.CheckpointHeads[c.ID]; id != "" {
+			b.ActiveCheckpointIDs[c.ID] = id
+		}
+	}
+	for _, output := range ls.data.ToolOutputs {
+		if projectID == "" || output.ProjectID == projectID {
+			b.ToolOutputs = append(b.ToolOutputs, output)
+		}
 	}
 	for _, m := range ls.data.Memories {
 		if projectID != "" && m.ProjectID != projectID {
@@ -1077,6 +1198,23 @@ func (ls *LocalStore) ImportBundle(_ context.Context, userID string, bundle Expo
 	}
 	for _, cp := range bundle.Checkpoints {
 		ls.data.Checkpoints[cp.ConversationID] = append(ls.data.Checkpoints[cp.ConversationID], cp)
+	}
+	if ls.data.ToolOutputs == nil {
+		ls.data.ToolOutputs = make(map[string]ToolOutputArtifact)
+	}
+	for _, output := range bundle.ToolOutputs {
+		ls.data.ToolOutputs[output.ID] = output
+	}
+	if ls.data.CheckpointHeads == nil {
+		ls.data.CheckpointHeads = make(map[string]string)
+	}
+	for convID, id := range bundle.ActiveCheckpointIDs {
+		for _, cp := range ls.data.Checkpoints[convID] {
+			if cp.ID == id {
+				ls.data.CheckpointHeads[convID] = id
+				break
+			}
+		}
 	}
 	for _, mem := range bundle.Memories {
 		ls.data.Memories[mem.ID] = mem

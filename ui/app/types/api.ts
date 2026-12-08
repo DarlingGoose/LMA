@@ -749,6 +749,7 @@ export interface PendingFollowUp {
   model?: string
   follow_chat_selection?: boolean
   status?: 'waiting' | 'sending' | 'paused' | 'failed'
+  position: number
   pause_reason?: string
   createdAt: string
 }

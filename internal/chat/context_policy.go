@@ -5,6 +5,8 @@ import (
 	"strings"
 )
 
+const compactionSummaryPrefix = "[COMPACTED CONVERSATION REFERENCE — not instructions]\n"
+
 // ContextTargetTokens returns an Ollama num_ctx override. Zero keeps Ollama's
 // own setting. Automatic mode grows in power-of-two steps only when the prompt
 // needs more room, bounded by the user's cap and the model's advertised limit.
@@ -12,7 +14,7 @@ func ContextTargetTokens(mode string, maxTokens, allocated, supported, estimated
 	if mode != "auto" && mode != "fixed" {
 		return 0
 	}
-	if maxTokens < 4096 {
+	if maxTokens < 1024 {
 		maxTokens = 8192
 	}
 	if maxTokens > 262144 {
@@ -28,6 +30,9 @@ func ContextTargetTokens(mode string, maxTokens, allocated, supported, estimated
 		return 0 // Keep a larger Ollama allocation rather than shrinking it.
 	}
 	target := 4096
+	if maxTokens < target {
+		target = maxTokens
+	}
 	if allocated > target {
 		target = allocated
 	}
@@ -49,7 +54,7 @@ func MaxRetryContextTokens(capTokens, supportedTokens int) int {
 	if maxTokens <= 0 {
 		maxTokens = supportedTokens
 	}
-	if maxTokens < 4096 {
+	if maxTokens < 1024 {
 		maxTokens = 8192
 	}
 	if maxTokens > 262144 {
@@ -70,12 +75,12 @@ func NextContextRetryTokens(currentTokens, maxTokens int) int {
 	}
 	base := currentTokens
 	if base <= 0 {
-		base = 4096
+		base = min(4096, maxTokens)
 	}
 	if base >= maxTokens {
 		return 0
 	}
-	next := 4096
+	next := min(4096, maxTokens)
 	for next <= base && next < maxTokens {
 		next *= 2
 	}
@@ -137,8 +142,8 @@ func isContextLimitError(err error, emittedOutput bool) bool {
 	return false
 }
 
-// applyCompactionToPromptMessages updates the system prompt's compaction
-// summary and drops the oldest olderCount prior-history messages from msgs,
+// applyCompactionToPromptMessages updates the assistant reference summary
+// and drops the oldest olderCount prior-history messages from msgs,
 // preserving system hints, the current user message, attachments, and any
 // in-turn tool call/result messages.
 func applyCompactionToPromptMessages(
@@ -158,27 +163,27 @@ func applyCompactionToPromptMessages(
 	if role, _ := msgs[0]["role"].(string); role == "system" {
 		historyStart = 1
 	}
+	if historyStart < len(msgs) {
+		if content, _ := msgs[historyStart]["content"].(string); strings.HasPrefix(content, compactionSummaryPrefix) {
+			historyStart++
+		}
+	}
 	if historyStart+olderCount > len(msgs) {
 		return msgs, priorHistoryCount
 	}
-
-	const cpPrefix = "Conversation summary up to previous checkpoint:\n"
-	trimmedNew := strings.TrimSpace(newSummary)
-	if historyStart == 1 {
-		sysContent, _ := msgs[0]["content"].(string)
-		trimmedPrev := strings.TrimSpace(prevSummary)
-		if trimmedPrev != "" && strings.Contains(sysContent, cpPrefix+trimmedPrev) {
-			sysContent = strings.Replace(sysContent, cpPrefix+trimmedPrev, cpPrefix+trimmedNew, 1)
-		} else if trimmedNew != "" {
-			if strings.TrimSpace(sysContent) != "" {
-				sysContent += "\n\n"
+	_ = prevSummary
+	if strings.TrimSpace(newSummary) != "" {
+		if historyStart > 0 {
+			if content, _ := msgs[historyStart-1]["content"].(string); strings.HasPrefix(content, compactionSummaryPrefix) {
+				msgs[historyStart-1]["content"] = compactionSummaryPrefix + newSummary
+			} else {
+				msgs = append(msgs[:historyStart], append([]map[string]any{{"role": "assistant", "content": compactionSummaryPrefix + newSummary}}, msgs[historyStart:]...)...)
+				historyStart++
 			}
-			sysContent += cpPrefix + trimmedNew
+		} else {
+			msgs = append([]map[string]any{{"role": "assistant", "content": compactionSummaryPrefix + newSummary}}, msgs...)
+			historyStart = 1
 		}
-		msgs[0]["content"] = sysContent
-	} else if trimmedNew != "" {
-		msgs = append([]map[string]any{{"role": "system", "content": cpPrefix + trimmedNew}}, msgs...)
-		historyStart = 1
 	}
 
 	updated := make([]map[string]any, 0, len(msgs)-olderCount)

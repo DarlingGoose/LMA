@@ -567,10 +567,10 @@ async function reconcileStalePendingApprovals() {
   await Promise.allSettled(convIds.map(async (convId) => {
     if (activeRuns[convId]?.streaming) return
     try {
-      const act = await api.request<{ active?: boolean }>(
+      const act = await api.request<{ running?: boolean }>(
         `/v1/chat/conversations/${encodeURIComponent(convId)}/active`,
       )
-      if (!act.active) {
+      if (!act.running) {
         clearConversationApprovals(convId)
         if (activeConversationId.value === convId) {
           pendingToolApproval.value = null
@@ -762,11 +762,9 @@ async function watchSharedConversation(conversationId: string, skipOpen = false)
     }
     streaming.value = false
     if (activeConversationId.value === conversationId) {
-      // Sync final persisted messages and drain any queued follow-ups now that the turn finished.
+      // Sync the server-owned queue after the turn finishes.
       await openConversation(conversationId)
-      if (sawFinal && !streaming.value && !queuePaused.value && pendingFollowUps.value.length > 0) {
-        void dispatchNextFollowUp(conversationId)
-      }
+      if (sawFinal) await loadPersistedQueue(conversationId)
     }
   } catch {
     streaming.value = false
@@ -1834,18 +1832,15 @@ async function refreshConversationsQuietly(forceSyncActive = false) {
           }
         }
       }
-      if (forceSyncActive && !streaming.value && activeConversationId.value === targetId) {
+      if (!streaming.value && activeConversationId.value === targetId) {
         try {
-          const act = await api.request<{ active?: boolean }>(
+          const act = await api.request<{ running?: boolean }>(
             `/v1/chat/conversations/${encodeURIComponent(targetId)}/active`,
           )
-          if (act.active && !streaming.value && activeConversationId.value === targetId) {
+          if (act.running && !streaming.value && activeConversationId.value === targetId) {
             void watchSharedConversation(targetId, true)
-          } else if (!act.active && !streaming.value && activeConversationId.value === targetId) {
+          } else if (!act.running && !streaming.value && activeConversationId.value === targetId) {
             await loadPersistedQueue(targetId)
-            if (!queuePaused.value && pendingFollowUps.value.length > 0) {
-              void dispatchNextFollowUp(targetId)
-            }
           }
         } catch {
           // Ignore active-status check failures.
@@ -1981,18 +1976,14 @@ async function openConversation(conversationId: string) {
 
     // If a detached turn is still running on the server (e.g. after a tab reload or phone lock), reattach live!
     try {
-      const act = await api.request<{ active?: boolean; turn_id?: string }>(
+      const act = await api.request<{ running?: boolean; turn_id?: string }>(
         `/v1/chat/conversations/${encodeURIComponent(conversationId)}/active`,
       )
-      if (act.active && activeConversationId.value === conversationId) {
+      if (act.running && activeConversationId.value === conversationId) {
         void watchSharedConversation(conversationId, true)
-      } else if (!act.active && activeConversationId.value === conversationId) {
+      } else if (!act.running && activeConversationId.value === conversationId) {
         clearConversationApprovals(conversationId)
         pendingToolApproval.value = null
-        if (!queuePaused.value && pendingFollowUps.value.length > 0) {
-          // Server finished the earlier turn while away (e.g. phone locked); drain queued follow-ups automatically!
-          void dispatchNextFollowUp(conversationId)
-        }
       }
     } catch {
       // Ignore active-status check failures.
@@ -2812,14 +2803,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     if (!unsavedSession.value) {
       await loadConversations()
     }
-    // Sequential FIFO dispatch (only if still viewing this conversation):
-    if (isViewingRun()) {
-      if (!assistantMsg.interrupted && !queuePaused.value && pendingFollowUps.value.length > 0) {
-        void dispatchNextFollowUp(activeConversationId.value)
-      } else if (assistantMsg.interrupted && pendingFollowUps.value.length > 0) {
-        queuePaused.value = true
-      }
-    }
+    if (isViewingRun() && activeConversationId.value) await loadPersistedQueue(activeConversationId.value)
   } catch (e) {
     const errName = (e as Error)?.name || ''
     const errMsg = e instanceof Error ? e.message : String(e)
@@ -2833,11 +2817,11 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
       const convId = activeConversationId.value
       void (async () => {
         try {
-          const act = await api.request<{ active?: boolean }>(
+          const act = await api.request<{ running?: boolean }>(
             `/v1/chat/conversations/${encodeURIComponent(convId)}/active`,
           )
           if (activeConversationId.value !== convId) return
-          if (act.active) {
+          if (act.running) {
             void watchSharedConversation(convId, true)
           } else {
             await openConversation(convId)
@@ -2847,9 +2831,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
         }
       })()
     } else {
-      if (isViewingRun() && pendingFollowUps.value.length > 0) {
-        queuePaused.value = true
-      }
+      if (isViewingRun() && activeConversationId.value) void loadPersistedQueue(activeConversationId.value)
       if (errName !== 'AbortError') {
         pushRunActivity('error', 'Stream failed', errMsg, 'failed')
         assistantMsg.interrupted = true
@@ -2907,113 +2889,80 @@ async function stopGeneration() {
   }
 }
 
-// Pending follow-up queue handlers (editable while streaming; FIFO sequential dispatch)
+// The server owns follow-up order and delivery; this state is a view of its queue.
+const chatComposerRef = ref<{ restoreDraft: (text: string) => void } | null>(null)
+
 async function queueFollowUp(content: string) {
-  const localItem: PendingFollowUp = {
-    id: `fu-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    content,
-    attachments: [...draftAttachments.value],
-    connector_id: selectedConnectorId.value,
-    model: selectedModel.value,
-    status: queuePaused.value ? 'paused' : 'waiting',
-    createdAt: new Date().toISOString(),
+  const convId = activeConversationId.value
+  if (!convId || unsavedSession.value || isLocalOffline.value) {
+    chatComposerRef.value?.restoreDraft(content)
+    toast.add({ title: 'Follow-up queue unavailable', description: 'Save this conversation when storage is online to queue messages.', color: 'warning' })
+    return
   }
-  draftAttachments.value = []
-  if (activeConversationId.value && !unsavedSession.value && !isLocalOffline.value) {
-    try {
-      const saved = await api.request<PendingFollowUp>(
-        `/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue`,
-        {
-          method: 'POST',
-          body: {
-            project_id: activeProjectId.value || undefined,
-            content,
-            attachments: localItem.attachments,
-            connector_id: selectedConnectorId.value,
-            model: selectedModel.value,
-          },
-        },
-      )
-      pendingFollowUps.value.push({ ...localItem, id: saved.id, turn_id: saved.turn_id })
-      return
-    } catch {
-      // Fall back to session queue if offline.
-    }
+  try {
+    await api.request<PendingFollowUp>(`/v1/chat/conversations/${encodeURIComponent(convId)}/queue`, {
+      method: 'POST',
+      body: {
+        project_id: activeProjectId.value || undefined,
+        content,
+        attachments: draftAttachments.value,
+        connector_id: selectedConnectorId.value,
+        model: selectedModel.value,
+      },
+    })
+    draftAttachments.value = []
+    await loadPersistedQueue(convId)
+  } catch (e) {
+    chatComposerRef.value?.restoreDraft(content)
+    toast.add({ title: 'Could not queue follow-up', description: e instanceof Error ? e.message : String(e), color: 'error' })
   }
-  pendingFollowUps.value.push(localItem)
 }
 
 async function pauseFollowUpQueue() {
-  queuePaused.value = true
-  if (activeConversationId.value && !unsavedSession.value) {
-    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/pause`, { method: 'POST' }).catch(() => {})
-  }
-}
-
-async function dispatchNextFollowUp(conversationId?: string) {
-  if (streaming.value || queuePaused.value || pendingFollowUps.value.length === 0) return
-  const next = pendingFollowUps.value.shift()
-  if (!next) return
-  const convId = conversationId || activeConversationId.value
-  if (convId && !unsavedSession.value && next.id && !next.id.startsWith('q-')) {
-    await api.request(
-      `/v1/chat/conversations/${encodeURIComponent(convId)}/queue/${encodeURIComponent(next.id)}`,
-      { method: 'DELETE' },
-    ).catch(() => {})
-  }
-  if (next.attachments?.length) {
-    draftAttachments.value = [...next.attachments]
-  }
-  nextTick(() => sendMessage(next.content))
+  if (!activeConversationId.value || unsavedSession.value) return
+  await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/pause`, { method: 'POST' })
+  await loadPersistedQueue(activeConversationId.value)
 }
 
 async function resumeFollowUpQueue() {
-  queuePaused.value = false
-  if (activeConversationId.value && !unsavedSession.value) {
-    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/resume`, { method: 'POST' }).catch(() => {})
-  }
-  if (!streaming.value && pendingFollowUps.value.length > 0) {
-    void dispatchNextFollowUp(activeConversationId.value)
-  }
+  if (!activeConversationId.value || unsavedSession.value) return
+  await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/resume`, { method: 'POST' })
+  await loadPersistedQueue(activeConversationId.value)
 }
 
 async function clearFollowUpQueue() {
-  pendingFollowUps.value = []
-  queuePaused.value = false
-  if (activeConversationId.value && !unsavedSession.value) {
-    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue`, { method: 'DELETE' }).catch(() => {})
-  }
+  if (!activeConversationId.value || unsavedSession.value) return
+  await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue`, { method: 'DELETE' })
+  await loadPersistedQueue(activeConversationId.value)
 }
 
 async function updateFollowUp(id: string, content: string) {
-  const item = pendingFollowUps.value.find(i => i.id === id)
-  if (item) item.content = content
-  if (activeConversationId.value && !unsavedSession.value && !id.startsWith('fu-')) {
-    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: { content },
-    }).catch(() => {})
-  }
+  if (!activeConversationId.value || unsavedSession.value) return
+  await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/${encodeURIComponent(id)}`, {
+    method: 'PUT', body: { content },
+  })
+  await loadPersistedQueue(activeConversationId.value)
 }
 
 async function removeFollowUp(id: string) {
-  pendingFollowUps.value = pendingFollowUps.value.filter(i => i.id !== id)
-  if (activeConversationId.value && !unsavedSession.value && !id.startsWith('fu-')) {
-    await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }).catch(() => {})
-  }
+  if (!activeConversationId.value || unsavedSession.value) return
+  await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  await loadPersistedQueue(activeConversationId.value)
 }
 
-function moveFollowUp(index: number, direction: -1 | 1) {
+async function moveFollowUp(index: number, direction: -1 | 1) {
   const target = index + direction
   if (target < 0 || target >= pendingFollowUps.value.length) return
-  const copy = [...pendingFollowUps.value]
-  const [moved] = copy.splice(index, 1)
-  if (moved) {
-    copy.splice(target, 0, moved)
-    pendingFollowUps.value = copy
-  }
+  const moved = pendingFollowUps.value[index]
+  const neighbor = pendingFollowUps.value[target]
+  if (!moved || !neighbor || !activeConversationId.value) return
+  await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/${encodeURIComponent(moved.id)}`, {
+    method: 'PUT', body: { position: neighbor.position },
+  })
+  await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}/queue/${encodeURIComponent(neighbor.id)}`, {
+    method: 'PUT', body: { position: moved.position },
+  })
+  await loadPersistedQueue(activeConversationId.value)
 }
 
 // Manual compaction preview & apply
@@ -4765,7 +4714,9 @@ onMounted(async () => {
           </div>
 
           <ChatComposer
+            ref="chatComposerRef"
             :streaming="streaming"
+            :queue-available="Boolean(activeConversationId) && !unsavedSession && !isLocalOffline"
             :pending-follow-ups="pendingFollowUps"
             :queue-paused="queuePaused"
             :draft-attachments="draftAttachments"

@@ -118,6 +118,20 @@ func HandleLocalRPC(ctx context.Context, store *LocalStore, raw []byte) []byte {
 		if err = json.Unmarshal(req.Payload, &in); err == nil {
 			res, err = store.SaveCheckpoint(ctx, in)
 		}
+	case "save_tool_output":
+		var in ToolOutputArtifact
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.SaveToolOutput(ctx, in)
+		}
+	case "get_tool_output":
+		var in struct {
+			ProjectID  string `json:"project_id"`
+			ConvID     string `json:"conv_id"`
+			ArtifactID string `json:"artifact_id"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.GetToolOutput(ctx, in.ProjectID, in.ConvID, in.ArtifactID)
+		}
 	case "list_checkpoints":
 		var in struct {
 			ProjectID string `json:"project_id"`
@@ -125,6 +139,19 @@ func HandleLocalRPC(ctx context.Context, store *LocalStore, raw []byte) []byte {
 		}
 		if err = json.Unmarshal(req.Payload, &in); err == nil {
 			res, err = store.ListCheckpoints(ctx, in.ProjectID, in.ConvID)
+		}
+	case "get_active_checkpoint", "activate_checkpoint":
+		var in struct {
+			ProjectID    string `json:"project_id"`
+			ConvID       string `json:"conv_id"`
+			CheckpointID string `json:"checkpoint_id"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			if req.Op == "get_active_checkpoint" {
+				res, err = store.GetActiveCheckpoint(ctx, in.ProjectID, in.ConvID)
+			} else {
+				res, err = store.ActivateCheckpoint(ctx, in.ProjectID, in.ConvID, in.CheckpointID)
+			}
 		}
 	case "get_instructions":
 		var in struct {
@@ -468,9 +495,33 @@ func (r RemoteStore) SaveCheckpoint(ctx context.Context, cp CompactionCheckpoint
 	return out, err
 }
 
+func (r RemoteStore) SaveToolOutput(ctx context.Context, output ToolOutputArtifact) (ToolOutputArtifact, error) {
+	var out ToolOutputArtifact
+	err := r.call(ctx, "save_tool_output", authz.ChatWrite, output, &out)
+	return out, err
+}
+
+func (r RemoteStore) GetToolOutput(ctx context.Context, projectID, convID, artifactID string) (ToolOutputArtifact, error) {
+	var out ToolOutputArtifact
+	err := r.call(ctx, "get_tool_output", authz.ChatRead, map[string]string{"project_id": projectID, "conv_id": convID, "artifact_id": artifactID}, &out)
+	return out, err
+}
+
 func (r RemoteStore) ListCheckpoints(ctx context.Context, projectID, convID string) ([]CompactionCheckpoint, error) {
 	var out []CompactionCheckpoint
 	err := r.call(ctx, "list_checkpoints", authz.ChatRead, map[string]string{"project_id": projectID, "conv_id": convID}, &out)
+	return out, err
+}
+
+func (r RemoteStore) GetActiveCheckpoint(ctx context.Context, projectID, convID string) (*CompactionCheckpoint, error) {
+	var out *CompactionCheckpoint
+	err := r.call(ctx, "get_active_checkpoint", authz.ChatRead, map[string]string{"project_id": projectID, "conv_id": convID}, &out)
+	return out, err
+}
+
+func (r RemoteStore) ActivateCheckpoint(ctx context.Context, projectID, convID, checkpointID string) (CompactionCheckpoint, error) {
+	var out CompactionCheckpoint
+	err := r.call(ctx, "activate_checkpoint", authz.ChatWrite, map[string]string{"project_id": projectID, "conv_id": convID, "checkpoint_id": checkpointID}, &out)
 	return out, err
 }
 

@@ -99,6 +99,10 @@ type evalSandboxRunner struct {
 	fn func(filesMap map[string][]byte) (int, string, string)
 }
 
+type evalClock struct{ now time.Time }
+
+func (c evalClock) Now() time.Time { return c.now }
+
 func (e evalSandboxRunner) RunCheck(_ context.Context, _ verify.CheckProfile, filesMap map[string][]byte, _ []string) (int, string, string, bool, error) {
 	code, out, errOut := e.fn(filesMap)
 	return code, out, errOut, false, nil
@@ -263,7 +267,7 @@ func runWebhookAutomationAndLoopGuardFixture(ctx context.Context, now time.Time)
 	res := FixtureResult{FixtureID: "webhook_automation_dedup_supersede_and_loop_guard", Category: "automation", DeterministicOracle: true}
 
 	st := store.NewMemoryStore()
-	recv := events.NewWebhookReceiver(st, nil)
+	recv := events.NewWebhookReceiver(st, evalClock{now: now})
 	secret := "whsec_eval_123"
 	_ = recv.UpsertSubscription(events.Subscription{
 		ID: "sub-eval", ProjectID: "proj-1", OwnerPrincipalID: "u1", Provider: "github",

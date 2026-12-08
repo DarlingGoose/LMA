@@ -401,40 +401,32 @@ func TestChatEngineTwoPodStreamingToolsCompactionMemoryRetentionAndOfflineUnsave
 		t.Fatalf("schema+tools broke tool round or skipped schema validation: status=%d sawToolsNoFormat=%v body=%s", status, gotToolsNoFormat, body)
 	}
 
-	// Queued follow-ups use live policy semantics: enqueue while Off, change the
-	// conversation preference to Balanced, then dispatch without a per-turn override
-	// and verify semantic verification runs.
-	status, body = doJSON(http.MethodPost, urlA+"/v1/chat/conversations/"+convID+"/queue", aliceCookies, map[string]any{
-		"content":      "REL_FIX_REFERENCE: follow-up check.\n```reference\nAlpha has 16 GB.\n```",
-		"connector_id": aliceConnID,
-		"model":        "llama3:latest",
-	})
-	if status != http.StatusOK && status != http.StatusCreated {
-		t.Fatalf("enqueue follow-up status=%d body=%s", status, body)
-	}
-	var queuedItem struct {
-		ID      string `json:"id"`
-		Content string `json:"content"`
-	}
-	if err := json.Unmarshal(body, &queuedItem); err != nil || queuedItem.ID == "" {
-		t.Fatalf("decode queued follow-up: err=%v body=%s", err, body)
-	}
+	// An idle conversation dispatches queued follow-ups on the server. The
+	// worker reads the live conversation preference when it executes the turn.
 	status, body = doJSON(http.MethodPut, urlA+"/v1/chat/reliability/preferences", aliceCookies, map[string]any{
 		"scope_kind": "conversation", "scope_id": convID, "override": map[string]any{"mode": "balanced"},
 	})
 	if status != http.StatusOK {
 		t.Fatalf("save conversation balanced preference status=%d body=%s", status, body)
 	}
-	status, body = doJSON(http.MethodDelete, urlA+"/v1/chat/conversations/"+convID+"/queue/"+queuedItem.ID, aliceCookies, nil)
-	if status != http.StatusOK && status != http.StatusNoContent {
-		t.Fatalf("dequeue follow-up status=%d body=%s", status, body)
-	}
-	status, body = doJSON(http.MethodPost, urlB+"/v1/chat/stream", aliceCookies, map[string]any{
-		"conversation_id": convID, "connector_id": aliceConnID, "model": "llama3:latest",
-		"content": queuedItem.Content,
+	status, body = doJSON(http.MethodPost, urlA+"/v1/chat/conversations/"+convID+"/queue", aliceCookies, map[string]any{
+		"content":      "REL_FIX_REFERENCE: follow-up check.\n```reference\nAlpha has 16 GB.\n```",
+		"connector_id": aliceConnID,
+		"model":        "llama3:latest",
 	})
-	if status != http.StatusOK || !bytes.Contains(body, []byte(`"checked_claims":1`)) || !bytes.Contains(body, []byte(`"semantic"`)) {
-		t.Fatalf("queued follow-up did not inherit live conversation Balanced preference: status=%d body=%s", status, body)
+	if status != http.StatusCreated {
+		t.Fatalf("enqueue follow-up status=%d body=%s", status, body)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, body = doJSON(http.MethodGet, urlA+"/v1/chat/conversations/"+convID, aliceCookies, nil)
+		if status == http.StatusOK && bytes.Contains(body, []byte(`"checked_claims":1`)) && bytes.Contains(body, []byte(`"semantic"`)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not dispatch queued follow-up with Balanced verification: status=%d body=%s", status, body)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	status, body = doJSON(http.MethodPut, urlA+"/v1/chat/reliability/preferences", aliceCookies, map[string]any{
 		"scope_kind": "conversation", "scope_id": convID, "override": map[string]any{"mode": "off"},
