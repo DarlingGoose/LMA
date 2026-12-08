@@ -78,16 +78,18 @@ type SemanticRequest struct {
 
 // SemanticResult captures structured verdicts, coverage counts, and verifier provenance.
 type SemanticResult struct {
-	PromptVersion       string              `json:"prompt_version"`
-	Profile             Profile             `json:"profile"`
-	Verdicts            []ClaimVerification `json:"verdicts"`
-	CheckedClaims       int                 `json:"checked_claims"`
-	OmittedClaims       int                 `json:"omitted_claims"`
-	VisibleEvidence     int                 `json:"visible_evidence"`
-	ModelUsed           ModelRef            `json:"model_used"`
-	Independent         bool                `json:"independent"`
-	Usage               Usage               `json:"usage"`
-	CoverageLimitations []string            `json:"coverage_limitations,omitempty"`
+	PromptVersion         string              `json:"prompt_version"`
+	Profile               Profile             `json:"profile"`
+	Verdicts              []ClaimVerification `json:"verdicts"`
+	CheckedClaims         int                 `json:"checked_claims"`
+	EvaluatedClaims       int                 `json:"evaluated_claims"`
+	SubstantiveEvaluation bool                `json:"substantive_evaluation"`
+	OmittedClaims         int                 `json:"omitted_claims"`
+	VisibleEvidence       int                 `json:"visible_evidence"`
+	ModelUsed             ModelRef            `json:"model_used"`
+	Independent           bool                `json:"independent"`
+	Usage                 Usage               `json:"usage"`
+	CoverageLimitations   []string            `json:"coverage_limitations,omitempty"`
 }
 
 // SemanticVerifier evaluates claims against bounded untrusted evidence.

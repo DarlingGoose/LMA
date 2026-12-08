@@ -30,7 +30,7 @@ async function handleStartPageChange(value: string) {
   }
 }
 
-type SettingsTab = 'appearance' | 'instructions' | 'reliability' | 'memory' | 'storage' | 'sharing' | 'integrations' | 'invites'
+type SettingsTab = 'appearance' | 'instructions' | 'reliability' | 'memory' | 'stats' | 'storage' | 'sharing' | 'integrations' | 'invites'
 const activeTab = ref<SettingsTab>('appearance')
 
 const tabItems = computed<Array<{ id: SettingsTab; label: string; icon: string }>>(() => {
@@ -39,6 +39,7 @@ const tabItems = computed<Array<{ id: SettingsTab; label: string; icon: string }
     { id: 'instructions', label: 'Custom Instructions', icon: 'i-lucide-sliders-horizontal' },
     { id: 'reliability', label: 'Reliability', icon: 'i-lucide-shield-check' },
     { id: 'memory', label: 'Memory (Opt-in)', icon: 'i-lucide-brain' },
+    { id: 'stats', label: 'Stats (Opt-in)', icon: 'i-lucide-bar-chart-3' },
     { id: 'storage', label: 'Storage & Retention', icon: 'i-lucide-database' },
     { id: 'sharing', label: 'Sharing & Apps', icon: 'i-lucide-share-2' },
     { id: 'integrations', label: 'Integrations & OAuth', icon: 'i-lucide-key-round' },
@@ -52,6 +53,7 @@ const tabItems = computed<Array<{ id: SettingsTab; label: string; icon: string }
 const { prefs: relPrefs, supported: relSupported, fetchPreferences: fetchRelPrefs, savePreference: saveRelPref } = useReliabilityPreferences()
 const relScopeKind = ref<'user' | 'project'>('user')
 const relMode = ref<ReliabilityMode>('off')
+const relRetrieval = ref<'disabled' | 'selective' | 'required'>('disabled')
 const relDelivery = ref<ReliabilityDelivery | ''>('')
 const relVerifierStrategy = ref<ReliabilityVerifierStrategy | ''>('auto')
 const relVerifierModel = ref('')
@@ -65,6 +67,7 @@ const relSaving = ref(false)
 function hydrateRelForm() {
   const src = relScopeKind.value === 'project' ? relPrefs.value?.project : relPrefs.value?.user
   relMode.value = src?.override?.mode ?? relPrefs.value?.effective.mode ?? 'off'
+  relRetrieval.value = src?.override?.retrieval ?? relPrefs.value?.effective.retrieval ?? 'disabled'
   relDelivery.value = src?.delivery ?? ''
   relVerifierStrategy.value = src?.verifier_strategy ?? 'auto'
   relVerifierModel.value = src?.verifier_model ?? ''
@@ -98,6 +101,7 @@ async function saveReliabilitySettings() {
       scope_id: scopeId,
       override: {
         mode: relMode.value,
+        retrieval: relRetrieval.value,
         allow_cross_device_transfer: relAllowCrossDevice.value,
         ...(Object.keys(budget).length > 0 ? { budget } : {}),
       },
@@ -323,7 +327,24 @@ const retention = ref<RetentionPolicy>({
   memory_opt_in: false,
   memory_auto_confirm: false,
   memory_extractor_model: '',
+  stats_opt_in: false,
+  stats_overview_widget: true,
 })
+const clearingUsageStats = ref(false)
+const { clearStats: clearUsageStatsApi } = useUsageStats()
+
+async function clearAllUsageStats() {
+  if (!confirm('Clear all recorded usage stats across all projects? This cannot be undone.')) return
+  clearingUsageStats.value = true
+  try {
+    await clearUsageStatsApi()
+    toast.add({ title: 'Usage stats cleared', color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Could not clear usage stats', description: extractApiError(e).message, color: 'error' })
+  } finally {
+    clearingUsageStats.value = false
+  }
+}
 const pendingMemoryCount = computed(() =>
   memoryPendingCount.value !== null
     ? memoryPendingCount.value
@@ -443,9 +464,11 @@ async function saveRetention() {
         memory_auto_confirm: Boolean(retention.value.memory_auto_confirm),
         memory_extractor_model: retention.value.memory_extractor_model || '',
         memory_embedding_model: retention.value.memory_embedding_model || '',
+        stats_opt_in: Boolean(retention.value.stats_opt_in),
+        stats_overview_widget: retention.value.stats_overview_widget !== false,
       },
     })
-    toast.add({ title: 'Retention & memory preferences saved', color: 'success' })
+    toast.add({ title: 'Preferences saved', color: 'success' })
     await loadRetention()
     await loadMemories()
   } catch (e) {
@@ -1982,6 +2005,71 @@ onMounted(async () => {
     </section>
 
     <!-- 4. Storage & Retention -->
+    <!-- Opt-in Usage & Stats -->
+    <section v-else-if="activeTab === 'stats'" class="space-y-4">
+      <UCard class="lma-panel">
+        <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-base font-semibold text-highlighted">Usage &amp; Stats (Opt-in)</h2>
+              <p class="text-xs text-muted">
+                Disabled by default. When enabled, LMA records compact daily rollups (model runtime, tokens, generation speed, and tool call counts/failures) inside your selected datastore. Message text is never stored in stats.
+              </p>
+            </div>
+            <div class="flex items-center gap-3">
+              <USwitch v-model="retention.stats_opt_in" label="Enable usage stats" />
+              <UButton size="xs" color="primary" :loading="savingRetention" label="Apply" @click="saveRetention" />
+            </div>
+          </div>
+        </template>
+
+        <div class="space-y-4">
+          <div class="rounded-lg border border-muted bg-muted/30 p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div class="space-y-0.5">
+              <p class="text-sm font-medium text-highlighted">Show 7-day usage card on Overview</p>
+              <p class="text-xs text-muted">
+                Displays a compact workspace-scoped token chart, model time, and tool summary on the Overview dashboard when stats are enabled.
+              </p>
+            </div>
+            <USwitch
+              v-model="retention.stats_overview_widget"
+              :disabled="!retention.stats_opt_in"
+              aria-label="Show 7-day usage card on Overview"
+            />
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <UButton
+              to="/stats"
+              size="sm"
+              color="primary"
+              variant="soft"
+              icon="i-lucide-bar-chart-3"
+              label="Open Usage & Stats dashboard"
+            />
+            <div class="flex items-center gap-2">
+              <UButton
+                size="sm"
+                color="primary"
+                :loading="savingRetention"
+                label="Save stats preferences"
+                @click="saveRetention"
+              />
+              <UButton
+                size="sm"
+                color="error"
+                variant="outline"
+                icon="i-lucide-trash-2"
+                label="Clear all stats"
+                :loading="clearingUsageStats"
+                @click="clearAllUsageStats"
+              />
+            </div>
+          </div>
+        </div>
+      </UCard>
+    </section>
+
     <section v-else-if="activeTab === 'storage'" class="grid gap-6 lg:grid-cols-2">
       <UCard class="lma-panel">
         <template #header>
@@ -2668,6 +2756,15 @@ onMounted(async () => {
           </div>
 
           <div class="grid gap-4 sm:grid-cols-2">
+            <div class="space-y-1">
+              <label class="text-xs font-medium text-highlighted" for="rel-retrieval">Active evidence retrieval</label>
+              <select id="rel-retrieval" v-model="relRetrieval" class="w-full rounded-lg border border-default bg-default px-2.5 py-1.5 text-xs text-default">
+                <option value="disabled">Disabled</option>
+                <option value="selective">Selective (material gaps)</option>
+                <option value="required">Required for material open factual claims</option>
+              </select>
+              <p class="text-[11px] text-muted">Requires web tools or server-approved MCP read tools set to Auto in chat. Ask and Off never permit unattended retrieval.</p>
+            </div>
             <div class="space-y-1">
               <label class="text-xs font-medium text-highlighted" for="rel-verifier-strategy">Verifier selection</label>
               <select

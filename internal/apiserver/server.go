@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/scheduler"
 	"github.com/DarlingGoose/lma/internal/shares"
 	"github.com/DarlingGoose/lma/internal/tunnel"
+	workflowapi "github.com/DarlingGoose/lma/internal/workflow/api"
 	"github.com/DarlingGoose/lma/internal/workspace"
 	"github.com/DarlingGoose/mserve"
 	"github.com/DarlingGoose/rbac"
@@ -57,6 +59,7 @@ type Config struct {
 	LeaseTTL                                                time.Duration
 	ModelEstimator                                          models.Estimator
 	MCPRateLimitPerMin                                      int
+	WorkEnabled                                             bool
 	Logger                                                  *slog.Logger
 }
 
@@ -118,6 +121,7 @@ type Runtime struct {
 	Media       media.Service
 	Presence    presence.Service
 	Chat        *chat.Service
+	Work        *workflowapi.Service
 	Audit       *AuditStore
 	Metrics     *Metrics
 	Server      *mserve.Server
@@ -665,13 +669,14 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		},
 	}
 	chatSvc := &chat.Service{
-		DataStore:  dataSvc,
-		Workspaces: workspaceSvc.Store,
-		Connectors: tunnel.Store{DB: db},
-		MCPStore:      mcpStore,
-		OAuthResolver: pluginOAuthResolver,
-		Files:         &filesSvc,
-		OpenCode:      &openCodeWS,
+		VerifierMCPReadTools: chat.ParseVerifierMCPReadTools(os.Getenv("LMA_VERIFIER_MCP_READ_TOOLS")),
+		DataStore:            dataSvc,
+		Workspaces:           workspaceSvc.Store,
+		Connectors:           tunnel.Store{DB: db},
+		MCPStore:             mcpStore,
+		OAuthResolver:        pluginOAuthResolver,
+		Files:                &filesSvc,
+		OpenCode:             &openCodeWS,
 		ModelContextLookup: func(ctx context.Context, connectorID, modelName string) (string, int, bool) {
 			rec, ok, err := modelSvc.Store.GetModelContextSetting(ctx, connectorID, modelName)
 			if err != nil || !ok {
@@ -679,16 +684,16 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			}
 			return rec.ContextMode, rec.ContextMaxTokens, true
 		},
-		OnModelPulled: modelSvc.RecordPulledModel,
+		OnModelPulled:    modelSvc.RecordPulledModel,
 		Shares:           &shareSvc,
 		FollowUps:        followUpStore,
 		ReliabilityPrefs: &chat.ReliabilityPreferencesStore{DB: db},
 		Hub:              hub,
-		Policy:     policy,
+		Policy:           policy,
 		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
 		},
-		Speed: chat.NewSpeedTracker(),
+		Speed:       chat.NewSpeedTracker(),
 		Skills:      chatSkillAdapter{store: skillStore},
 		PluginStore: chatPluginStoreAdapter{store: plugins.Store{DB: db}},
 		OnItemDeleted: func(ctx context.Context, ownerID, itemKind, itemID string) {
@@ -700,6 +705,14 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			}
 			return ""
 		},
+	}
+
+	workSvc, err := buildWorkService(ctx, db, cfg, workspaceSvc.Store, dataSvc, func(r *http.Request) (*session.UserSessionData, error) {
+		return session.GetSessionFromCookieWithKeyRing(r, keys)
+	})
+	if err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 
 	s := mserve.NewServer("lma", manager, nil, sessions, mserve.SSLConfig{Port: cfg.Port, DefaultHostName: cfg.PublicURL.Hostname()})
@@ -991,6 +1004,8 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/chat/retention", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetRetention},
 		&mserve.Endpoint{Path: "/v1/chat/retention", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveRetention},
 		&mserve.Endpoint{Path: "/v1/chat/retention/purge", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleBulkPurge},
+		&mserve.Endpoint{Path: "/v1/stats/usage", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetUsageStats},
+		&mserve.Endpoint{Path: "/v1/stats/usage", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleClearUsageStats},
 		&mserve.Endpoint{Path: "/v1/chat/reliability/preferences", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetReliabilityPreferences},
 		&mserve.Endpoint{Path: "/v1/chat/reliability/preferences", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSaveReliabilityPreferences},
 		&mserve.Endpoint{Path: "/v1/chat/plugins/test-draft", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleTestPluginDraft},
@@ -1001,6 +1016,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 	); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("register identity endpoints: %w", err)
+	}
+	if err := s.AddEndpoints(ctx, workEndpoints(workSvc)...); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("register work endpoints: %w", err)
 	}
 	s.HealthCheck("/healthz", nil).HealthCheck("/readyz", func(ctx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1028,6 +1047,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		Media:       mediaSvc,
 		Presence:    presenceSvc,
 		Chat:        chatSvc,
+		Work:        workSvc,
 		Audit:       auditStore,
 		Metrics:     metrics,
 		Server:      s,
@@ -1073,6 +1093,11 @@ func isNativeBearerPath(r *http.Request) bool {
 	}
 	if strings.HasPrefix(path, "/v1/ext/") &&
 		strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") &&
+		r.Header.Get("Origin") == "" {
+		return true
+	}
+	if r.Method == http.MethodPost &&
+		strings.HasPrefix(path, "/v1/webhooks/github/") &&
 		r.Header.Get("Origin") == "" {
 		return true
 	}

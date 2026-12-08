@@ -179,7 +179,21 @@ func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec,
 	} else if contextTokens <= 8192 {
 		limit = 3
 	}
-	terms := strings.FieldsFunc(strings.ToLower(prompt), func(r rune) bool {
+	lowerPrompt := strings.ToLower(prompt)
+	hasURLOrDomain := strings.Contains(lowerPrompt, "http://") ||
+		strings.Contains(lowerPrompt, "https://") ||
+		strings.Contains(lowerPrompt, ".dev/") ||
+		strings.Contains(lowerPrompt, ".org/") ||
+		strings.Contains(lowerPrompt, ".com/") ||
+		strings.Contains(lowerPrompt, ".io/") ||
+		strings.Contains(lowerPrompt, "go.dev")
+	hasWebLookupCue := hasURLOrDomain ||
+		strings.Contains(lowerPrompt, "release notes") ||
+		strings.Contains(lowerPrompt, "look up") ||
+		strings.Contains(lowerPrompt, "latest") ||
+		strings.Contains(lowerPrompt, "official docs") ||
+		strings.Contains(lowerPrompt, "verify")
+	terms := strings.FieldsFunc(lowerPrompt, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
 	})
 	type ranked struct {
@@ -209,6 +223,15 @@ func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec,
 			} else if strings.Contains(hay, term) {
 				score++
 			}
+		}
+		if hasURLOrDomain && alias == BuiltinServerID+"__"+BuiltinToolWebFetch {
+			score += 8
+		}
+		if hasWebLookupCue && alias == BuiltinServerID+"__"+BuiltinToolWebSearch {
+			score += 5
+		}
+		if hasWebLookupCue && alias == BuiltinServerID+"__"+BuiltinToolWebFetch {
+			score += 3
 		}
 		if score > 0 {
 			hits = append(hits, ranked{def: def, spec: spec, alias: alias, score: score})

@@ -503,6 +503,7 @@ const defaultBuiltinPolicies: Record<string, ToolPolicyMode> = {
 }
 const builtinToolPolicies = ref<Record<string, ToolPolicyMode>>({ ...defaultBuiltinPolicies })
 const chatSessionApprovedTools = ref<Record<string, boolean>>({})
+const lastToolAvailability = ref<{ reason: string; detail?: string; exposed_count: number } | null>(null)
 
 interface PendingToolApproval {
   call_id: string
@@ -2579,6 +2580,12 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           if (isViewingRun()) {
             scrollToBottom()
           }
+        } else if (ev.event === 'tool_availability') {
+          lastToolAvailability.value = {
+            reason: String(payload.reason || 'not_requested'),
+            detail: payload.detail ? String(payload.detail) : undefined,
+            exposed_count: Number(payload.exposed_count || 0),
+          }
         } else if (ev.event === 'verification_started') {
           pushRunActivity('verification', `Verifying response (${payload.mode || 'managed'})`, undefined, 'running')
         } else if (ev.event === 'verification_check') {
@@ -3117,12 +3124,14 @@ watch(onlineConnectorSignature, () => {
 
 watch(selectedModel, () => {
   serverContextUsage.value = null
+  lastToolAvailability.value = null
   refreshRoutePreview()
 })
 
 // Per-project MCP tool preset persistence + message actions (Copy / Regenerate / Edit & Resend)
 function loadProjectToolPreset(projectId: string) {
   if (!import.meta.client || !projectId) return
+  selectedToolKeys.value = []
   try {
     const raw = localStorage.getItem(`lma-project-tools:${projectId}`)
     if (raw) {
@@ -3907,6 +3916,9 @@ onMounted(async () => {
                       <p class="text-xs font-semibold text-highlighted">Built-in tools</p>
                       <span class="text-[11px] text-muted">Saved automatically</span>
                     </div>
+                    <p v-if="lastToolAvailability" class="text-[11px] text-muted">
+                      Last turn: {{ lastToolAvailability.exposed_count }} tools exposed ({{ lastToolAvailability.reason.replaceAll('_', ' ') }}). {{ lastToolAvailability.detail }}
+                    </p>
                     <div
                       v-for="tool in builtinTools"
                       :key="tool.key"

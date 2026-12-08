@@ -1201,6 +1201,7 @@ paths:
   /v1/chat/conversations/{conversationId}/messages:
     post:
       operationId: streamConversationMessage
+      description: Accepts the same managed turn body as /v1/chat/stream. Reliability retrieval is opt-in and still requires an explicit per-turn tool allowlist.
       parameters:
         - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
@@ -1222,7 +1223,47 @@ paths:
   /v1/chat/stream:
     post:
       operationId: streamChatTurn
-      description: Streams a chat turn; supports explicit connector pin or Auto connector selection with pre-output fallback and unsaved browser-session-only mode when local storage is offline.
+      description: Streams a chat turn with explicit connector pin or Auto routing, scoped caller references, privacy-safe tool_availability events, and opt-in managed reliability retrieval. No network or MCP retrieval occurs unless effective reliability policy and per-turn tool grants both permit it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content, model]
+              properties:
+                content: { type: string }
+                model: { type: string }
+                project_id: { type: string }
+                connector_id: { type: string }
+                allowed_tools:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      server_id: { type: string }
+                      tool_name: { type: string }
+                      connector_id: { type: string }
+                      policy: { type: string, enum: [allow, ask, deny, off] }
+                references:
+                  type: array
+                  maxItems: 32
+                  items:
+                    type: object
+                    required: [content]
+                    properties:
+                      label: { type: string }
+                      title: { type: string }
+                      source_uri: { type: string }
+                      source_path: { type: string }
+                      content: { type: string }
+                reliability:
+                  type: object
+                  properties:
+                    mode: { type: string, enum: [off, fast, balanced, strict] }
+                    profile: { type: string }
+                    retrieval: { type: string, enum: [disabled, selective, required] }
+                    delivery: { type: string, enum: [live, provisional, verified_only] }
       responses:
         '200': { description: SSE chat activity stream }
   /v1/chat/divided:

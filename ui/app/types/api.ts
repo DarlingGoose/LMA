@@ -448,8 +448,10 @@ export type ReliabilityVerifierStrategy = 'auto' | 'same' | 'independent' | 'exa
 
 export interface ReliabilityEvidenceMetadata {
   id: string
+  alias?: string
   kind: string
   origin?: string
+  generator_visible?: boolean
   source_uri?: string
   source_path?: string
   title?: string
@@ -495,12 +497,21 @@ export interface ReliabilityRecord {
   semantic_independent?: boolean
   model_calls?: number
   repairs?: number
+  substantive_evaluation?: boolean
+  no_evidence_reason?: string
+  source_fidelity_only?: boolean
+  evaluated_claims?: number
+  ambiguous_claims?: number
+  unverifiable_claims?: number
+  retrieval?: { policy: 'disabled' | 'selective' | 'required'; eligible: boolean; reason?: string; rounds: number; attempts: number; tool_calls: number; results: number; failures: number; bytes_acquired: number; evidence_ids?: string[] }
+  tool_availability?: { reason: string; detail?: string; model_route?: string; requested_count: number; authorized_count: number; exposed_count: number; invoked_count: number; succeeded_count: number; failed_count: number; exposed_tools?: string[] }
   recorded_at?: string
 }
 
 export interface TurnReliabilityOverride {
   mode?: ReliabilityMode
   delivery?: ReliabilityDelivery
+  retrieval?: 'disabled' | 'selective' | 'required'
 }
 
 export interface ReliabilityBudget {
@@ -510,6 +521,9 @@ export interface ReliabilityBudget {
   max_evidence_bytes: number
   max_duration: number
   max_concurrency: number
+  max_retrieval_rounds?: number
+  max_retrieval_tool_calls?: number
+  max_retrieval_evidence_bytes?: number
 }
 
 export interface ReliabilityPolicy {
@@ -524,6 +538,7 @@ export interface ReliabilityPolicy {
   allow_cross_device_transfer: boolean
   allow_same_model_fallback: boolean
   budget: ReliabilityBudget
+  retrieval?: 'disabled' | 'selective' | 'required'
 }
 
 export interface ScopedReliabilityPreference {
@@ -531,6 +546,7 @@ export interface ScopedReliabilityPreference {
   scope_id: string
   override?: {
     mode?: ReliabilityMode
+    retrieval?: 'disabled' | 'selective' | 'required'
     allow_cross_device_transfer?: boolean
     budget?: Partial<ReliabilityBudget>
   }
@@ -636,8 +652,92 @@ export interface RetentionPolicy {
   memory_auto_confirm?: boolean
   memory_extractor_model?: string
   memory_embedding_model?: string
+  stats_opt_in?: boolean
+  stats_overview_widget?: boolean
   next_chat_expiry?: string
   next_memory_expiry?: string
+}
+
+export type UsageStatsRange = 'day' | 'week' | 'month' | 'all'
+
+export interface UsageSummaryTotals {
+  turns: number
+  interrupted_turns: number
+  prompt_tokens: number
+  eval_tokens: number
+  total_tokens: number
+  eval_duration_ns: number
+  load_duration_ns: number
+  total_duration_ns: number
+  avg_tokens_per_second: number
+  tool_calls: number
+  tool_successes: number
+  tool_failures: number
+  compactions: number
+  reliability_checked: number
+  reliability_repairs: number
+  reliability_issues: number
+}
+
+export interface UsageDailyPoint {
+  day: string
+  turns: number
+  prompt_tokens: number
+  eval_tokens: number
+  total_tokens: number
+  total_duration_ns: number
+  tool_calls: number
+  tool_failures: number
+}
+
+export interface UsageModelSummary {
+  model: string
+  turns: number
+  interrupted_turns: number
+  prompt_tokens: number
+  eval_tokens: number
+  total_tokens: number
+  eval_duration_ns: number
+  load_duration_ns: number
+  total_duration_ns: number
+  avg_tokens_per_second: number
+}
+
+export interface UsageDeviceSummary {
+  connector_id: string
+  device_name?: string
+  turns: number
+  total_tokens: number
+  eval_duration_ns: number
+  total_duration_ns: number
+  avg_tokens_per_second: number
+}
+
+export interface UsageToolSummary {
+  server_id: string
+  tool_name: string
+  call_count: number
+  success_count: number
+  failure_count: number
+  failure_rate: number
+  avg_duration_ms: number
+  total_duration_ms: number
+  last_error?: string
+}
+
+export interface UsageStatsResponse {
+  opted_in: boolean
+  show_overview_widget: boolean
+  range: string
+  project_id?: string
+  from_day?: string
+  to_day?: string
+  totals: UsageSummaryTotals
+  daily: UsageDailyPoint[]
+  models: UsageModelSummary[]
+  tools: UsageToolSummary[]
+  devices: UsageDeviceSummary[]
+  generated_at: string
 }
 
 export interface PendingFollowUp {

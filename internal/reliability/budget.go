@@ -13,12 +13,15 @@ import (
 // MaxDuration == 0 means no engine-imposed duration ceiling beyond ctx.
 // MaxConcurrency <= 0 defaults to 1 (sequential deterministic execution).
 type Budget struct {
-	MaxModelCalls    int           `json:"max_model_calls"`
-	MaxRepairs       int           `json:"max_repairs"`
-	MaxTokens        int           `json:"max_tokens"`
-	MaxEvidenceBytes int           `json:"max_evidence_bytes"`
-	MaxDuration      time.Duration `json:"max_duration"`
-	MaxConcurrency   int           `json:"max_concurrency"`
+	MaxModelCalls             int           `json:"max_model_calls"`
+	MaxRepairs                int           `json:"max_repairs"`
+	MaxTokens                 int           `json:"max_tokens"`
+	MaxEvidenceBytes          int           `json:"max_evidence_bytes"`
+	MaxDuration               time.Duration `json:"max_duration"`
+	MaxConcurrency            int           `json:"max_concurrency"`
+	MaxRetrievalRounds        int           `json:"max_retrieval_rounds,omitempty"`
+	MaxRetrievalToolCalls     int           `json:"max_retrieval_tool_calls,omitempty"`
+	MaxRetrievalEvidenceBytes int           `json:"max_retrieval_evidence_bytes,omitempty"`
 }
 
 // Validate checks that all budget limits are non-negative.
@@ -41,6 +44,15 @@ func (b Budget) Validate() error {
 	if b.MaxConcurrency < 0 {
 		return NewError(ErrCodeInvalidConfig, "budget max_concurrency cannot be negative")
 	}
+	if b.MaxRetrievalRounds < 0 {
+		return NewError(ErrCodeInvalidConfig, "budget max_retrieval_rounds cannot be negative")
+	}
+	if b.MaxRetrievalToolCalls < 0 {
+		return NewError(ErrCodeInvalidConfig, "budget max_retrieval_tool_calls cannot be negative")
+	}
+	if b.MaxRetrievalEvidenceBytes < 0 {
+		return NewError(ErrCodeInvalidConfig, "budget max_retrieval_evidence_bytes cannot be negative")
+	}
 	return nil
 }
 
@@ -55,12 +67,15 @@ func (b Budget) EffectiveConcurrency() int {
 // BudgetOverride carries optional pointer fields so callers can distinguish
 // omitted values (nil) from explicit zero limits.
 type BudgetOverride struct {
-	MaxModelCalls    *int           `json:"max_model_calls,omitempty"`
-	MaxRepairs       *int           `json:"max_repairs,omitempty"`
-	MaxTokens        *int           `json:"max_tokens,omitempty"`
-	MaxEvidenceBytes *int           `json:"max_evidence_bytes,omitempty"`
-	MaxDuration      *time.Duration `json:"max_duration,omitempty"`
-	MaxConcurrency   *int           `json:"max_concurrency,omitempty"`
+	MaxModelCalls             *int           `json:"max_model_calls,omitempty"`
+	MaxRepairs                *int           `json:"max_repairs,omitempty"`
+	MaxTokens                 *int           `json:"max_tokens,omitempty"`
+	MaxEvidenceBytes          *int           `json:"max_evidence_bytes,omitempty"`
+	MaxDuration               *time.Duration `json:"max_duration,omitempty"`
+	MaxConcurrency            *int           `json:"max_concurrency,omitempty"`
+	MaxRetrievalRounds        *int           `json:"max_retrieval_rounds,omitempty"`
+	MaxRetrievalToolCalls     *int           `json:"max_retrieval_tool_calls,omitempty"`
+	MaxRetrievalEvidenceBytes *int           `json:"max_retrieval_evidence_bytes,omitempty"`
 }
 
 // Validate ensures no explicit override value is negative.
@@ -85,6 +100,15 @@ func (o *BudgetOverride) Validate() error {
 	}
 	if o.MaxConcurrency != nil && *o.MaxConcurrency < 0 {
 		return NewError(ErrCodeInvalidConfig, "budget override max_concurrency cannot be negative")
+	}
+	if o.MaxRetrievalRounds != nil && *o.MaxRetrievalRounds < 0 {
+		return NewError(ErrCodeInvalidConfig, "budget override max_retrieval_rounds cannot be negative")
+	}
+	if o.MaxRetrievalToolCalls != nil && *o.MaxRetrievalToolCalls < 0 {
+		return NewError(ErrCodeInvalidConfig, "budget override max_retrieval_tool_calls cannot be negative")
+	}
+	if o.MaxRetrievalEvidenceBytes != nil && *o.MaxRetrievalEvidenceBytes < 0 {
+		return NewError(ErrCodeInvalidConfig, "budget override max_retrieval_evidence_bytes cannot be negative")
 	}
 	return nil
 }
@@ -231,16 +255,73 @@ func (t *BudgetTracker) Usage() Usage {
 	return u
 }
 
+// ConsumeRetrievalRounds reserves n retrieval rounds against MaxRetrievalRounds.
+func (t *BudgetTracker) ConsumeRetrievalRounds(n int) error {
+	if n < 0 {
+		return NewError(ErrCodeInvalidConfig, "cannot consume negative retrieval rounds")
+	}
+	if n == 0 {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.usage.RetrievalRounds+n > t.limits.MaxRetrievalRounds {
+		t.exceeded = true
+		return NewError(ErrCodeBudgetExhausted, fmt.Sprintf("retrieval round budget exhausted (%d + %d > %d)", t.usage.RetrievalRounds, n, t.limits.MaxRetrievalRounds))
+	}
+	t.usage.RetrievalRounds += n
+	return nil
+}
+
+// ConsumeRetrievalToolCalls reserves n retrieval tool calls against MaxRetrievalToolCalls.
+func (t *BudgetTracker) ConsumeRetrievalToolCalls(n int) error {
+	if n < 0 {
+		return NewError(ErrCodeInvalidConfig, "cannot consume negative retrieval tool calls")
+	}
+	if n == 0 {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.usage.RetrievalToolCalls+n > t.limits.MaxRetrievalToolCalls {
+		t.exceeded = true
+		return NewError(ErrCodeBudgetExhausted, fmt.Sprintf("retrieval tool call budget exhausted (%d + %d > %d)", t.usage.RetrievalToolCalls, n, t.limits.MaxRetrievalToolCalls))
+	}
+	t.usage.RetrievalToolCalls += n
+	return nil
+}
+
+// ConsumeRetrievalBytes accounts for n newly retrieved bytes against MaxRetrievalEvidenceBytes.
+func (t *BudgetTracker) ConsumeRetrievalBytes(n int) error {
+	if n < 0 {
+		return NewError(ErrCodeInvalidConfig, "cannot consume negative retrieval bytes")
+	}
+	if n == 0 {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.usage.RetrievalBytes+n > t.limits.MaxRetrievalEvidenceBytes {
+		t.exceeded = true
+		return NewError(ErrCodeBudgetExhausted, fmt.Sprintf("retrieval evidence byte budget exhausted (%d + %d > %d)", t.usage.RetrievalBytes, n, t.limits.MaxRetrievalEvidenceBytes))
+	}
+	t.usage.RetrievalBytes += n
+	return nil
+}
+
 // Remaining returns the remaining headroom for each budgeted resource.
 func (t *BudgetTracker) Remaining() Budget {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	rem := Budget{
-		MaxModelCalls:    max(0, t.limits.MaxModelCalls-t.usage.ModelCalls),
-		MaxRepairs:       max(0, t.limits.MaxRepairs-t.usage.Repairs),
-		MaxTokens:        max(0, t.limits.MaxTokens-t.usage.Tokens),
-		MaxEvidenceBytes: max(0, t.limits.MaxEvidenceBytes-t.usage.EvidenceBytes),
-		MaxConcurrency:   t.limits.EffectiveConcurrency(),
+		MaxModelCalls:             max(0, t.limits.MaxModelCalls-t.usage.ModelCalls),
+		MaxRepairs:                max(0, t.limits.MaxRepairs-t.usage.Repairs),
+		MaxTokens:                 max(0, t.limits.MaxTokens-t.usage.Tokens),
+		MaxEvidenceBytes:          max(0, t.limits.MaxEvidenceBytes-t.usage.EvidenceBytes),
+		MaxConcurrency:            t.limits.EffectiveConcurrency(),
+		MaxRetrievalRounds:        max(0, t.limits.MaxRetrievalRounds-t.usage.RetrievalRounds),
+		MaxRetrievalToolCalls:     max(0, t.limits.MaxRetrievalToolCalls-t.usage.RetrievalToolCalls),
+		MaxRetrievalEvidenceBytes: max(0, t.limits.MaxRetrievalEvidenceBytes-t.usage.RetrievalBytes),
 	}
 	if t.limits.MaxDuration > 0 {
 		elapsed := t.clock().UTC().Sub(t.startedAt)

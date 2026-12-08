@@ -9,14 +9,14 @@ The user reports AGT-01–20 complete. Preserve their IDs, APIs, existing tests,
 
 | ID | Task | New dependencies (in addition to completed AGT-01–20) |
 | --- | --- | --- |
-| AGT-21 | [Coding sessions and isolated editing](AGT-21-coding-sessions.md) | None |
-| AGT-22 | [Software verification and corrective coding](AGT-22-software-verification.md) | 21 |
-| AGT-23 | [Generic secret vault and credential broker](AGT-23-credential-broker.md) | None |
-| AGT-24 | [Git provider, feature branches and PR lifecycle](AGT-24-git-provider.md) | 21, 22, 23 |
-| AGT-25 | [Agentic code review and review publication](AGT-25-agentic-review.md) | 21, 22, 24 |
-| AGT-26 | [Authenticated events and review/fix automation](AGT-26-event-automation.md) | 24, 25 |
-| AGT-27 | [Coding, review and integration UI](AGT-27-coding-review-ui.md) | 21–26 |
-| AGT-28 | [Security, evaluation and release gates](AGT-28-release-validation.md) | 21–27 |
+| AGT-21 | [Coding sessions and isolated editing](../completed/AGT-21-coding-sessions.md) | None |
+| AGT-22 | [Software verification and corrective coding](../completed/AGT-22-software-verification.md) | 21 |
+| AGT-23 | [Generic secret vault and credential broker](../completed/AGT-23-credential-broker.md) | None |
+| AGT-24 | [Git provider, feature branches and PR lifecycle](../completed/AGT-24-git-provider.md) | 21, 22, 23 |
+| AGT-25 | [Agentic code review and review publication](../completed/AGT-25-agentic-review.md) | 21, 22, 24 |
+| AGT-26 | [Authenticated events and review/fix automation](../completed/AGT-26-event-automation.md) | 24, 25 |
+| AGT-27 | [Coding, review and integration UI](../completed/AGT-27-coding-review-ui.md) | 21–26 |
+| AGT-28 | [Security, evaluation and release gates](../completed/AGT-28-release-validation.md) | 21–27 |
 
 AGT-21 and 23 may proceed independently after agreeing capability and authorization interfaces. Tests and secure defaults are required from the beginning; do not expose early privileged paths before their gates pass. Initial releases can support local coding, then manually authorized feature-branch PRs, then reviews and opt-in event triggers. Automated remote writes remain off by default; full release requires AGT-28. Use feature flags per capability and deployment.
 
@@ -37,3 +37,7 @@ AGT-21 and 23 may proceed independently after agreeing capability and authorizat
 3. Independent review: read a PR with review-only access, inspect exact base/head and relevant source, run separately approved checks, synthesize evidence-backed findings; publish only if separately authorized. Review never gains write access implicitly. Report stale head, incomplete diff or skipped checks honestly.
 4. Automation: opt in to verified webhook review, deduplicate deliveries, cancel/supersede stale reviews, preserve budgets and author permissions. Optional fixes require a separately authorized coding workflow and cannot modify arbitrary contributor branches.
 5. Existing noncoding Work (repository task archive, research, data analysis) and Chat remain compatible. A single authorized small model can run the new workflows sequentially. Do not require a fleet.
+
+## Additional workstream: Kubernetes connector parity
+
+The planned [K8S-01–09 connector implementation archive](lma-k8s-connector-tasks/README.md) covers `lma connect` feature parity in Kubernetes, including persistent files/data/plugins, network integrations, a shared approved Job executor, OpenCode, security and release validation. Its tasks are not completed and do not change the AGT completion records above.

@@ -72,6 +72,9 @@ type Service struct {
 	OnModelPulled         func(ctx context.Context, connectorID string, principal authz.Principal, rec tunnel.ConnectorRecord, modelName string, statusCode int)
 	WebHTTPClient         *http.Client
 	WebLookupIP           func(string) ([]net.IP, error)
+	// VerifierMCPReadTools is a server-owned explicit classification of MCP
+	// aliases as search/fetch. MCP read-only hints alone never grant retrieval.
+	VerifierMCPReadTools map[string]reliability.RetrievalAction
 
 	mu               sync.Mutex
 	activeTurns      map[string]activeTurnEntry
@@ -631,6 +634,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		} `json:"active_document"`
 		OpenCodeSession *openCodeSessionRef     `json:"opencode_session"`
 		Reliability     *TurnReliabilityRequest `json:"reliability,omitempty"`
+		References      []CallerReference       `json:"references,omitempty"`
 		EphemeralSkills []EphemeralSkill        `json:"ephemeral_skills,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -752,6 +756,8 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		memoryAutoConfirm    bool
 		memoryExtractorModel string
 		memoryEmbeddingModel string
+		statsOptIn           bool
+		turnCompactions      int64
 		instRevID            string
 	)
 
@@ -811,19 +817,22 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			latestCP = &cp
 		}
 		userInst, _ = backend.GetInstructions(r.Context(), userID)
-		if retPol, err := backend.GetRetentionPolicy(r.Context(), userID); err == nil && retPol.MemoryOptIn {
-			memoryOptIn = true
-			memoryAutoConfirm = retPol.MemoryAutoConfirm
-			memoryExtractorModel = retPol.MemoryExtractorModel
-			memoryEmbeddingModel = retPol.MemoryEmbeddingModel
-			if strings.TrimSpace(memoryEmbeddingModel) != "" {
-				if allConfirmed, lerr := backend.ListMemories(r.Context(), projID, "confirmed"); lerr == nil && len(allConfirmed) > 0 {
-					qVec := s.computeOllamaEmbedding(r.Context(), actor, activeConnectorID, memoryEmbeddingModel, req.Content)
-					recalledMemories = RankMemoriesBySimilarity(allConfirmed, qVec, req.Content, 5)
+		if retPol, err := backend.GetRetentionPolicy(r.Context(), userID); err == nil {
+			statsOptIn = retPol.StatsOptIn
+			if retPol.MemoryOptIn {
+				memoryOptIn = true
+				memoryAutoConfirm = retPol.MemoryAutoConfirm
+				memoryExtractorModel = retPol.MemoryExtractorModel
+				memoryEmbeddingModel = retPol.MemoryEmbeddingModel
+				if strings.TrimSpace(memoryEmbeddingModel) != "" {
+					if allConfirmed, lerr := backend.ListMemories(r.Context(), projID, "confirmed"); lerr == nil && len(allConfirmed) > 0 {
+						qVec := s.computeOllamaEmbedding(r.Context(), actor, activeConnectorID, memoryEmbeddingModel, req.Content)
+						recalledMemories = RankMemoriesBySimilarity(allConfirmed, qVec, req.Content, 5)
+					}
 				}
-			}
-			if len(recalledMemories) == 0 {
-				recalledMemories = recallMemoriesForTurn(r.Context(), backend, projID, req.Content, 5)
+				if len(recalledMemories) == 0 {
+					recalledMemories = recallMemoriesForTurn(r.Context(), backend, projID, req.Content, 5)
+				}
 			}
 		}
 	}
@@ -1004,6 +1013,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				})
 				if cpErr == nil {
 					latestCP = &savedCP
+					turnCompactions++
 					sendEvent("compaction", map[string]any{
 						"status":        "applied",
 						"checkpoint_id": savedCP.ID,
@@ -1475,6 +1485,13 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	// Keep the prompt small even when a chat enables many built-in or MCP tools.
 	// Discovery remains available for every authorized connected tool.
+	// Keep the authorized turn allowlist separate from the small-model schema
+	// selection. A relevant verifier retrieval must not depend on whether the
+	// generator was shown a particular tool definition.
+	retrievalTools := make(map[string]allowedToolSpec, len(toolMap))
+	for alias, spec := range toolMap {
+		retrievalTools[alias] = spec
+	}
 	ollamaTools, toolMap, lazyCatalog = PrepareToolCatalog(ollamaTools, toolMap, discDefs, discMap, req.Content, modelCtxTokens)
 	if s.OpenCode != nil && req.OpenCodeSession != nil && strings.TrimSpace(req.OpenCodeSession.SessionID) != "" {
 		ollamaTools, toolMap = registerOpenCodeTools(ollamaTools, toolMap, *req.OpenCodeSession)
@@ -1556,8 +1573,21 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		triedConnectors   = []string{activeConnectorID}
 		activeModel       = req.Model
 	)
+	if boundedRefs, referenceContext := boundedCallerReferencesForPrompt(req.References); len(boundedRefs) > 0 {
+		req.References = boundedRefs
+		for i := len(ollamaMessages) - 1; i >= 0; i-- {
+			if ollamaMessages[i]["role"] == "user" {
+				cur, _ := ollamaMessages[i]["content"].(string)
+				ollamaMessages[i]["content"] = cur + referenceContext
+				break
+			}
+		}
+	}
+	recordCallerReferences(evidenceLedger, req.References)
 	recordUserReferenceEvidence(evidenceLedger, req.Content)
 	recordAttachmentEvidence(evidenceLedger, authorizedAttachmentContext)
+	toolAvailability := BuildToolAvailabilityDiagnostics(req.AllowedTools, toolMap, ollamaTools, activeConnectorID+"/"+activeModel, false)
+	sendEvent("tool_availability", toolAvailability.SSEPayload(turnID))
 
 	emitAssistantDelta := func(delta string) {
 		if !emittedOutput {
@@ -1620,6 +1650,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		// retry once without tool definitions so non-tool models continue working smoothly.
 		if streamErr != nil && len(ollamaTools) > 0 && !emittedOutput && !errors.Is(turnCtx.Err(), context.Canceled) &&
 			strings.Contains(strings.ToLower(streamErr.Error()), "does not support tools") {
+			toolAvailability.MarkModelLacksTools()
 			ollamaTools = nil
 			toolsForRound = nil
 			roundText, roundThinking, roundToolCalls, roundUsage, streamErr = s.streamOllamaRound(
@@ -1627,6 +1658,9 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 				roundEmitDelta,
 				notifyThinking, requestedContextTokens,
 			)
+		}
+		if streamErr == nil && len(toolsForRound) > 0 {
+			toolAvailability.MarkModelSupportsTools()
 		}
 		// Automatic context-limit recovery: if the model failed because the context window
 		// was too small (and no text has been emitted in this round), step up num_ctx toward
@@ -1707,6 +1741,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					break
 				}
 				latestCP = &savedCP
+				turnCompactions++
 				sendEvent("compaction", map[string]any{
 					"status":        "applied",
 					"checkpoint_id": savedCP.ID,
@@ -2469,6 +2504,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 			}
 			durMS := time.Since(start).Milliseconds()
 			if toolErr != nil {
+				toolAvailability.RecordToolOutcome(false)
 				evidenceLedger.RecordFailedCall(reliability.FailedToolCall{
 					CallID:      callID,
 					ServerID:    spec.ServerID,
@@ -2499,6 +2535,7 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, "error: "+toolErr.Error()),
 				})
 			} else {
+				toolAvailability.RecordToolOutcome(true)
 				boundedToolOut := toolBudget.ClampOutput(toolOut)
 				sourceRefs = append(sourceRefs, sourceRefsFromTool(spec.ServerID, spec.ToolName, tc.Function.Arguments, boundedToolOut)...)
 				recordToolEvidence(evidenceLedger, callID, spec.ServerID, spec.ToolName, spec.ConnectorID, tc.Function.Arguments, toolOut, boundedToolOut)
@@ -2571,26 +2608,29 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		chatModelExecutor{svc: s},
 		nil,
 	)
+	coordinator.Retriever = chatEvidenceRetriever{svc: s, tools: retrievalTools, defs: ollamaTools, deniedTools: deniedTools, projectAllowedServers: proj.AllowedMCPServers, activeConnectorID: activeConnectorID, trustedMCP: s.trustedVerifierMCPCapabilities(turnCtx, actor, activeConnectorID, proj.AllowedMCPServers, retrievalTools)}
+	sendEvent("tool_availability", toolAvailability.SSEPayload(turnID))
 	fin := coordinator.Finalize(turnCtx, FinalizeTurnInput{
-		TurnID:          turnID,
-		ProjectID:       projID,
-		Prompt:          req.Content,
-		DraftContent:    assistantText.String(),
-		Model:           req.Model,
-		ConnectorID:     activeConnectorID,
-		Policy:          relPolicy,
-		Delivery:        relDelivery,
-		Schema:          relSchema,
-		Ledger:          evidenceLedger,
-		LegacyRefs:      sourceRefs,
-		ToolRecords:     toolRecords,
-		GenerationUsage: finalUsage,
-		Interrupted:     interrupted,
-		InterruptReason: interruptWhy,
-		PersistPolicy:   persistRelPolicy,
-		Auth:            chatAuthContext{actor: actor, projectID: projID, allowCrossDevice: relPolicy.AllowCrossDeviceTransfer},
-		SendEvent:       sendEvent,
-		ActiveStream:    activeStream,
+		TurnID:           turnID,
+		ProjectID:        projID,
+		Prompt:           req.Content,
+		DraftContent:     assistantText.String(),
+		Model:            req.Model,
+		ConnectorID:      activeConnectorID,
+		Policy:           relPolicy,
+		Delivery:         relDelivery,
+		Schema:           relSchema,
+		Ledger:           evidenceLedger,
+		LegacyRefs:       sourceRefs,
+		ToolRecords:      toolRecords,
+		GenerationUsage:  finalUsage,
+		Interrupted:      interrupted,
+		InterruptReason:  interruptWhy,
+		PersistPolicy:    persistRelPolicy,
+		Auth:             chatAuthContext{actor: actor, projectID: projID, allowCrossDevice: relPolicy.AllowCrossDeviceTransfer},
+		SendEvent:        sendEvent,
+		ActiveStream:     activeStream,
+		ToolAvailability: toolAvailability.ToReliabilitySummary(),
 	})
 	finalUsage = fin.FinalUsage
 
@@ -2629,6 +2669,11 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 		defer cancelSave()
 		if saved, err := backend.AppendMessage(saveCtx, assistantMsg); err == nil {
 			assistantMsg = saved
+		}
+		if statsOptIn {
+			ev := datastore.UsageTurnEventFromMessage(userID, assistantMsg)
+			ev.CompactionCount = turnCompactions
+			_ = backend.RecordUsageTurn(saveCtx, ev)
 		}
 		if fin.PauseFollowUpReason != "" && s.FollowUps.DB != nil && conv.ID != "" {
 			_ = s.FollowUps.PauseAll(saveCtx, conv.ID, userID, fin.PauseFollowUpReason)
@@ -4215,6 +4260,8 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 		MemoryAutoConfirm    bool   `json:"memory_auto_confirm"`
 		MemoryExtractorModel string `json:"memory_extractor_model"`
 		MemoryEmbeddingModel string `json:"memory_embedding_model"`
+		StatsOptIn           *bool  `json:"stats_opt_in"`
+		StatsOverviewWidget  *bool  `json:"stats_overview_widget"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -4238,6 +4285,15 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 		writeErrForStore(w, err)
 		return
 	}
+	existingPol, _ := backend.GetRetentionPolicy(r.Context(), userID)
+	statsOptIn := existingPol.StatsOptIn
+	if req.StatsOptIn != nil {
+		statsOptIn = *req.StatsOptIn
+	}
+	statsOverview := existingPol.StatsOverviewWidget
+	if req.StatsOverviewWidget != nil {
+		statsOverview = *req.StatsOverviewWidget
+	}
 	saved, err := backend.SaveRetentionPolicy(r.Context(), datastore.RetentionPolicy{
 		UserID:               userID,
 		ChatRetentionDays:    req.ChatRetentionDays,
@@ -4246,6 +4302,8 @@ func (s *Service) HandleSaveRetention(w http.ResponseWriter, r *http.Request) {
 		MemoryAutoConfirm:    req.MemoryAutoConfirm,
 		MemoryExtractorModel: strings.TrimSpace(req.MemoryExtractorModel),
 		MemoryEmbeddingModel: strings.TrimSpace(req.MemoryEmbeddingModel),
+		StatsOptIn:           statsOptIn,
+		StatsOverviewWidget:  statsOverview,
 	})
 	if err != nil {
 		writeErrForStore(w, err)

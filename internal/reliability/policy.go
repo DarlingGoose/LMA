@@ -19,11 +19,12 @@ type Policy struct {
 	OnUnverifiable             FailureAction `json:"on_unverifiable"`
 	RequiredValidators         []string      `json:"required_validators,omitempty"`
 	OptionalValidators         []string      `json:"optional_validators,omitempty"`
-	AllowModelVerification     bool          `json:"allow_model_verification"`
-	RequireIndependentVerifier bool          `json:"require_independent_verifier"`
-	AllowCrossDeviceTransfer   bool          `json:"allow_cross_device_transfer"`
-	AllowSameModelFallback     bool          `json:"allow_same_model_fallback"`
-	Budget                     Budget        `json:"budget"`
+	AllowModelVerification     bool            `json:"allow_model_verification"`
+	RequireIndependentVerifier bool            `json:"require_independent_verifier"`
+	AllowCrossDeviceTransfer   bool            `json:"allow_cross_device_transfer"`
+	AllowSameModelFallback     bool            `json:"allow_same_model_fallback"`
+	Retrieval                  RetrievalPolicy `json:"retrieval,omitempty"`
+	Budget                     Budget          `json:"budget"`
 }
 
 // DefaultPolicy returns the initial rollout default policy (ModeOff for
@@ -90,13 +91,17 @@ func PresetPolicy(mode Mode) (Policy, error) {
 			RequireIndependentVerifier: false,
 			AllowCrossDeviceTransfer:   false,
 			AllowSameModelFallback:     true,
+			Retrieval:                  RetrievalDisabled,
 			Budget: Budget{
-				MaxModelCalls:    5,
-				MaxRepairs:       1,
-				MaxTokens:        8192,
-				MaxEvidenceBytes: 512 * 1024,
-				MaxDuration:      120 * time.Second,
-				MaxConcurrency:   1,
+				MaxModelCalls:             5,
+				MaxRepairs:                1,
+				MaxTokens:                 8192,
+				MaxEvidenceBytes:          512 * 1024,
+				MaxDuration:               120 * time.Second,
+				MaxConcurrency:            1,
+				MaxRetrievalRounds:        2,
+				MaxRetrievalToolCalls:     3,
+				MaxRetrievalEvidenceBytes: 16 * 1024,
 			},
 		}, nil
 	case ModeStrict:
@@ -111,13 +116,17 @@ func PresetPolicy(mode Mode) (Policy, error) {
 			RequireIndependentVerifier: true,
 			AllowCrossDeviceTransfer:   false,
 			AllowSameModelFallback:     false,
+			Retrieval:                  RetrievalDisabled,
 			Budget: Budget{
-				MaxModelCalls:    4,
-				MaxRepairs:       2,
-				MaxTokens:        8192,
-				MaxEvidenceBytes: 1024 * 1024,
-				MaxDuration:      30 * time.Second,
-				MaxConcurrency:   2,
+				MaxModelCalls:             4,
+				MaxRepairs:                2,
+				MaxTokens:                 8192,
+				MaxEvidenceBytes:          1024 * 1024,
+				MaxDuration:               30 * time.Second,
+				MaxConcurrency:            2,
+				MaxRetrievalRounds:        4,
+				MaxRetrievalToolCalls:     8,
+				MaxRetrievalEvidenceBytes: 64 * 1024,
 			},
 		}, nil
 	default:
@@ -151,6 +160,9 @@ func (p Policy) Validate() error {
 	if err := validateValidatorNames(p.OptionalValidators, "optional_validators"); err != nil {
 		return err
 	}
+	if p.Retrieval != "" && !p.Retrieval.Valid() {
+		return NewError(ErrCodeInvalidConfig, fmt.Sprintf("invalid retrieval policy %q", p.Retrieval))
+	}
 	if err := p.Budget.Validate(); err != nil {
 		return err
 	}
@@ -170,8 +182,9 @@ type PolicyOverride struct {
 	AllowModelVerification     *bool           `json:"allow_model_verification,omitempty"`
 	RequireIndependentVerifier *bool           `json:"require_independent_verifier,omitempty"`
 	AllowCrossDeviceTransfer   *bool           `json:"allow_cross_device_transfer,omitempty"`
-	AllowSameModelFallback     *bool           `json:"allow_same_model_fallback,omitempty"`
-	Budget                     *BudgetOverride `json:"budget,omitempty"`
+	AllowSameModelFallback     *bool            `json:"allow_same_model_fallback,omitempty"`
+	Retrieval                  *RetrievalPolicy `json:"retrieval,omitempty"`
+	Budget                     *BudgetOverride  `json:"budget,omitempty"`
 }
 
 // Validate checks that every explicitly provided field in PolicyOverride is valid.
@@ -204,6 +217,9 @@ func (o *PolicyOverride) Validate() error {
 			return err
 		}
 	}
+	if o.Retrieval != nil && !o.Retrieval.Valid() {
+		return NewError(ErrCodeInvalidConfig, fmt.Sprintf("invalid retrieval policy %q", *o.Retrieval))
+	}
 	if err := o.Budget.Validate(); err != nil {
 		return err
 	}
@@ -213,12 +229,14 @@ func (o *PolicyOverride) Validate() error {
 // ServerConstraints defines operator-enforced ceilings, privacy restrictions,
 // and mandatory validators that lower-authority layers cannot bypass.
 type ServerConstraints struct {
-	MaxMode                  *Mode           `json:"max_mode,omitempty"`
-	AllowModelVerification   *bool           `json:"allow_model_verification,omitempty"`
-	AllowCrossDeviceTransfer *bool           `json:"allow_cross_device_transfer,omitempty"`
-	MandatoryValidators      []string        `json:"mandatory_validators,omitempty"`
-	AllowedValidators        []string        `json:"allowed_validators,omitempty"`
-	MaxBudget                *BudgetOverride `json:"max_budget,omitempty"`
+	MaxMode                  *Mode            `json:"max_mode,omitempty"`
+	AllowModelVerification   *bool            `json:"allow_model_verification,omitempty"`
+	AllowCrossDeviceTransfer *bool            `json:"allow_cross_device_transfer,omitempty"`
+	AllowExternalRetrieval   *bool            `json:"allow_external_retrieval,omitempty"`
+	MaxRetrieval             *RetrievalPolicy `json:"max_retrieval,omitempty"`
+	MandatoryValidators      []string         `json:"mandatory_validators,omitempty"`
+	AllowedValidators        []string         `json:"allowed_validators,omitempty"`
+	MaxBudget                *BudgetOverride  `json:"max_budget,omitempty"`
 }
 
 // Validate checks that ServerConstraints contains only valid values.
@@ -228,6 +246,9 @@ func (s *ServerConstraints) Validate() error {
 	}
 	if s.MaxMode != nil && !s.MaxMode.Valid() {
 		return NewError(ErrCodeInvalidConfig, fmt.Sprintf("invalid server max_mode %q", *s.MaxMode))
+	}
+	if s.MaxRetrieval != nil && !s.MaxRetrieval.Valid() {
+		return NewError(ErrCodeInvalidConfig, fmt.Sprintf("invalid server max_retrieval %q", *s.MaxRetrieval))
 	}
 	if err := validateValidatorNames(s.MandatoryValidators, "mandatory_validators"); err != nil {
 		return err
@@ -318,7 +339,14 @@ func resolveValidatorPlan(p *Policy, explicit, schema bool) error {
 	if p.Mode == ModeOff {
 		p.RequiredValidators = nil
 		p.OptionalValidators = nil
+		p.Retrieval = RetrievalDisabled
 		return nil
+	}
+	if p.Mode == ModeFast {
+		p.Retrieval = RetrievalDisabled
+	}
+	if p.Retrieval == "" {
+		p.Retrieval = RetrievalDisabled
 	}
 	if !explicit {
 		p.RequiredValidators = []string{ValidatorNameCitation, ValidatorNameToolReceipts}
@@ -408,6 +436,9 @@ func applyOverride(p *Policy, o *PolicyOverride) error {
 	if o.AllowSameModelFallback != nil {
 		p.AllowSameModelFallback = *o.AllowSameModelFallback
 	}
+	if o.Retrieval != nil {
+		p.Retrieval = *o.Retrieval
+	}
 	if o.Budget != nil {
 		applyBudgetOverride(&p.Budget, o.Budget)
 	}
@@ -432,6 +463,15 @@ func applyBudgetOverride(b *Budget, o *BudgetOverride) {
 	}
 	if o.MaxConcurrency != nil {
 		b.MaxConcurrency = *o.MaxConcurrency
+	}
+	if o.MaxRetrievalRounds != nil {
+		b.MaxRetrievalRounds = *o.MaxRetrievalRounds
+	}
+	if o.MaxRetrievalToolCalls != nil {
+		b.MaxRetrievalToolCalls = *o.MaxRetrievalToolCalls
+	}
+	if o.MaxRetrievalEvidenceBytes != nil {
+		b.MaxRetrievalEvidenceBytes = *o.MaxRetrievalEvidenceBytes
 	}
 }
 
@@ -465,6 +505,12 @@ func applyServerConstraints(p *Policy, s *ServerConstraints) error {
 
 	if s.AllowCrossDeviceTransfer != nil && !*s.AllowCrossDeviceTransfer {
 		p.AllowCrossDeviceTransfer = false
+	}
+	if s.AllowExternalRetrieval != nil && !*s.AllowExternalRetrieval {
+		p.Retrieval = RetrievalDisabled
+	}
+	if s.MaxRetrieval != nil && retrievalPolicyRank(p.Retrieval) > retrievalPolicyRank(*s.MaxRetrieval) {
+		p.Retrieval = *s.MaxRetrieval
 	}
 
 	if s.MaxBudget != nil {
@@ -516,6 +562,15 @@ func clampBudget(b *Budget, ceiling *BudgetOverride) {
 	}
 	if ceiling.MaxConcurrency != nil && b.EffectiveConcurrency() > *ceiling.MaxConcurrency {
 		b.MaxConcurrency = *ceiling.MaxConcurrency
+	}
+	if ceiling.MaxRetrievalRounds != nil && b.MaxRetrievalRounds > *ceiling.MaxRetrievalRounds {
+		b.MaxRetrievalRounds = *ceiling.MaxRetrievalRounds
+	}
+	if ceiling.MaxRetrievalToolCalls != nil && b.MaxRetrievalToolCalls > *ceiling.MaxRetrievalToolCalls {
+		b.MaxRetrievalToolCalls = *ceiling.MaxRetrievalToolCalls
+	}
+	if ceiling.MaxRetrievalEvidenceBytes != nil && b.MaxRetrievalEvidenceBytes > *ceiling.MaxRetrievalEvidenceBytes {
+		b.MaxRetrievalEvidenceBytes = *ceiling.MaxRetrievalEvidenceBytes
 	}
 }
 

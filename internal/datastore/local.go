@@ -32,28 +32,32 @@ const (
 )
 
 type localSnapshot struct {
-	SchemaVersion    int                               `json:"schema_version"`
-	WriterGeneration int64                             `json:"writer_generation"`
-	UpdatedAt        time.Time                         `json:"updated_at"`
-	Conversations    map[string]Conversation           `json:"conversations"`
-	Messages         map[string][]Message              `json:"messages"`
-	Checkpoints      map[string][]CompactionCheckpoint `json:"checkpoints"`
-	Instructions     map[string]UserInstructions       `json:"instructions"`
-	Memories         map[string]MemoryRecord           `json:"memories"`
-	Retention        map[string]RetentionPolicy        `json:"retention"`
-	OAuthCredentials map[string]OAuthCredential        `json:"oauth_credentials,omitempty"`
+	SchemaVersion     int                               `json:"schema_version"`
+	WriterGeneration  int64                             `json:"writer_generation"`
+	UpdatedAt         time.Time                         `json:"updated_at"`
+	Conversations     map[string]Conversation           `json:"conversations"`
+	Messages          map[string][]Message              `json:"messages"`
+	Checkpoints       map[string][]CompactionCheckpoint `json:"checkpoints"`
+	Instructions      map[string]UserInstructions       `json:"instructions"`
+	Memories          map[string]MemoryRecord           `json:"memories"`
+	Retention         map[string]RetentionPolicy        `json:"retention"`
+	OAuthCredentials  map[string]OAuthCredential        `json:"oauth_credentials,omitempty"`
+	UsageModelRollups map[string]UsageModelRollup       `json:"usage_model_rollups,omitempty"`
+	UsageToolRollups  map[string]UsageToolRollup        `json:"usage_tool_rollups,omitempty"`
 }
 
 func newEmptySnapshot() localSnapshot {
 	return localSnapshot{
-		SchemaVersion:    CurrentSchemaVersion,
-		Conversations:    make(map[string]Conversation),
-		Messages:         make(map[string][]Message),
-		Checkpoints:      make(map[string][]CompactionCheckpoint),
-		Instructions:     make(map[string]UserInstructions),
-		Memories:         make(map[string]MemoryRecord),
-		Retention:        make(map[string]RetentionPolicy),
-		OAuthCredentials: make(map[string]OAuthCredential),
+		SchemaVersion:     CurrentSchemaVersion,
+		Conversations:     make(map[string]Conversation),
+		Messages:          make(map[string][]Message),
+		Checkpoints:       make(map[string][]CompactionCheckpoint),
+		Instructions:      make(map[string]UserInstructions),
+		Memories:          make(map[string]MemoryRecord),
+		Retention:         make(map[string]RetentionPolicy),
+		OAuthCredentials:  make(map[string]OAuthCredential),
+		UsageModelRollups: make(map[string]UsageModelRollup),
+		UsageToolRollups:  make(map[string]UsageToolRollup),
 	}
 }
 
@@ -937,7 +941,7 @@ func (ls *LocalStore) GetRetentionPolicy(_ context.Context, userID string) (Rete
 	defer ls.mu.RUnlock()
 	pol, ok := ls.data.Retention[userID]
 	if !ok {
-		return RetentionPolicy{UserID: userID}, nil
+		return RetentionPolicy{UserID: userID, StatsOverviewWidget: true}, nil
 	}
 	return pol, nil
 }
@@ -1206,5 +1210,173 @@ func (ls *LocalStore) DeleteOAuthCredential(_ context.Context, userID, integrati
 		return ErrNotFound
 	}
 	delete(ls.data.OAuthCredentials, k)
+	return ls.saveLocked()
+}
+
+func usageModelRollupKey(userID, projectID, day, model, connectorID string) string {
+	return userID + "\x00" + projectID + "\x00" + day + "\x00" + model + "\x00" + connectorID
+}
+
+func usageToolRollupKey(userID, projectID, day, serverID, toolName, connectorID string) string {
+	return userID + "\x00" + projectID + "\x00" + day + "\x00" + serverID + "\x00" + toolName + "\x00" + connectorID
+}
+
+func (ls *LocalStore) RecordUsageTurn(_ context.Context, ev UsageTurnEvent) error {
+	ev.UserID = strings.TrimSpace(ev.UserID)
+	ev.ProjectID = strings.TrimSpace(ev.ProjectID)
+	if ev.UserID == "" {
+		return ErrInvalidInput
+	}
+	day := UsageBucketDay(ev.OccurredAt)
+	now := time.Now().UTC()
+	model := strings.TrimSpace(ev.Model)
+	connID := strings.TrimSpace(ev.ConnectorID)
+
+	turns := int64(1)
+	if ev.CompactionCount > 0 && model == "" && ev.PromptTokens == 0 && ev.EvalTokens == 0 && len(ev.ToolCalls) == 0 {
+		turns = 0
+	}
+
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	if ls.data.UsageModelRollups == nil {
+		ls.data.UsageModelRollups = make(map[string]UsageModelRollup)
+	}
+	if ls.data.UsageToolRollups == nil {
+		ls.data.UsageToolRollups = make(map[string]UsageToolRollup)
+	}
+
+	if turns > 0 || ev.CompactionCount > 0 || ev.PromptTokens > 0 || ev.EvalTokens > 0 || ev.TotalDurationNS > 0 {
+		mk := usageModelRollupKey(ev.UserID, ev.ProjectID, day, model, connID)
+		r := ls.data.UsageModelRollups[mk]
+		r.UserID = ev.UserID
+		r.ProjectID = ev.ProjectID
+		r.BucketDay = day
+		r.Model = model
+		r.ConnectorID = connID
+		r.Turns += turns
+		if ev.Interrupted {
+			r.InterruptedTurns++
+		}
+		r.PromptTokens += ev.PromptTokens
+		r.EvalTokens += ev.EvalTokens
+		r.EvalDurationNS += ev.EvalDurationNS
+		r.LoadDurationNS += ev.LoadDurationNS
+		r.TotalDurationNS += ev.TotalDurationNS
+		r.Compactions += ev.CompactionCount
+		if ev.ReliabilityChecked {
+			r.ReliabilityChecked++
+		}
+		r.ReliabilityRepairs += ev.ReliabilityRepairs
+		r.ReliabilityIssues += ev.ReliabilityIssues
+		r.UpdatedAt = now
+		ls.data.UsageModelRollups[mk] = r
+	}
+
+	for _, tc := range ev.ToolCalls {
+		toolName := strings.TrimSpace(tc.ToolName)
+		if toolName == "" {
+			continue
+		}
+		serverID := strings.TrimSpace(tc.ServerID)
+		tcConnID := strings.TrimSpace(tc.ConnectorID)
+		if tcConnID == "" {
+			tcConnID = connID
+		}
+		tk := usageToolRollupKey(ev.UserID, ev.ProjectID, day, serverID, toolName, tcConnID)
+		r := ls.data.UsageToolRollups[tk]
+		r.UserID = ev.UserID
+		r.ProjectID = ev.ProjectID
+		r.BucketDay = day
+		r.ServerID = serverID
+		r.ToolName = toolName
+		r.ConnectorID = tcConnID
+		r.CallCount++
+		if IsToolCallFailure(tc) {
+			r.FailureCount++
+			errMsg := truncateUsageError(tc.Error)
+			if errMsg == "" {
+				errMsg = truncateUsageError(tc.Status)
+			}
+			if errMsg != "" {
+				r.LastError = errMsg
+			}
+		} else {
+			r.SuccessCount++
+		}
+		if tc.DurationMS > 0 {
+			r.TotalDurationMS += tc.DurationMS
+		}
+		r.UpdatedAt = now
+		ls.data.UsageToolRollups[tk] = r
+	}
+
+	return ls.saveLocked()
+}
+
+func (ls *LocalStore) GetUsageStats(_ context.Context, q UsageStatsQuery) (UsageStatsReport, error) {
+	q.UserID = strings.TrimSpace(q.UserID)
+	q.ProjectID = strings.TrimSpace(q.ProjectID)
+	if q.UserID == "" {
+		return UsageStatsReport{}, ErrInvalidInput
+	}
+	ls.mu.RLock()
+	defer ls.mu.RUnlock()
+
+	var modelRollups []UsageModelRollup
+	for _, r := range ls.data.UsageModelRollups {
+		if r.UserID != q.UserID {
+			continue
+		}
+		if q.ProjectID != "" && r.ProjectID != q.ProjectID {
+			continue
+		}
+		if q.FromDay != "" && r.BucketDay < q.FromDay {
+			continue
+		}
+		if q.ToDay != "" && r.BucketDay > q.ToDay {
+			continue
+		}
+		modelRollups = append(modelRollups, r)
+	}
+
+	var toolRollups []UsageToolRollup
+	for _, r := range ls.data.UsageToolRollups {
+		if r.UserID != q.UserID {
+			continue
+		}
+		if q.ProjectID != "" && r.ProjectID != q.ProjectID {
+			continue
+		}
+		if q.FromDay != "" && r.BucketDay < q.FromDay {
+			continue
+		}
+		if q.ToDay != "" && r.BucketDay > q.ToDay {
+			continue
+		}
+		toolRollups = append(toolRollups, r)
+	}
+
+	return BuildUsageStatsReport(q, modelRollups, toolRollups), nil
+}
+
+func (ls *LocalStore) ClearUsageStats(_ context.Context, userID, projectID string) error {
+	userID = strings.TrimSpace(userID)
+	projectID = strings.TrimSpace(projectID)
+	if userID == "" {
+		return ErrInvalidInput
+	}
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for k, r := range ls.data.UsageModelRollups {
+		if r.UserID == userID && (projectID == "" || r.ProjectID == projectID) {
+			delete(ls.data.UsageModelRollups, k)
+		}
+	}
+	for k, r := range ls.data.UsageToolRollups {
+		if r.UserID == userID && (projectID == "" || r.ProjectID == projectID) {
+			delete(ls.data.UsageToolRollups, k)
+		}
+	}
 	return ls.saveLocked()
 }

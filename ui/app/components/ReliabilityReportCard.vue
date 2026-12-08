@@ -105,13 +105,31 @@ const coverageSummary = computed(() => {
     }
     return 'No factual claims were checked.'
   }
+  const noEvidenceReasonLabel = (reason?: string): string => {
+    switch (reason) {
+      case 'closed_source': return 'closed-source task'
+      case 'retrieval_disabled': return 'active retrieval disabled'
+      case 'retrieval_denied': return 'active retrieval denied by policy'
+      case 'no_eligible_tool': return 'no eligible retrieval tool authorized'
+      case 'empty_results': return 'retrieval returned no results'
+      case 'budget_exhausted': return 'retrieval budget exhausted'
+      case 'retrieval_error': return 'retrieval error'
+      case 'unavailable_offline': return 'offline mode'
+      case 'no_source': return 'no source supplied'
+      default: return ''
+    }
+  }
+  if (r.substantive_evaluation === false || (r.model_calls ?? 0) === 0) {
+    const why = noEvidenceReasonLabel(r.no_evidence_reason)
+    return `${r.checked_claims} claims assigned verdicts without a model evaluation${why ? ` (${why})` : ''}; factual coverage remains unverified.`
+  }
   const extracted = r.extracted_claims
   const count = extracted === undefined ? `${r.checked_claims} extracted claims checked` : `${r.checked_claims} of ${extracted} extracted claims checked`
   const omitted = r.omitted_claims ? `; ${r.omitted_claims} omitted` : ''
   const verifier = r.semantic_independent === false ? ' Model-assisted self-check.' : ' Model-assisted verification.'
   const repaired = (r.repairs ?? 0) > 0 ? ` Repaired (${r.repairs} ${r.repairs === 1 ? 'attempt' : 'attempts'}).` : ''
   const noEvidence = (r.evidence?.length ?? 0) === 0 && (r.visible_evidence ?? 0) === 0 ? ' No evidence available.' : ''
-  const userOnly = r.evidence?.length && r.evidence.every(ev => ev.kind === 'user_reference')
+  const userOnly = r.source_fidelity_only || (r.evidence?.length && r.evidence.every(ev => ev.kind === 'user_reference'))
   return `${count}${omitted}.${verifier}${repaired}${noEvidence}${userOnly ? ' Checked against user-provided material; external truth is unconfirmed.' : ''}`
 })
 </script>
@@ -174,8 +192,14 @@ const coverageSummary = computed(() => {
       <div v-if="record.action_claims !== undefined || record.tool_receipts !== undefined" class="text-[11px] text-toned">
         {{ record.action_claims ?? 'Unknown' }} action claims; {{ record.tool_receipts ?? 'unknown' }} tool receipts examined.
       </div>
+      <div v-if="record.tool_availability" class="text-[11px] text-toned">
+        Tools: {{ record.tool_availability.reason }} ({{ record.tool_availability.exposed_count }} exposed, {{ record.tool_availability.invoked_count }} invoked). {{ record.tool_availability.detail }}
+      </div>
+      <div v-if="record.retrieval" class="text-[11px] text-toned">
+        Active evidence: {{ record.retrieval.reason || record.retrieval.policy }}; {{ record.retrieval.results }} results from {{ record.retrieval.tool_calls }} calls, {{ record.retrieval.failures }} failures.
+      </div>
       <div v-if="hasVerdictCounts" class="text-[11px] text-toned">
-        Verdicts: {{ record.supported_claims ?? 0 }} supported, {{ record.contradicted_claims ?? 0 }} contradicted, {{ record.unsupported_claims ?? 0 }} unsupported, {{ record.unknown_claims ?? 0 }} unknown.
+        Verdicts: {{ record.supported_claims ?? 0 }} supported, {{ record.contradicted_claims ?? 0 }} contradicted, {{ record.unsupported_claims ?? 0 }} unsupported, {{ record.unknown_claims ?? 0 }} unknown, {{ record.ambiguous_claims ?? 0 }} ambiguous, {{ record.unverifiable_claims ?? 0 }} unverifiable.
       </div>
       <div v-if="record.model_calls !== undefined || record.repairs !== undefined || record.verifier_model || record.visible_evidence !== undefined" class="text-[11px] text-toned">
         <span v-if="record.verifier_model">Verifier: {{ record.verifier_model }} ({{ record.semantic_independent ? 'independent' : 'self-check' }}). </span>
@@ -215,7 +239,9 @@ const coverageSummary = computed(() => {
         <ul class="space-y-0.5">
           <li v-for="ev in evidenceList" :key="ev.id" class="flex flex-wrap items-center gap-1.5">
             <span class="font-mono text-[10px] text-primary">[{{ ev.id }}]</span>
+            <span v-if="ev.alias" class="font-mono text-[10px] text-muted">({{ ev.alias }})</span>
             <span class="rounded bg-muted/20 px-1 py-0.2 text-[10px]">{{ ev.kind }}</span>
+            <span v-if="ev.generator_visible === false" class="rounded bg-info/10 text-info px-1 py-0.2 text-[10px]">critic-only</span>
             <a
               v-if="ev.source_uri"
               :href="ev.source_uri"
