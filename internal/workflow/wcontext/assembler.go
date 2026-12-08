@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/contextsize"
 	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/tunnel"
@@ -20,11 +21,15 @@ const (
 // TokenBudget defines explicit token reservations for a model call so mandatory
 // system/schema/tool/output tokens are never starved.
 type TokenBudget struct {
-	TotalContextTokens int `json:"total_context_tokens"`
-	ReserveSystem      int `json:"reserve_system"`
-	ReserveSchema      int `json:"reserve_schema"`
-	ReserveTools       int `json:"reserve_tools"`
-	ReserveOutput      int `json:"reserve_output"`
+	Model                  string            `json:"model,omitempty"`
+	TotalContextTokens     int               `json:"total_context_tokens"`
+	EffectiveContextTokens int               `json:"effective_context_tokens,omitempty"`
+	ReserveSystem          int               `json:"reserve_system"`
+	ReserveSchema          int               `json:"reserve_schema"`
+	ReserveTools           int               `json:"reserve_tools"`
+	ReserveOutput          int               `json:"reserve_output"`
+	SafetyMargin           float64           `json:"safety_margin,omitempty"`
+	CompactionPolicy       compaction.Policy `json:"compaction_policy,omitempty"`
 }
 
 // BudgetForModel derives a conservative TokenBudget using internal/contextsize.
@@ -47,6 +52,7 @@ func BudgetForModel(caps *tunnel.Capabilities, modelName string, reserveSystem, 
 		reserveOutput = 1024
 	}
 	return TokenBudget{
+		Model:              modelName,
 		TotalContextTokens: total,
 		ReserveSystem:      reserveSystem,
 		ReserveSchema:      reserveSchema,
@@ -58,11 +64,24 @@ func BudgetForModel(caps *tunnel.Capabilities, modelName string, reserveSystem, 
 // AvailableInputTokens returns the tokens available for objective, constraints,
 // ancestor outputs, evidence, and working memory.
 func (b TokenBudget) AvailableInputTokens() int {
-	avail := b.TotalContextTokens - b.ReserveSystem - b.ReserveSchema - b.ReserveTools - b.ReserveOutput
-	if avail < 0 {
+	window := b.TotalContextTokens
+	if b.EffectiveContextTokens > 0 {
+		window = b.EffectiveContextTokens
+	}
+	margin := b.SafetyMargin
+	if margin == 0 {
+		margin = .05
+	}
+	policy := compaction.ResolvePolicy(compaction.Policy{
+		EffectiveWindow: window, AdvertisedWindow: b.TotalContextTokens,
+		OutputReservation: b.ReserveOutput, SafetyMargin: margin,
+	}, &b.CompactionPolicy)
+	policy.AdvertisedWindow = b.TotalContextTokens
+	budget, err := compaction.Calculate(b.Model, policy, compaction.Parts{MessageFormattingTokens: b.ReserveSystem + b.ReserveSchema + b.ReserveTools}, compaction.DefaultCounters)
+	if err != nil {
 		return 0
 	}
-	return avail
+	return budget.HistoryCapacity
 }
 
 // AssembleRequest supplies scoped inputs for assembling a single task's context.
@@ -70,6 +89,7 @@ type AssembleRequest struct {
 	Run                      workflow.Run
 	Task                     workflow.TaskSpec
 	Budget                   TokenBudget
+	CompactionPolicy         *compaction.Policy // per-agent or per-workflow override
 	TargetConnectorID        string
 	AncestorOutputs          map[string][]byte // strictly accepted outputs of task's ancestors/inputs
 	AllowedAncestorTaskIDs   map[string]bool   // ancestor task IDs for scoping memory & evidence
@@ -92,6 +112,8 @@ type AssembledContext struct {
 	StaleEvidenceIDs   []string          `json:"stale_evidence_ids,omitempty"`
 	LocalToGlobalEvID  map[string]string `json:"local_to_global_ev_id,omitempty"`
 	ContainsUnverified bool              `json:"contains_unverified,omitempty"`
+	CompactionStrategy string            `json:"compaction_strategy,omitempty"`
+	ArchivedInputIDs   []string          `json:"archived_input_ids,omitempty"`
 }
 
 // NeutralizeUntrusted wraps untrusted tool/repo/document data in explicit
@@ -102,19 +124,19 @@ func NeutralizeUntrusted(label, content string) string {
 	return fmt.Sprintf("%s source=%q>>>\n%s\n%s", untrustedOpenTag, label, safe, untrustedCloseTag)
 }
 
-func estimateTokens(s string) int {
-	if len(s) == 0 {
-		return 0
-	}
-	// Conservative ~4 bytes/token heuristic.
-	return (len(s) + 3) / 4
-}
+func estimateTokens(s string) int { return compaction.ConservativeCounter{}.Count(s) }
 
 // Assemble constructs a compact, grounded, injection-safe context strictly
 // scoped to req.Task. Mandatory objective and constraints are NEVER silently
 // dropped: if they cannot fit within the available token budget, Assemble fails
 // closed with ErrCodePayloadTooLarge so the caller can fail or replan.
 func Assemble(ctx context.Context, auth reliability.AuthContext, req AssembleRequest) (AssembledContext, error) {
+	if req.CompactionPolicy != nil {
+		req.Budget.CompactionPolicy = compaction.ResolvePolicy(req.Budget.CompactionPolicy, req.CompactionPolicy)
+	}
+	if err := compaction.ValidatePolicy(req.Budget.CompactionPolicy); err != nil {
+		return AssembledContext{}, workflow.NewError(workflow.ErrCodePayloadTooLarge, err.Error())
+	}
 	availTokens := req.Budget.AvailableInputTokens()
 	if availTokens <= 0 {
 		return AssembledContext{}, workflow.NewError(workflow.ErrCodePayloadTooLarge, "no available input token budget after reservations")
@@ -178,11 +200,54 @@ func Assemble(ctx context.Context, auth reliability.AuthContext, req AssembleReq
 
 	// 3. Accepted ancestor outputs (strictly scoped to declared upstream inputs).
 	if len(req.AncestorOutputs) > 0 && remainingTokens > 16 {
-		keys := make([]string, 0, len(req.AncestorOutputs))
-		for k := range req.AncestorOutputs {
+		ancestorOutputs := req.AncestorOutputs
+		keys := make([]string, 0, len(ancestorOutputs))
+		for k := range ancestorOutputs {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		// Only compact authorized, accepted inputs. The original bytes remain in
+		// the run artifact store; the prompt receives a source-labelled view.
+		inputTokens := 0
+		items := make([]compaction.Item, 0, len(keys))
+		for _, k := range keys {
+			content := string(ancestorOutputs[k])
+			inputTokens += estimateTokens(content) + 4
+			items = append(items, compaction.Item{ID: k, Role: "tool", Class: compaction.Historical, Content: content, TaskID: k, SourceType: "accepted_input"})
+		}
+		if inputTokens > remainingTokens/2 && len(items) > 1 {
+			policy := req.Budget.CompactionPolicy
+			name := policy.StrategyName
+			if name == "" || name == "automatic" {
+				name = compaction.RecommendStrategy(req.Budget.TotalContextTokens, req.Budget.Model)
+			}
+			strategy, ok := compaction.DefaultStrategies.Get(name)
+			if !ok {
+				strategy, _ = compaction.DefaultStrategies.Get("sliding_window")
+			}
+			in := compaction.Input{Items: items, TargetTokens: remainingTokens / 2, Counter: compaction.DefaultCounters.ForModel(req.Budget.Model), Query: req.Task.Description, Extractive: policy.Extractive, Retrieval: policy.Retrieval, Adaptive: policy.Adaptive}
+			view, err := strategy.Compact(ctx, in)
+			if err != nil {
+				strategy, _ = compaction.DefaultStrategies.Get("sliding_window")
+				view, err = strategy.Compact(ctx, in)
+			}
+			if err == nil && compaction.ValidateResult(in, view) == nil && len(view.CoveredIDs) > 0 {
+				ancestorOutputs = make(map[string][]byte)
+				for _, kept := range view.Retained {
+					ancestorOutputs[kept.ID] = []byte(kept.Content)
+				}
+				if view.Summary != "" {
+					ancestorOutputs["compaction_receipt"] = []byte(view.Summary + "\nArchived input IDs: " + strings.Join(view.CoveredIDs, ", "))
+				}
+				result.CompactionStrategy = strategy.Name()
+				result.ArchivedInputIDs = view.CoveredIDs
+				keys = keys[:0]
+				for k := range ancestorOutputs {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+			}
+		}
 
 		perItemTokens := remainingTokens / (len(keys) + 1)
 		if perItemTokens < 64 {
@@ -193,7 +258,7 @@ func Assemble(ctx context.Context, auth reliability.AuthContext, req AssembleReq
 				result.TruncatedFields = append(result.TruncatedFields, "input:"+k+"(omitted)")
 				continue
 			}
-			raw := string(req.AncestorOutputs[k])
+			raw := string(ancestorOutputs[k])
 			maxBytes := perItemTokens * 4
 			if maxBytes > remainingTokens*4 {
 				maxBytes = remainingTokens * 4

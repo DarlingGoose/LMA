@@ -103,14 +103,14 @@ func TestApplyCompactionToPromptMessages(t *testing.T) {
 	if remaining != 2 {
 		t.Fatalf("expected 2 remaining prior messages, got %d", remaining)
 	}
-	if len(updated) != 6 {
-		t.Fatalf("expected 6 messages after first compaction, got %d", len(updated))
+	if len(updated) != 7 {
+		t.Fatalf("expected 7 messages after first compaction, got %d", len(updated))
 	}
 	sys1, _ := updated[0]["content"].(string)
-	if !strings.Contains(sys1, "Base instructions") || !strings.Contains(sys1, "Conversation summary up to previous checkpoint:\nSummary 1") {
+	if !strings.Contains(sys1, "Base instructions") || strings.Contains(sys1, "Summary 1") || updated[1]["role"] != "assistant" || !strings.Contains(updated[1]["content"].(string), "Summary 1") {
 		t.Fatalf("unexpected system prompt after first compaction: %s", sys1)
 	}
-	if updated[1]["content"] != "turn 2" || updated[4]["content"] != "turn 3 current" || updated[5]["content"] != "tool output" {
+	if updated[2]["content"] != "turn 2" || updated[5]["content"] != "turn 3 current" || updated[6]["content"] != "tool output" {
 		t.Fatalf("unexpected message ordering after first compaction: %+v", updated)
 	}
 
@@ -119,14 +119,14 @@ func TestApplyCompactionToPromptMessages(t *testing.T) {
 	if remaining != 0 {
 		t.Fatalf("expected 0 remaining prior messages, got %d", remaining)
 	}
-	if len(updated) != 4 {
-		t.Fatalf("expected 4 messages after second compaction, got %d", len(updated))
+	if len(updated) != 5 {
+		t.Fatalf("expected 5 messages after second compaction, got %d", len(updated))
 	}
-	sys2, _ := updated[0]["content"].(string)
-	if strings.Contains(sys2, "Summary 1") || !strings.Contains(sys2, "Conversation summary up to previous checkpoint:\nSummary 2") {
-		t.Fatalf("expected Summary 1 replaced by Summary 2, got: %s", sys2)
+	summary2, _ := updated[1]["content"].(string)
+	if strings.Contains(summary2, "Summary 1") || !strings.Contains(summary2, "Summary 2") || updated[1]["role"] != "assistant" {
+		t.Fatalf("expected Summary 1 replaced by Summary 2, got: %s", summary2)
 	}
-	if updated[1]["content"] != "Canvas hint" || updated[2]["content"] != "turn 3 current" || updated[3]["content"] != "tool output" {
+	if updated[2]["content"] != "Canvas hint" || updated[3]["content"] != "turn 3 current" || updated[4]["content"] != "tool output" {
 		t.Fatalf("unexpected message ordering after second compaction: %+v", updated)
 	}
 }

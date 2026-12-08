@@ -65,11 +65,12 @@ func (s *Service) buildRoutingCandidates(ctx context.Context, actor authz.Princi
 					}
 				}
 				modelsMap[m.Name] = routing.ModelSnapshot{
-					Name:        m.Name,
-					Digest:      m.Digest,
-					Loaded:      loadedSet[m.Name],
-					SizeBytes:   m.Size,
-					MeasuredTPS: measuredTPS,
+					Name:          m.Name,
+					Digest:        m.Digest,
+					Loaded:        loadedSet[m.Name],
+					SizeBytes:     m.Size,
+					ContextLength: m.ContextLength,
+					MeasuredTPS:   measuredTPS,
 				}
 			}
 		}

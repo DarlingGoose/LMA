@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/reliability"
 )
 
@@ -97,14 +98,15 @@ type CapabilityExecutor interface {
 
 // ModelCallRequest invokes a model-backed workflow task through existing routing.
 type ModelCallRequest struct {
-	RunID          string            `json:"run_id"`
-	TaskID         string            `json:"task_id"`
-	AttemptID      string            `json:"attempt_id"`
-	Scope          Scope             `json:"scope"`
-	Task           TaskSpec          `json:"task"`
-	Objective      string            `json:"objective"`
-	Constraints    []string          `json:"constraints,omitempty"`
-	ResolvedInputs map[string][]byte `json:"-"`
+	RunID            string             `json:"run_id"`
+	TaskID           string             `json:"task_id"`
+	AttemptID        string             `json:"attempt_id"`
+	Scope            Scope              `json:"scope"`
+	Task             TaskSpec           `json:"task"`
+	Objective        string             `json:"objective"`
+	Constraints      []string           `json:"constraints,omitempty"`
+	ResolvedInputs   map[string][]byte  `json:"-"`
+	CompactionPolicy *compaction.Policy `json:"-"` // per-task or per-workflow override
 }
 
 // ModelCallResult returns bounded model output and observed route/usage audit data.
@@ -159,10 +161,10 @@ type ResourceAdmitter interface {
 
 // PlannerRequest asks a planner to produce an initial or revised PlanRevision.
 type PlannerRequest struct {
-	Run                Run
+	Run                 Run
 	AllowedCapabilities []CapabilitySummary
-	BaseRevision       *PlanRevision
-	Reason             string
+	BaseRevision        *PlanRevision
+	Reason              string
 }
 
 // PlannerResult returns a proposed plan and optional route audit metadata.

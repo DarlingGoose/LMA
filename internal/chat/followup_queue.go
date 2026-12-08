@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 )
 
@@ -206,8 +208,10 @@ func (q FollowUpQueueStore) Enqueue(ctx context.Context, it FollowUpItem) (Follo
 	}
 	totalBytes := len(it.Content)
 	maxPos := 0
+	paused := false
 	for _, ex := range existing {
 		totalBytes += len(ex.Content)
+		paused = paused || ex.Status == "paused"
 		if ex.Position > maxPos {
 			maxPos = ex.Position
 		}
@@ -224,6 +228,9 @@ func (q FollowUpQueueStore) Enqueue(ctx context.Context, it FollowUpItem) (Follo
 	}
 	it.Position = maxPos + 1
 	it.Status = "waiting"
+	if paused {
+		it.Status = "paused"
+	}
 	now := time.Now().UTC()
 	it.CreatedAt = now
 	it.UpdatedAt = now
@@ -395,7 +402,11 @@ func (s *Service) HandleListFollowUpQueue(w http.ResponseWriter, r *http.Request
 		}
 		return items[i].CreatedAt.Before(items[j].CreatedAt)
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	paused := false
+	for _, item := range items {
+		paused = paused || item.Status == "paused" || item.Status == "failed"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "paused": paused})
 }
 
 func (s *Service) HandleEnqueueFollowUp(w http.ResponseWriter, r *http.Request) {
@@ -424,7 +435,7 @@ func (s *Service) HandleEnqueueFollowUp(w http.ResponseWriter, r *http.Request) 
 	}
 	// Never persist follow-ups to hosted MySQL if the project's local data store is offline!
 	if _, _, _, bErr := s.DataStore.ResolveBackend(r.Context(), userID, projID); errors.Is(bErr, datastore.ErrConnectorOffline) {
-		writeErr(w, http.StatusServiceUnavailable, "local_storage_offline", "local data store is offline; pending follow-ups remain browser-session-only")
+		writeErr(w, http.StatusServiceUnavailable, "local_storage_offline", "local data store is offline; follow-up queue is unavailable")
 		return
 	}
 	item, err := s.FollowUps.Enqueue(r.Context(), FollowUpItem{
@@ -447,6 +458,7 @@ func (s *Service) HandleEnqueueFollowUp(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusCreated, item)
+	s.startFollowUpsIfConversationStarted(r.Context(), convID, userID, projID)
 }
 
 func (s *Service) HandleUpdateFollowUp(w http.ResponseWriter, r *http.Request) {
@@ -511,8 +523,126 @@ func (s *Service) HandleResumeFollowUpQueue(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	convID := pathVar(r, "conversationId")
-	_ = s.FollowUps.ResumeAll(r.Context(), convID, userID)
+	if err := s.FollowUps.ResumeAll(r.Context(), convID, userID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "queue_error", err.Error())
+		return
+	}
+	if items, err := s.FollowUps.List(r.Context(), convID, userID); err == nil && len(items) > 0 {
+		s.startFollowUpsIfConversationStarted(r.Context(), convID, userID, items[0].ProjectID)
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "waiting"})
+}
+
+func (s *Service) startFollowUpsIfConversationStarted(ctx context.Context, convID, userID, projectID string) {
+	// API callers may enqueue before the first turn. The first completed turn
+	// starts that queue, while an idle conversation can start immediately.
+	backend, _, _, err := s.DataStore.ResolveBackend(ctx, userID, projectID)
+	if err != nil || backend == nil {
+		return
+	}
+	messages, err := backend.ListMessages(ctx, projectID, convID)
+	if err == nil && len(messages) > 0 && messages[len(messages)-1].Role == "assistant" {
+		go s.dispatchFollowUps(convID, userID)
+	}
+}
+
+// dispatchFollowUps runs after a persisted turn ends or a paused queue resumes.
+// The database claim prevents two server instances from sending the same item.
+func (s *Service) dispatchFollowUps(convID, userID string) {
+	if s.FollowUps.DB == nil || convID == "" {
+		return
+	}
+	claimRetries := 0
+	for {
+		s.mu.Lock()
+		stream := s.activeStreams[convID]
+		s.mu.Unlock()
+		active := false
+		if stream != nil {
+			stream.mu.Lock()
+			active = stream.Running
+			stream.mu.Unlock()
+		}
+		if active {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		item, err := s.FollowUps.ClaimNext(ctx, convID, userID)
+		cancel()
+		if err != nil {
+			var dbErr *mysql.MySQLError
+			if errors.As(err, &dbErr) && (dbErr.Number == 1213 || dbErr.Number == 1205) && claimRetries < 3 {
+				claimRetries++
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			return
+		}
+		if item == nil {
+			return
+		}
+		claimRetries = 0
+		body, _ := json.Marshal(map[string]any{
+			"project_id": item.ProjectID, "conversation_id": item.ConversationID,
+			"turn_id": item.TurnID, "content": item.Content, "attachments": item.Attachments,
+			"connector_id": item.ConnectorID, "model": item.Model,
+		})
+		runCtx, stop := context.WithTimeout(context.Background(), 16*time.Minute)
+		req, err := http.NewRequestWithContext(runCtx, http.MethodPost, "/v1/chat/stream", bytes.NewReader(body))
+		if err != nil {
+			stop()
+			_ = s.FollowUps.MarkStatus(context.Background(), item.ID, userID, "failed", err.Error())
+			return
+		}
+		writer := &queuedTurnWriter{}
+		s.handleStreamTurn(writer, req, userID, true)
+		stop()
+		status := "dispatched"
+		reason := ""
+		if writer.status >= http.StatusBadRequest || !writer.completed {
+			status = "failed"
+			reason = "queued turn did not complete"
+		}
+		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		err = s.FollowUps.MarkStatus(ctx, item.ID, userID, status, reason)
+		if status == "failed" && err == nil {
+			err = s.FollowUps.PauseAll(ctx, convID, userID, reason)
+		}
+		cancel()
+		if err != nil || status == "failed" {
+			return
+		}
+	}
+}
+
+// queuedTurnWriter observes completion without retaining streamed model output.
+type queuedTurnWriter struct {
+	header    http.Header
+	status    int
+	completed bool
+}
+
+func (w *queuedTurnWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+func (w *queuedTurnWriter) WriteHeader(status int) { w.status = status }
+func (w *queuedTurnWriter) Flush()                 {}
+func (w *queuedTurnWriter) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("event: final\n")) {
+		var payload struct {
+			Interrupted bool `json:"interrupted"`
+			Persisted   bool `json:"persisted"`
+		}
+		if i := bytes.Index(p, []byte("data: ")); i >= 0 {
+			if err := json.Unmarshal(bytes.TrimSpace(p[i+len("data: "):]), &payload); err == nil {
+				w.completed = !payload.Interrupted && payload.Persisted
+			}
+		}
+	}
+	return len(p), nil
 }
 
 // HandleActiveTurnStatus serves GET /v1/chat/conversations/{conversationId}/active

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/reliability"
 )
 
@@ -135,20 +136,21 @@ func (u *TurnUsage) TokensPerSecond() (float64, bool) {
 }
 
 type Conversation struct {
-	ID                       string     `json:"id"`
-	ProjectID                string     `json:"project_id"`
-	OwnerUserID              string     `json:"owner_user_id"`
-	Title                    string     `json:"title"`
-	PreferredModel           string     `json:"preferred_model,omitempty"`
-	PreferredConnectorID     string     `json:"preferred_connector_id,omitempty"`
-	AutoCompact              bool       `json:"auto_compact"`
-	InstructionOverride      *string    `json:"instruction_override,omitempty"`
-	InstructionsDisabled     bool       `json:"instructions_disabled,omitempty"`
-	OptInPrivateInstructions bool       `json:"opt_in_private_instructions,omitempty"`
-	ArchivedAt               *time.Time `json:"archived_at,omitempty"`
-	LastActivityAt           time.Time  `json:"last_activity_at"`
-	CreatedAt                time.Time  `json:"created_at"`
-	UpdatedAt                time.Time  `json:"updated_at"`
+	ID                       string             `json:"id"`
+	ProjectID                string             `json:"project_id"`
+	OwnerUserID              string             `json:"owner_user_id"`
+	Title                    string             `json:"title"`
+	PreferredModel           string             `json:"preferred_model,omitempty"`
+	PreferredConnectorID     string             `json:"preferred_connector_id,omitempty"`
+	AutoCompact              bool               `json:"auto_compact"`
+	CompactionPolicy         *compaction.Policy `json:"compaction_policy,omitempty"`
+	InstructionOverride      *string            `json:"instruction_override,omitempty"`
+	InstructionsDisabled     bool               `json:"instructions_disabled,omitempty"`
+	OptInPrivateInstructions bool               `json:"opt_in_private_instructions,omitempty"`
+	ArchivedAt               *time.Time         `json:"archived_at,omitempty"`
+	LastActivityAt           time.Time          `json:"last_activity_at"`
+	CreatedAt                time.Time          `json:"created_at"`
+	UpdatedAt                time.Time          `json:"updated_at"`
 }
 
 type Message struct {
@@ -175,6 +177,17 @@ type CompactionCheckpoint struct {
 	ConversationID        string    `json:"conversation_id"`
 	ProjectID             string    `json:"project_id"`
 	Version               int       `json:"version"`
+	FormatVersion         int       `json:"format_version,omitempty"`
+	Strategy              string    `json:"strategy,omitempty"`
+	ParentCheckpointID    string    `json:"parent_checkpoint_id,omitempty"`
+	SourceMessageIDs      []string  `json:"source_message_ids,omitempty"`
+	RetainedSourceIDs     []string  `json:"retained_source_ids,omitempty"`
+	RetrievedSourceIDs    []string  `json:"retrieved_source_ids,omitempty"`
+	TokensBefore          int       `json:"tokens_before,omitempty"`
+	TokensAfter           int       `json:"tokens_after,omitempty"`
+	LatencyMS             int64     `json:"latency_ms,omitempty"`
+	VerificationResult    string    `json:"verification_result,omitempty"`
+	FallbackReason        string    `json:"fallback_reason,omitempty"`
 	Summary               string    `json:"summary"`
 	CoveredUntilMessageID string    `json:"covered_until_message_id"`
 	Reason                string    `json:"reason"`
@@ -183,6 +196,33 @@ type CompactionCheckpoint struct {
 	PromptTokens          int64     `json:"prompt_tokens,omitempty"`
 	EvalCount             int64     `json:"eval_count,omitempty"`
 	CreatedAt             time.Time `json:"created_at"`
+}
+
+// CheckpointActivation keeps immutable snapshots while allowing rollback to an
+// earlier active context view. Backends without this optional interface retain
+// the legacy latest-version behavior.
+type CheckpointActivation interface {
+	GetActiveCheckpoint(ctx context.Context, projectID, convID string) (*CompactionCheckpoint, error)
+	ActivateCheckpoint(ctx context.Context, projectID, convID, checkpointID string) (CompactionCheckpoint, error)
+}
+
+// ToolOutputArtifact preserves the original bytes of a large tool response.
+// The compact prompt contains only this scoped reference and an execution receipt.
+type ToolOutputArtifact struct {
+	ID             string    `json:"id"`
+	ProjectID      string    `json:"project_id"`
+	ConversationID string    `json:"conversation_id"`
+	CallID         string    `json:"call_id"`
+	Content        string    `json:"content"`
+	Status         string    `json:"status"`
+	ExitCode       *int      `json:"exit_code,omitempty"`
+	Error          string    `json:"error,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+type ToolOutputArtifacts interface {
+	SaveToolOutput(context.Context, ToolOutputArtifact) (ToolOutputArtifact, error)
+	GetToolOutput(context.Context, string, string, string) (ToolOutputArtifact, error)
 }
 
 type InstructionRevision struct {
@@ -459,14 +499,16 @@ func (c OAuthCredential) Summary() OAuthCredentialSummary {
 }
 
 type ExportBundle struct {
-	SchemaVersion int                    `json:"schema_version"`
-	ExportedAt    time.Time              `json:"exported_at"`
-	Conversations []Conversation         `json:"conversations"`
-	Messages      []Message              `json:"messages"`
-	Checkpoints   []CompactionCheckpoint `json:"checkpoints"`
-	Instructions  *UserInstructions      `json:"instructions,omitempty"`
-	Memories      []MemoryRecord         `json:"memories"`
-	Retention     *RetentionPolicy       `json:"retention,omitempty"`
+	SchemaVersion       int                    `json:"schema_version"`
+	ExportedAt          time.Time              `json:"exported_at"`
+	Conversations       []Conversation         `json:"conversations"`
+	Messages            []Message              `json:"messages"`
+	Checkpoints         []CompactionCheckpoint `json:"checkpoints"`
+	ToolOutputs         []ToolOutputArtifact   `json:"tool_outputs,omitempty"`
+	ActiveCheckpointIDs map[string]string      `json:"active_checkpoint_ids,omitempty"`
+	Instructions        *UserInstructions      `json:"instructions,omitempty"`
+	Memories            []MemoryRecord         `json:"memories"`
+	Retention           *RetentionPolicy       `json:"retention,omitempty"`
 }
 
 // Backend is the unified private data persistence contract implemented by

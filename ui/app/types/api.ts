@@ -380,6 +380,17 @@ export interface CompactionCheckpoint {
   tokens_after?: number
   error?: string
   created_at: string
+  version?: number
+  strategy?: string
+  reason?: string
+  source_message_ids?: string[]
+  retained_source_ids?: string[]
+  retrieved_source_ids?: string[]
+  latency_ms?: number
+  verification_result?: string
+  fallback_reason?: string
+  parent_checkpoint_id?: string
+  model?: string
 }
 
 export interface TurnSpeedMetrics {
@@ -598,6 +609,7 @@ export interface ConversationSummary {
   id: string
   project_id: string
   title: string
+  compaction_policy?: Record<string, unknown>
   model?: string
   connector_id?: string
   archived?: boolean
@@ -749,6 +761,7 @@ export interface PendingFollowUp {
   model?: string
   follow_chat_selection?: boolean
   status?: 'waiting' | 'sending' | 'paused' | 'failed'
+  position: number
   pause_reason?: string
   createdAt: string
 }

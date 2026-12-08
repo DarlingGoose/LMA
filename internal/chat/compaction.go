@@ -1,9 +1,11 @@
 package chat
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/datastore"
 )
 
@@ -28,6 +30,29 @@ func HistoryBudgetChars(contextChars, fixedPromptChars int) int {
 		return 1024
 	}
 	return budget
+}
+
+func budgetedSummary(model string, window int, previous string, older []datastore.Message) (string, error) {
+	if window <= 0 {
+		window = 4096
+	}
+	target := window / 8
+	if target < 64 {
+		target = 64
+	}
+	if target > 768 {
+		target = 768
+	}
+	items := make([]compaction.Item, len(older))
+	for i, m := range older {
+		items[i] = compaction.Item{ID: m.ID, Role: m.Role, Class: compaction.Historical, Content: m.Content, GroupID: m.TurnID}
+	}
+	strategy, _ := compaction.DefaultStrategies.Get("extractive_v1")
+	result, err := strategy.Compact(context.Background(), compaction.Input{Items: items, PriorSummary: previous, TargetTokens: target, Counter: compaction.DefaultCounters.ForModel(model)})
+	if err != nil {
+		return "", err
+	}
+	return result.Summary, nil
 }
 
 // EstimateContextChars approximates the character footprint of the messages
@@ -119,6 +144,11 @@ func SelectMessagesForCompaction(messages []datastore.Message, latest *datastore
 		return nil, ""
 	}
 	cutoff := len(uncovered) - keepRecent
+	// A turn is the smallest safe unit: never place an assistant tool call on
+	// one side of the checkpoint and its response on the other.
+	for cutoff > 0 && cutoff < len(uncovered) && uncovered[cutoff-1].TurnID != "" && uncovered[cutoff-1].TurnID == uncovered[cutoff].TurnID {
+		cutoff--
+	}
 	older = uncovered[:cutoff]
 	if len(older) > 0 {
 		coveredUntilID = older[len(older)-1].ID

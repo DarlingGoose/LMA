@@ -10,8 +10,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/google/uuid"
 )
+
+func encodeCompactionPolicy(policy *compaction.Policy) any {
+	if policy == nil {
+		return nil
+	}
+	raw, _ := json.Marshal(policy)
+	return string(raw)
+}
 
 type StorageMode string
 
@@ -58,6 +67,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			preferred_model VARCHAR(128) NOT NULL DEFAULT '',
 			preferred_connector_id VARCHAR(36) NOT NULL DEFAULT '',
 			auto_compact TINYINT(1) NOT NULL DEFAULT 1,
+			compaction_policy_json MEDIUMTEXT NULL,
 			instruction_override MEDIUMTEXT NULL,
 			instructions_disabled TINYINT(1) NOT NULL DEFAULT 0,
 			opt_in_private_instructions TINYINT(1) NOT NULL DEFAULT 0,
@@ -100,9 +110,22 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			connector_id VARCHAR(36) NOT NULL DEFAULT '',
 			prompt_tokens BIGINT NOT NULL DEFAULT 0,
 			eval_count BIGINT NOT NULL DEFAULT 0,
+			metadata_json MEDIUMTEXT NULL,
 			created_at DATETIME(6) NOT NULL,
 			UNIQUE KEY uniq_conv_covered (conversation_id, covered_until_message_id),
 			INDEX (conversation_id, version)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_chat_tool_outputs (
+			id CHAR(36) PRIMARY KEY,
+			project_id CHAR(36) NOT NULL,
+			conversation_id CHAR(36) NOT NULL,
+			call_id VARCHAR(128) NOT NULL,
+			content LONGTEXT NOT NULL,
+			status VARCHAR(32) NOT NULL,
+			exit_code INT NULL,
+			error_text TEXT NOT NULL,
+			created_at DATETIME(6) NOT NULL,
+			INDEX (conversation_id, created_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS lma_user_instructions (
 			user_id VARCHAR(36) PRIMARY KEY,
@@ -147,6 +170,14 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS category VARCHAR(32) NOT NULL DEFAULT 'general'`,
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS embedding_json LONGTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS reliability_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_conversations ADD COLUMN IF NOT EXISTS compaction_policy_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_checkpoints ADD COLUMN IF NOT EXISTS metadata_json MEDIUMTEXT NULL`,
+		`CREATE TABLE IF NOT EXISTS lma_chat_checkpoint_heads (
+			conversation_id CHAR(36) PRIMARY KEY,
+			project_id CHAR(36) NOT NULL,
+			checkpoint_id CHAR(36) NOT NULL,
+			updated_at DATETIME(6) NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS lma_user_oauth_credentials (
 			user_id VARCHAR(36) NOT NULL,
 			integration_key VARCHAR(128) NOT NULL,
@@ -268,10 +299,10 @@ func (s HostedStore) CreateConversation(ctx context.Context, conv Conversation) 
 	conv.UpdatedAt = now
 	conv.LastActivityAt = now
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT INTO lma_chat_conversations (id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO lma_chat_conversations (id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		conv.ID, conv.ProjectID, conv.OwnerUserID, conv.Title, conv.PreferredModel, conv.PreferredConnectorID,
-		boolToInt(conv.AutoCompact), conv.InstructionOverride, boolToInt(conv.InstructionsDisabled),
+		boolToInt(conv.AutoCompact), encodeCompactionPolicy(conv.CompactionPolicy), conv.InstructionOverride, boolToInt(conv.InstructionsDisabled),
 		boolToInt(conv.OptInPrivateInstructions), conv.ArchivedAt, conv.LastActivityAt, conv.CreatedAt, conv.UpdatedAt,
 	)
 	if err != nil {
@@ -281,7 +312,7 @@ func (s HostedStore) CreateConversation(ctx context.Context, conv Conversation) 
 }
 
 func (s HostedStore) GetConversation(ctx context.Context, projectID, convID string) (Conversation, error) {
-	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
+	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
 	      FROM lma_chat_conversations WHERE id=?`
 	args := []any{convID}
 	if projectID != "" {
@@ -293,7 +324,7 @@ func (s HostedStore) GetConversation(ctx context.Context, projectID, convID stri
 }
 
 func (s HostedStore) ListConversations(ctx context.Context, projectID string, includeArchived bool, limit, offset int) ([]Conversation, error) {
-	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
+	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
 	      FROM lma_chat_conversations WHERE project_id=?`
 	if !includeArchived {
 		q += ` AND archived_at IS NULL`
@@ -327,9 +358,9 @@ func (s HostedStore) UpdateConversation(ctx context.Context, conv Conversation) 
 	conv.UpdatedAt = now
 	res, err := s.DB.ExecContext(ctx,
 		`UPDATE lma_chat_conversations
-		 SET title=?, preferred_model=?, preferred_connector_id=?, auto_compact=?, instruction_override=?, instructions_disabled=?, opt_in_private_instructions=?, archived_at=?, updated_at=?
+		 SET title=?, preferred_model=?, preferred_connector_id=?, auto_compact=?, compaction_policy_json=?, instruction_override=?, instructions_disabled=?, opt_in_private_instructions=?, archived_at=?, updated_at=?
 		 WHERE id=? AND project_id=?`,
-		conv.Title, conv.PreferredModel, conv.PreferredConnectorID, boolToInt(conv.AutoCompact),
+		conv.Title, conv.PreferredModel, conv.PreferredConnectorID, boolToInt(conv.AutoCompact), encodeCompactionPolicy(conv.CompactionPolicy),
 		conv.InstructionOverride, boolToInt(conv.InstructionsDisabled), boolToInt(conv.OptInPrivateInstructions),
 		conv.ArchivedAt, now, conv.ID, conv.ProjectID,
 	)
@@ -362,6 +393,12 @@ func (s HostedStore) DeleteConversation(ctx context.Context, projectID, convID s
 	}
 	cpRes, err := tx.ExecContext(ctx, `DELETE FROM lma_chat_checkpoints WHERE conversation_id=?`, convID)
 	if err != nil {
+		return DeleteReport{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM lma_chat_checkpoint_heads WHERE conversation_id=?`, convID); err != nil {
+		return DeleteReport{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM lma_chat_tool_outputs WHERE conversation_id=?`, convID); err != nil {
 		return DeleteReport{}, err
 	}
 	memRes, err := tx.ExecContext(ctx, `DELETE FROM lma_memories WHERE source_conversation_id=? AND retain_on_chat_delete=0`, convID)
@@ -540,38 +577,64 @@ func (s HostedStore) SaveCheckpoint(ctx context.Context, cp CompactionCheckpoint
 	if cp.ConversationID == "" || cp.ProjectID == "" {
 		return CompactionCheckpoint{}, ErrInvalidInput
 	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	defer tx.Rollback()
+	var lockedID string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM lma_chat_conversations WHERE id=? AND project_id=? FOR UPDATE`, cp.ConversationID, cp.ProjectID).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return CompactionCheckpoint{}, ErrNotFound
+		}
+		return CompactionCheckpoint{}, err
+	}
+	// The conversation row serializes version assignment across API pods. A
+	// duplicate covered boundary returns its existing immutable snapshot.
+	row := tx.QueryRowContext(ctx, `SELECT id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, metadata_json, created_at FROM lma_chat_checkpoints WHERE conversation_id=? AND covered_until_message_id=?`, cp.ConversationID, cp.CoveredUntilMessageID)
+	if existing, lookupErr := scanHostedCheckpoint(row); lookupErr == nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO lma_chat_checkpoint_heads (conversation_id, project_id, checkpoint_id, updated_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE checkpoint_id=VALUES(checkpoint_id), updated_at=VALUES(updated_at)`, cp.ConversationID, cp.ProjectID, existing.ID, time.Now().UTC()); err != nil {
+			return CompactionCheckpoint{}, err
+		}
+		return existing, tx.Commit()
+	} else if !errors.Is(lookupErr, ErrNotFound) {
+		return CompactionCheckpoint{}, lookupErr
+	}
 	if cp.ID == "" {
 		cp.ID = uuid.NewString()
 	}
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = time.Now().UTC()
 	}
-	var nextVer int
-	_ = s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) + 1 FROM lma_chat_checkpoints WHERE conversation_id=?`, cp.ConversationID).Scan(&nextVer)
-	if nextVer <= 0 {
-		nextVer = 1
+	if cp.FormatVersion == 0 {
+		cp.FormatVersion = 1
 	}
-	cp.Version = nextVer
-	_, err := s.DB.ExecContext(ctx,
-		`INSERT IGNORE INTO lma_chat_checkpoints (id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		cp.ID, cp.ConversationID, cp.ProjectID, cp.Version, cp.Summary, cp.CoveredUntilMessageID,
-		cp.Reason, cp.Model, cp.ConnectorID, cp.PromptTokens, cp.EvalCount, cp.CreatedAt,
-	)
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) + 1 FROM lma_chat_checkpoints WHERE conversation_id=?`, cp.ConversationID).Scan(&cp.Version); err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	metadata, err := json.Marshal(checkpointMetadata{FormatVersion: cp.FormatVersion, Strategy: cp.Strategy, ParentCheckpointID: cp.ParentCheckpointID, SourceMessageIDs: cp.SourceMessageIDs, RetainedSourceIDs: cp.RetainedSourceIDs, RetrievedSourceIDs: cp.RetrievedSourceIDs, TokensBefore: cp.TokensBefore, TokensAfter: cp.TokensAfter, LatencyMS: cp.LatencyMS, VerificationResult: cp.VerificationResult, FallbackReason: cp.FallbackReason})
 	if err != nil {
 		return CompactionCheckpoint{}, err
 	}
-	row := s.DB.QueryRowContext(ctx,
-		`SELECT id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, created_at
-		 FROM lma_chat_checkpoints WHERE conversation_id=? AND covered_until_message_id=?`,
-		cp.ConversationID, cp.CoveredUntilMessageID,
-	)
-	return scanHostedCheckpoint(row)
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO lma_chat_checkpoints (id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, metadata_json, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		cp.ID, cp.ConversationID, cp.ProjectID, cp.Version, cp.Summary, cp.CoveredUntilMessageID, cp.Reason, cp.Model, cp.ConnectorID, cp.PromptTokens, cp.EvalCount, string(metadata), cp.CreatedAt)
+	if err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO lma_chat_checkpoint_heads (conversation_id, project_id, checkpoint_id, updated_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE checkpoint_id=VALUES(checkpoint_id), updated_at=VALUES(updated_at)`, cp.ConversationID, cp.ProjectID, cp.ID, cp.CreatedAt)
+	if err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	return cp, nil
 }
 
 func (s HostedStore) ListCheckpoints(ctx context.Context, projectID, convID string) ([]CompactionCheckpoint, error) {
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, created_at
+		`SELECT id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, metadata_json, created_at
 		 FROM lma_chat_checkpoints WHERE conversation_id=? AND project_id=? ORDER BY version ASC`,
 		convID, projectID,
 	)
@@ -588,6 +651,95 @@ func (s HostedStore) ListCheckpoints(ctx context.Context, projectID, convID stri
 		out = append(out, cp)
 	}
 	return out, rows.Err()
+}
+
+func (s HostedStore) GetActiveCheckpoint(ctx context.Context, projectID, convID string) (*CompactionCheckpoint, error) {
+	var checkpointID string
+	err := s.DB.QueryRowContext(ctx, `SELECT checkpoint_id FROM lma_chat_checkpoint_heads WHERE conversation_id=? AND project_id=?`, convID, projectID).Scan(&checkpointID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if checkpointID != "" {
+		cp, err := scanHostedCheckpoint(s.DB.QueryRowContext(ctx, `SELECT id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, metadata_json, created_at FROM lma_chat_checkpoints WHERE id=? AND conversation_id=? AND project_id=?`, checkpointID, convID, projectID))
+		if err != nil {
+			return nil, err
+		}
+		return &cp, nil
+	}
+	cps, err := s.ListCheckpoints(ctx, projectID, convID)
+	if err != nil || len(cps) == 0 {
+		return nil, err
+	}
+	cp := cps[len(cps)-1]
+	return &cp, nil
+}
+
+func (s HostedStore) SaveToolOutput(ctx context.Context, output ToolOutputArtifact) (ToolOutputArtifact, error) {
+	if output.ProjectID == "" || output.ConversationID == "" || output.CallID == "" {
+		return ToolOutputArtifact{}, ErrInvalidInput
+	}
+	if _, err := s.GetConversation(ctx, output.ProjectID, output.ConversationID); err != nil {
+		return ToolOutputArtifact{}, err
+	}
+	if output.ID == "" {
+		output.ID = uuid.NewString()
+	}
+	if output.CreatedAt.IsZero() {
+		output.CreatedAt = time.Now().UTC()
+	}
+	var exit any
+	if output.ExitCode != nil {
+		exit = *output.ExitCode
+	}
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO lma_chat_tool_outputs (id, project_id, conversation_id, call_id, content, status, exit_code, error_text, created_at) VALUES (?,?,?,?,?,?,?,?,?)`, output.ID, output.ProjectID, output.ConversationID, output.CallID, output.Content, output.Status, exit, output.Error, output.CreatedAt)
+	if err != nil {
+		return ToolOutputArtifact{}, err
+	}
+	return output, nil
+}
+
+func (s HostedStore) GetToolOutput(ctx context.Context, projectID, convID, artifactID string) (ToolOutputArtifact, error) {
+	var out ToolOutputArtifact
+	var exit sql.NullInt64
+	err := s.DB.QueryRowContext(ctx, `SELECT id, project_id, conversation_id, call_id, content, status, exit_code, error_text, created_at FROM lma_chat_tool_outputs WHERE id=? AND project_id=? AND conversation_id=?`, artifactID, projectID, convID).Scan(&out.ID, &out.ProjectID, &out.ConversationID, &out.CallID, &out.Content, &out.Status, &exit, &out.Error, &out.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ToolOutputArtifact{}, ErrNotFound
+	}
+	if err != nil {
+		return ToolOutputArtifact{}, err
+	}
+	if exit.Valid {
+		code := int(exit.Int64)
+		out.ExitCode = &code
+	}
+	return out, nil
+}
+
+func (s HostedStore) ActivateCheckpoint(ctx context.Context, projectID, convID, checkpointID string) (CompactionCheckpoint, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	defer tx.Rollback()
+	var locked string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM lma_chat_conversations WHERE id=? AND project_id=? FOR UPDATE`, convID, projectID).Scan(&locked); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return CompactionCheckpoint{}, ErrNotFound
+		}
+		return CompactionCheckpoint{}, err
+	}
+	cp, err := scanHostedCheckpoint(tx.QueryRowContext(ctx, `SELECT id, conversation_id, project_id, version, summary, covered_until_message_id, reason, model, connector_id, prompt_tokens, eval_count, metadata_json, created_at FROM lma_chat_checkpoints WHERE id=? AND conversation_id=? AND project_id=?`, checkpointID, convID, projectID))
+	if err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO lma_chat_checkpoint_heads (conversation_id, project_id, checkpoint_id, updated_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE checkpoint_id=VALUES(checkpoint_id), updated_at=VALUES(updated_at)`, convID, projectID, checkpointID, time.Now().UTC())
+	if err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return CompactionCheckpoint{}, err
+	}
+	return cp, nil
 }
 
 func (s HostedStore) GetInstructions(ctx context.Context, userID string) (UserInstructions, error) {
@@ -873,15 +1025,44 @@ func (s HostedStore) ExportAll(ctx context.Context, userID, projectID string) (E
 		return ExportBundle{}, err
 	}
 	bundle := ExportBundle{
-		SchemaVersion: CurrentSchemaVersion,
-		ExportedAt:    time.Now().UTC(),
-		Conversations: convs,
+		SchemaVersion:       CurrentSchemaVersion,
+		ExportedAt:          time.Now().UTC(),
+		Conversations:       convs,
+		ActiveCheckpointIDs: make(map[string]string),
 	}
 	for _, c := range convs {
 		msgs, _ := s.ListMessages(ctx, projectID, c.ID)
 		bundle.Messages = append(bundle.Messages, msgs...)
 		cps, _ := s.ListCheckpoints(ctx, projectID, c.ID)
 		bundle.Checkpoints = append(bundle.Checkpoints, cps...)
+		if active, err := s.GetActiveCheckpoint(ctx, projectID, c.ID); err == nil && active != nil {
+			bundle.ActiveCheckpointIDs[c.ID] = active.ID
+		}
+		rows, err := s.DB.QueryContext(ctx, `SELECT id FROM lma_chat_tool_outputs WHERE project_id=? AND conversation_id=?`, projectID, c.ID)
+		if err != nil {
+			return ExportBundle{}, err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return ExportBundle{}, err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return ExportBundle{}, err
+		}
+		rows.Close()
+		for _, id := range ids {
+			output, err := s.GetToolOutput(ctx, projectID, c.ID, id)
+			if err != nil {
+				return ExportBundle{}, err
+			}
+			bundle.ToolOutputs = append(bundle.ToolOutputs, output)
+		}
 	}
 	mems, err := s.ListMemories(ctx, projectID, "")
 	if err != nil {
@@ -906,6 +1087,17 @@ func (s HostedStore) ImportBundle(ctx context.Context, userID string, bundle Exp
 	}
 	for _, cp := range bundle.Checkpoints {
 		_, _ = s.SaveCheckpoint(ctx, cp)
+	}
+	for _, output := range bundle.ToolOutputs {
+		_, _ = s.SaveToolOutput(ctx, output)
+	}
+	for convID, id := range bundle.ActiveCheckpointIDs {
+		for _, c := range bundle.Conversations {
+			if c.ID == convID {
+				_, _ = s.ActivateCheckpoint(ctx, c.ProjectID, convID, id)
+				break
+			}
+		}
 	}
 	for _, mem := range bundle.Memories {
 		_, _ = s.UpsertMemory(ctx, mem)
@@ -1115,11 +1307,11 @@ type scanner interface {
 func scanHostedConversation(r scanner) (Conversation, error) {
 	var c Conversation
 	var autoComp, instDis, optIn int
-	var instOver sql.NullString
+	var instOver, policyJSON sql.NullString
 	var archived sql.NullTime
 	err := r.Scan(
 		&c.ID, &c.ProjectID, &c.OwnerUserID, &c.Title, &c.PreferredModel, &c.PreferredConnectorID,
-		&autoComp, &instOver, &instDis, &optIn, &archived, &c.LastActivityAt, &c.CreatedAt, &c.UpdatedAt,
+		&autoComp, &policyJSON, &instOver, &instDis, &optIn, &archived, &c.LastActivityAt, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Conversation{}, ErrNotFound
@@ -1128,6 +1320,13 @@ func scanHostedConversation(r scanner) (Conversation, error) {
 		return Conversation{}, err
 	}
 	c.AutoCompact = autoComp != 0
+	if policyJSON.Valid && policyJSON.String != "" {
+		var p compaction.Policy
+		if err := json.Unmarshal([]byte(policyJSON.String), &p); err != nil {
+			return Conversation{}, err
+		}
+		c.CompactionPolicy = &p
+	}
 	c.InstructionsDisabled = instDis != 0
 	c.OptInPrivateInstructions = optIn != 0
 	if instOver.Valid {
@@ -1180,14 +1379,42 @@ func scanHostedMessage(r scanner) (Message, error) {
 
 func scanHostedCheckpoint(r scanner) (CompactionCheckpoint, error) {
 	var cp CompactionCheckpoint
+	var metadata sql.NullString
 	err := r.Scan(
 		&cp.ID, &cp.ConversationID, &cp.ProjectID, &cp.Version, &cp.Summary, &cp.CoveredUntilMessageID,
-		&cp.Reason, &cp.Model, &cp.ConnectorID, &cp.PromptTokens, &cp.EvalCount, &cp.CreatedAt,
+		&cp.Reason, &cp.Model, &cp.ConnectorID, &cp.PromptTokens, &cp.EvalCount, &metadata, &cp.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CompactionCheckpoint{}, ErrNotFound
 	}
-	return cp, err
+	if err != nil {
+		return cp, err
+	}
+	if metadata.Valid && metadata.String != "" {
+		var fields checkpointMetadata
+		if err := json.Unmarshal([]byte(metadata.String), &fields); err != nil {
+			return cp, err
+		}
+		cp.FormatVersion, cp.Strategy, cp.ParentCheckpointID, cp.SourceMessageIDs = fields.FormatVersion, fields.Strategy, fields.ParentCheckpointID, fields.SourceMessageIDs
+		cp.RetainedSourceIDs, cp.TokensBefore, cp.TokensAfter, cp.LatencyMS = fields.RetainedSourceIDs, fields.TokensBefore, fields.TokensAfter, fields.LatencyMS
+		cp.RetrievedSourceIDs = fields.RetrievedSourceIDs
+		cp.VerificationResult, cp.FallbackReason = fields.VerificationResult, fields.FallbackReason
+	}
+	return cp, nil
+}
+
+type checkpointMetadata struct {
+	FormatVersion      int      `json:"format_version"`
+	Strategy           string   `json:"strategy,omitempty"`
+	ParentCheckpointID string   `json:"parent_checkpoint_id,omitempty"`
+	SourceMessageIDs   []string `json:"source_message_ids,omitempty"`
+	RetainedSourceIDs  []string `json:"retained_source_ids,omitempty"`
+	RetrievedSourceIDs []string `json:"retrieved_source_ids,omitempty"`
+	TokensBefore       int      `json:"tokens_before,omitempty"`
+	TokensAfter        int      `json:"tokens_after,omitempty"`
+	LatencyMS          int64    `json:"latency_ms,omitempty"`
+	VerificationResult string   `json:"verification_result,omitempty"`
+	FallbackReason     string   `json:"fallback_reason,omitempty"`
 }
 
 func scanHostedMemory(r scanner) (MemoryRecord, error) {

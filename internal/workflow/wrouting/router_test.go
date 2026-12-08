@@ -3,9 +3,11 @@ package wrouting_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/routing"
 	"github.com/DarlingGoose/lma/internal/workflow"
@@ -47,6 +49,37 @@ func (a *trackingAdmitter) Acquire(_ context.Context, _ reliability.AuthContext,
 
 type fakeInvoker struct {
 	err error
+}
+
+type captureInvoker struct{ request workflow.ModelCallRequest }
+
+func (c *captureInvoker) Invoke(_ context.Context, _ reliability.AuthContext, _ wrouting.RouteDecision, req workflow.ModelCallRequest) (workflow.ModelCallResult, error) {
+	c.request = req
+	return workflow.ModelCallResult{MediaType: "text/plain", Payload: []byte("ok")}, nil
+}
+
+func TestRouterCompactsOversizedInputsBeforeInference(t *testing.T) {
+	invoker := &captureInvoker{}
+	router, err := wrouting.NewRouter(wrouting.RouterConfig{
+		Candidates:         staticCandidates{list: []routing.Candidate{{ConnectorID: "conn-1", Permitted: true, Connected: true, Healthy: true, Capacity: 1, Models: modelsMap(routing.ModelSnapshot{Name: "small:1b"})}}},
+		Invoker:            invoker,
+		ModelContextWindow: func(_, _ string) int { return 2048 },
+		CompactionPolicy:   compaction.Policy{StrategyName: "sliding_window"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = router.RunModel(context.Background(), fakeAuth{actorID: "user-1", scopeID: "proj-1"}, workflow.ModelCallRequest{
+		RunID: "run-1", TaskID: "review", Scope: baseScope(), Objective: "Review accepted outputs",
+		Task:           workflow.TaskSpec{ID: "review", Name: "Review", Model: &workflow.ModelRequirement{Role: workflow.ModelRoleGenerator}},
+		ResolvedInputs: map[string][]byte{"first": []byte(strings.Repeat("first source ", 300)), "second": []byte(strings.Repeat("second source ", 300))},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(invoker.request.ResolvedInputs) != 1 || !strings.Contains(string(invoker.request.ResolvedInputs["compacted_context"]), "Archived input IDs:") {
+		t.Fatalf("model did not receive compacted context with provenance: %+v", invoker.request.ResolvedInputs)
+	}
 }
 
 func (f fakeInvoker) Invoke(_ context.Context, _ reliability.AuthContext, _ wrouting.RouteDecision, _ workflow.ModelCallRequest) (workflow.ModelCallResult, error) {
