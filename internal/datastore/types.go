@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/reliability"
 )
 
@@ -135,20 +136,21 @@ func (u *TurnUsage) TokensPerSecond() (float64, bool) {
 }
 
 type Conversation struct {
-	ID                       string     `json:"id"`
-	ProjectID                string     `json:"project_id"`
-	OwnerUserID              string     `json:"owner_user_id"`
-	Title                    string     `json:"title"`
-	PreferredModel           string     `json:"preferred_model,omitempty"`
-	PreferredConnectorID     string     `json:"preferred_connector_id,omitempty"`
-	AutoCompact              bool       `json:"auto_compact"`
-	InstructionOverride      *string    `json:"instruction_override,omitempty"`
-	InstructionsDisabled     bool       `json:"instructions_disabled,omitempty"`
-	OptInPrivateInstructions bool       `json:"opt_in_private_instructions,omitempty"`
-	ArchivedAt               *time.Time `json:"archived_at,omitempty"`
-	LastActivityAt           time.Time  `json:"last_activity_at"`
-	CreatedAt                time.Time  `json:"created_at"`
-	UpdatedAt                time.Time  `json:"updated_at"`
+	ID                       string             `json:"id"`
+	ProjectID                string             `json:"project_id"`
+	OwnerUserID              string             `json:"owner_user_id"`
+	Title                    string             `json:"title"`
+	PreferredModel           string             `json:"preferred_model,omitempty"`
+	PreferredConnectorID     string             `json:"preferred_connector_id,omitempty"`
+	AutoCompact              bool               `json:"auto_compact"`
+	CompactionPolicy         *compaction.Policy `json:"compaction_policy,omitempty"`
+	InstructionOverride      *string            `json:"instruction_override,omitempty"`
+	InstructionsDisabled     bool               `json:"instructions_disabled,omitempty"`
+	OptInPrivateInstructions bool               `json:"opt_in_private_instructions,omitempty"`
+	ArchivedAt               *time.Time         `json:"archived_at,omitempty"`
+	LastActivityAt           time.Time          `json:"last_activity_at"`
+	CreatedAt                time.Time          `json:"created_at"`
+	UpdatedAt                time.Time          `json:"updated_at"`
 }
 
 type Message struct {
@@ -179,6 +181,13 @@ type CompactionCheckpoint struct {
 	Strategy              string    `json:"strategy,omitempty"`
 	ParentCheckpointID    string    `json:"parent_checkpoint_id,omitempty"`
 	SourceMessageIDs      []string  `json:"source_message_ids,omitempty"`
+	RetainedSourceIDs     []string  `json:"retained_source_ids,omitempty"`
+	RetrievedSourceIDs    []string  `json:"retrieved_source_ids,omitempty"`
+	TokensBefore          int       `json:"tokens_before,omitempty"`
+	TokensAfter           int       `json:"tokens_after,omitempty"`
+	LatencyMS             int64     `json:"latency_ms,omitempty"`
+	VerificationResult    string    `json:"verification_result,omitempty"`
+	FallbackReason        string    `json:"fallback_reason,omitempty"`
 	Summary               string    `json:"summary"`
 	CoveredUntilMessageID string    `json:"covered_until_message_id"`
 	Reason                string    `json:"reason"`

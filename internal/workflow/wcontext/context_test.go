@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/workflow"
 	"github.com/DarlingGoose/lma/internal/workflow/wcontext"
@@ -245,4 +246,27 @@ func TestContextAssemblerUTF8TruncationMandatoryConstraintsAndScoping(t *testing
 			t.Fatalf("expected scoped context (%d tokens) to be strictly smaller than full context (%d tokens)", scoped.EstimatedTokens, full.EstimatedTokens)
 		}
 	})
+}
+
+func TestAssemblerUsesSharedCompactionForAcceptedInputs(t *testing.T) {
+	policy := &compaction.Policy{StrategyName: "sliding_window"}
+	assembled, err := wcontext.Assemble(context.Background(), nil, wcontext.AssembleRequest{
+		Run:              sampleRun("Review accepted outputs", nil),
+		Task:             workflow.TaskSpec{ID: "review", Name: "Review"},
+		Budget:           wcontext.TokenBudget{Model: "small:1b", TotalContextTokens: 2048, ReserveOutput: 256},
+		CompactionPolicy: policy,
+		AncestorOutputs: map[string][]byte{
+			"first":  []byte(strings.Repeat("first source text ", 200)),
+			"second": []byte(strings.Repeat("second source text ", 200)),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assembled.CompactionStrategy != "sliding_window" || len(assembled.ArchivedInputIDs) == 0 {
+		t.Fatalf("expected shared compaction with source references, got %+v", assembled)
+	}
+	if !strings.Contains(assembled.DataBlock, "Archived input IDs:") {
+		t.Fatal("missing source receipt")
+	}
 }

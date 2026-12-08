@@ -5,9 +5,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/routing"
 	"github.com/DarlingGoose/lma/internal/workflow"
+	"github.com/DarlingGoose/lma/internal/workflow/wcontext"
 )
 
 // CandidateProvider supplies authorized, live routing candidates for the
@@ -47,6 +49,7 @@ type RouteRequest struct {
 type RouteDecision struct {
 	ConnectorID       string
 	Model             string
+	ContextWindow     int
 	Digest            string
 	Family            string
 	Capabilities      []string
@@ -66,12 +69,14 @@ type ModelInvoker interface {
 
 // RouterConfig configures Router and RoutedModelRunner.
 type RouterConfig struct {
-	Candidates       CandidateProvider
-	TransferAuth     StageTransferAuthorizer
-	AppLimits        AppLimitChecker
-	Admitter         workflow.ResourceAdmitter
-	Invoker          ModelInvoker
-	Clock            workflow.Clock
+	Candidates         CandidateProvider
+	TransferAuth       StageTransferAuthorizer
+	AppLimits          AppLimitChecker
+	Admitter           workflow.ResourceAdmitter
+	Invoker            ModelInvoker
+	CompactionPolicy   compaction.Policy
+	ModelContextWindow func(connectorID, model string) int
+	Clock              workflow.Clock
 }
 
 // Router routes workflow model calls through LMA's existing routing.SelectForWorkload,
@@ -225,9 +230,11 @@ func (r *Router) ResolveRoute(ctx context.Context, auth reliability.AuthContext,
 
 	// Inspect verified model capabilities (distinguished from unverified model name labels).
 	var verifiedCaps []string
+	contextWindow := 0
 	for _, m := range dec.Selected.Models {
 		if strings.EqualFold(m.Name, dec.Model) {
 			verifiedCaps = append([]string(nil), m.Capabilities...)
+			contextWindow = m.ContextLength
 			break
 		}
 	}
@@ -242,6 +249,7 @@ func (r *Router) ResolveRoute(ctx context.Context, auth reliability.AuthContext,
 	return RouteDecision{
 		ConnectorID:       dec.Selected.ConnectorID,
 		Model:             dec.Model,
+		ContextWindow:     contextWindow,
 		Digest:            dec.Digest,
 		Family:            dec.Family,
 		Capabilities:      verifiedCaps,
@@ -262,9 +270,14 @@ func (r *Router) RunModel(ctx context.Context, auth reliability.AuthContext, req
 		return workflow.ModelCallResult{}, workflow.NewError(workflow.ErrCodeInvalidContract, "wrouting requires a ModelInvoker")
 	}
 
-	estTokens := len(req.Objective) / 4
+	counter := compaction.DefaultCounters.ForModel("")
+	estTokens := counter.Count(req.Objective) + 4
+	for _, constraint := range req.Constraints {
+		estTokens += counter.Count(constraint) + 4
+	}
+	estTokens += counter.Count(req.Task.Name) + counter.Count(req.Task.Description) + 16
 	for _, b := range req.ResolvedInputs {
-		estTokens += len(b) / 4
+		estTokens += counter.Count(string(b)) + 4
 	}
 
 	route, err := r.ResolveRoute(ctx, auth, RouteRequest{
@@ -277,6 +290,49 @@ func (r *Router) RunModel(ctx context.Context, auth reliability.AuthContext, req
 	})
 	if err != nil {
 		return workflow.ModelCallResult{}, err
+	}
+	counter = compaction.DefaultCounters.ForModel(route.Model)
+	estTokens = counter.Count(req.Objective) + counter.Count(req.Task.Name) + counter.Count(req.Task.Description) + 20
+	for _, constraint := range req.Constraints {
+		estTokens += counter.Count(constraint) + 4
+	}
+	for _, input := range req.ResolvedInputs {
+		estTokens += counter.Count(string(input)) + 4
+	}
+	window := route.ContextWindow
+	if window <= 0 {
+		window = 8192
+	}
+	if r.cfg.ModelContextWindow != nil {
+		if configured := r.cfg.ModelContextWindow(route.ConnectorID, route.Model); configured > 0 {
+			window = configured
+		}
+	}
+	if req.Task.Model != nil && req.Task.Model.MinContextTokens > window {
+		window = req.Task.Model.MinContextTokens
+	}
+	policy := compaction.ResolvePolicy(r.cfg.CompactionPolicy, req.CompactionPolicy)
+	reserveOutput := window / 8
+	if reserveOutput < 128 {
+		reserveOutput = 128
+	}
+	if reserveOutput > 2048 {
+		reserveOutput = 2048
+	}
+	reserveSystem := window / 8
+	if reserveSystem > 512 {
+		reserveSystem = 512
+	}
+	budget := wcontext.TokenBudget{Model: route.Model, TotalContextTokens: window, ReserveSystem: reserveSystem, ReserveOutput: reserveOutput, CompactionPolicy: policy}
+	if estTokens > budget.AvailableInputTokens() {
+		view, assembleErr := wcontext.Assemble(ctx, auth, wcontext.AssembleRequest{
+			Run:  workflow.Run{ID: req.RunID, Scope: req.Scope, Snapshot: workflow.RunSnapshot{Objective: req.Objective, Constraints: req.Constraints}},
+			Task: req.Task, Budget: budget, AncestorOutputs: req.ResolvedInputs,
+		})
+		if assembleErr != nil {
+			return workflow.ModelCallResult{}, assembleErr
+		}
+		req.ResolvedInputs = map[string][]byte{"compacted_context": []byte(view.DataBlock)}
 	}
 
 	// Acquire scheduler/capacity lease and guarantee release on EVERY exit path.

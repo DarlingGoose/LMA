@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/datastore"
@@ -21,38 +23,13 @@ func (s *Service) compactPromptToBudget(
 	store datastore.Backend, projectID, conversationID string, auto bool,
 	currentCompressor ...compaction.Compressor,
 ) ([]map[string]any, int, *datastore.CompactionCheckpoint, *compaction.Budget, error) {
-	policy := s.CompactionPolicy
-	if override != nil {
-		if override.StrategyName != "" {
-			policy.StrategyName = override.StrategyName
-		}
-		if override.EffectiveWindow > 0 {
-			policy.EffectiveWindow = override.EffectiveWindow
-		}
-		if override.HighWatermark != 0 {
-			policy.HighWatermark = override.HighWatermark
-		}
-		if override.LowWatermark != 0 {
-			policy.LowWatermark = override.LowWatermark
-		}
-		if override.SafetyMargin != 0 {
-			policy.SafetyMargin = override.SafetyMargin
-		}
-		if override.OutputReservation != 0 {
-			policy.OutputReservation = override.OutputReservation
-		}
-		if override.Extractive != (compaction.ExtractiveOptions{}) {
-			policy.Extractive = override.Extractive
-		}
-		if override.Summary != (compaction.SummaryOptions{}) {
-			policy.Summary = override.Summary
-		}
-		if override.Retrieval.Mode != "" || override.Retrieval.MaxPassages != 0 || override.Retrieval.VectorWeight != 0 || override.Retrieval.Filter != (compaction.RetrievalFilter{}) {
-			policy.Retrieval = override.Retrieval
-		}
-		if override.Adaptive.Preferred != "" || override.Adaptive.Workload != "" || override.Adaptive.InferenceBudget != 0 || override.Adaptive.AllowInference || len(override.Adaptive.MeasuredPerformance) > 0 || len(override.Adaptive.ModelCapabilities) > 0 {
-			policy.Adaptive = override.Adaptive
-		}
+	var modelPolicy *compaction.Policy
+	if s.CompactionModelPolicies != nil {
+		modelPolicy = s.CompactionModelPolicies[model]
+	}
+	policy := compaction.ResolvePolicy(s.CompactionPolicy, modelPolicy, override)
+	if err := compaction.ValidatePolicy(policy); err != nil {
+		return msgs, priorCount, latest, nil, err
 	}
 	if window <= 0 {
 		window = 8192
@@ -136,14 +113,15 @@ func (s *Service) compactPromptToBudget(
 		}
 		return msgs, priorCount, latest, &budget, fmt.Errorf("%w: history uses %d tokens; capacity is %d and compaction is unavailable", compaction.ErrImpossibleBudget, budget.HistoryTokens, budget.HistoryCapacity)
 	}
+	compactionStarted := time.Now()
 
 	strategyRegistry := s.CompactionStrategies
 	if strategyRegistry == nil {
 		strategyRegistry = compaction.DefaultStrategies
 	}
 	strategyName := policy.StrategyName
-	if strategyName == "" {
-		strategyName = "extractive_v1"
+	if strategyName == "" || strategyName == "automatic" {
+		strategyName = compaction.RecommendStrategy(policy.EffectiveWindow, model)
 	}
 	strategy, ok := strategyRegistry.Get(strategyName)
 	if !ok {
@@ -151,6 +129,10 @@ func (s *Service) compactPromptToBudget(
 	}
 	if strategyName == "adaptive" && policy.Adaptive.AllowInference {
 		policy.Summary.AllowInference = true
+	}
+	if policy.AllowAdditionalInference != nil {
+		policy.Summary.AllowInference = *policy.AllowAdditionalInference && policy.Summary.Provider != "none"
+		policy.Adaptive.AllowInference = *policy.AllowAdditionalInference
 	}
 	if policy.Summary.AllowInference && policy.Summary.Provider == "" {
 		policy.Summary.Provider = "current"
@@ -246,7 +228,9 @@ func (s *Service) compactPromptToBudget(
 		input := compaction.Input{Items: items, PriorSummary: priorSummary, TargetTokens: budget.TargetTokens, Counter: counter, Query: query, State: runtimeState, Extractive: policy.Extractive, Sources: originalSources, Summary: policy.Summary, Retrieval: policy.Retrieval, Adaptive: policy.Adaptive, Compressor: compressor}
 		result, compactErr := strategy.Compact(ctx, input)
 		usedStrategy := strategy.Name()
+		fallbackReason := ""
 		if compactErr != nil {
+			fallbackReason = compactErr.Error()
 			// Runtime state is mandatory once supplied. Never hide an oversized
 			// structured state by replacing it with a sliding-window receipt.
 			if (strategyName == "structured" || strategyName == "adaptive") && runtimeState != nil {
@@ -273,6 +257,18 @@ func (s *Service) compactPromptToBudget(
 		}
 		var saved *datastore.CompactionCheckpoint
 		summary := result.Summary
+		retainedIDs := make([]string, 0, len(result.Retained))
+		var retrievedIDs []string
+		if strings.Contains(summary, "Retrieved original passages") {
+			for _, match := range regexp.MustCompile(`\[source=([^\s\]]+)`).FindAllStringSubmatch(summary, -1) {
+				retrievedIDs = append(retrievedIDs, match[1])
+			}
+		}
+		remainingTokens := counter.Count(summary) + 4
+		for _, item := range result.Retained {
+			retainedIDs = append(retainedIDs, item.ID)
+			remainingTokens += counter.Count(item.Content) + 4
+		}
 		if store != nil {
 			parentID := ""
 			if latest != nil {
@@ -282,6 +278,8 @@ func (s *Service) compactPromptToBudget(
 				ConversationID: conversationID, ProjectID: projectID, Summary: summary,
 				CoveredUntilMessageID: source[coveredCount-1].ID, Reason: "auto_context_budget",
 				Model: model, Strategy: usedStrategy, ParentCheckpointID: parentID, SourceMessageIDs: result.CoveredIDs,
+				RetainedSourceIDs: retainedIDs, RetrievedSourceIDs: retrievedIDs, TokensBefore: budget.HistoryTokens, TokensAfter: remainingTokens,
+				LatencyMS: time.Since(compactionStarted).Milliseconds(), VerificationResult: "source_and_boundary_validated", FallbackReason: fallbackReason,
 			})
 			if saveErr != nil {
 				return msgs, priorCount, latest, &budget, saveErr

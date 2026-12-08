@@ -14,12 +14,13 @@ var (
 )
 
 type ModelSnapshot struct {
-	Name         string   `json:"name"`
-	Digest       string   `json:"digest,omitempty"`
-	Capabilities []string `json:"capabilities,omitempty"`
-	Loaded       bool     `json:"loaded"`
-	SizeBytes    int64    `json:"size_bytes,omitempty"`
-	MeasuredTPS  float64  `json:"measured_tps,omitempty"`
+	Name          string   `json:"name"`
+	Digest        string   `json:"digest,omitempty"`
+	Capabilities  []string `json:"capabilities,omitempty"`
+	Loaded        bool     `json:"loaded"`
+	SizeBytes     int64    `json:"size_bytes,omitempty"`
+	ContextLength int      `json:"context_length,omitempty"`
+	MeasuredTPS   float64  `json:"measured_tps,omitempty"`
 }
 
 type Candidate struct {

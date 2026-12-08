@@ -60,6 +60,7 @@ type Service struct {
 	Speed                    *SpeedTracker
 	ContextBudgetChars       int
 	CompactionPolicy         compaction.Policy
+	CompactionModelPolicies  map[string]*compaction.Policy
 	CompactionStrategies     *compaction.Registry
 	CompactionCompressor     compaction.Compressor
 	CompactionVectorProvider compaction.VectorProvider
@@ -210,14 +211,15 @@ func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		ProjectID                string  `json:"project_id"`
-		Title                    string  `json:"title"`
-		PreferredModel           string  `json:"preferred_model"`
-		PreferredConnectorID     string  `json:"preferred_connector_id"`
-		AutoCompact              *bool   `json:"auto_compact"`
-		InstructionOverride      *string `json:"instruction_override"`
-		InstructionsDisabled     bool    `json:"instructions_disabled"`
-		OptInPrivateInstructions bool    `json:"opt_in_private_instructions"`
+		ProjectID                string             `json:"project_id"`
+		Title                    string             `json:"title"`
+		PreferredModel           string             `json:"preferred_model"`
+		PreferredConnectorID     string             `json:"preferred_connector_id"`
+		AutoCompact              *bool              `json:"auto_compact"`
+		CompactionPolicy         *compaction.Policy `json:"compaction_policy"`
+		InstructionOverride      *string            `json:"instruction_override"`
+		InstructionsDisabled     bool               `json:"instructions_disabled"`
+		OptInPrivateInstructions bool               `json:"opt_in_private_instructions"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -254,6 +256,12 @@ func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "invalid_request", "instruction_override exceeds maximum length")
 		return
 	}
+	if req.CompactionPolicy != nil {
+		if err := compaction.ValidatePolicy(*req.CompactionPolicy); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_compaction_policy", err.Error())
+			return
+		}
+	}
 	conv, err := backend.CreateConversation(r.Context(), datastore.Conversation{
 		ProjectID:                projID,
 		OwnerUserID:              userID,
@@ -261,6 +269,7 @@ func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Reques
 		PreferredModel:           preferredModel,
 		PreferredConnectorID:     strings.TrimSpace(req.PreferredConnectorID),
 		AutoCompact:              autoCompact,
+		CompactionPolicy:         req.CompactionPolicy,
 		InstructionOverride:      req.InstructionOverride,
 		InstructionsDisabled:     req.InstructionsDisabled,
 		OptInPrivateInstructions: req.OptInPrivateInstructions,
@@ -365,16 +374,18 @@ func (s *Service) HandleUpdateConversation(w http.ResponseWriter, r *http.Reques
 	}
 	convID := pathVar(r, "conversationId")
 	var req struct {
-		ProjectID                string  `json:"project_id"`
-		Title                    *string `json:"title"`
-		PreferredModel           *string `json:"preferred_model"`
-		PreferredConnectorID     *string `json:"preferred_connector_id"`
-		AutoCompact              *bool   `json:"auto_compact"`
-		InstructionOverride      *string `json:"instruction_override"`
-		ClearInstructionOverride bool    `json:"clear_instruction_override"`
-		InstructionsDisabled     *bool   `json:"instructions_disabled"`
-		OptInPrivateInstructions *bool   `json:"opt_in_private_instructions"`
-		Archived                 *bool   `json:"archived"`
+		ProjectID                string             `json:"project_id"`
+		Title                    *string            `json:"title"`
+		PreferredModel           *string            `json:"preferred_model"`
+		PreferredConnectorID     *string            `json:"preferred_connector_id"`
+		AutoCompact              *bool              `json:"auto_compact"`
+		CompactionPolicy         *compaction.Policy `json:"compaction_policy"`
+		ClearCompactionPolicy    bool               `json:"clear_compaction_policy"`
+		InstructionOverride      *string            `json:"instruction_override"`
+		ClearInstructionOverride bool               `json:"clear_instruction_override"`
+		InstructionsDisabled     *bool              `json:"instructions_disabled"`
+		OptInPrivateInstructions *bool              `json:"opt_in_private_instructions"`
+		Archived                 *bool              `json:"archived"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -411,6 +422,15 @@ func (s *Service) HandleUpdateConversation(w http.ResponseWriter, r *http.Reques
 	}
 	if req.AutoCompact != nil {
 		conv.AutoCompact = *req.AutoCompact
+	}
+	if req.ClearCompactionPolicy {
+		conv.CompactionPolicy = nil
+	} else if req.CompactionPolicy != nil {
+		if err := compaction.ValidatePolicy(*req.CompactionPolicy); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_compaction_policy", err.Error())
+			return
+		}
+		conv.CompactionPolicy = req.CompactionPolicy
 	}
 	if req.ClearInstructionOverride {
 		conv.InstructionOverride = nil
@@ -1562,20 +1582,21 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	}
 
 	var (
-		assistantText     strings.Builder
-		sourceRefs        []sourceRef
-		evidenceLedger    = reliability.NewEvidenceLedger(projID, reliability.DefaultEvidenceLimits())
-		toolRecords       []datastore.ToolCallRecord
-		finalUsage        *datastore.TurnUsage
-		interrupted       bool
-		interruptWhy      string
-		emittedOutput     bool
-		toolLimitReached  bool
-		sideEffectGuard   = routing.NewSideEffectGuard()
-		toolBudget        = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
-		turnApprovedTools = make(map[string]bool)
-		triedConnectors   = []string{activeConnectorID}
-		activeModel       = req.Model
+		assistantText        strings.Builder
+		sourceRefs           []sourceRef
+		evidenceLedger       = reliability.NewEvidenceLedger(projID, reliability.DefaultEvidenceLimits())
+		toolRecords          []datastore.ToolCallRecord
+		finalUsage           *datastore.TurnUsage
+		lastCompactionBudget *compaction.Budget
+		interrupted          bool
+		interruptWhy         string
+		emittedOutput        bool
+		toolLimitReached     bool
+		sideEffectGuard      = routing.NewSideEffectGuard()
+		toolBudget           = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
+		turnApprovedTools    = make(map[string]bool)
+		triedConnectors      = []string{activeConnectorID}
+		activeModel          = req.Model
 	)
 	if boundedRefs, referenceContext := boundedCallerReferencesForPrompt(req.References); len(boundedRefs) > 0 {
 		req.References = boundedRefs
@@ -1640,8 +1661,9 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		if latestCP != nil {
 			priorCheckpointID = latestCP.ID
 		}
-		ollamaMessages, priorHistoryCount, latestCP, _, err = s.compactPromptToBudget(
-			turnCtx, activeModel, modelCtxTokens, modelMaxTokens, req.Compaction,
+		resolvedTurnPolicy := compaction.ResolvePolicy(compaction.Policy{}, conv.CompactionPolicy, req.Compaction)
+		ollamaMessages, priorHistoryCount, latestCP, lastCompactionBudget, err = s.compactPromptToBudget(
+			turnCtx, activeModel, modelCtxTokens, modelMaxTokens, &resolvedTurnPolicy,
 			ollamaMessages, toolsForRound, priorHistoryCount, history, latestCP,
 			backend, projID, conv.ID, unsaved || conv.AutoCompact,
 			chatSummaryCompressor{svc: s, actor: actor, connectorID: activeConnectorID, model: activeModel},
@@ -1652,7 +1674,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		}
 		if latestCP != nil && latestCP.ID != priorCheckpointID {
 			turnCompactions++
-			sendEvent("compaction", map[string]any{"status": "applied", "checkpoint_id": latestCP.ID, "version": latestCP.Version, "reason": latestCP.Reason, "model": activeModel})
+			sendEvent("compaction", map[string]any{"status": "applied", "checkpoint": latestCP, "checkpoint_id": latestCP.ID, "version": latestCP.Version, "reason": latestCP.Reason, "model": activeModel})
 		}
 
 		notifyThinking := func() {
@@ -2814,16 +2836,39 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			pct = 100
 		}
 	}
+	var modelCompactionPolicy *compaction.Policy
+	if s.CompactionModelPolicies != nil {
+		modelCompactionPolicy = s.CompactionModelPolicies[req.Model]
+	}
+	usagePolicy := compaction.ResolvePolicy(s.CompactionPolicy, modelCompactionPolicy, conv.CompactionPolicy, req.Compaction)
+	if usagePolicy.StrategyName == "" || usagePolicy.StrategyName == "automatic" {
+		usagePolicy.StrategyName = compaction.RecommendStrategy(limitTokens, req.Model)
+	}
+	trigger := usagePolicy.HighWatermark * 100
+	if trigger == 0 {
+		trigger = 80
+	}
+	historyCapacity, outputReserve, safetyTokens := 0, 0, 0
+	if lastCompactionBudget != nil {
+		historyCapacity = lastCompactionBudget.HistoryCapacity
+		outputReserve = lastCompactionBudget.OutputReservation
+		safetyTokens = lastCompactionBudget.SafetyTokens
+	}
 	finalPayload["context_usage"] = map[string]any{
-		"used_tokens":              usedTokens,
-		"limit_tokens":             limitTokens,
-		"model_max_tokens":         modelMaxTokens,
-		"recommended_max_tokens":   modelRecommendedTokens,
-		"requested_context_tokens": requestedContextTokens,
-		"percent":                  pct,
-		"auto_compact_at_percent":  80,
-		"auto_compact_enabled":     conv.AutoCompact,
-		"source":                   ctxSource,
+		"used_tokens":               usedTokens,
+		"limit_tokens":              limitTokens,
+		"model_max_tokens":          modelMaxTokens,
+		"recommended_max_tokens":    modelRecommendedTokens,
+		"requested_context_tokens":  requestedContextTokens,
+		"percent":                   pct,
+		"auto_compact_at_percent":   trigger,
+		"strategy":                  usagePolicy.StrategyName,
+		"available_tokens":          max(0, limitTokens-int(usedTokens)),
+		"history_capacity_tokens":   historyCapacity,
+		"output_reservation_tokens": outputReserve,
+		"safety_tokens":             safetyTokens,
+		"auto_compact_enabled":      conv.AutoCompact,
+		"source":                    ctxSource,
 	}
 	if speedStats.TurnTokensPerSecond != nil {
 		finalPayload["tokens_per_second"] = *speedStats.TurnTokensPerSecond
@@ -3760,6 +3805,19 @@ func (s *Service) HandleCompactApply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_compaction_boundary", "checkpoint must cover complete earlier turns and leave recent history")
 		return
 	}
+	previousSummary := ""
+	if active != nil {
+		previousSummary = active.Summary
+	}
+	if req.Summary != BuildDeterministicSummary(previousSummary, uncovered[:boundary+1]) {
+		writeErr(w, http.StatusConflict, "stale_compaction_preview", "compaction preview is stale or has changed; preview again")
+		return
+	}
+	manualSourceTokens := 0
+	manualCounter := compaction.DefaultCounters.ForModel(req.Model)
+	for _, m := range uncovered[:boundary+1] {
+		manualSourceTokens += manualCounter.Count(m.Content) + 4
+	}
 	parentID := ""
 	if active != nil {
 		parentID = active.ID
@@ -3779,6 +3837,9 @@ func (s *Service) HandleCompactApply(w http.ResponseWriter, r *http.Request) {
 		Strategy:              "manual_v1",
 		ParentCheckpointID:    parentID,
 		SourceMessageIDs:      sourceIDs,
+		TokensBefore:          manualSourceTokens,
+		TokensAfter:           manualCounter.Count(req.Summary) + 4,
+		VerificationResult:    "source_and_boundary_validated",
 	})
 	if err != nil {
 		writeErrForStore(w, err)

@@ -101,19 +101,20 @@ var DefaultCounters = NewCounterRegistry()
 // Policy uses percentages of the available history budget, after fixed costs.
 // An effective window may be smaller than the model's advertised capacity.
 type Policy struct {
-	StrategyName      string            `json:"strategy,omitempty"`
-	Extractive        ExtractiveOptions `json:"extractive,omitempty"`
-	Summary           SummaryOptions    `json:"summary,omitempty"`
-	Retrieval         RetrievalOptions  `json:"retrieval,omitempty"`
-	Adaptive          AdaptiveOptions   `json:"adaptive,omitempty"`
-	EffectiveWindow   int               `json:"effective_window,omitempty"`
-	AdvertisedWindow  int               `json:"advertised_window,omitempty"`
-	AllocatedWindow   int               `json:"allocated_window,omitempty"`
-	HighWatermark     float64           `json:"high_watermark,omitempty"`
-	LowWatermark      float64           `json:"low_watermark,omitempty"`
-	SafetyMargin      float64           `json:"safety_margin,omitempty"`
-	OutputReservation int               `json:"output_reservation,omitempty"`
-	MessageOverhead   int               `json:"message_overhead,omitempty"`
+	StrategyName             string            `json:"strategy,omitempty"`
+	Extractive               ExtractiveOptions `json:"extractive,omitempty"`
+	Summary                  SummaryOptions    `json:"summary,omitempty"`
+	Retrieval                RetrievalOptions  `json:"retrieval,omitempty"`
+	Adaptive                 AdaptiveOptions   `json:"adaptive,omitempty"`
+	AllowAdditionalInference *bool             `json:"allow_additional_inference,omitempty"`
+	EffectiveWindow          int               `json:"effective_window,omitempty"`
+	AdvertisedWindow         int               `json:"advertised_window,omitempty"`
+	AllocatedWindow          int               `json:"allocated_window,omitempty"`
+	HighWatermark            float64           `json:"high_watermark,omitempty"`
+	LowWatermark             float64           `json:"low_watermark,omitempty"`
+	SafetyMargin             float64           `json:"safety_margin,omitempty"`
+	OutputReservation        int               `json:"output_reservation,omitempty"`
+	MessageOverhead          int               `json:"message_overhead,omitempty"`
 }
 
 type Parts struct {

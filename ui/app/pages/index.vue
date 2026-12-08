@@ -403,6 +403,11 @@ const conversations = ref<ConversationSummary[]>([])
 const activeConversationId = ref<string>('')
 const messages = ref<ChatMessage[]>([])
 const checkpoints = ref<CompactionCheckpoint[]>([])
+function compactionSourceLabel(id: string): string {
+  const message = messages.value.find(item => item.id === id)
+  if (!message) return id
+  return `${message.role}: ${message.content.slice(0, 160)}${message.content.length > 160 ? '…' : ''}`
+}
 
 // Map each compaction checkpoint to the message right after which it occurred
 // (using covered_until_message_id first, then falling back to created_at timestamp).
@@ -869,8 +874,95 @@ interface ContextUsageInfo {
   auto_compact_at_percent?: number
   auto_compact_enabled?: boolean
   source?: string
+  strategy?: string
+  available_tokens?: number
+  history_capacity_tokens?: number
+  output_reservation_tokens?: number
+  safety_tokens?: number
 }
 const serverContextUsage = ref<ContextUsageInfo | null>(null)
+interface CompactionSettings {
+  strategy?: string
+  effective_window?: number
+  high_watermark?: number
+  low_watermark?: number
+  output_reservation?: number
+  safety_margin?: number
+  summary?: { provider?: string, allow_inference?: boolean, max_tokens?: number }
+  retrieval?: { mode?: string, max_passages?: number }
+  adaptive?: { inference_budget?: number, allow_inference?: boolean }
+  allow_additional_inference?: boolean
+}
+const contextInspectorOpen = ref(false)
+const compactionScope = ref<'global' | 'model' | 'conversation'>('global')
+const compactionDraft = ref<CompactionSettings>({})
+const globalCompaction = ref<CompactionSettings>({})
+const modelCompaction = ref<Record<string, CompactionSettings>>({})
+const conversationCompaction = ref<CompactionSettings>({})
+const savingCompaction = ref(false)
+const recommendedCompaction = computed(() => {
+  const tokens = effectiveCompaction.value.effective_window || effectiveContextUsage.value.limitTokens
+  const size = Number.parseFloat(selectedModelInfo.value?.parameter_size || selectedModel.value.split(':').pop() || '')
+  if (tokens <= 2048) return 'sliding_window'
+  if (tokens <= 4096) return size > 0 && size <= 3 ? 'structured' : 'extractive'
+  if (tokens <= 8192) return 'extractive'
+  if (tokens <= 32768) return 'retrieval'
+  return 'adaptive'
+})
+const effectiveCompaction = computed<CompactionSettings>(() => ({
+  ...globalCompaction.value,
+  ...(modelCompaction.value[selectedModel.value] || {}),
+  ...conversationCompaction.value,
+}))
+const selectedCompactionStrategy = computed(() => {
+  const configured = effectiveCompaction.value.strategy
+  return !configured || configured === 'automatic' ? recommendedCompaction.value : configured
+})
+function loadCompactionDraft() {
+  const source = compactionScope.value === 'global' ? globalCompaction.value
+    : compactionScope.value === 'model' ? modelCompaction.value[selectedModel.value] || {}
+      : conversationCompaction.value
+  compactionDraft.value = JSON.parse(JSON.stringify(source))
+}
+function setCompactionVerification(event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  turnReliabilityOverride.value = {
+    ...turnReliabilityOverride.value,
+    mode: value === 'inherit' ? undefined : value as 'off' | 'fast' | 'balanced' | 'strict',
+  }
+}
+function setSummaryProvider(event: Event) {
+  const provider = (event.target as HTMLSelectElement).value
+  compactionDraft.value.summary = { ...compactionDraft.value.summary, provider, allow_inference: provider !== 'none' }
+  compactionDraft.value.allow_additional_inference = provider !== 'none'
+}
+watch([compactionScope, selectedModel, activeConversationId], loadCompactionDraft)
+async function saveCompactionSettings() {
+  const p = compactionDraft.value
+  const high = p.high_watermark || .8
+  const low = p.low_watermark || .55
+  if (low >= high || high > 1 || low <= 0 || (p.safety_margin || .05) >= 1) {
+    toast.add({ title: 'Target must be below trigger; percentages must be between 0 and 100', color: 'error' })
+    return
+  }
+  savingCompaction.value = true
+  try {
+    if (compactionScope.value === 'conversation') {
+      if (!activeConversationId.value) throw new Error('Open a saved conversation first')
+      await api.request(`/v1/chat/conversations/${encodeURIComponent(activeConversationId.value)}`, {
+        method: 'PATCH', body: { project_id: activeProjectId.value || undefined, compaction_policy: p },
+      })
+      conversationCompaction.value = { ...p }
+    } else {
+      if (compactionScope.value === 'global') globalCompaction.value = { ...p }
+      else modelCompaction.value = { ...modelCompaction.value, [selectedModel.value]: { ...p } }
+      localStorage.setItem('lma-compaction-settings', JSON.stringify({ global: globalCompaction.value, models: modelCompaction.value }))
+    }
+    toast.add({ title: 'Compaction settings saved', color: 'success' })
+  } catch (e) {
+    toast.add({ title: 'Could not save compaction settings', description: extractApiError(e).message, color: 'error' })
+  } finally { savingCompaction.value = false }
+}
 const contextMode = ref<'default' | 'auto' | 'fixed'>('auto')
 const contextMaxTokens = ref(0)
 const continuationLimit = ref(1)
@@ -1963,6 +2055,8 @@ async function openConversation(conversationId: string) {
     if (activeConversationId.value !== conversationId) return
     messages.value = detail.messages ?? []
     checkpoints.value = detail.checkpoints ?? []
+    conversationCompaction.value = (detail.conversation?.compaction_policy || {}) as CompactionSettings
+    loadCompactionDraft()
     chatInstructionOverride.value = detail.conversation?.instruction_override ?? ''
     chatInstructionsDisabled.value = Boolean(detail.conversation?.instructions_disabled)
     if (detail.conversation?.connector_id) {
@@ -2000,6 +2094,7 @@ async function openConversation(conversationId: string) {
 function startNewChat() {
   draftKey.value = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
   activeConversationId.value = ''
+  conversationCompaction.value = {}
   saveLastConversationId('')
   messages.value = []
   checkpoints.value = []
@@ -2477,6 +2572,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     allowed_tools: allowedTools,
     context_mode: contextMode.value,
     context_max_tokens: contextMaxTokens.value,
+    compaction: effectiveCompaction.value,
     continuation_limit: continuationLimit.value,
     instruction_override: chatInstructionOverride.value.trim() || undefined,
     instructions_disabled: chatInstructionsDisabled.value,
@@ -3252,6 +3348,10 @@ onMounted(async () => {
       if (['default', 'auto', 'fixed'].includes(savedContext.mode)) contextMode.value = savedContext.mode
       if ([0, ...contextChoices].includes(Number(savedContext.max))) contextMaxTokens.value = Number(savedContext.max)
       if ([0, 1, 2, 3].includes(Number(savedContext.continuations))) continuationLimit.value = Number(savedContext.continuations)
+      const savedCompaction = JSON.parse(localStorage.getItem('lma-compaction-settings') || '{}')
+      globalCompaction.value = savedCompaction.global || {}
+      modelCompaction.value = savedCompaction.models || {}
+      loadCompactionDraft()
     } catch {
       // ignore
     }
@@ -3782,10 +3882,9 @@ onMounted(async () => {
             <button
               type="button"
               class="inline-flex items-center gap-1.5 rounded-md border border-muted bg-default px-2 py-1 text-[11px] text-muted hover:text-highlighted hover:border-default transition-colors cursor-pointer"
-              :title="`Context usage: ${effectiveContextUsage.usedTokens.toLocaleString()} / ${effectiveContextUsage.limitTokens.toLocaleString()} tokens (${effectiveContextUsage.percent}% · ${effectiveContextUsage.source === 'requested' ? 'requested allocation' : effectiveContextUsage.source === 'ollama' ? 'Ollama allocation' : 'estimated'}). Model supports ${effectiveContextUsage.supported ? effectiveContextUsage.supported.toLocaleString() : 'unknown'} tokens. Auto-compacts around ${effectiveContextUsage.autoCompactAt}%. Click to compact now.`"
-              :disabled="!activeConversationId || unsavedSession"
-              aria-label="Review context usage and compact conversation"
-              @click="openCompactPreview"
+              :title="`Context usage: ${effectiveContextUsage.usedTokens.toLocaleString()} / ${effectiveContextUsage.limitTokens.toLocaleString()} tokens. Open context inspector.`"
+              aria-label="Open context inspector"
+              @click="contextInspectorOpen = true"
             >
               <span class="font-mono">
                 {{ formatCompactTokens(effectiveContextUsage.usedTokens) }}/{{ formatCompactTokens(effectiveContextUsage.limitTokens) }}
@@ -3845,6 +3944,43 @@ onMounted(async () => {
                     Context and reply continuation guide
                     <UIcon name="i-lucide-arrow-up-right" class="size-3" />
                   </NuxtLink>
+                </div>
+              </template>
+            </UPopover>
+
+            <UPopover :content="{ align: 'start', sideOffset: 6 }">
+              <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-layers-3" :label="`Compaction: ${selectedCompactionStrategy.replaceAll('_', ' ')}`" />
+              <template #content>
+                <div class="w-80 max-w-[92vw] max-h-[75vh] overflow-y-auto p-3 space-y-3 text-xs">
+                  <p class="font-semibold text-highlighted">Compaction settings</p>
+                  <p class="text-muted">Recommended for this model and {{ formatCompactTokens(effectiveContextUsage.limitTokens) }} context: {{ recommendedCompaction.replaceAll('_', ' ') }}.</p>
+                  <label class="block space-y-1"><span>Applies to</span>
+                    <select v-model="compactionScope" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default">
+                      <option value="global">Browser default</option><option value="model">This model in this browser</option><option value="conversation" :disabled="!activeConversationId">This conversation</option>
+                    </select>
+                  </label>
+                  <label class="block space-y-1"><span>Strategy</span>
+                    <select v-model="compactionDraft.strategy" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default">
+                      <option value="automatic">Automatic (recommended)</option><option value="sliding_window">Sliding window</option><option value="extractive">Extractive</option><option value="structured">Structured memory</option><option value="rolling_summary">Rolling summary</option><option value="retrieval">Retrieval memory</option><option value="adaptive">Adaptive hybrid</option>
+                    </select>
+                  </label>
+                  <label class="block space-y-1"><span>Effective window (tokens, 0 = allocation)</span><input v-model.number="compactionDraft.effective_window" type="number" min="0" step="1024" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                  <details class="space-y-2"><summary class="cursor-pointer font-medium">Advanced settings</summary>
+                    <div class="space-y-2 pt-2">
+                      <label class="block space-y-1"><span>Trigger utilization (0–1)</span><input v-model.number="compactionDraft.high_watermark" type="number" min="0.01" max="1" step="0.01" placeholder="0.80" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                      <label class="block space-y-1"><span>Target utilization (0–1)</span><input v-model.number="compactionDraft.low_watermark" type="number" min="0.01" max="0.99" step="0.01" placeholder="0.55" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                      <label class="block space-y-1"><span>Output reservation (tokens)</span><input v-model.number="compactionDraft.output_reservation" type="number" min="0" step="128" placeholder="Model default" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                      <label class="block space-y-1"><span>Safety margin (0–1)</span><input v-model.number="compactionDraft.safety_margin" type="number" min="0.01" max="0.99" step="0.01" placeholder="0.05" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                      <label class="block space-y-1"><span>Summary provider</span><select :value="compactionDraft.summary?.provider || 'none'" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" @change="setSummaryProvider"><option value="none">No additional inference</option><option value="current">Current chat model</option><option value="external">Configured summarizer</option></select></label>
+                      <label class="block space-y-1"><span>Retrieval</span><select :value="compactionDraft.retrieval?.mode || 'bm25'" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" @change="compactionDraft.retrieval = { ...compactionDraft.retrieval, mode: ($event.target as HTMLSelectElement).value }"><option value="bm25">BM25</option><option value="hybrid">Hybrid</option><option value="vector">Vector</option></select></label>
+                      <label class="block space-y-1"><span>Retrieved passages</span><input :value="compactionDraft.retrieval?.max_passages || 6" type="number" min="1" max="50" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" @input="compactionDraft.retrieval = { ...compactionDraft.retrieval, max_passages: Number(($event.target as HTMLInputElement).value) }" /></label>
+                      <label class="flex items-center gap-2"><input v-model="compactionDraft.allow_additional_inference" type="checkbox" /><span>Allow extra summarization inference</span></label>
+                      <label class="block space-y-1"><span>Additional inference budget (tokens)</span><input :value="compactionDraft.adaptive?.inference_budget || 0" type="number" min="0" step="128" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" @input="compactionDraft.adaptive = { ...compactionDraft.adaptive, inference_budget: Number(($event.target as HTMLInputElement).value), allow_inference: Number(($event.target as HTMLInputElement).value) > 0 }" /></label>
+                      <label class="block space-y-1"><span>Response verification</span><select :value="turnReliabilityOverride.mode || 'inherit'" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" @change="setCompactionVerification"><option value="inherit">Use reliability default</option><option value="off">Off</option><option value="fast">Fast, deterministic</option><option value="balanced">Balanced, semantic</option><option value="strict">Strict, semantic</option></select></label>
+                      <p class="text-muted">Source integrity and permission checks always apply. Response verification is a per-turn reliability setting.</p>
+                    </div>
+                  </details>
+                  <UButton size="xs" color="primary" :loading="savingCompaction" label="Save settings" @click="saveCompactionSettings" />
                 </div>
               </template>
             </UPopover>
@@ -5325,6 +5461,40 @@ onMounted(async () => {
               @click="runDividedWork"
             />
           </div>
+        </div>
+      </template>
+    </UModal>
+
+    <UModal v-model:open="contextInspectorOpen" title="Context inspector">
+      <template #body>
+        <div class="space-y-4 text-sm max-h-[70vh] overflow-y-auto">
+          <div class="grid grid-cols-2 gap-2">
+            <div class="rounded-lg border border-muted p-3"><p class="text-muted text-xs">Current utilization</p><p class="font-medium">{{ effectiveContextUsage.usedTokens.toLocaleString() }} / {{ effectiveContextUsage.limitTokens.toLocaleString() }} tokens ({{ effectiveContextUsage.percent }}%)</p></div>
+            <div class="rounded-lg border border-muted p-3"><p class="text-muted text-xs">Available</p><p class="font-medium">{{ (serverContextUsage?.available_tokens ?? Math.max(0, effectiveContextUsage.limitTokens - effectiveContextUsage.usedTokens)).toLocaleString() }} tokens</p></div>
+            <div class="rounded-lg border border-muted p-3"><p class="text-muted text-xs">Selected strategy</p><p class="font-medium capitalize">{{ selectedCompactionStrategy.replaceAll('_', ' ') }}</p></div>
+            <div class="rounded-lg border border-muted p-3"><p class="text-muted text-xs">Trigger</p><p class="font-medium">{{ (effectiveCompaction.high_watermark || .8) * 100 }}%</p></div>
+          </div>
+          <p v-if="serverContextUsage?.history_capacity_tokens" class="text-xs text-muted">History budget {{ serverContextUsage.history_capacity_tokens.toLocaleString() }} tokens after protected content, tools, {{ serverContextUsage.output_reservation_tokens?.toLocaleString() }} output tokens, and {{ serverContextUsage.safety_tokens?.toLocaleString() }} safety tokens.</p>
+          <div><p class="font-medium mb-2">Compaction history</p>
+            <p v-if="!checkpoints.length" class="text-muted text-xs">No checkpoints yet. The full conversation remains available.</p>
+            <div v-for="cp in [...checkpoints].reverse()" :key="cp.id" class="rounded-lg border border-muted p-3 mb-2 space-y-1">
+              <p class="font-medium">{{ cp.strategy?.replaceAll('_', ' ') || cp.trigger || 'Compaction' }} · {{ cp.created_at ? new Date(cp.created_at).toLocaleString() : 'In progress' }}</p>
+              <p class="text-xs text-muted">{{ cp.reason || cp.status || 'Saved' }} · {{ cp.source_message_ids?.length || 0 }} archived · {{ cp.retained_source_ids?.length || 0 }} retained messages</p>
+              <p v-if="cp.tokens_before || cp.tokens_after" class="text-xs text-muted">{{ cp.tokens_before || '—' }} → {{ cp.tokens_after || '—' }} tokens</p>
+              <p v-if="cp.latency_ms || cp.verification_result" class="text-xs text-muted">{{ cp.latency_ms ?? '—' }} ms · {{ cp.verification_result || 'Verification unavailable' }}</p>
+              <p v-if="cp.fallback_reason" class="text-xs text-warning">Fallback: {{ cp.fallback_reason }}</p>
+              <p v-if="cp.retained_source_ids?.length" class="text-xs text-muted">Retained IDs: {{ cp.retained_source_ids.join(', ') }}</p>
+              <p v-if="cp.retrieved_source_ids?.length" class="text-xs text-muted">Retrieved memories: {{ cp.retrieved_source_ids.join(', ') }}</p>
+              <details v-if="cp.summary"><summary class="text-xs cursor-pointer text-primary">Inspect retained context and sources</summary>
+                <p class="text-xs font-medium mt-2">Archived source messages</p>
+                <p v-for="id in cp.source_message_ids || [cp.covered_until_message_id]" :key="id" class="text-xs text-muted">{{ compactionSourceLabel(id) }}</p>
+                <p class="text-xs font-medium mt-2">Compacted context</p><pre class="whitespace-pre-wrap text-xs mt-1">{{ cp.summary }}</pre>
+              </details>
+              <p v-if="cp.error" class="text-xs text-error">{{ cp.error }}</p>
+            </div>
+          </div>
+          <p class="text-xs text-muted">Original messages are preserved. Retrieval uses original sources when available; summaries and passages appear in the checkpoint above. Latency and verification details appear when supplied by the runtime.</p>
+          <UButton size="sm" color="primary" variant="soft" :disabled="!activeConversationId || unsavedSession" label="Compact now" @click="contextInspectorOpen = false; openCompactPreview()" />
         </div>
       </template>
     </UModal>

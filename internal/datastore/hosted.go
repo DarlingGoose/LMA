@@ -10,8 +10,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/google/uuid"
 )
+
+func encodeCompactionPolicy(policy *compaction.Policy) any {
+	if policy == nil {
+		return nil
+	}
+	raw, _ := json.Marshal(policy)
+	return string(raw)
+}
 
 type StorageMode string
 
@@ -58,6 +67,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			preferred_model VARCHAR(128) NOT NULL DEFAULT '',
 			preferred_connector_id VARCHAR(36) NOT NULL DEFAULT '',
 			auto_compact TINYINT(1) NOT NULL DEFAULT 1,
+			compaction_policy_json MEDIUMTEXT NULL,
 			instruction_override MEDIUMTEXT NULL,
 			instructions_disabled TINYINT(1) NOT NULL DEFAULT 0,
 			opt_in_private_instructions TINYINT(1) NOT NULL DEFAULT 0,
@@ -160,6 +170,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS category VARCHAR(32) NOT NULL DEFAULT 'general'`,
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS embedding_json LONGTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS reliability_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_conversations ADD COLUMN IF NOT EXISTS compaction_policy_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_checkpoints ADD COLUMN IF NOT EXISTS metadata_json MEDIUMTEXT NULL`,
 		`CREATE TABLE IF NOT EXISTS lma_chat_checkpoint_heads (
 			conversation_id CHAR(36) PRIMARY KEY,
@@ -288,10 +299,10 @@ func (s HostedStore) CreateConversation(ctx context.Context, conv Conversation) 
 	conv.UpdatedAt = now
 	conv.LastActivityAt = now
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT INTO lma_chat_conversations (id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO lma_chat_conversations (id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		conv.ID, conv.ProjectID, conv.OwnerUserID, conv.Title, conv.PreferredModel, conv.PreferredConnectorID,
-		boolToInt(conv.AutoCompact), conv.InstructionOverride, boolToInt(conv.InstructionsDisabled),
+		boolToInt(conv.AutoCompact), encodeCompactionPolicy(conv.CompactionPolicy), conv.InstructionOverride, boolToInt(conv.InstructionsDisabled),
 		boolToInt(conv.OptInPrivateInstructions), conv.ArchivedAt, conv.LastActivityAt, conv.CreatedAt, conv.UpdatedAt,
 	)
 	if err != nil {
@@ -301,7 +312,7 @@ func (s HostedStore) CreateConversation(ctx context.Context, conv Conversation) 
 }
 
 func (s HostedStore) GetConversation(ctx context.Context, projectID, convID string) (Conversation, error) {
-	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
+	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
 	      FROM lma_chat_conversations WHERE id=?`
 	args := []any{convID}
 	if projectID != "" {
@@ -313,7 +324,7 @@ func (s HostedStore) GetConversation(ctx context.Context, projectID, convID stri
 }
 
 func (s HostedStore) ListConversations(ctx context.Context, projectID string, includeArchived bool, limit, offset int) ([]Conversation, error) {
-	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
+	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
 	      FROM lma_chat_conversations WHERE project_id=?`
 	if !includeArchived {
 		q += ` AND archived_at IS NULL`
@@ -347,9 +358,9 @@ func (s HostedStore) UpdateConversation(ctx context.Context, conv Conversation) 
 	conv.UpdatedAt = now
 	res, err := s.DB.ExecContext(ctx,
 		`UPDATE lma_chat_conversations
-		 SET title=?, preferred_model=?, preferred_connector_id=?, auto_compact=?, instruction_override=?, instructions_disabled=?, opt_in_private_instructions=?, archived_at=?, updated_at=?
+		 SET title=?, preferred_model=?, preferred_connector_id=?, auto_compact=?, compaction_policy_json=?, instruction_override=?, instructions_disabled=?, opt_in_private_instructions=?, archived_at=?, updated_at=?
 		 WHERE id=? AND project_id=?`,
-		conv.Title, conv.PreferredModel, conv.PreferredConnectorID, boolToInt(conv.AutoCompact),
+		conv.Title, conv.PreferredModel, conv.PreferredConnectorID, boolToInt(conv.AutoCompact), encodeCompactionPolicy(conv.CompactionPolicy),
 		conv.InstructionOverride, boolToInt(conv.InstructionsDisabled), boolToInt(conv.OptInPrivateInstructions),
 		conv.ArchivedAt, now, conv.ID, conv.ProjectID,
 	)
@@ -601,7 +612,7 @@ func (s HostedStore) SaveCheckpoint(ctx context.Context, cp CompactionCheckpoint
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) + 1 FROM lma_chat_checkpoints WHERE conversation_id=?`, cp.ConversationID).Scan(&cp.Version); err != nil {
 		return CompactionCheckpoint{}, err
 	}
-	metadata, err := json.Marshal(checkpointMetadata{FormatVersion: cp.FormatVersion, Strategy: cp.Strategy, ParentCheckpointID: cp.ParentCheckpointID, SourceMessageIDs: cp.SourceMessageIDs})
+	metadata, err := json.Marshal(checkpointMetadata{FormatVersion: cp.FormatVersion, Strategy: cp.Strategy, ParentCheckpointID: cp.ParentCheckpointID, SourceMessageIDs: cp.SourceMessageIDs, RetainedSourceIDs: cp.RetainedSourceIDs, RetrievedSourceIDs: cp.RetrievedSourceIDs, TokensBefore: cp.TokensBefore, TokensAfter: cp.TokensAfter, LatencyMS: cp.LatencyMS, VerificationResult: cp.VerificationResult, FallbackReason: cp.FallbackReason})
 	if err != nil {
 		return CompactionCheckpoint{}, err
 	}
@@ -1296,11 +1307,11 @@ type scanner interface {
 func scanHostedConversation(r scanner) (Conversation, error) {
 	var c Conversation
 	var autoComp, instDis, optIn int
-	var instOver sql.NullString
+	var instOver, policyJSON sql.NullString
 	var archived sql.NullTime
 	err := r.Scan(
 		&c.ID, &c.ProjectID, &c.OwnerUserID, &c.Title, &c.PreferredModel, &c.PreferredConnectorID,
-		&autoComp, &instOver, &instDis, &optIn, &archived, &c.LastActivityAt, &c.CreatedAt, &c.UpdatedAt,
+		&autoComp, &policyJSON, &instOver, &instDis, &optIn, &archived, &c.LastActivityAt, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Conversation{}, ErrNotFound
@@ -1309,6 +1320,13 @@ func scanHostedConversation(r scanner) (Conversation, error) {
 		return Conversation{}, err
 	}
 	c.AutoCompact = autoComp != 0
+	if policyJSON.Valid && policyJSON.String != "" {
+		var p compaction.Policy
+		if err := json.Unmarshal([]byte(policyJSON.String), &p); err != nil {
+			return Conversation{}, err
+		}
+		c.CompactionPolicy = &p
+	}
 	c.InstructionsDisabled = instDis != 0
 	c.OptInPrivateInstructions = optIn != 0
 	if instOver.Valid {
@@ -1378,6 +1396,9 @@ func scanHostedCheckpoint(r scanner) (CompactionCheckpoint, error) {
 			return cp, err
 		}
 		cp.FormatVersion, cp.Strategy, cp.ParentCheckpointID, cp.SourceMessageIDs = fields.FormatVersion, fields.Strategy, fields.ParentCheckpointID, fields.SourceMessageIDs
+		cp.RetainedSourceIDs, cp.TokensBefore, cp.TokensAfter, cp.LatencyMS = fields.RetainedSourceIDs, fields.TokensBefore, fields.TokensAfter, fields.LatencyMS
+		cp.RetrievedSourceIDs = fields.RetrievedSourceIDs
+		cp.VerificationResult, cp.FallbackReason = fields.VerificationResult, fields.FallbackReason
 	}
 	return cp, nil
 }
@@ -1387,6 +1408,13 @@ type checkpointMetadata struct {
 	Strategy           string   `json:"strategy,omitempty"`
 	ParentCheckpointID string   `json:"parent_checkpoint_id,omitempty"`
 	SourceMessageIDs   []string `json:"source_message_ids,omitempty"`
+	RetainedSourceIDs  []string `json:"retained_source_ids,omitempty"`
+	RetrievedSourceIDs []string `json:"retrieved_source_ids,omitempty"`
+	TokensBefore       int      `json:"tokens_before,omitempty"`
+	TokensAfter        int      `json:"tokens_after,omitempty"`
+	LatencyMS          int64    `json:"latency_ms,omitempty"`
+	VerificationResult string   `json:"verification_result,omitempty"`
+	FallbackReason     string   `json:"fallback_reason,omitempty"`
 }
 
 func scanHostedMemory(r scanner) (MemoryRecord, error) {
