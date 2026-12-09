@@ -91,7 +91,7 @@ func TestParseVerifierMCPReadTools(t *testing.T) {
 	}
 }
 
-func TestChatEvidenceRetrieverUsesOnlyExplicitAllowWeb(t *testing.T) {
+func TestChatEvidenceRetrieverUsesEnabledWebWithoutApproval(t *testing.T) {
 	calls := map[string]int{}
 	svc := &Service{WebSearchURL: "https://search.example/search", WebLookupIP: func(string) ([]net.IP, error) {
 		return []net.IP{net.ParseIP("93.184.215.14")}, nil
@@ -123,11 +123,27 @@ func TestChatEvidenceRetrieverUsesOnlyExplicitAllowWeb(t *testing.T) {
 	if result.Observations[0].Kind != reliability.EvidenceKindSearchSnippet || result.Observations[1].Kind != reliability.EvidenceKindFetchedDocument {
 		t.Fatalf("source kinds lost: %+v", result.Observations)
 	}
-	// Ask is exposed to the generator but never grants unattended retrieval.
+	// Verifier retrieval can use an enabled Ask web tool without an approval prompt.
 	allowed[BuiltinServerID+"__"+BuiltinToolWebSearch] = allowedToolSpec{ServerID: BuiltinServerID, ToolName: BuiltinToolWebSearch, Policy: "ask"}
 	result, _ = retriever.Retrieve(context.Background(), testRelAuth{}, reliability.RetrievalRequest{Scope: "proj-1", MaxToolCalls: 1, MaxBytes: 1024, Queries: req.Queries[:1]})
-	if result.ToolCallsUsed != 0 || calls["search.example"] != 1 || result.DeniedReason != "no_eligible_tool" {
-		t.Fatalf("ask bypassed: %+v calls=%+v", result, calls)
+	if result.ToolCallsUsed != 1 || calls["search.example"] != 2 || len(result.Observations) != 1 {
+		t.Fatalf("enabled ask web search did not run: %+v calls=%+v", result, calls)
+	}
+	allowed[BuiltinServerID+"__"+BuiltinToolWebFetch] = allowedToolSpec{ServerID: BuiltinServerID, ToolName: BuiltinToolWebFetch, Policy: "ask"}
+	result, _ = retriever.Retrieve(context.Background(), testRelAuth{}, reliability.RetrievalRequest{Scope: "proj-1", MaxToolCalls: 1, MaxBytes: 1024, Queries: req.Queries[1:]})
+	if result.ToolCallsUsed != 1 || calls["go.dev"] != 2 || len(result.Observations) != 1 {
+		t.Fatalf("enabled ask web fetch did not run: %+v calls=%+v", result, calls)
+	}
+	allowed[BuiltinServerID+"__"+BuiltinToolWebSearch] = allowedToolSpec{ServerID: BuiltinServerID, ToolName: BuiltinToolWebSearch, Policy: "off"}
+	result, _ = retriever.Retrieve(context.Background(), testRelAuth{}, reliability.RetrievalRequest{Scope: "proj-1", MaxToolCalls: 1, MaxBytes: 1024, Queries: req.Queries[:1]})
+	if result.ToolCallsUsed != 0 || calls["search.example"] != 2 {
+		t.Fatalf("disabled web search was used: %+v calls=%+v", result, calls)
+	}
+	allowed[BuiltinServerID+"__"+BuiltinToolWebSearch] = allowedToolSpec{ServerID: BuiltinServerID, ToolName: BuiltinToolWebSearch, Policy: "ask"}
+	retriever.deniedTools = map[string]bool{BuiltinServerID + "__" + BuiltinToolWebSearch: true}
+	result, _ = retriever.Retrieve(context.Background(), testRelAuth{}, reliability.RetrievalRequest{Scope: "proj-1", MaxToolCalls: 1, MaxBytes: 1024, Queries: req.Queries[:1]})
+	if result.ToolCallsUsed != 0 || calls["search.example"] != 2 {
+		t.Fatalf("explicit web search denial was bypassed: %+v calls=%+v", result, calls)
 	}
 	result, _ = retriever.Retrieve(context.Background(), testRelAuth{}, reliability.RetrievalRequest{Scope: "other", MaxToolCalls: 1, MaxBytes: 1024, Queries: req.Queries[:1]})
 	if result.ToolCallsUsed != 0 || result.DeniedReason != "unauthorized" {

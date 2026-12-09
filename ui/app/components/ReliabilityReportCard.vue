@@ -4,6 +4,7 @@ import type { ReliabilityRecord } from '~/types/api'
 const props = defineProps<{
   record: ReliabilityRecord
   canRetry?: boolean
+  interruptReason?: string
 }>()
 
 const emit = defineEmits<{
@@ -11,6 +12,19 @@ const emit = defineEmits<{
 }>()
 
 const expanded = ref(false)
+const interruptionLabel = computed(() => {
+  const reason = props.interruptReason || props.record.unchecked_scope?.find(s => s.startsWith('turn_interrupted:'))?.split(':')[1]
+  switch (reason) {
+    case 'cancelled': return 'Stopped before verification'
+    case 'timeout': return 'Model request timed out'
+    case 'context_limit': return 'Model context limit reached'
+    case 'output_limit': return 'Model output limit reached'
+    case 'empty_response': return 'Model returned no answer'
+    case 'upstream_error': return 'Model request failed'
+    case 'stream_disconnected': return 'Connection interrupted'
+    default: return reason ? 'Response interrupted' : 'Verification canceled'
+  }
+})
 
 const statusMeta = computed(() => {
   const r = props.record
@@ -65,7 +79,7 @@ const statusMeta = computed(() => {
       }
     case 'error':
       return {
-        label: errCode === 'canceled' ? 'Verification canceled' : 'Verification error',
+        label: errCode === 'canceled' ? interruptionLabel.value : 'Verification error',
         tone: 'text-error',
         icon: 'i-lucide-shield-x',
         failed: true,
@@ -92,6 +106,9 @@ const hasVerdictCounts = computed(() => {
 const coverageSummary = computed(() => {
   const r = props.record
   const unchecked = r.unchecked_scope ?? []
+  if (r.error_code === 'canceled') return props.interruptReason || unchecked.some(s => s.startsWith('turn_interrupted:'))
+    ? 'No response was verified because generation did not finish.'
+    : 'Verification was canceled before factual coverage could be determined.'
   if (r.error_code === 'model_unavailable') return 'Independent verifier unavailable; factual claims were not checked.'
   if (r.budget_exceeded || r.error_code === 'budget_exhausted') return 'Verification budget exhausted before completing all checks.'
   if (unchecked.includes('malformed_verifier_output')) return 'Verifier returned malformed output; factual claims could not be verified.'

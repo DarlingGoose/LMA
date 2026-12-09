@@ -22,11 +22,14 @@ const targetPR = ref<number | undefined>()
 const reliabilityMode = ref<'off' | 'fast' | 'balanced' | 'strict'>('fast')
 const maxModelCalls = ref(40)
 const submitting = ref(false)
+const createRunOpen = ref(false)
+const submitError = ref('')
+watch(createRunOpen, open => { if (open) submitError.value = '' })
 
 const allWorkModeOptions = [
-  { label: 'General Workflow (research, docs, data, repo tasks)', value: 'general' },
-  { label: 'Coding patch proposal (isolated snapshot)', value: 'coding' },
-  { label: 'PR review draft (read-only)', value: 'review' },
+  { label: 'General workflow', value: 'general' },
+  { label: 'Coding patch proposal', value: 'coding' },
+  { label: 'PR review draft', value: 'review' },
 ]
 const supportedModes = computed(() => capabilities.value?.supported_workflow_modes ?? ['general'])
 const workModeOptions = computed(() => allWorkModeOptions.filter(option => supportedModes.value.includes(option.value as 'general' | 'coding' | 'review')))
@@ -39,13 +42,20 @@ watch(supportedModes, modes => { if (!modes.includes(workMode.value)) workMode.v
 const onlineConnectors = computed(() =>
   (connectors.value || []).filter(c => c.connected && !c.draining),
 )
+const canCreateRun = computed(() => capabilities.value?.enabled && capabilities.value.execution_available !== false && !!activeProject.value?.id && !isLocalOffline.value)
 
 const reliabilityOptions = [
-  { label: 'Fast (recommended deterministic checks, 0 extra model calls)', value: 'fast' },
-  { label: 'Off (structural/security checks only)', value: 'off' },
-  { label: 'Balanced (bounded semantic checks + repair)', value: 'balanced' },
-  { label: 'Strict (requires independent verifier; fails closed if unavailable)', value: 'strict' },
+  { label: 'Fast', value: 'fast' },
+  { label: 'Off', value: 'off' },
+  { label: 'Balanced', value: 'balanced' },
+  { label: 'Strict', value: 'strict' },
 ]
+const reliabilityDescriptions: Record<typeof reliabilityMode.value, string> = {
+  fast: 'Recommended. Deterministic checks with no extra model calls.',
+  off: 'Structural and security checks only.',
+  balanced: 'Bounded semantic checks and repair.',
+  strict: 'Requires an independent verifier; fails if one is unavailable.',
+}
 
 function statusColor(status: string): 'neutral' | 'info' | 'warning' | 'success' | 'error' {
   switch (status) {
@@ -80,6 +90,7 @@ async function refresh() {
 async function handleSubmit() {
   if (!activeProject.value?.id || !objective.value.trim() || submitting.value) return
   submitting.value = true
+  submitError.value = ''
   try {
       const constraints = constraintsText.value
       .split('\n')
@@ -101,9 +112,12 @@ async function handleSubmit() {
       idempotency_key: `ui-${Date.now()}`,
     })
     if (created) {
+      createRunOpen.value = false
       objective.value = ''
       constraintsText.value = ''
       await router.push(`/work/${encodeURIComponent(created.id)}`)
+    } else {
+      submitError.value = error.value || 'Could not create the run.'
     }
   } finally {
     submitting.value = false
@@ -136,7 +150,15 @@ onMounted(refresh)
           Multi-stage durable workflows with explicit budgets, validation reports, and verifiable downloadable artifacts.
         </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <UButton
+          v-if="capabilities?.enabled"
+          icon="i-lucide-plus"
+          :disabled="!canCreateRun"
+          @click="createRunOpen = true"
+        >
+          New run
+        </UButton>
         <UButton to="/work/integrations" size="xs" variant="outline" icon="i-lucide-key-round">
           Integrations &amp; Vault
         </UButton>
@@ -171,6 +193,15 @@ onMounted(refresh)
     />
 
     <UAlert
+      v-else-if="capabilities?.execution_available === false"
+      color="warning"
+      variant="subtle"
+      icon="i-lucide-circle-pause"
+      title="Workflow execution is unavailable"
+      :description="capabilities.execution_unavailable_reason || 'This server cannot start workflow runs yet.'"
+    />
+
+    <UAlert
       v-else-if="capabilities?.enabled && !supportedModes.includes('coding') && !supportedModes.includes('review')"
       color="info"
       variant="subtle"
@@ -196,102 +227,13 @@ onMounted(refresh)
       :title="error"
     />
 
-    <UCard v-if="capabilities?.enabled">
-      <template #header>
-        <div class="flex items-center justify-between">
-          <h2 class="text-base font-medium">New Workflow Run</h2>
-          <span v-if="activeProject" class="text-xs text-muted">Project: {{ activeProject.name }}</span>
-        </div>
-      </template>
-
-      <form class="space-y-4" @submit.prevent="handleSubmit">
-        <div class="grid gap-4 sm:grid-cols-2">
-          <UFormField label="Workflow Mode">
-            <USelect
-              v-model="workMode"
-              :items="workModeOptions"
-              value-key="value"
-              label-key="label"
-              :disabled="isLocalOffline"
-            />
-          </UFormField>
-        </div>
-
-        <div v-if="workMode !== 'general'" class="grid gap-4 sm:grid-cols-2">
-          <UFormField label="Target Repository (local label or immutable Git repo ID)">
-            <UInput v-model="targetRepo" placeholder="e.g., demo-repo or gh-repo-123456" :disabled="isLocalOffline" required />
-          </UFormField>
-          <UFormField v-if="workMode === 'review'" label="Pull Request Number">
-            <UInput v-model.number="targetPR" type="number" min="1" step="1" placeholder="e.g., 42" :disabled="isLocalOffline" required />
-          </UFormField>
-        </div>
-
-        <p v-if="workMode === 'coding'" class="text-xs text-muted">
-          This mode proposes a patch from inspected code. It does not apply edits or run tests.
-        </p>
-        <p v-if="workMode === 'review'" class="text-xs text-muted">
-          This mode reads the selected PR snapshot and drafts a report. Review findings before sharing them.
-        </p>
-
-        <UFormField label="Objective" required>
-          <UTextarea
-            v-model="objective"
-            :rows="3"
-            placeholder="Describe the concrete goal and deliverables (e.g., inspect repository, generate tasks, and package as ZIP)."
-            :disabled="isLocalOffline"
-          />
-        </UFormField>
-
-        <details class="rounded-lg border border-default p-3">
-          <summary class="cursor-pointer font-medium">Advanced settings</summary>
-          <div class="mt-4 space-y-4">
-          <UFormField label="Constraints (optional, one per line)">
-            <UTextarea v-model="constraintsText" :rows="2" placeholder="e.g., Cite observed file paths only" :disabled="isLocalOffline" />
-          </UFormField>
-          <div class="grid gap-4 sm:grid-cols-2">
-          <UFormField label="Reliability Mode">
-            <USelect
-              v-model="reliabilityMode"
-              :items="reliabilityOptions"
-              value-key="value"
-              label-key="label"
-              :disabled="isLocalOffline"
-            />
-          </UFormField>
-
-          <UFormField v-if="capabilities?.max_model_calls_limit" label="Max Model Calls">
-            <UInput
-              v-model.number="maxModelCalls"
-              type="number"
-              min="1"
-              :max="capabilities?.max_model_calls_limit || 40"
-              :disabled="isLocalOffline"
-            />
-          </UFormField>
-          </div>
-          </div>
-        </details>
-
-        <div class="flex items-center justify-between pt-2">
-          <p class="text-xs text-muted">
-            Plan acceptance never grants future side effects; external mutations require explicit single-use approval.
-          </p>
-          <UButton
-            type="submit"
-            icon="i-lucide-play"
-            :loading="submitting"
-            :disabled="!objective.trim() || !activeProject?.id || isLocalOffline || (capabilities?.max_model_calls_limit && (!Number.isInteger(maxModelCalls) || maxModelCalls < 1 || maxModelCalls > capabilities.max_model_calls_limit)) || (workMode !== 'general' && (!targetRepo.trim() || !supportedModes.includes(workMode))) || (workMode === 'review' && (!Number.isInteger(Number(targetPR)) || Number(targetPR) < 1))"
-          >
-            Create Run
-          </UButton>
-        </div>
-      </form>
-    </UCard>
-
     <UCard>
       <template #header>
         <div class="flex items-center justify-between">
-          <h2 class="text-base font-medium">Project Runs</h2>
+          <div>
+            <h2 class="text-base font-medium">Project runs</h2>
+            <p v-if="activeProject" class="text-xs text-muted">{{ activeProject.name }}</p>
+          </div>
           <UButton variant="ghost" size="xs" icon="i-lucide-refresh-cw" :loading="loading" @click="refresh">
             Refresh
           </UButton>
@@ -302,8 +244,22 @@ onMounted(refresh)
         Loading workflow runs...
       </div>
 
-      <div v-else-if="runs.length === 0" class="py-8 text-center text-sm text-muted">
-        No workflow runs in this project yet.
+      <div v-else-if="runs.length === 0" class="flex flex-col items-center gap-3 px-4 py-12 text-center">
+        <div class="flex size-12 items-center justify-center rounded-full bg-elevated">
+          <UIcon name="i-lucide-workflow" class="size-6 text-muted" />
+        </div>
+        <div>
+          <p class="font-medium">No runs in this project yet</p>
+          <p class="mt-1 text-sm text-muted">Create a workflow run to start work in this project.</p>
+        </div>
+        <UButton
+          v-if="capabilities?.enabled"
+          icon="i-lucide-plus"
+          :disabled="!canCreateRun"
+          @click="createRunOpen = true"
+        >
+          New run
+        </UButton>
       </div>
 
       <ul v-else class="divide-y divide-default">
@@ -338,5 +294,83 @@ onMounted(refresh)
         </li>
       </ul>
     </UCard>
+
+    <UModal
+      v-model:open="createRunOpen"
+      title="New workflow run"
+      :description="activeProject ? `Project: ${activeProject.name}` : 'Select a project to create a run.'"
+      :ui="{ content: 'sm:max-w-2xl' }"
+    >
+      <template #body>
+        <form class="max-h-[min(75vh,48rem)] space-y-5 overflow-y-auto pr-1" @submit.prevent="handleSubmit">
+          <UAlert v-if="submitError" color="error" variant="subtle" icon="i-lucide-alert-circle" :title="submitError" />
+          <UFormField label="Workflow mode">
+            <USelect v-model="workMode" :items="workModeOptions" value-key="value" label-key="label" class="w-full" :disabled="isLocalOffline" />
+          </UFormField>
+
+          <div v-if="workMode !== 'general'" class="grid gap-4 sm:grid-cols-2">
+            <UFormField label="Target repository" required>
+              <UInput v-model="targetRepo" placeholder="Repository label or Git ID" class="w-full" :disabled="isLocalOffline" required />
+            </UFormField>
+            <UFormField v-if="workMode === 'review'" label="Pull request number" required>
+              <UInput v-model.number="targetPR" type="number" min="1" step="1" placeholder="e.g. 42" class="w-full" :disabled="isLocalOffline" required />
+            </UFormField>
+          </div>
+          <p v-if="workMode === 'coding'" class="text-xs text-muted">Proposes a patch from inspected code. It does not apply edits or run tests.</p>
+          <p v-if="workMode === 'review'" class="text-xs text-muted">Reads the selected PR snapshot and drafts a report for your review.</p>
+
+          <UFormField label="Objective" required>
+            <UTextarea
+              v-model="objective"
+              :rows="4"
+              class="w-full"
+              autofocus
+              required
+              placeholder="Describe the goal and what the run should deliver."
+              :disabled="isLocalOffline"
+            />
+          </UFormField>
+
+          <details class="group rounded-lg border border-default bg-elevated/30">
+            <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 [&::-webkit-details-marker]:hidden">
+              <span class="flex items-center gap-2 font-medium">
+                <UIcon name="i-lucide-sliders-horizontal" class="size-4 text-muted" />
+                Advanced settings
+              </span>
+              <UIcon name="i-lucide-chevron-down" class="size-4 text-muted transition-transform group-open:rotate-180" />
+            </summary>
+            <div class="space-y-4 border-t border-default px-4 py-4">
+              <UFormField label="Constraints" description="Optional. Enter one constraint per line.">
+                <UTextarea v-model="constraintsText" :rows="3" class="w-full" placeholder="e.g. Cite observed file paths only" :disabled="isLocalOffline" />
+              </UFormField>
+              <div class="grid gap-4 sm:grid-cols-2">
+                <UFormField label="Reliability mode">
+                  <USelect v-model="reliabilityMode" :items="reliabilityOptions" value-key="value" label-key="label" class="w-full" :disabled="isLocalOffline" />
+                  <p class="mt-1.5 text-xs text-muted">{{ reliabilityDescriptions[reliabilityMode] }}</p>
+                </UFormField>
+                <UFormField v-if="capabilities?.max_model_calls_limit" label="Maximum model calls" :description="`Server limit: ${capabilities.max_model_calls_limit}`">
+                  <UInput v-model.number="maxModelCalls" type="number" min="1" :max="capabilities.max_model_calls_limit" class="w-full" :disabled="isLocalOffline" />
+                </UFormField>
+              </div>
+            </div>
+          </details>
+
+          <div class="flex flex-col gap-3 border-t border-default pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <p class="max-w-sm text-xs text-muted">External changes require explicit approval during the run.</p>
+            <div class="flex justify-end gap-2">
+              <UButton color="neutral" variant="ghost" :disabled="submitting" @click="createRunOpen = false">Cancel</UButton>
+              <UButton
+                type="submit"
+                icon="i-lucide-play"
+                :loading="submitting"
+                :disabled="!objective.trim() || !activeProject?.id || isLocalOffline || (capabilities?.max_model_calls_limit && (!Number.isInteger(maxModelCalls) || maxModelCalls < 1 || maxModelCalls > capabilities.max_model_calls_limit)) || (workMode !== 'general' && (!targetRepo.trim() || !supportedModes.includes(workMode))) || (workMode === 'review' && (!Number.isInteger(Number(targetPR)) || Number(targetPR) < 1))"
+              >
+                Create run
+              </UButton>
+            </div>
+          </div>
+        </form>
+      </template>
+    </UModal>
   </div>
 </template>

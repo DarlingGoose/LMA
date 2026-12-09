@@ -14,6 +14,65 @@ const (
 	MaxTurnToolOutputBytes = 48 << 10 // 48 KiB total tool output budget per turn
 )
 
+const (
+	DefaultToolRounds = 4
+	MinToolRounds     = 3
+	MaxToolRounds     = 32
+)
+
+func ToolRoundsForContext(contextTokens int) int {
+	if contextTokens <= 0 {
+		return DefaultToolRounds
+	}
+
+	rounds := MinToolRounds
+
+	for contextTokens > 4096 {
+		rounds += 3
+		contextTokens /= 2
+	}
+
+	return min(rounds, MaxToolRounds)
+}
+
+// builtinWebAlias maps the local web connector's common tool names to the
+// built-in web tools. The caller must still resolve the returned alias against
+// the turn's authorized tool map; this function grants no permission itself.
+func builtinWebAlias(name string) string {
+	switch name {
+	case "lma_web__search":
+		return BuiltinServerID + "__" + BuiltinToolWebSearch
+	case "lma_web__fetch":
+		return BuiltinServerID + "__" + BuiltinToolWebFetch
+	default:
+		return ""
+	}
+}
+
+// resolveToolCall checks an exact authorized name first, then a compatible
+// built-in web name. Only definitions in the current turn's map or authorized
+// lazy catalog can be returned, so aliases never bypass tool permissions.
+func resolveToolCall(name string, specs map[string]allowedToolSpec, catalog *LazyToolCatalog) (string, allowedToolSpec, *LazyToolEntry, bool) {
+	lookup := func(alias string) (string, allowedToolSpec, *LazyToolEntry, bool) {
+		if spec, ok := specs[alias]; ok {
+			return alias, spec, nil, true
+		}
+		if catalog != nil {
+			if entry, ok := catalog.Lookup(alias); ok {
+				return alias, entry.Spec, &entry, true
+			}
+		}
+		return "", allowedToolSpec{}, nil, false
+	}
+	if alias, spec, entry, ok := lookup(name); ok {
+		return alias, spec, entry, true
+	}
+	if alias := builtinWebAlias(name); alias != "" {
+		return lookup(alias)
+	}
+	return "", allowedToolSpec{}, nil, false
+}
+
 // ToolCallBudget prevents infinite identical repeat loops and enforces a
 // cumulative per-turn tool output byte budget so local model context windows
 // are not blown out by multiple large tool responses.

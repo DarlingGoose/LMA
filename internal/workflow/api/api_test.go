@@ -54,6 +54,30 @@ func buildTestRouter(svc *api.Service) *mux.Router {
 	return r
 }
 
+func TestWorkAPIRejectsRunsWithoutExecutor(t *testing.T) {
+	st := store.NewMemoryStore()
+	svc := api.NewService(api.ServiceConfig{
+		Enabled: true, Store: st, Auth: &testAuth{allowedProjects: map[string]bool{"proj-1": true}},
+		ExecutionUnavailableReason: "Workflow execution is not configured",
+	})
+	router := buildTestRouter(svc)
+	capabilities := httptest.NewRecorder()
+	router.ServeHTTP(capabilities, httptest.NewRequest(http.MethodGet, "/v1/work/capabilities", nil))
+	if capabilities.Code != http.StatusOK || !strings.Contains(capabilities.Body.String(), `"execution_available":false`) {
+		t.Fatalf("expected unavailable execution capability, got %d %s", capabilities.Code, capabilities.Body.String())
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/projects/proj-1/runs", bytes.NewBufferString(`{"objective":"Do work"}`))
+	req.Header.Set("X-Test-User", "user-1")
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "execution_unavailable") {
+		t.Fatalf("expected explicit 503, got %d %s", rec.Code, rec.Body.String())
+	}
+	if runs, err := st.ListRuns(context.Background(), workflow.ListRunsFilter{ProjectID: "proj-1"}); err != nil || len(runs) != 0 {
+		t.Fatalf("inert run was stored: %d, %v", len(runs), err)
+	}
+}
+
 func TestWorkAPIEndToEndSecurityIdempotencySSEAndDownloads(t *testing.T) {
 	st := store.NewMemoryStore()
 	approvals := security.NewApprovalStore(nil)

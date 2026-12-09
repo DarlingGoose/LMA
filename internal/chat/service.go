@@ -35,7 +35,6 @@ import (
 )
 
 const (
-	MaxToolRounds      = 4
 	MaxToolOutputBytes = 32 << 10
 )
 
@@ -865,7 +864,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		// If regenerating or editing & resending, remove the replaced turn (and any
 		// later turns) atomically before appending the replacement user message.
 		if strings.TrimSpace(req.TruncateFromMessageID) != "" {
-			_, _ = backend.TruncateMessagesFrom(r.Context(), projID, conv.ID, strings.TrimSpace(req.TruncateFromMessageID))
+			if _, err := backend.TruncateMessagesFrom(r.Context(), projID, conv.ID, strings.TrimSpace(req.TruncateFromMessageID)); err != nil {
+				writeErrForStore(w, err)
+				return
+			}
 		}
 
 		// Persist user message (idempotent on turn_id + role).
@@ -1636,8 +1638,8 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		}
 		sendEvent("text_delta", map[string]any{"delta": delta})
 	}
-
-	for round := 0; round <= MaxToolRounds; round++ {
+	maxToolRounds := ToolRoundsForContext(modelCtxTokens)
+	for round := 0; round <= maxToolRounds; round++ {
 		sendEvent("status", map[string]any{"state": "waiting_for_model"})
 
 		// On the final round after hitting MaxToolRounds, withhold tool definitions
@@ -2007,29 +2009,24 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 		for tcIdx, tc := range roundToolCalls {
 			callID := uuid.NewString()
-			fnName := tc.Function.Name
-			spec, ok := toolMap[fnName]
-			if !ok && lazyCatalog != nil {
-				if entry, found := lazyCatalog.Lookup(fnName); found {
-					spec = entry.Spec
-					ok = true
-					toolMap[entry.Alias] = entry.Spec
-					lazyCatalog.MarkLoaded(entry.Alias)
-					ollamaTools = append(ollamaTools, entry.Definition)
-				}
+			fnName, spec, loadedEntry, ok := resolveToolCall(tc.Function.Name, toolMap, lazyCatalog)
+			if loadedEntry != nil {
+				toolMap[loadedEntry.Alias] = loadedEntry.Spec
+				lazyCatalog.MarkLoaded(loadedEntry.Alias)
+				ollamaTools = append(ollamaTools, loadedEntry.Definition)
 			}
 			if !ok {
 				rec := datastore.ToolCallRecord{
 					CallID:   callID,
-					ToolName: fnName,
+					ToolName: tc.Function.Name,
 					Status:   "failed",
 					Error:    "tool not granted to this chat",
 				}
 				toolRecords = append(toolRecords, rec)
-				sendEvent("tool_failed", map[string]any{"call_id": callID, "tool_name": fnName, "error": rec.Error})
+				sendEvent("tool_failed", map[string]any{"call_id": callID, "tool_name": tc.Function.Name, "error": rec.Error})
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
-					"content": FormatUntrustedToolResult("unknown", fnName, "error: tool not permitted"),
+					"content": FormatUntrustedToolResult("unknown", tc.Function.Name, "error: tool not permitted"),
 				})
 				continue
 			}

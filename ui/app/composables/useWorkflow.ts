@@ -72,6 +72,8 @@ export interface EventSubscription {
 export interface WorkCapabilities {
   schema_version: string
   enabled: boolean
+  execution_available?: boolean
+  execution_unavailable_reason?: string
   supported_formats: string[]
   features: string[]
   supported_workflow_modes?: Array<'general' | 'coding' | 'review'>
