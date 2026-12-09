@@ -3,6 +3,7 @@ const route = useRoute()
 const api = useApi()
 const { activeProject } = useWorkspaceContext()
 const {
+  capabilities,
   currentRun,
   currentTasks,
   currentPlan,
@@ -10,6 +11,7 @@ const {
   currentApprovals,
   loading,
   error,
+  fetchCapabilities,
   fetchRunDetail,
   pauseRun,
   resumeRun,
@@ -23,10 +25,44 @@ const cancelNotice = ref('')
 const decidingApproval = ref('')
 const previewText = ref('')
 const previewError = ref('')
+const lastCheckedAt = ref<Date | null>(null)
+let refreshTimer: ReturnType<typeof setInterval> | undefined
 
 const isTerminal = computed(() => {
   const st = currentRun.value?.status
   return st === 'completed' || st === 'completed_with_warnings' || st === 'partial' || st === 'failed' || st === 'canceled'
+})
+const isActive = computed(() => !!currentRun.value && !isTerminal.value && currentRun.value.status !== 'paused' && !(capabilities.value?.execution_available === false && ['created', 'queued'].includes(currentRun.value.status)))
+const statusTitle = computed(() => {
+  switch (currentRun.value?.status) {
+    case 'created': return 'Run saved, execution has not started'
+    case 'planning': return 'Preparing the plan'
+    case 'queued': return 'Waiting for an execution worker'
+    case 'running': return 'Working through the plan'
+    case 'waiting_approval': return 'Your approval is needed'
+    case 'waiting_resource': return 'Waiting for a required resource'
+    case 'paused': return 'Run paused'
+    case 'canceling': return 'Stopping the run'
+    case 'completed': return 'Run completed'
+    case 'completed_with_warnings': return 'Run completed with warnings'
+    case 'partial': return 'Run partially completed'
+    case 'failed': return 'Run failed'
+    case 'canceled': return 'Run canceled'
+    default: return 'Run status unavailable'
+  }
+})
+const statusDescription = computed(() => {
+  if (currentRun.value?.error_message) return currentRun.value.error_message
+  if (currentRun.value?.status === 'created' && capabilities.value?.execution_available === false) {
+    return capabilities.value.execution_unavailable_reason || 'This server has no workflow execution worker. This saved run will not progress until one is configured.'
+  }
+  if (currentRun.value?.status === 'created') return 'The request is stored. No agent, tool call, or task has started yet.'
+  if (currentRun.value?.status === 'queued') return 'No task is running yet. The run will move forward when a worker accepts it.'
+  if (currentRun.value?.status === 'running' && currentTasks.value.length === 0) return 'Execution started, but no tasks have been reported yet.'
+  if (currentRun.value?.status === 'waiting_approval') return 'Review the requested action below to continue.'
+  if (currentRun.value?.status === 'paused') return 'Resume this run when you are ready to continue.'
+  if (isTerminal.value) return 'Review the steps and deliverables below.'
+  return 'Steps and results appear below as the run progresses.'
 })
 
 const publishedDeliverables = computed(() => {
@@ -104,6 +140,7 @@ watch(() => `${activeProject.value?.id || ''}:${currentRun.value?.id || ''}:${pr
 async function refresh() {
   if (!activeProject.value?.id || !runId.value) return
   await fetchRunDetail(activeProject.value.id, runId.value)
+  if (!error.value) lastCheckedAt.value = new Date()
 }
 
 async function handlePause() {
@@ -132,23 +169,25 @@ async function handleApproval(approvalId: string, approve: boolean) {
 }
 
 watch([() => activeProject.value?.id, runId], refresh)
-onMounted(refresh)
+onMounted(() => {
+  void fetchCapabilities()
+  void refresh()
+  refreshTimer = setInterval(() => {
+    if (isActive.value && !loading.value && document.visibilityState === 'visible') void refresh()
+  }, 5000)
+})
+onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
 </script>
 
 <template>
   <div class="mx-auto max-w-5xl space-y-6 px-4 py-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="flex items-center gap-2">
-        <UButton to="/work" variant="ghost" size="sm" icon="i-lucide-arrow-left">
-          All Runs
-        </UButton>
-        <h1 class="text-xl font-semibold tracking-tight">{{ currentRun?.snapshot.objective || runId }}</h1>
-      </div>
+    <div class="space-y-3">
+      <UButton to="/work" variant="ghost" size="sm" icon="i-lucide-arrow-left">All runs</UButton>
+      <h1 class="max-w-4xl break-words text-xl font-semibold tracking-tight sm:text-2xl">{{ currentRun?.snapshot.objective || runId }}</h1>
 
       <div v-if="currentRun" class="flex flex-wrap items-center gap-2">
-        <UBadge variant="subtle">{{ currentRun.status }}</UBadge>
         <UButton
-          v-if="!isTerminal && currentRun.status !== 'paused'"
+          v-if="!isTerminal && currentRun.status !== 'paused' && capabilities?.execution_available !== false"
           size="sm"
           variant="outline"
           icon="i-lucide-pause"
@@ -157,7 +196,7 @@ onMounted(refresh)
           Pause
         </UButton>
         <UButton
-          v-if="currentRun.status === 'paused'"
+          v-if="currentRun.status === 'paused' && capabilities?.execution_available !== false"
           size="sm"
           variant="outline"
           icon="i-lucide-play"
@@ -178,6 +217,7 @@ onMounted(refresh)
         <UButton size="sm" variant="ghost" icon="i-lucide-refresh-cw" :loading="loading" @click="refresh">
           Refresh
         </UButton>
+        <span v-if="lastCheckedAt" class="text-xs text-muted">{{ isActive ? 'Auto-updating' : 'Updated' }} · {{ lastCheckedAt.toLocaleTimeString() }}</span>
       </div>
     </div>
 
@@ -199,25 +239,35 @@ onMounted(refresh)
     />
 
     <template v-if="currentRun">
-      <UCard>
-        <template #header>
-          <h2 class="text-base font-medium">Run Summary &amp; Policy</h2>
-        </template>
-        <div class="space-y-2 text-sm">
-          <p><span class="font-medium">Objective:</span> {{ currentRun.snapshot.objective }}</p>
-          <div class="flex flex-wrap gap-3 text-xs text-muted">
-            <span>Execution: {{ currentRun.status }}</span>
-            <span>Validation: {{ currentRun.validation_status }}</span>
-            <span>Source coverage: {{ currentRun.source_coverage }}</span>
-            <span>Policy mode: {{ currentRun.snapshot.reliability_policy.mode }}</span>
-            <span>Tokens used: {{ currentRun.budget_usage.tokens }} / {{ currentRun.snapshot.budget.max_tokens }}</span>
-            <span>Model calls: {{ currentRun.budget_usage.model_calls }} / {{ currentRun.snapshot.budget.max_model_calls }}</span>
+      <section class="rounded-xl border border-default bg-elevated/30 p-5" aria-live="polite">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="flex items-start gap-3">
+            <UIcon :name="isActive ? 'i-lucide-loader-circle' : isTerminal ? 'i-lucide-circle-check' : 'i-lucide-circle-pause'" :class="['mt-0.5 size-5 text-primary', isActive && capabilities?.execution_available !== false ? 'animate-spin' : '']" />
+            <div>
+              <h2 class="font-semibold">{{ statusTitle }}</h2>
+              <p class="mt-1 max-w-2xl text-sm text-muted">{{ statusDescription }}</p>
+            </div>
           </div>
-          <p class="text-xs text-muted">
-            Passing configured reliability checks is not factual certainty; deterministic checks verify structure/provenance rather than freeform truth.
-          </p>
+          <UBadge :color="isTerminal ? (currentRun.status === 'failed' ? 'error' : 'success') : currentRun.status === 'waiting_approval' ? 'warning' : 'info'" variant="subtle">{{ currentRun.status.replaceAll('_', ' ') }}</UBadge>
         </div>
-      </UCard>
+        <div v-if="currentPlan?.tasks.length || currentTasks.length" class="mt-5 border-t border-default pt-4">
+          <div class="mb-2 flex justify-between text-xs text-muted"><span>{{ acceptedCount }} of {{ currentPlan?.tasks.length || currentTasks.length }} steps completed</span><span>{{ Math.round(acceptedCount / Math.max(1, currentPlan?.tasks.length || currentTasks.length) * 100) }}%</span></div>
+          <div class="h-2 overflow-hidden rounded-full bg-elevated" role="progressbar" :aria-valuenow="acceptedCount" aria-valuemin="0" :aria-valuemax="Math.max(1, currentPlan?.tasks.length || currentTasks.length)" aria-label="Completed workflow steps">
+            <div class="h-full bg-primary transition-all" :style="{ width: `${acceptedCount / Math.max(1, currentPlan?.tasks.length || currentTasks.length) * 100}%` }" />
+          </div>
+        </div>
+        <details class="mt-4 border-t border-default pt-3 text-xs text-muted">
+          <summary class="cursor-pointer font-medium">Run details and limits</summary>
+          <div class="mt-3 grid gap-2 sm:grid-cols-2">
+            <span>Validation: {{ currentRun.validation_status.replaceAll('_', ' ') }}</span>
+            <span>Source coverage: {{ currentRun.source_coverage.replaceAll('_', ' ') }}</span>
+            <span>Reliability mode: {{ currentRun.snapshot.reliability_policy.mode }}</span>
+            <span>Model calls: {{ currentRun.budget_usage.model_calls }} / {{ currentRun.snapshot.budget.max_model_calls }}</span>
+            <span>Tokens: {{ currentRun.budget_usage.tokens }} / {{ currentRun.snapshot.budget.max_tokens }}</span>
+            <span>Created: {{ new Date(currentRun.created_at).toLocaleString() }}</span>
+          </div>
+        </details>
+      </section>
 
       <UCard v-if="workflowKind !== 'general'">
         <template #header>
@@ -284,18 +334,25 @@ onMounted(refresh)
 
       <UCard>
         <template #header>
-          <h2 class="text-base font-medium">Execution Timeline</h2>
+          <h2 class="text-base font-medium">Activity and steps</h2>
         </template>
-        <div v-if="currentTasks.length === 0" class="py-4 text-sm text-muted">
-          No tasks scheduled yet.
+        <div v-if="currentTasks.length === 0" class="flex items-start gap-3 py-5 text-sm">
+          <UIcon name="i-lucide-list-todo" class="mt-0.5 size-5 shrink-0 text-muted" />
+          <div>
+            <p class="font-medium">No steps have started</p>
+            <p class="mt-1 text-muted">{{ capabilities?.execution_available === false ? 'This server has no workflow execution worker configured. No agent or tool activity can appear for this run.' : 'Planning, tool calls, and results will appear here when execution begins.' }}</p>
+          </div>
         </div>
         <ul v-else class="divide-y divide-default">
-          <li v-for="task in (taskRows.length ? taskRows : currentTasks.map(state => ({ id: state.task_id, name: state.task_id, state, attempt: undefined })))" :key="task.id" class="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
+          <li v-for="task in (taskRows.length ? taskRows : currentTasks.map(state => ({ id: state.task_id, name: state.task_id, capability: undefined, state, attempt: undefined })))" :key="task.id" class="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
             <div>
               <p class="font-medium">{{ task.name }}</p>
               <p class="text-xs text-muted">
+                <span v-if="task.capability?.capability_id">Tool: {{ task.capability.capability_id }} · </span>
                 Attempts: {{ task.state?.attempt_count || 0 }} · Validation: {{ task.state?.validation_status || 'not_run' }}
+                <span v-if="task.attempt?.status"> · Latest attempt: {{ task.attempt.status }}</span>
                 <span v-if="task.state?.error_message"> · {{ task.state.error_message }}</span>
+                <span v-else-if="task.attempt?.error_message"> · {{ task.attempt.error_message }}</span>
               </p>
             </div>
             <UBadge variant="subtle">{{ task.state?.status || 'pending' }}</UBadge>
@@ -303,12 +360,12 @@ onMounted(refresh)
         </ul>
       </UCard>
 
-      <UCard>
+      <UCard v-if="publishedDeliverables.length || isTerminal">
         <template #header>
           <h2 class="text-base font-medium">Published Deliverables</h2>
         </template>
         <div v-if="publishedDeliverables.length === 0" class="py-4 text-sm text-muted">
-          No published artifacts available yet. Provisional or rejected drafts are never downloadable.
+          No deliverables were published for this run.
         </div>
         <ul v-else class="divide-y divide-default">
           <li

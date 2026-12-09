@@ -138,14 +138,15 @@ func buildWorkService(
 	webhooks := events.NewWebhookReceiver(st, nil)
 
 	return workflowapi.NewService(workflowapi.ServiceConfig{
-		Enabled:   cfg.WorkEnabled,
-		Store:     st,
-		Artifacts: artSvc,
-		Lifecycle: lifecycle,
-		Approvals: approvals,
-		Budgets:   budgets,
-		Vault:     vault,
-		Webhooks:  webhooks,
+		Enabled:                    cfg.WorkEnabled,
+		ExecutionUnavailableReason: "Workflow execution is not configured on this server. Runs can be inspected, but new runs cannot start yet.",
+		Store:                      st,
+		Artifacts:                  artSvc,
+		Lifecycle:                  lifecycle,
+		Approvals:                  approvals,
+		Budgets:                    budgets,
+		Vault:                      vault,
+		Webhooks:                   webhooks,
 		Auth: workAuthenticator{
 			sessionUser: sessionUser,
 			workspaces:  workspaces,

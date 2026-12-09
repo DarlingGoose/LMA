@@ -456,6 +456,7 @@ const deletingConversation = ref(false)
 const selectedConnectorId = ref('auto')
 const availableModels = ref<OllamaModelInfo[]>([])
 const selectedModel = ref('')
+const unloadingChatModel = ref(false)
 const userPickedModel = ref(false)
 const codingWorkspaceOpen = ref(false)
 const codingWorkspaceMinimized = ref(false)
@@ -1223,6 +1224,35 @@ const compactPreview = ref<{
 } | null>(null)
 
 const onlineConnectors = computed(() => connectors.value.filter(c => c.connected && c.healthy))
+const selectedModelLoadedConnector = computed(() => {
+  const matches = onlineConnectors.value.filter(c => !c.shared && c.capabilities?.ollama?.running_models?.some(m => m.name === selectedModel.value))
+  if (selectedConnectorId.value !== 'auto') return matches.find(c => c.id === selectedConnectorId.value)
+  return matches.find(c => c.id === activeRoute.value?.connectorId && activeRoute.value?.model === selectedModel.value) || matches[0]
+})
+
+async function unloadSelectedChatModel() {
+  const connector = selectedModelLoadedConnector.value
+  const model = selectedModel.value
+  if (!connector || !model || unloadingChatModel.value || streaming.value) return
+  unloadingChatModel.value = true
+  try {
+    const result = await api.request<{ unloaded_models?: string[] }>(`/v1/connectors/${encodeURIComponent(connector.id)}/unload-models`, {
+      method: 'POST',
+      body: { model },
+    })
+    await refreshConnectors()
+    await loadModelsForConnector(selectedConnectorId.value)
+    toast.add({
+      title: result.unloaded_models?.includes(model) ? `${model} unloaded` : `${model} is no longer loaded`,
+      description: `Ollama on ${connector.device_name} can load it again when needed.`,
+      color: 'success',
+    })
+  } catch (err) {
+    toast.add({ title: 'Could not unload model', description: err instanceof Error ? err.message : String(err), color: 'error' })
+  } finally {
+    unloadingChatModel.value = false
+  }
+}
 
 const builtinTools = [
   {
@@ -2959,18 +2989,20 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
 }
 
 function retryFailedTurn(assistantMsgId: string) {
-  const info = failedTurnPrompts[assistantMsgId]
-  if (!info || streaming.value) return
+  if (streaming.value) return
   let truncateFromId: string | undefined
   const idx = messages.value.findIndex(m => m.id === assistantMsgId)
-  if (idx >= 0) {
-    // Remove the failed assistant placeholder (and its preceding user message) before retrying cleanly.
-    const removeStart = idx > 0 && messages.value[idx - 1]?.role === 'user' ? idx - 1 : idx
-    truncateFromId = messages.value[removeStart]?.id
-    messages.value.splice(removeStart)
-  }
+  if (idx < 1 || messages.value[idx - 1]?.role !== 'user') return
+  const userMessage = messages.value[idx - 1]!
+  const prompt = failedTurnPrompts[assistantMsgId]?.prompt || userMessage.content
+  if (!prompt) return
+  truncateFromId = userMessage.id.startsWith('local-') && userMessage.turn_id
+    ? `u-${userMessage.turn_id}`
+    : userMessage.id
+  // Replace the failed turn, including its user message, in local and persisted history.
+  messages.value.splice(idx - 1)
   delete failedTurnPrompts[assistantMsgId]
-  void sendMessage(info.prompt, { truncateFromMessageId: truncateFromId })
+  void sendMessage(prompt, { truncateFromMessageId: truncateFromId })
 }
 
 async function stopGeneration() {
@@ -3863,6 +3895,19 @@ onMounted(async () => {
             </select>
 
             <UButton
+              v-if="selectedModelLoadedConnector"
+              size="xs"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-power"
+              label="Unload model"
+              :title="`Unload ${selectedModel} from ${selectedModelLoadedConnector.device_name} VRAM`"
+              :loading="unloadingChatModel"
+              :disabled="streaming"
+              @click="unloadSelectedChatModel"
+            />
+
+            <UButton
               size="xs"
               :color="chatOptionsOpen ? 'primary' : 'neutral'"
               :variant="chatOptionsOpen ? 'soft' : 'outline'"
@@ -4503,8 +4548,9 @@ onMounted(async () => {
             <ReliabilityReportCard
               v-if="msg.role === 'assistant' && msg.reliability"
               :record="msg.reliability"
-              :can-retry="!streaming && msgIdx === messages.length - 1 && msgIdx > 0 && messages[msgIdx - 1]?.role === 'user'"
-              @retry="() => { const prev = messages[msgIdx - 1]; if (prev?.content) sendMessage(prev.content) }"
+              :interrupt-reason="msg.interrupt_reason"
+              :can-retry="!streaming && !!msg.content && msgIdx === messages.length - 1 && msgIdx > 0 && messages[msgIdx - 1]?.role === 'user'"
+              @retry="retryFailedTurn(msg.id)"
             />
             <PluginSuggestionCard
               v-for="(sugg, sIdx) in (msg.plugin_suggestions || [])"
@@ -4549,9 +4595,10 @@ onMounted(async () => {
                 @click="retryFailedTurn(msg.id)"
               />
             </div>
-            <p v-else-if="!streaming && !msg.content" class="text-xs text-warning">
-              No answer was returned for this turn. Please retry your message.
-            </p>
+            <div v-else-if="!streaming && !msg.content" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
+              <span>No answer was returned{{ msg.interrupt_reason ? ` (${msg.interrupt_reason.replaceAll('_', ' ')})` : '' }}.</span>
+              <UButton v-if="msg.role === 'assistant' && msgIdx === messages.length - 1 && msgIdx > 0 && messages[msgIdx - 1]?.role === 'user'" size="xs" color="warning" variant="soft" icon="i-lucide-rotate-cw" label="Retry turn" @click="retryFailedTurn(msg.id)" />
+            </div>
 
             <!-- Attached file cards -->
             <div v-if="msg.attachments && msg.attachments.length > 0" class="space-y-2 pt-1">

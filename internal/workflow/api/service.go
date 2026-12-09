@@ -49,17 +49,20 @@ type Authenticator interface {
 
 // ServiceConfig wires the versioned Work HTTP API service.
 type ServiceConfig struct {
-	Enabled           bool
-	Store             workflow.RunStore
-	Artifacts         *artifact.Service
-	Lifecycle         *recovery.LifecycleController
-	Approvals         *security.ApprovalStore
-	Budgets           *security.DurableBudgetLedger
-	Vault             *broker.SecretVault
-	Webhooks          *events.WebhookReceiver
-	Auth              Authenticator
-	ServerBudgetCap   workflow.Budget
-	ServerConstraints *reliability.ServerConstraints
+	Enabled bool
+	// ExecutionUnavailableReason is set by hosts that expose durable Work storage
+	// without a wired workflow executor. Such hosts must not accept inert runs.
+	ExecutionUnavailableReason string
+	Store                      workflow.RunStore
+	Artifacts                  *artifact.Service
+	Lifecycle                  *recovery.LifecycleController
+	Approvals                  *security.ApprovalStore
+	Budgets                    *security.DurableBudgetLedger
+	Vault                      *broker.SecretVault
+	Webhooks                   *events.WebhookReceiver
+	Auth                       Authenticator
+	ServerBudgetCap            workflow.Budget
+	ServerConstraints          *reliability.ServerConstraints
 	// Specialized modes are advertised only after their executor and capabilities
 	// have been wired by the host. A template label alone never enables a mode.
 	CodingEnabled bool
@@ -87,12 +90,14 @@ func NewService(cfg ServiceConfig) *Service {
 // CapabilitiesResponse advertises Work API schema version and feature flags for
 // backward-compatible discovery by older clients.
 type CapabilitiesResponse struct {
-	SchemaVersion          string   `json:"schema_version"`
-	Enabled                bool     `json:"enabled"`
-	SupportedFormats       []string `json:"supported_formats"`
-	Features               []string `json:"features"`
-	SupportedWorkflowModes []string `json:"supported_workflow_modes"`
-	MaxModelCallsLimit     int      `json:"max_model_calls_limit"`
+	SchemaVersion              string   `json:"schema_version"`
+	Enabled                    bool     `json:"enabled"`
+	ExecutionAvailable         bool     `json:"execution_available"`
+	ExecutionUnavailableReason string   `json:"execution_unavailable_reason,omitempty"`
+	SupportedFormats           []string `json:"supported_formats"`
+	Features                   []string `json:"features"`
+	SupportedWorkflowModes     []string `json:"supported_workflow_modes"`
+	MaxModelCallsLimit         int      `json:"max_model_calls_limit"`
 }
 
 type runCheckSummary struct {
@@ -170,18 +175,26 @@ func (s *Service) HandleCapabilities(w http.ResponseWriter, _ *http.Request) {
 		modes = append(modes, "review")
 	}
 	writeJSON(w, http.StatusOK, CapabilitiesResponse{
-		SchemaVersion:          workflow.SchemaVersion,
-		Enabled:                s.cfg.Enabled,
-		SupportedFormats:       []string{"text/plain", "text/markdown", "application/json", "text/csv", "application/zip"},
-		Features:               []string{"durable_runs", "sse_cursor_replay", "single_use_approvals", "deterministic_artifacts"},
-		SupportedWorkflowModes: modes,
-		MaxModelCallsLimit:     s.cfg.ServerBudgetCap.MaxModelCalls,
+		SchemaVersion:              workflow.SchemaVersion,
+		Enabled:                    s.cfg.Enabled,
+		ExecutionAvailable:         s.cfg.Enabled && s.cfg.ExecutionUnavailableReason == "",
+		ExecutionUnavailableReason: s.cfg.ExecutionUnavailableReason,
+		SupportedFormats:           []string{"text/plain", "text/markdown", "application/json", "text/csv", "application/zip"},
+		Features:                   []string{"durable_runs", "sse_cursor_replay", "single_use_approvals", "deterministic_artifacts"},
+		SupportedWorkflowModes:     modes,
+		MaxModelCallsLimit:         s.cfg.ServerBudgetCap.MaxModelCalls,
 	})
 }
 
 // HandleCreateRun serves POST /v1/projects/{projectId}/runs.
 func (s *Service) HandleCreateRun(w http.ResponseWriter, r *http.Request) {
 	if !s.requireEnabled(w) {
+		return
+	}
+	if s.cfg.ExecutionUnavailableReason != "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": map[string]string{"code": "execution_unavailable", "message": s.cfg.ExecutionUnavailableReason},
+		})
 		return
 	}
 	projectID := mux.Vars(r)["projectId"]

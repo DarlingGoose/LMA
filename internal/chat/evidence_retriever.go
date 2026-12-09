@@ -53,8 +53,8 @@ type TrustedReadOnlyMCPCapability struct {
 
 // chatEvidenceRetriever adapts LMA's existing authorized built-in web tools
 // and explicitly trusted read-only MCP capabilities to reliability.EvidenceRetriever.
-// Unattended verifier-driven retrieval requires explicit "allow" policy (never
-// "ask", "deny", or "off") and strict scope/SSRF validation.
+// Enabled built-in web tools may be used by the verifier with "allow" or "ask"
+// policy. MCP retrieval still requires explicit "allow" and server trust.
 type chatEvidenceRetriever struct {
 	svc                   *Service
 	tools                 map[string]allowedToolSpec
@@ -75,6 +75,7 @@ func (r chatEvidenceRetriever) Retrieve(ctx context.Context, auth reliability.Au
 		Offline:        r.offline,
 		AllowRetrieval: true,
 		RequireAllow:   true,
+		AllowAskWeb:    true,
 	}
 	return adapter.Retrieve(ctx, auth, req)
 }
@@ -91,6 +92,7 @@ type ChatEvidenceRetriever struct {
 	Offline        bool
 	AllowRetrieval bool
 	RequireAllow   bool // When true, only policy=="allow" grants unattended retrieval ("ask" does not).
+	AllowAskWeb    bool // Permits enabled built-in web search/fetch with "ask" during verification only.
 
 	inProgress atomic.Bool
 }
@@ -323,10 +325,13 @@ func (r *ChatEvidenceRetriever) isBuiltinAuthorized(toolName string) bool {
 		return false
 	}
 	pol := strings.ToLower(strings.TrimSpace(spec.Policy))
+	if r.AllowAskWeb && pol == "ask" && (toolName == BuiltinToolWebSearch || toolName == BuiltinToolWebFetch) {
+		return true
+	}
 	if r.RequireAllow {
 		return pol == "allow"
 	}
-	return pol != "deny" && pol != "off"
+	return pol == "allow" || pol == "ask"
 }
 
 func (r *ChatEvidenceRetriever) anyRetrievalDenied() bool {
@@ -355,7 +360,7 @@ func (r *ChatEvidenceRetriever) findAuthorizedMCP(action reliability.RetrievalAc
 			if pol != "allow" {
 				continue
 			}
-		} else if pol == "deny" || pol == "off" {
+		} else if pol != "allow" && pol != "ask" {
 			continue
 		}
 		return cap

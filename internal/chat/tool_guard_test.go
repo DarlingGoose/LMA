@@ -32,6 +32,24 @@ func TestToolCallBudgetRepeatAndClamp(t *testing.T) {
 	}
 }
 
+func TestResolveToolCallWebAliasPreservesAuthorizationAndApproval(t *testing.T) {
+	const requested = "lma_web__search"
+	if _, _, _, ok := resolveToolCall(requested, nil, nil); ok {
+		t.Fatal("ungranted web alias must not resolve")
+	}
+	builtin := BuiltinServerID + "__" + BuiltinToolWebSearch
+	allowed := map[string]allowedToolSpec{builtin: {ServerID: BuiltinServerID, ToolName: BuiltinToolWebSearch, Policy: "ask"}}
+	alias, spec, _, ok := resolveToolCall(requested, allowed, nil)
+	if !ok || alias != builtin || spec.Policy != "ask" {
+		t.Fatalf("expected built-in Ask policy, got alias=%q spec=%+v ok=%v", alias, spec, ok)
+	}
+	allowed[requested] = allowedToolSpec{ServerID: "lma_web", ToolName: "search", Policy: "ask"}
+	alias, spec, _, ok = resolveToolCall(requested, allowed, nil)
+	if !ok || alias != requested || spec.ServerID != "lma_web" {
+		t.Fatalf("exact authorized MCP tool must take precedence, got alias=%q spec=%+v", alias, spec)
+	}
+}
+
 func TestLazyToolCatalogSearchAndActivate(t *testing.T) {
 	var defs []map[string]any
 	tmap := map[string]allowedToolSpec{}
