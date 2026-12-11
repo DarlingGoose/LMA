@@ -11,14 +11,14 @@ const PolicyVersion = "1"
 
 // Policy is a fully resolved, immutable reliability configuration for a turn.
 type Policy struct {
-	Version                    string        `json:"version"`
-	Mode                       Mode          `json:"mode"`
-	Profile                    Profile       `json:"profile"`
-	Delivery                   Delivery      `json:"delivery"`
-	OnFailure                  FailureAction `json:"on_failure"`
-	OnUnverifiable             FailureAction `json:"on_unverifiable"`
-	RequiredValidators         []string      `json:"required_validators,omitempty"`
-	OptionalValidators         []string      `json:"optional_validators,omitempty"`
+	Version                    string          `json:"version"`
+	Mode                       Mode            `json:"mode"`
+	Profile                    Profile         `json:"profile"`
+	Delivery                   Delivery        `json:"delivery"`
+	OnFailure                  FailureAction   `json:"on_failure"`
+	OnUnverifiable             FailureAction   `json:"on_unverifiable"`
+	RequiredValidators         []string        `json:"required_validators,omitempty"`
+	OptionalValidators         []string        `json:"optional_validators,omitempty"`
 	AllowModelVerification     bool            `json:"allow_model_verification"`
 	RequireIndependentVerifier bool            `json:"require_independent_verifier"`
 	AllowCrossDeviceTransfer   bool            `json:"allow_cross_device_transfer"`
@@ -95,13 +95,13 @@ func PresetPolicy(mode Mode) (Policy, error) {
 			Budget: Budget{
 				MaxModelCalls:             5,
 				MaxRepairs:                1,
-				MaxTokens:                 8192,
+				MaxTokens:                 32768,
 				MaxEvidenceBytes:          512 * 1024,
 				MaxDuration:               120 * time.Second,
 				MaxConcurrency:            1,
-				MaxRetrievalRounds:        2,
-				MaxRetrievalToolCalls:     3,
-				MaxRetrievalEvidenceBytes: 16 * 1024,
+				MaxRetrievalRounds:        4,
+				MaxRetrievalToolCalls:     12,
+				MaxRetrievalEvidenceBytes: 64 * 1024,
 			},
 		}, nil
 	case ModeStrict:
@@ -120,13 +120,13 @@ func PresetPolicy(mode Mode) (Policy, error) {
 			Budget: Budget{
 				MaxModelCalls:             4,
 				MaxRepairs:                2,
-				MaxTokens:                 8192,
+				MaxTokens:                 65536,
 				MaxEvidenceBytes:          1024 * 1024,
 				MaxDuration:               30 * time.Second,
 				MaxConcurrency:            2,
-				MaxRetrievalRounds:        4,
-				MaxRetrievalToolCalls:     8,
-				MaxRetrievalEvidenceBytes: 64 * 1024,
+				MaxRetrievalRounds:        8,
+				MaxRetrievalToolCalls:     24,
+				MaxRetrievalEvidenceBytes: 128 * 1024,
 			},
 		}, nil
 	default:
@@ -172,16 +172,16 @@ func (p Policy) Validate() error {
 // PolicyOverride uses pointer fields to distinguish omitted values from
 // explicit false, zero, or empty-slice settings.
 type PolicyOverride struct {
-	Mode                       *Mode           `json:"mode,omitempty"`
-	Profile                    *Profile        `json:"profile,omitempty"`
-	Delivery                   *Delivery       `json:"delivery,omitempty"`
-	OnFailure                  *FailureAction  `json:"on_failure,omitempty"`
-	OnUnverifiable             *FailureAction  `json:"on_unverifiable,omitempty"`
-	RequiredValidators         *[]string       `json:"required_validators,omitempty"`
-	OptionalValidators         *[]string       `json:"optional_validators,omitempty"`
-	AllowModelVerification     *bool           `json:"allow_model_verification,omitempty"`
-	RequireIndependentVerifier *bool           `json:"require_independent_verifier,omitempty"`
-	AllowCrossDeviceTransfer   *bool           `json:"allow_cross_device_transfer,omitempty"`
+	Mode                       *Mode            `json:"mode,omitempty"`
+	Profile                    *Profile         `json:"profile,omitempty"`
+	Delivery                   *Delivery        `json:"delivery,omitempty"`
+	OnFailure                  *FailureAction   `json:"on_failure,omitempty"`
+	OnUnverifiable             *FailureAction   `json:"on_unverifiable,omitempty"`
+	RequiredValidators         *[]string        `json:"required_validators,omitempty"`
+	OptionalValidators         *[]string        `json:"optional_validators,omitempty"`
+	AllowModelVerification     *bool            `json:"allow_model_verification,omitempty"`
+	RequireIndependentVerifier *bool            `json:"require_independent_verifier,omitempty"`
+	AllowCrossDeviceTransfer   *bool            `json:"allow_cross_device_transfer,omitempty"`
 	AllowSameModelFallback     *bool            `json:"allow_same_model_fallback,omitempty"`
 	Retrieval                  *RetrievalPolicy `json:"retrieval,omitempty"`
 	Budget                     *BudgetOverride  `json:"budget,omitempty"`

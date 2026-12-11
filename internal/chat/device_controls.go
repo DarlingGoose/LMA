@@ -115,6 +115,49 @@ func (s *Service) HandleSetInferencePaused(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+// HandleSetSingleModelPerDevice controls how many Ollama models LMA keeps loaded
+// on an owned device. The connector applies it to each inference request.
+func (s *Service) HandleSetSingleModelPerDevice(w http.ResponseWriter, r *http.Request) {
+	userID, ok := s.requireBrowserUser(w, r)
+	if !ok {
+		return
+	}
+	connID := strings.TrimSpace(mux.Vars(r)["connectorId"])
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if connID == "" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Enabled == nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "connectorId and enabled are required")
+		return
+	}
+	connRec, err := s.Connectors.GetConnector(r.Context(), connID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", "connector not found")
+		return
+	}
+	if connRec.OwnerUserID != userID {
+		writeErr(w, http.StatusForbidden, "forbidden", "only the device owner can change model loading")
+		return
+	}
+	if err := s.Connectors.SetSingleModelPerDevice(r.Context(), connID, *req.Enabled); err != nil {
+		writeErr(w, http.StatusInternalServerError, "update_failed", err.Error())
+		return
+	}
+	var unloaded []string
+	if *req.Enabled && connRec.Connected && connRec.Healthy && connRec.Capabilities.Ollama != nil {
+		for i, model := range connRec.Capabilities.Ollama.RunningModels {
+			if i > 0 && strings.TrimSpace(model.Name) != "" {
+				unloaded = append(unloaded, model.Name)
+			}
+		}
+		if len(unloaded) > 0 {
+			actor := authz.Principal{Kind: authz.BrowserPrincipal, UserID: userID}
+			unloaded, _ = s.unloadModelsOnConnector(r.Context(), actor, connRec, unloaded)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"connector_id": connID, "single_model_per_device": *req.Enabled, "unloaded_models": unloaded})
+}
+
 // HandleUnloadModels handles POST /v1/connectors/{connectorId}/unload-models.
 // Immediately sends keep_alive=0 to Ollama for all currently loaded models (or
 // a specific model) to free VRAM on that device.

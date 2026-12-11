@@ -104,6 +104,7 @@ type Agent struct {
 	probeHTTP *http.Client
 
 	active           atomic.Int64
+	inferenceMu      sync.RWMutex
 	seq              atomic.Uint64
 	updating         atomic.Bool
 	restartRequested atomic.Bool
@@ -834,6 +835,14 @@ func (a *Agent) handleOllamaStream(parentCtx context.Context, stream *yamux.Stre
 		var cancelDeadline context.CancelFunc
 		reqCtx, cancelDeadline = context.WithDeadline(reqCtx, env.Deadline)
 		defer cancelDeadline()
+	}
+	if isInferenceEndpoint(env.TargetID) {
+		release, err := guardSingleLoadedModel(reqCtx, &a.inferenceMu, a.client, a.ollamaURL.String(), env, body)
+		if err != nil {
+			writeStreamErr(stream, tunnel.StreamModel, reqID, gen, tunnel.ErrCodeUpstreamError, err.Error())
+			return
+		}
+		defer release()
 	}
 
 	targetURL := a.ollamaURL.String() + env.TargetID

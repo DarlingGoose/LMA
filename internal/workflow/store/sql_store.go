@@ -873,6 +873,7 @@ func (s SQLStore) DeleteRun(ctx context.Context, projectID, runID string) error 
 	_, _ = tx.ExecContext(ctx, `DELETE FROM lma_workflow_attempts WHERE run_id=? AND project_id=?`, runID, projectID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM lma_workflow_payloads WHERE run_id=? AND project_id=?`, runID, projectID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM lma_workflow_outbox WHERE run_id=? AND project_id=?`, runID, projectID)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM lma_workflow_budgets WHERE run_id=?`, runID)
 	return tx.Commit()
 }
 

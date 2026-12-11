@@ -54,9 +54,9 @@ type ControllerConfig struct {
 // reauthorized resume, startup lease/orphan reconciliation, and local-offline
 // safe pausing.
 type LifecycleController struct {
-	cfg      ControllerConfig
-	mu       sync.Mutex
-	cancels  map[string]context.CancelFunc // key: projectID:runID
+	cfg     ControllerConfig
+	mu      sync.Mutex
+	cancels map[string]context.CancelFunc // key: projectID:runID
 }
 
 // NewLifecycleController constructs a LifecycleController.
@@ -81,6 +81,13 @@ func NewLifecycleController(cfg ControllerConfig) (*LifecycleController, error) 
 func (c *LifecycleController) RegisterCancel(projectID, runID string, fn context.CancelFunc) {
 	c.mu.Lock()
 	c.cancels[projectID+":"+runID] = fn
+	c.mu.Unlock()
+}
+
+// UnregisterCancel releases the in-flight cancellation hook after a worker exits.
+func (c *LifecycleController) UnregisterCancel(projectID, runID string) {
+	c.mu.Lock()
+	delete(c.cancels, projectID+":"+runID)
 	c.mu.Unlock()
 }
 

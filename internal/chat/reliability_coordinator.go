@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/DarlingGoose/lma/internal/authz"
+	"github.com/DarlingGoose/lma/internal/contextsize"
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/routing"
@@ -183,7 +184,8 @@ func (r chatModelResolver) Resolve(ctx context.Context, auth reliability.AuthCon
 
 // chatModelExecutor adapts Service.streamOllamaRoundWithOptions to reliability.ModelExecutor.
 type chatModelExecutor struct {
-	svc *Service
+	svc           *Service
+	ContextTokens int
 }
 
 func (e chatModelExecutor) Execute(ctx context.Context, auth reliability.AuthContext, req reliability.ModelRequest) (reliability.ModelResponse, error) {
@@ -203,11 +205,19 @@ func (e chatModelExecutor) Execute(ctx context.Context, auth reliability.AuthCon
 		msgs = append(msgs, map[string]any{"role": "system", "content": req.SystemPrompt})
 	}
 	msgs = append(msgs, map[string]any{"role": "user", "content": req.Prompt})
+	allocated, supported := 0, 0
+	if e.svc.Connectors.DB != nil {
+		if rec, err := e.svc.Connectors.GetConnector(ctx, connID); err == nil {
+			allocated, supported, _ = contextsize.ForModel(&rec.Capabilities, req.Target.Model)
+		}
+	}
+	numCtx := verifierContextForModel(e.ContextTokens, allocated, supported)
 
 	start := time.Now()
 	text, _, _, usage, err := e.svc.streamOllamaRoundWithOptions(
 		ctx, actor, connID, req.Target.Model, msgs, nil, nil, nil,
 		ollamaRoundOptions{
+			NumCtx:      numCtx,
 			Temperature: req.Temperature,
 			MaxTokens:   req.MaxTokens,
 			Format:      req.JSONSchema,
@@ -227,6 +237,31 @@ func (e chatModelExecutor) Execute(ctx context.Context, auth reliability.AuthCon
 		out.OutputTokens = int(usage.EvalCount)
 	}
 	return out, nil
+}
+
+func verifierContextForModel(requested, allocated, supported int) int {
+	if requested <= 0 {
+		requested = 16384
+	}
+	if supported > 0 {
+		requested = min(requested, supported)
+	} else if allocated > 0 {
+		requested = min(requested, allocated)
+	}
+	return min(1<<20, max(1, requested))
+}
+
+func verifierCriticOptions(contextTokens int) reliability.CriticOptions {
+	if contextTokens <= 0 {
+		contextTokens = 16384
+	}
+	// Leave room for the system prompt, claim manifest, and verifier response.
+	evidenceTokens := max(256, contextTokens-2048-1024-1024)
+	return reliability.CriticOptions{
+		MaxPromptBytes:    4096,
+		MaxEvidenceBytes:  min(128<<10, evidenceTokens*3),
+		MaxResponseTokens: 2048,
+	}
 }
 
 type sseReliabilityObserver struct {
@@ -305,10 +340,14 @@ type TurnFinalizationCoordinator struct {
 
 // NewDefaultFinalizationCoordinator constructs a coordinator with built-in
 // deterministic validators and optional semantic verifier.
-func NewDefaultFinalizationCoordinator(resolver reliability.ModelResolver, executor reliability.ModelExecutor, admission reliability.AdmissionController) *TurnFinalizationCoordinator {
+func NewDefaultFinalizationCoordinator(resolver reliability.ModelResolver, executor reliability.ModelExecutor, admission reliability.AdmissionController, criticOptions ...reliability.CriticOptions) *TurnFinalizationCoordinator {
 	reg := reliability.NewRegistry()
 	_ = reg.RegisterBuiltinDeterministicValidators(reliability.SchemaOptions{})
-	_ = reg.Register(reliability.NewSemanticValidator(reliability.NewLLMCriticVerifier(reliability.CriticOptions{}), reliability.DeterministicClaimExtractor{}, nil))
+	opts := reliability.CriticOptions{}
+	if len(criticOptions) > 0 {
+		opts = criticOptions[0]
+	}
+	_ = reg.Register(reliability.NewSemanticValidator(reliability.NewLLMCriticVerifier(opts), reliability.DeterministicClaimExtractor{}, nil))
 	return &TurnFinalizationCoordinator{
 		Registry:  reg,
 		Resolver:  resolver,

@@ -35,6 +35,12 @@ type EventSink func(ev ScheduleEvent)
 // attempt so revoked grants cannot commit stale work.
 type PreCommitAuthorizer func(ctx context.Context, auth reliability.AuthContext, scope workflow.Scope, task workflow.TaskSpec) error
 
+// ApprovalGate persists and evaluates a task's exact approval before any lease
+// or execution slot is acquired.
+type ApprovalGate interface {
+	CheckOrRequest(ctx context.Context, run workflow.Run, plan workflow.PlanRevision, task workflow.TaskSpec) (state string, approvalID string, err error)
+}
+
 // CoordinatorConfig wires a distributed/parallel workflow coordinator.
 type CoordinatorConfig struct {
 	Store         workflow.RunStore
@@ -46,6 +52,7 @@ type CoordinatorConfig struct {
 	CapacityPool  *CapacityPool
 	Budget        BudgetAccountant
 	PreCommitAuth PreCommitAuthorizer
+	Approvals     ApprovalGate
 	Events        EventSink
 	Clock         workflow.Clock
 	WorkerID      string
@@ -112,7 +119,7 @@ func (c *Coordinator) ExecuteRun(ctx context.Context, auth reliability.AuthConte
 			run, _ = c.cfg.Store.GetRun(ctx, projectID, runID)
 		}
 	}
-	if run.Status == workflow.RunStatusQueued || run.Status == workflow.RunStatusPaused {
+	if run.Status == workflow.RunStatusQueued || run.Status == workflow.RunStatusPaused || run.Status == workflow.RunStatusWaitingApproval {
 		if next, terr := c.tryTransitionRun(ctx, run, workflow.RunStatusRunning); terr == nil {
 			run = next
 		} else {
@@ -169,7 +176,40 @@ func (c *Coordinator) ExecuteRun(ctx context.Context, auth reliability.AuthConte
 		}
 
 		ready := dag.ReadyTasks(states)
+		approvalIDs := make(map[string]string)
+		waitingApproval := false
+		runnable := make([]string, 0, len(ready))
+		for _, taskID := range ready {
+			spec := dag.TasksByID[taskID]
+			if spec.Kind != workflow.TaskKindApproval && !spec.Approval.Required {
+				runnable = append(runnable, taskID)
+				continue
+			}
+			if c.cfg.Approvals == nil {
+				return c.failRun(ctx, run, workflow.ErrCodeApprovalRequired, "approval gate is not configured"), nil
+			}
+			state, id, aerr := c.cfg.Approvals.CheckOrRequest(ctx, run, plan, spec)
+			if aerr != nil {
+				return c.failRun(ctx, run, workflow.CodeOf(aerr), aerr.Error()), aerr
+			}
+			switch state {
+			case "approved":
+				approvalIDs[taskID] = id
+				runnable = append(runnable, taskID)
+			case "pending":
+				waitingApproval = true
+			default:
+				return c.failRun(ctx, run, workflow.ErrCodeApprovalInvalid, "approval was denied or expired"), nil
+			}
+		}
+		ready = runnable
 		if len(ready) == 0 {
+			if waitingApproval {
+				if next, terr := c.tryTransitionRun(ctx, run, workflow.RunStatusWaitingApproval); terr == nil {
+					run = next
+				}
+				return run, nil
+			}
 			if leasedInFlight > 0 {
 				// Another pod currently owns an active task; wait briefly and re-poll.
 				select {
@@ -198,7 +238,7 @@ func (c *Coordinator) ExecuteRun(ctx context.Context, auth reliability.AuthConte
 			wg.Add(1)
 			go func(spec workflow.TaskSpec) {
 				defer wg.Done()
-				unk, execErr := c.executeOneTask(ctx, auth, run, plan, spec, states)
+				unk, execErr := c.executeOneTask(ctx, auth, run, plan, spec, states, approvalIDs[spec.ID])
 				mu.Lock()
 				if unk {
 					unknownEffectSeen = true
@@ -265,6 +305,7 @@ func (c *Coordinator) executeOneTask(
 	plan workflow.PlanRevision,
 	spec workflow.TaskSpec,
 	states map[string]workflow.TaskState,
+	approvalID string,
 ) (unknownEffect bool, fatalErr error) {
 	// 1. Acquire server + actor concurrency slot.
 	releaseConc, err := c.acquireConcurrency(ctx, run.Scope.PrincipalID)
@@ -297,7 +338,7 @@ func (c *Coordinator) executeOneTask(
 
 	// 3. Reserve shared budget transactionally before invoking model/tool.
 	var budgetRes BudgetReservation
-	hasBudget := c.cfg.Budget != nil
+	hasBudget := c.cfg.Budget != nil && spec.Kind != workflow.TaskKindApproval
 	if hasBudget {
 		isTool := spec.Kind == workflow.TaskKindTool || spec.Kind == workflow.TaskKindArtifact
 		estTokens := int64(512)
@@ -379,7 +420,10 @@ func (c *Coordinator) executeOneTask(
 		execErr   error
 	)
 
-	if spec.Kind == workflow.TaskKindTool || spec.Kind == workflow.TaskKindArtifact {
+	if spec.Kind == workflow.TaskKindApproval {
+		mediaType = "application/json"
+		payload = []byte(`{"approved":true}`)
+	} else if spec.Kind == workflow.TaskKindTool || spec.Kind == workflow.TaskKindArtifact {
 		if c.cfg.Capabilities == nil || spec.Capability == nil {
 			execErr = workflow.NewError(workflow.ErrCodeCapabilityNotFound, "capability executor not configured")
 		} else {
@@ -392,6 +436,8 @@ func (c *Coordinator) executeOneTask(
 				Version:      spec.Capability.Version,
 				Arguments:    spec.Arguments,
 				Inputs:       resolvedInputs,
+				ApprovalID:   approvalID,
+				PlanRevision: plan.Revision,
 			})
 			if res.Receipt.CallID != "" {
 				receipts = append(receipts, res.Receipt)
@@ -477,7 +523,7 @@ func (c *Coordinator) executeOneTask(
 		return false, nil
 	}
 	valStatus := workflow.ValidationStatusPassed
-	if c.cfg.Validator != nil {
+	if c.cfg.Validator != nil && spec.Kind != workflow.TaskKindApproval {
 		vres, verr := c.cfg.Validator.ValidateStage(ctx, auth, workflow.StageValidationRequest{
 			Run:       run,
 			Task:      spec,

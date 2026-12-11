@@ -16,18 +16,18 @@ const SchemaVersion = "1"
 
 // Bounded defaults for contract validation to prevent unbounded payloads and graphs.
 const (
-	DefaultMaxObjectiveBytes = 16 * 1024
+	DefaultMaxObjectiveBytes  = 16 * 1024
 	DefaultMaxConstraintBytes = 4 * 1024
-	DefaultMaxConstraints    = 32
-	DefaultMaxLiteralBytes   = 64 * 1024
-	DefaultMaxSchemaBytes    = 64 * 1024
-	DefaultMaxArgumentsBytes = 64 * 1024
-	DefaultMaxPayloadBytes   = 4 * 1024 * 1024
-	DefaultMaxTasksPerPlan   = 64
-	DefaultMaxPlanDepth      = 16
-	DefaultMaxFanOut         = 16
-	DefaultMaxDeliverables   = 32
-	DefaultMaxIDLength       = 128
+	DefaultMaxConstraints     = 32
+	DefaultMaxLiteralBytes    = 64 * 1024
+	DefaultMaxSchemaBytes     = 64 * 1024
+	DefaultMaxArgumentsBytes  = 64 * 1024
+	DefaultMaxPayloadBytes    = 4 * 1024 * 1024
+	DefaultMaxTasksPerPlan    = 64
+	DefaultMaxPlanDepth       = 16
+	DefaultMaxFanOut          = 16
+	DefaultMaxDeliverables    = 32
+	DefaultMaxIDLength        = 128
 )
 
 // PrincipalKind identifies the type of authenticated caller owning a run.
@@ -845,6 +845,7 @@ type TaskState struct {
 // Server authorization is still re-resolved at execution time.
 type RunSnapshot struct {
 	Objective         string              `json:"objective"`
+	AllowCrossDevice  bool                `json:"allow_cross_device,omitempty"`
 	Constraints       []string            `json:"constraints,omitempty"`
 	InitialInputs     []InputRef          `json:"initial_inputs,omitempty"`
 	Deliverables      []DeliverableSpec   `json:"deliverables,omitempty"`

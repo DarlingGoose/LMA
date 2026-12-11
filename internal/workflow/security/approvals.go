@@ -3,6 +3,7 @@ package security
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -78,6 +79,7 @@ type ApprovalStore struct {
 	mu      sync.Mutex
 	clock   workflow.Clock
 	records map[string]ApprovalRecord
+	db      *sql.DB
 }
 
 // NewApprovalStore creates an ApprovalStore.
@@ -91,8 +93,18 @@ func NewApprovalStore(clock workflow.Clock) *ApprovalStore {
 	}
 }
 
+// NewSQLApprovalStore uses the shared database for approval decisions.
+func NewSQLApprovalStore(db *sql.DB, clock workflow.Clock) *ApprovalStore {
+	s := NewApprovalStore(clock)
+	s.db = db
+	return s
+}
+
 // Request creates a pending approval bound to exact execution parameters.
 func (s *ApprovalStore) Request(binding ApprovalBinding, reason string, ttl time.Duration) (ApprovalRecord, error) {
+	if s.db != nil {
+		return s.requestSQL(context.Background(), binding, reason, ttl)
+	}
 	if binding.PrincipalID == "" || binding.ProjectID == "" || binding.RunID == "" || binding.TaskID == "" || binding.CapabilityID == "" {
 		return ApprovalRecord{}, workflow.NewError(workflow.ErrCodeInvalidContract, "approval binding missing required fields")
 	}
@@ -117,6 +129,10 @@ func (s *ApprovalStore) Request(binding ApprovalBinding, reason string, ttl time
 // ListPending returns only unexpired approvals bound to the exact run and
 // principal. It does not expose normalized argument hashes or other scopes.
 func (s *ApprovalStore) ListPending(projectID, runID, principalID string) []ApprovalRecord {
+	if s.db != nil {
+		out, _ := s.listPendingSQL(context.Background(), projectID, runID, principalID)
+		return out
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.clock.Now().UTC()
@@ -130,8 +146,26 @@ func (s *ApprovalStore) ListPending(projectID, runID, principalID string) []Appr
 	return out
 }
 
+// FindForTask returns the approval bound to a task, including decided states.
+func (s *ApprovalStore) FindForTask(ctx context.Context, projectID, runID, taskID string) (ApprovalRecord, bool, error) {
+	if s.db != nil {
+		return s.approvalByTaskSQL(ctx, projectID, runID, taskID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rec := range s.records {
+		if rec.Binding.ProjectID == projectID && rec.Binding.RunID == runID && rec.Binding.TaskID == taskID {
+			return rec, true, nil
+		}
+	}
+	return ApprovalRecord{}, false, nil
+}
+
 // Decide records an explicit human/authorized principal approval or denial.
 func (s *ApprovalStore) Decide(approvalID, deciderPrincipalID string, approve bool) (ApprovalRecord, error) {
+	if s.db != nil {
+		return s.decideSQL(context.Background(), approvalID, deciderPrincipalID, approve)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.records[approvalID]
@@ -163,7 +197,10 @@ func (s *ApprovalStore) Decide(approvalID, deciderPrincipalID string, approve bo
 
 // Consume atomically verifies and consumes a single-use approval.
 // Any mismatch in binding, expiration, or prior consumption fails closed.
-func (s *ApprovalStore) Consume(_ context.Context, approvalID string, expected ApprovalBinding) (ApprovalRecord, error) {
+func (s *ApprovalStore) Consume(ctx context.Context, approvalID string, expected ApprovalBinding) (ApprovalRecord, error) {
+	if s.db != nil {
+		return s.consumeSQL(ctx, approvalID, expected)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.records[approvalID]
@@ -195,6 +232,10 @@ func (s *ApprovalStore) Consume(_ context.Context, approvalID string, expected A
 
 // ExpireStale marks all expired pending/approved records as expired and returns the count.
 func (s *ApprovalStore) ExpireStale() int {
+	if s.db != nil {
+		count, _ := s.expireStaleSQL(context.Background())
+		return count
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.clock.Now().UTC()

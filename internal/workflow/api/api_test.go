@@ -78,6 +78,62 @@ func TestWorkAPIRejectsRunsWithoutExecutor(t *testing.T) {
 	}
 }
 
+func TestWorkAPIReadinessAndDispatch(t *testing.T) {
+	st := store.NewMemoryStore()
+	ready := false
+	var dispatched []workflow.Run
+	svc := api.NewService(api.ServiceConfig{
+		Enabled: true, Store: st, Auth: &testAuth{allowedProjects: map[string]bool{"proj-1": true}},
+		GlobalReadiness: func(context.Context) error {
+			if !ready {
+				return workflow.NewError(workflow.ErrCodeCapabilityNotFound, "no online model")
+			}
+			return nil
+		},
+		Readiness: func(_ context.Context, projectID string, p api.AuthenticatedPrincipal) error {
+			if projectID != "proj-1" || p.PrincipalID != "user-1" {
+				t.Fatalf("wrong readiness scope: %s %+v", projectID, p)
+			}
+			if !ready {
+				return workflow.NewError(workflow.ErrCodeCapabilityNotFound, "no online model")
+			}
+			return nil
+		},
+		Dispatch: func(r workflow.Run) { dispatched = append(dispatched, r) },
+	})
+	router := buildTestRouter(svc)
+	capabilities := httptest.NewRecorder()
+	router.ServeHTTP(capabilities, httptest.NewRequest(http.MethodGet, "/v1/work/capabilities", nil))
+	if capabilities.Code != http.StatusOK || !strings.Contains(capabilities.Body.String(), `"execution_available":false`) {
+		t.Fatalf("unready capability response: %d %s", capabilities.Code, capabilities.Body.String())
+	}
+	post := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/projects/proj-1/runs", bytes.NewBufferString(`{"objective":"Summarize","allow_cross_device":true,"idempotency_key":"same"}`))
+		req.Header.Set("X-Test-User", "user-1")
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post(); rec.Code != http.StatusServiceUnavailable || len(dispatched) != 0 {
+		t.Fatalf("unready submission: %d %s", rec.Code, rec.Body.String())
+	}
+	ready = true
+	capabilities = httptest.NewRecorder()
+	router.ServeHTTP(capabilities, httptest.NewRequest(http.MethodGet, "/v1/work/capabilities", nil))
+	if capabilities.Code != http.StatusOK || !strings.Contains(capabilities.Body.String(), `"execution_available":true`) {
+		t.Fatalf("ready capability response: %d %s", capabilities.Code, capabilities.Body.String())
+	}
+	if rec := post(); rec.Code != http.StatusAccepted || len(dispatched) != 1 {
+		t.Fatalf("ready submission: %d %s, dispatches=%d", rec.Code, rec.Body.String(), len(dispatched))
+	}
+	if !dispatched[0].Snapshot.AllowCrossDevice {
+		t.Fatal("cross-device authorization was not snapshotted")
+	}
+	if rec := post(); rec.Code != http.StatusOK || len(dispatched) != 1 {
+		t.Fatalf("deduplicated submission: %d %s, dispatches=%d", rec.Code, rec.Body.String(), len(dispatched))
+	}
+}
+
 func TestWorkAPIEndToEndSecurityIdempotencySSEAndDownloads(t *testing.T) {
 	st := store.NewMemoryStore()
 	approvals := security.NewApprovalStore(nil)

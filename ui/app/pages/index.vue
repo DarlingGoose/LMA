@@ -2746,6 +2746,8 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             created_at: new Date().toISOString(),
           }, isViewingRun())
           pushRunActivity('status', `Waiting for approval: ${payload.tool_name}`, undefined, 'running')
+        } else if (ev.event === 'tool_execution_stats') {
+          if (payload.stats) assistantMsg.tool_execution = payload.stats
         } else if (ev.event === 'tool_started') {
           clearPendingApproval(String(payload.call_id || ''))
           if (pendingToolApproval.value?.call_id === payload.call_id) {
@@ -2863,6 +2865,9 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           if (payload.reliability || payload.message?.reliability) {
             assistantMsg.reliability = payload.reliability || payload.message.reliability
           }
+          if (payload.tool_execution || payload.message?.tool_execution) {
+            assistantMsg.tool_execution = payload.tool_execution || payload.message.tool_execution
+          }
           assistantMsg.interrupted = Boolean(payload.interrupted)
           assistantMsg.interrupt_reason = String(payload.message?.interrupt_reason || '')
           rekeyRunIfNeeded(payload.conversation_id, Boolean(payload.unsaved))
@@ -2906,7 +2911,20 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           if (payload.context_usage && isViewingRun()) {
             serverContextUsage.value = payload.context_usage
           }
-          if (!assistantMsg.interrupted) {
+          if (payload.tool_execution && isViewingRun()) {
+            const stats = payload.tool_execution
+            const limits = stats.limits || {}
+            const retrievedKiB = (Number(stats.retrieved_bytes || 0) / 1024).toFixed(1)
+            pushRunActivity(
+              'status',
+              `Tool calls: ${stats.calls || 0}/${limits.max_calls || 0} · Rounds: ${stats.rounds || 0}/${limits.max_rounds || 0}`,
+              `Context: ${Number(stats.context_used_tokens || 0).toLocaleString()}/${Number(stats.context_limit_tokens || 0).toLocaleString()} · Retrieved: ${retrievedKiB} KiB · Inline evidence: ${Number(stats.inline_tokens || 0).toLocaleString()} tokens`,
+              stats.exhausted ? 'failed' : 'completed',
+            )
+          }
+          if (payload.tool_limit_reached) {
+            pushRunActivity('status', 'Tool budget exhausted; work may be incomplete', undefined, 'failed')
+          } else if (!assistantMsg.interrupted) {
             pushRunActivity('status', 'Completed', undefined, 'completed')
           }
         }
@@ -3560,6 +3578,7 @@ onMounted(async () => {
                 Needs approval · {{ pendingApprovalsByConversation[conv.id]![0]!.tool_name }}
               </span>
             </div>
+
             <div class="flex items-center justify-between gap-1.5 text-[11px] text-muted">
               <div class="flex items-center gap-1.5 min-w-0">
                 <span :title="formatChatFullTimestamp(conv)" class="shrink-0">
@@ -4691,6 +4710,10 @@ onMounted(async () => {
               </NuxtLink>
             </div>
 
+            <div v-if="msg.role === 'assistant' && msg.tool_execution && (msg.tool_execution.calls > 0 || msg.tool_execution.exhausted)" class="pt-1 text-[11px] text-muted">
+              Tool calls: {{ msg.tool_execution.calls }}/{{ msg.tool_execution.limits.max_calls }} · Rounds: {{ msg.tool_execution.rounds }}/{{ msg.tool_execution.limits.max_rounds }} · Context: {{ msg.tool_execution.context_used_tokens.toLocaleString() }}/{{ msg.tool_execution.context_limit_tokens.toLocaleString() }} · Retrieved: {{ (msg.tool_execution.retrieved_bytes / 1024).toFixed(1) }} KiB · Inline evidence: {{ msg.tool_execution.inline_tokens.toLocaleString() }} tokens
+            </div>
+
             <!-- Expanded inline tool output preview -->
             <div
               v-if="msg.tool_calls && expandedToolPreviewKey?.startsWith(`${msg.id}:`)"
@@ -4708,8 +4731,8 @@ onMounted(async () => {
               </div>
             </div>
 
-            <!-- One-click Continue when MaxToolRounds was reached -->
-            <div v-if="msg.tool_limit_reached && !streaming" class="pt-1">
+            <!-- Continue after the resolved tool budget is exhausted -->
+            <div v-if="(msg.tool_limit_reached || msg.tool_execution?.exhausted) && !streaming" class="pt-1">
               <UButton
                 size="xs"
                 color="primary"

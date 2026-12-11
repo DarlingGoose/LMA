@@ -144,6 +144,7 @@ type Conversation struct {
 	PreferredConnectorID     string             `json:"preferred_connector_id,omitempty"`
 	AutoCompact              bool               `json:"auto_compact"`
 	CompactionPolicy         *compaction.Policy `json:"compaction_policy,omitempty"`
+	ToolBudgetPolicy         *ToolBudgetConfig  `json:"tool_budget_policy,omitempty"`
 	InstructionOverride      *string            `json:"instruction_override,omitempty"`
 	InstructionsDisabled     bool               `json:"instructions_disabled,omitempty"`
 	OptInPrivateInstructions bool               `json:"opt_in_private_instructions,omitempty"`
@@ -153,23 +154,51 @@ type Conversation struct {
 	UpdatedAt                time.Time          `json:"updated_at"`
 }
 
+type ToolExecutionLimits struct {
+	MaxRounds         int   `json:"max_rounds"`
+	MaxCalls          int   `json:"max_calls"`
+	MaxParallelCalls  int   `json:"max_parallel_calls"`
+	MaxInlineTokens   int   `json:"max_inline_tokens"`
+	MaxTransportBytes int64 `json:"max_transport_bytes"`
+}
+
+type ToolBudgetConfig struct {
+	Mode   string               `json:"mode,omitempty"`
+	Limits *ToolExecutionLimits `json:"limits,omitempty"`
+}
+
+type ToolExecutionStats struct {
+	Limits             ToolExecutionLimits `json:"limits"`
+	Rounds             int                 `json:"rounds"`
+	Calls              int                 `json:"calls"`
+	ParallelCalls      int                 `json:"parallel_calls"`
+	FailedCalls        int                 `json:"failed_calls"`
+	RetrievedBytes     int64               `json:"retrieved_bytes"`
+	InlineTokens       int                 `json:"inline_tokens"`
+	DurationMS         int64               `json:"duration_ms"`
+	ContextUsedTokens  int                 `json:"context_used_tokens"`
+	ContextLimitTokens int                 `json:"context_limit_tokens"`
+	Exhausted          bool                `json:"exhausted"`
+}
+
 type Message struct {
-	ID                    string             `json:"id"`
-	ConversationID        string             `json:"conversation_id"`
-	ProjectID             string             `json:"project_id"`
-	TurnID                string             `json:"turn_id"`
-	Role                  string             `json:"role"`
-	Content               string             `json:"content"`
-	Attachments           []AttachmentRef    `json:"attachments,omitempty"`
-	Model                 string             `json:"model,omitempty"`
-	ConnectorID           string             `json:"connector_id,omitempty"`
-	InstructionRevisionID string             `json:"instruction_revision_id,omitempty"`
-	ToolCalls             []ToolCallRecord   `json:"tool_calls,omitempty"`
-	Usage                 *TurnUsage         `json:"usage,omitempty"`
-	Reliability           *ReliabilityRecord `json:"reliability,omitempty"`
-	Interrupted           bool               `json:"interrupted,omitempty"`
-	InterruptReason       string             `json:"interrupt_reason,omitempty"`
-	CreatedAt             time.Time          `json:"created_at"`
+	ID                    string              `json:"id"`
+	ConversationID        string              `json:"conversation_id"`
+	ProjectID             string              `json:"project_id"`
+	TurnID                string              `json:"turn_id"`
+	Role                  string              `json:"role"`
+	Content               string              `json:"content"`
+	Attachments           []AttachmentRef     `json:"attachments,omitempty"`
+	Model                 string              `json:"model,omitempty"`
+	ConnectorID           string              `json:"connector_id,omitempty"`
+	InstructionRevisionID string              `json:"instruction_revision_id,omitempty"`
+	ToolCalls             []ToolCallRecord    `json:"tool_calls,omitempty"`
+	ToolExecution         *ToolExecutionStats `json:"tool_execution,omitempty"`
+	Usage                 *TurnUsage          `json:"usage,omitempty"`
+	Reliability           *ReliabilityRecord  `json:"reliability,omitempty"`
+	Interrupted           bool                `json:"interrupted,omitempty"`
+	InterruptReason       string              `json:"interrupt_reason,omitempty"`
+	CreatedAt             time.Time           `json:"created_at"`
 }
 
 type CompactionCheckpoint struct {

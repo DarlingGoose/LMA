@@ -60,6 +60,8 @@ type Service struct {
 	ContextBudgetChars       int
 	CompactionPolicy         compaction.Policy
 	CompactionModelPolicies  map[string]*compaction.Policy
+	ToolBudgetPolicy         *ToolBudgetConfig
+	ToolBudgetModelPolicies  map[string]*ToolBudgetConfig
 	CompactionStrategies     *compaction.Registry
 	CompactionCompressor     compaction.Compressor
 	CompactionVectorProvider compaction.VectorProvider
@@ -216,6 +218,7 @@ func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Reques
 		PreferredConnectorID     string             `json:"preferred_connector_id"`
 		AutoCompact              *bool              `json:"auto_compact"`
 		CompactionPolicy         *compaction.Policy `json:"compaction_policy"`
+		ToolBudgetPolicy         *ToolBudgetConfig  `json:"tool_budget_policy"`
 		InstructionOverride      *string            `json:"instruction_override"`
 		InstructionsDisabled     bool               `json:"instructions_disabled"`
 		OptInPrivateInstructions bool               `json:"opt_in_private_instructions"`
@@ -261,6 +264,10 @@ func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	if err := validateToolBudgetConfig(req.ToolBudgetPolicy); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_tool_budget", err.Error())
+		return
+	}
 	conv, err := backend.CreateConversation(r.Context(), datastore.Conversation{
 		ProjectID:                projID,
 		OwnerUserID:              userID,
@@ -269,6 +276,7 @@ func (s *Service) HandleCreateConversation(w http.ResponseWriter, r *http.Reques
 		PreferredConnectorID:     strings.TrimSpace(req.PreferredConnectorID),
 		AutoCompact:              autoCompact,
 		CompactionPolicy:         req.CompactionPolicy,
+		ToolBudgetPolicy:         req.ToolBudgetPolicy,
 		InstructionOverride:      req.InstructionOverride,
 		InstructionsDisabled:     req.InstructionsDisabled,
 		OptInPrivateInstructions: req.OptInPrivateInstructions,
@@ -380,6 +388,8 @@ func (s *Service) HandleUpdateConversation(w http.ResponseWriter, r *http.Reques
 		AutoCompact              *bool              `json:"auto_compact"`
 		CompactionPolicy         *compaction.Policy `json:"compaction_policy"`
 		ClearCompactionPolicy    bool               `json:"clear_compaction_policy"`
+		ToolBudgetPolicy         *ToolBudgetConfig  `json:"tool_budget_policy"`
+		ClearToolBudgetPolicy    bool               `json:"clear_tool_budget_policy"`
 		InstructionOverride      *string            `json:"instruction_override"`
 		ClearInstructionOverride bool               `json:"clear_instruction_override"`
 		InstructionsDisabled     *bool              `json:"instructions_disabled"`
@@ -430,6 +440,15 @@ func (s *Service) HandleUpdateConversation(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		conv.CompactionPolicy = req.CompactionPolicy
+	}
+	if err := validateToolBudgetConfig(req.ToolBudgetPolicy); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_tool_budget", err.Error())
+		return
+	}
+	if req.ClearToolBudgetPolicy {
+		conv.ToolBudgetPolicy = nil
+	} else if req.ToolBudgetPolicy != nil {
+		conv.ToolBudgetPolicy = req.ToolBudgetPolicy
 	}
 	if req.ClearInstructionOverride {
 		conv.InstructionOverride = nil
@@ -692,6 +711,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		ContextMode           string                    `json:"context_mode"`
 		ContextMaxTokens      int                       `json:"context_max_tokens"`
 		Compaction            *compaction.Policy        `json:"compaction,omitempty"`
+		ToolBudget            *ToolBudgetConfig         `json:"tool_budget,omitempty"`
 		ContinuationLimit     *int                      `json:"continuation_limit"`
 		Timezone              string                    `json:"timezone"`
 		TruncateFromMessageID string                    `json:"truncate_from_message_id"`
@@ -709,6 +729,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
+		return
+	}
+	if err := validateToolBudgetConfig(req.ToolBudget); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_tool_budget", err.Error())
 		return
 	}
 	if convPathID := pathVar(r, "conversationId"); convPathID != "" && req.ConversationID == "" {
@@ -1595,11 +1619,18 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		emittedOutput        bool
 		toolLimitReached     bool
 		sideEffectGuard      = routing.NewSideEffectGuard()
-		toolBudget           = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
+		toolBudget           = NewToolCallBudget(0)
 		turnApprovedTools    = make(map[string]bool)
 		triedConnectors      = []string{activeConnectorID}
 		activeModel          = req.Model
 	)
+	toolConfig := s.ToolBudgetPolicy
+	modelToolConfig := s.ToolBudgetModelPolicies[activeModel]
+	toolLedger := newToolExecutionLedger(resolveToolLimits(modelCtxTokens, toolConfig, modelToolConfig, conv.ToolBudgetPolicy, req.ToolBudget))
+	updateToolLimits := func() {
+		toolLedger.resize(resolveToolLimits(modelCtxTokens, toolConfig, s.ToolBudgetModelPolicies[activeModel], conv.ToolBudgetPolicy, req.ToolBudget))
+	}
+	updateToolLimits()
 	if boundedRefs, referenceContext := boundedCallerReferencesForPrompt(req.References); len(boundedRefs) > 0 {
 		req.References = boundedRefs
 		for i := len(ollamaMessages) - 1; i >= 0; i-- {
@@ -1638,11 +1669,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		}
 		sendEvent("text_delta", map[string]any{"delta": delta})
 	}
-	maxToolRounds := ToolRoundsForContext(modelCtxTokens)
-	for round := 0; round <= maxToolRounds; round++ {
+	for round := 0; round <= serverToolLimits.MaxRounds; round++ {
 		sendEvent("status", map[string]any{"state": "waiting_for_model"})
 
-		// On the final round after hitting MaxToolRounds, withhold tool definitions
+		// When the resolved budget is exhausted, withhold tool definitions
 		// and instruct the model to synthesize a final answer from gathered tool results
 		// instead of exiting with an empty assistant bubble.
 		toolsForRound := ollamaTools
@@ -1652,11 +1682,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		if req.Reliability != nil && len(bytes.TrimSpace(req.Reliability.Schema)) > 0 && len(req.AllowedTools) == 0 {
 			toolsForRound = nil
 		}
-		if round == MaxToolRounds && len(toolRecords) > 0 {
+		if !toolLedger.canRound() {
+			toolLedger.Exhausted = true
 			toolsForRound = nil
 			ollamaMessages = append(ollamaMessages, map[string]any{
 				"role":    "system",
-				"content": "You have reached the tool-call limit for this turn. Using the tool results already gathered above, write your clear, helpful response to the user now without requesting more tools.",
+				"content": "Tool execution budget is exhausted. Give a final response without tools. Describe incomplete work explicitly; do not claim it is complete.",
 			})
 		}
 		priorCheckpointID := ""
@@ -1726,7 +1757,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			if nextCtx := NextContextRetryTokens(currentCtx, maxCtx); nextCtx > 0 {
 				requestedContextTokens = nextCtx
 				modelCtxTokens = nextCtx
-				toolBudget = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
+				updateToolLimits()
 				sendEvent("status", map[string]any{
 					"state":  "retrying_context",
 					"detail": fmt.Sprintf("Context limit reached; increasing context to %s and retrying", formatTokensShort(nextCtx)),
@@ -1875,6 +1906,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					if requestedContextTokens > 0 {
 						modelCtxTokens = requestedContextTokens
 					}
+					updateToolLimits()
 				}
 				req.ConnectorID = activeConnectorID
 				routeDec = fbDec
@@ -1941,12 +1973,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		if len(roundToolCalls) == 0 {
 			break
 		}
-		if round == MaxToolRounds {
+		if !toolLedger.canRound() {
 			toolLimitReached = true
 			// Graceful final-round wrap-up: ask the model to summarize without tools instead of cutting off abruptly.
 			ollamaMessages = append(ollamaMessages, map[string]any{
 				"role":    "system",
-				"content": "You have reached the tool call limit for this turn. Summarize what you found so far clearly for the user and let them know they can reply 'continue' if more tool calls are needed.",
+				"content": "Tool execution budget is exhausted. Summarize findings and explicitly describe incomplete work without claiming completion.",
 			})
 			sendEvent("status", map[string]any{"state": "finalizing"})
 			_, _, _, wrapUsage, _ := s.streamOllamaRound(
@@ -1967,6 +1999,20 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			break
 		}
 
+		if toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget) <= 0 {
+			toolLedger.Exhausted = true
+			toolLimitReached = true
+			continue
+		}
+		allowedCalls := toolLedger.reserveBatch(len(roundToolCalls))
+		if allowedCalls == 0 {
+			toolLimitReached = true
+			continue
+		}
+		if allowedCalls < len(roundToolCalls) {
+			toolLimitReached = true
+			roundToolCalls = roundToolCalls[:allowedCalls]
+		}
 		// Execute requested MCP tool calls with strict server-side authorization and untrusted framing.
 		ollamaMessages = append(ollamaMessages, map[string]any{
 			"role":       "assistant",
@@ -1977,30 +2023,42 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		// If this round has multiple read-only built-in calls, prefetch them concurrently (bounded to 4)
 		// to cut multi-tool latency while preserving deterministic result ordering.
 		type prefetchedRead struct {
-			out string
-			err error
-			ok  bool
+			out      string
+			err      error
+			ok       bool
+			duration time.Duration
 		}
 		prefetched := make([]prefetchedRead, len(roundToolCalls))
-		if len(roundToolCalls) > 1 && backend != nil {
+		if len(roundToolCalls) > 1 && backend != nil && toolLedger.Limits.MaxParallelCalls > 1 {
 			var pwg sync.WaitGroup
-			sem := make(chan struct{}, 4)
+			sem := make(chan struct{}, toolLedger.Limits.MaxParallelCalls)
+			prefetchSeen := make(map[string]bool)
 			for idx, tc := range roundToolCalls {
 				spec, exists := toolMap[tc.Function.Name]
 				if !exists || !IsReadOnlyBuiltInTool(spec) || spec.ServerID == "lma_files" {
 					continue
 				}
+				if strings.EqualFold(spec.Policy, "ask") && !turnApprovedTools[spec.ServerID+"::"+spec.ToolName] {
+					continue
+				}
 				if ValidateToolArguments(findToolDefinition(ollamaTools, tc.Function.Name), tc.Function.Arguments) != nil {
 					continue
 				}
+				key := canonicalCallKey(tc.Function.Name, tc.Function.Arguments)
+				if prefetchSeen[key] || toolBudget.seenCalls[key] > 0 {
+					continue
+				}
+				prefetchSeen[key] = true
+				toolLedger.ParallelCalls++
 				pwg.Add(1)
 				go func(i int, sp allowedToolSpec, callArgs map[string]any) {
 					defer pwg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
+					started := time.Now()
 					out, handled, err := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, sp, callArgs)
 					if handled {
-						prefetched[i] = prefetchedRead{out: out, err: err, ok: true}
+						prefetched[i] = prefetchedRead{out: out, err: err, ok: true, duration: time.Since(started)}
 					}
 				}(idx, spec, tc.Function.Arguments)
 			}
@@ -2016,6 +2074,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				ollamaTools = append(ollamaTools, loadedEntry.Definition)
 			}
 			if !ok {
+				toolLedger.recordResult("", FormatUntrustedToolResult("unknown", tc.Function.Name, "error: tool not permitted"), true, 0, activeModel)
 				rec := datastore.ToolCallRecord{
 					CallID:   callID,
 					ToolName: tc.Function.Name,
@@ -2034,11 +2093,13 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			// Prevent duplicate side-effectful tool calls during retries.
 			effectKey := fmt.Sprintf("%s:%d:%d:%s:%s", turnID, round, tcIdx, spec.ServerID, spec.ToolName)
 			if !sideEffectGuard.Record(effectKey) {
+				toolLedger.FailedCalls++
 				continue
 			}
 
 			// Loop detector: if the model repeats the exact same tool + arguments, short-circuit with guidance.
 			if toolBudget.CheckRepeat(fnName, tc.Function.Arguments) {
+				toolLedger.recordResult("", fmt.Sprintf("You already called %s with identical arguments in this turn. Use the previous result above or try different parameters.", fnName), true, 0, activeModel)
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
 					"content": fmt.Sprintf("You already called %s with identical arguments in this turn. Use the previous result above or try different parameters.", fnName),
@@ -2049,6 +2110,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			// Pre-dispatch argument validation against the tool's declared JSON schema.
 			// Invalid arguments never execute or trigger approval prompts.
 			if argErr := ValidateToolArguments(findToolDefinition(ollamaTools, fnName), tc.Function.Arguments); argErr != nil {
+				toolLedger.recordResult("", FormatUntrustedToolResult(spec.ServerID, spec.ToolName, "error: "+argErr.Error()), true, 0, activeModel)
 				evidenceLedger.RecordFailedCall(reliability.FailedToolCall{
 					CallID:      callID,
 					ServerID:    spec.ServerID,
@@ -2087,6 +2149,8 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					lim = int(l)
 				}
 				summary, newlyLoaded := lazyCatalog.SearchAndActivate(q, lim)
+				toolLedger.recordResult(summary, summary, false, 0, activeModel)
+				toolRecords = append(toolRecords, datastore.ToolCallRecord{CallID: callID, ServerID: "lma_mcp", ToolName: "find_tools", Status: "finished", Summary: summary})
 				for _, entry := range newlyLoaded {
 					ollamaTools = append(ollamaTools, entry.Definition)
 					toolMap[entry.Alias] = entry.Spec
@@ -2221,7 +2285,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					}
 					requestedContextTokens = desired
 					modelCtxTokens = desired
-					toolBudget = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
+					updateToolLimits()
 					sendEvent("connection_selected", map[string]any{
 						"connector_id":    activeConnectorID,
 						"model":           activeModel,
@@ -2280,7 +2344,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 							modelCtxTokens = requestedContextTokens
 						}
 					}
-					toolBudget = NewToolCallBudget(ToolOutputBudgetForContext(modelCtxTokens))
+					updateToolLimits()
 					sendEvent("connection_selected", map[string]any{
 						"connector_id":    activeConnectorID,
 						"device_name":     newConn.DeviceName,
@@ -2558,7 +2622,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			} else {
 				toolOut, toolErr = s.invokeMCPTool(turnCtx, actor, spec, tc.Function.Arguments)
 			}
-			durMS := time.Since(start).Milliseconds()
+			executionDuration := time.Since(start)
+			if prefetched[tcIdx].ok {
+				executionDuration = prefetched[tcIdx].duration
+			}
+			durMS := executionDuration.Milliseconds()
 			if toolErr != nil {
 				toolAvailability.RecordToolOutcome(false)
 				evidenceLedger.RecordFailedCall(reliability.FailedToolCall{
@@ -2595,23 +2663,35 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 						failureOutput += "\n" + stored
 					}
 				}
+				inlineAllowance := toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget)
+				failureOutput = fitToolText(failureOutput, max(0, inlineAllowance-32), activeModel)
+				visibleFailure := ""
+				if inlineAllowance > 32 {
+					visibleFailure = FormatUntrustedToolResult(spec.ServerID, spec.ToolName, failureOutput)
+				}
+				toolLedger.recordResult(toolOut, visibleFailure, true, executionDuration, activeModel)
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
-					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, failureOutput),
+					"content": visibleFailure,
 				})
 			} else {
 				toolAvailability.RecordToolOutcome(true)
-				boundedToolOut := toolBudget.ClampOutput(toolOut)
+				boundedToolOut := toolOut
 				artifactID := ""
 				if !unsaved && backend != nil {
 					var artifactErr error
 					boundedToolOut, artifactID, artifactErr = compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, "finished", "", toolOut, modelCtxTokens)
 					if artifactErr != nil {
 						boundedToolOut = "Tool execution finished, but its large output could not be stored: " + artifactErr.Error()
-					} else if artifactID == "" {
-						boundedToolOut = toolBudget.ClampOutput(boundedToolOut)
 					}
 				}
+				inlineAllowance := toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget)
+				boundedToolOut = fitToolText(boundedToolOut, max(0, inlineAllowance-32), activeModel)
+				visibleToolOut := ""
+				if inlineAllowance > 32 {
+					visibleToolOut = FormatUntrustedToolResult(spec.ServerID, spec.ToolName, boundedToolOut)
+				}
+				toolLedger.recordResult(toolOut, visibleToolOut, false, executionDuration, activeModel)
 				sourceRefs = append(sourceRefs, sourceRefsFromTool(spec.ServerID, spec.ToolName, tc.Function.Arguments, toolOut)...)
 				recordToolEvidence(evidenceLedger, callID, spec.ServerID, spec.ToolName, spec.ConnectorID, tc.Function.Arguments, toolOut, boundedToolOut)
 				summaryPreview := strings.TrimSpace(toolOut)
@@ -2641,10 +2721,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				})
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
-					"content": FormatUntrustedToolResult(spec.ServerID, spec.ToolName, boundedToolOut),
+					"content": visibleToolOut,
 				})
 			}
 		}
+		sendEvent("tool_execution_stats", map[string]any{"stats": toolLedger.ToolExecutionStats})
 	}
 
 	// Some small or thinking models finish without visible text, even when no
@@ -2681,10 +2762,15 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		relSchema = req.Reliability.Schema
 		persistRelPolicy.StoreContent = req.Reliability.StoreEvidenceContent
 	}
+	verifierContextTarget := resolvedPrefs.VerifierContextTokens
+	if verifierContextTarget <= 0 {
+		verifierContextTarget = 16384
+	}
 	coordinator := NewDefaultFinalizationCoordinator(
 		chatModelResolver{svc: s, originConnectorID: activeConnectorID, originModel: req.Model},
-		chatModelExecutor{svc: s},
+		chatModelExecutor{svc: s, ContextTokens: resolvedPrefs.VerifierContextTokens},
 		nil,
+		verifierCriticOptions(verifierContextTarget),
 	)
 	coordinator.Retriever = chatEvidenceRetriever{svc: s, tools: retrievalTools, defs: ollamaTools, deniedTools: deniedTools, projectAllowedServers: proj.AllowedMCPServers, activeConnectorID: activeConnectorID, trustedMCP: s.trustedVerifierMCPCapabilities(turnCtx, actor, activeConnectorID, proj.AllowedMCPServers, retrievalTools)}
 	sendEvent("tool_availability", toolAvailability.SSEPayload(turnID))
@@ -2711,6 +2797,8 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		ToolAvailability: toolAvailability.ToReliabilitySummary(),
 	})
 	finalUsage = fin.FinalUsage
+	toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, nil, lastCompactionBudget)
+	toolStats := toolLedger.ToolExecutionStats
 
 	assistantMsg := datastore.Message{
 		ID:                    uuid.NewString(),
@@ -2723,6 +2811,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		ConnectorID:           req.ConnectorID,
 		InstructionRevisionID: instRevID,
 		ToolCalls:             toolRecords,
+		ToolExecution:         &toolStats,
 		Usage:                 finalUsage,
 		Reliability:           fin.ReliabilityRecord,
 		Interrupted:           interrupted,
@@ -2780,6 +2869,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		speedStats = s.Speed.Record(req.ConnectorID, req.Model, finalUsage, interrupted)
 	}
 
+	toolLimitReached = toolLimitReached || toolLedger.Exhausted
 	finalPayload := map[string]any{
 		"conversation_id":      conv.ID,
 		"persisted":            assistantPersisted,
@@ -2867,6 +2957,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		"auto_compact_enabled":      conv.AutoCompact,
 		"source":                    ctxSource,
 	}
+	finalPayload["tool_execution"] = toolLedger.ToolExecutionStats
 	if speedStats.TurnTokensPerSecond != nil {
 		finalPayload["tokens_per_second"] = *speedStats.TurnTokensPerSecond
 	}
@@ -2874,7 +2965,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		finalPayload["rolling_avg_tps"] = *speedStats.RollingAvgTPS
 	}
 	sendEvent("final", finalPayload)
-	turnCompleted = !interrupted && fin.PauseFollowUpReason == ""
+	turnCompleted = !interrupted && !toolLimitReached && fin.PauseFollowUpReason == ""
 }
 
 // HandleCancelTurn handles POST /v1/chat/turns/{turnId}/cancel.

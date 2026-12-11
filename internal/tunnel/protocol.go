@@ -325,17 +325,18 @@ type HeartbeatPayload struct {
 
 // StreamEnvelope is the length-delimited JSON header on each yamux stream.
 type StreamEnvelope struct {
-	RequestID           string    `json:"request_id"`
-	ConnectorGeneration int64     `json:"connector_generation"`
-	Deadline            time.Time `json:"deadline,omitempty"`
-	Service             string    `json:"service,omitempty"`
-	TargetID            string    `json:"target_id,omitempty"`
-	Method              string    `json:"method,omitempty"`
-	ContentType         string    `json:"content_type,omitempty"`
-	MaxPayloadBytes     int64     `json:"max_payload_bytes,omitempty"`
-	StatusCode          int       `json:"status_code,omitempty"`
-	ErrorCode           string    `json:"error_code,omitempty"`
-	ErrorMessage        string    `json:"error_message,omitempty"`
+	RequestID            string    `json:"request_id"`
+	ConnectorGeneration  int64     `json:"connector_generation"`
+	Deadline             time.Time `json:"deadline,omitempty"`
+	Service              string    `json:"service,omitempty"`
+	TargetID             string    `json:"target_id,omitempty"`
+	Method               string    `json:"method,omitempty"`
+	ContentType          string    `json:"content_type,omitempty"`
+	MaxPayloadBytes      int64     `json:"max_payload_bytes,omitempty"`
+	SingleModelPerDevice bool      `json:"single_model_per_device,omitempty"`
+	StatusCode           int       `json:"status_code,omitempty"`
+	ErrorCode            string    `json:"error_code,omitempty"`
+	ErrorMessage         string    `json:"error_message,omitempty"`
 }
 
 // WriteStreamHeader writes the 1-byte stream type followed by a big-endian uint32

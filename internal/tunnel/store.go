@@ -14,66 +14,69 @@ import (
 // OwnerPodID and OwnerPeerURL are internal routing fields and must never be
 // serialized to browser/UI clients; use Sanitize() before returning to callers.
 type ConnectorRecord struct {
-	ID              string
-	OwnerUserID     string
-	DeviceName      string
-	ClientVersion   string
-	ProtocolVersion int
-	Generation      int64
-	Connected       bool
-	Draining        bool
-	Healthy         bool
-	InferencePaused bool
-	OwnerPodID      string
-	OwnerPeerURL    string
-	Capacity        int
-	ActiveCount     int
-	Capabilities    Capabilities
-	Tasks           []TaskSummary
-	LastHeartbeatAt *time.Time
-	LeaseExpiresAt  *time.Time
-	ConnectedAt     *time.Time
-	UpdatedAt       time.Time
-	RevokedAt       *time.Time
+	ID                   string
+	OwnerUserID          string
+	DeviceName           string
+	ClientVersion        string
+	ProtocolVersion      int
+	Generation           int64
+	Connected            bool
+	Draining             bool
+	Healthy              bool
+	InferencePaused      bool
+	SingleModelPerDevice bool
+	OwnerPodID           string
+	OwnerPeerURL         string
+	Capacity             int
+	ActiveCount          int
+	Capabilities         Capabilities
+	Tasks                []TaskSummary
+	LastHeartbeatAt      *time.Time
+	LeaseExpiresAt       *time.Time
+	ConnectedAt          *time.Time
+	UpdatedAt            time.Time
+	RevokedAt            *time.Time
 }
 
 // SanitizedConnector is the browser/API-safe view of a connector without peer URLs
 // or internal replica identifiers.
 type SanitizedConnector struct {
-	ID              string        `json:"id"`
-	DeviceName      string        `json:"device_name,omitempty"`
-	ClientVersion   string        `json:"client_version,omitempty"`
-	ProtocolVersion int           `json:"protocol_version"`
-	Generation      int64         `json:"generation"`
-	Connected       bool          `json:"connected"`
-	Healthy         bool          `json:"healthy"`
-	InferencePaused bool          `json:"inference_paused,omitempty"`
-	Capacity        int           `json:"capacity"`
-	ActiveCount     int           `json:"active_count"`
-	Capabilities    Capabilities  `json:"capabilities"`
-	Tasks           []TaskSummary `json:"tasks,omitempty"`
-	LastHeartbeatAt *time.Time    `json:"last_heartbeat_at,omitempty"`
-	ConnectedAt     *time.Time    `json:"connected_at,omitempty"`
-	RevokedAt       *time.Time    `json:"revoked_at,omitempty"`
+	ID                   string        `json:"id"`
+	DeviceName           string        `json:"device_name,omitempty"`
+	ClientVersion        string        `json:"client_version,omitempty"`
+	ProtocolVersion      int           `json:"protocol_version"`
+	Generation           int64         `json:"generation"`
+	Connected            bool          `json:"connected"`
+	Healthy              bool          `json:"healthy"`
+	InferencePaused      bool          `json:"inference_paused,omitempty"`
+	SingleModelPerDevice bool          `json:"single_model_per_device"`
+	Capacity             int           `json:"capacity"`
+	ActiveCount          int           `json:"active_count"`
+	Capabilities         Capabilities  `json:"capabilities"`
+	Tasks                []TaskSummary `json:"tasks,omitempty"`
+	LastHeartbeatAt      *time.Time    `json:"last_heartbeat_at,omitempty"`
+	ConnectedAt          *time.Time    `json:"connected_at,omitempty"`
+	RevokedAt            *time.Time    `json:"revoked_at,omitempty"`
 }
 
 func (r ConnectorRecord) Sanitize() SanitizedConnector {
 	return SanitizedConnector{
-		ID:              r.ID,
-		DeviceName:      r.DeviceName,
-		ClientVersion:   r.ClientVersion,
-		ProtocolVersion: r.ProtocolVersion,
-		Generation:      r.Generation,
-		Connected:       r.Connected && !r.Draining,
-		Healthy:         r.Healthy && r.Connected && !r.Draining,
-		InferencePaused: r.InferencePaused,
-		Capacity:        r.Capacity,
-		ActiveCount:     r.ActiveCount,
-		Capabilities:    r.Capabilities,
-		Tasks:           r.Tasks,
-		LastHeartbeatAt: r.LastHeartbeatAt,
-		ConnectedAt:     r.ConnectedAt,
-		RevokedAt:       r.RevokedAt,
+		ID:                   r.ID,
+		DeviceName:           r.DeviceName,
+		ClientVersion:        r.ClientVersion,
+		ProtocolVersion:      r.ProtocolVersion,
+		Generation:           r.Generation,
+		Connected:            r.Connected && !r.Draining,
+		Healthy:              r.Healthy && r.Connected && !r.Draining,
+		InferencePaused:      r.InferencePaused,
+		SingleModelPerDevice: r.SingleModelPerDevice,
+		Capacity:             r.Capacity,
+		ActiveCount:          r.ActiveCount,
+		Capabilities:         r.Capabilities,
+		Tasks:                r.Tasks,
+		LastHeartbeatAt:      r.LastHeartbeatAt,
+		ConnectedAt:          r.ConnectedAt,
+		RevokedAt:            r.RevokedAt,
 	}
 }
 
@@ -106,6 +109,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		draining TINYINT(1) NOT NULL DEFAULT 0,
 		healthy TINYINT(1) NOT NULL DEFAULT 0,
 		inference_paused TINYINT(1) NOT NULL DEFAULT 0,
+		single_model_per_device TINYINT(1) NOT NULL DEFAULT 0,
 		owner_pod_id VARCHAR(128) NOT NULL DEFAULT '',
 		owner_peer_url VARCHAR(255) NOT NULL DEFAULT '',
 		capacity INT NOT NULL DEFAULT 2,
@@ -127,6 +131,12 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		low := strings.ToLower(err.Error())
 		if !strings.Contains(low, "duplicate column") && !strings.Contains(low, "1060") {
 			return fmt.Errorf("migrate connectors inference_paused: %w", err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE lma_connectors ADD COLUMN single_model_per_device TINYINT(1) NOT NULL DEFAULT 0`); err != nil {
+		low := strings.ToLower(err.Error())
+		if !strings.Contains(low, "duplicate column") && !strings.Contains(low, "1060") {
+			return fmt.Errorf("migrate connectors single_model_per_device: %w", err)
 		}
 	}
 	return nil
@@ -330,6 +340,14 @@ func (s Store) SetInferencePaused(ctx context.Context, connectorID string, pause
 	return err
 }
 
+func (s Store) SetSingleModelPerDevice(ctx context.Context, connectorID string, enabled bool) error {
+	if s.DB == nil {
+		return errors.New("connector store database is nil")
+	}
+	_, err := s.DB.ExecContext(ctx, `UPDATE lma_connectors SET single_model_per_device=?, updated_at=? WHERE id=?`, enabled, time.Now().UTC(), connectorID)
+	return err
+}
+
 // MarkRevoked marks a connector revoked and offline in lma_connectors.
 func (s Store) MarkRevoked(ctx context.Context, connectorID string) error {
 	now := time.Now().UTC()
@@ -363,12 +381,12 @@ func (s Store) CleanupStale(ctx context.Context) (int64, error) {
 
 func scanConnector(scanner interface{ Scan(...any) error }) (ConnectorRecord, error) {
 	var rec ConnectorRecord
-	var connected, draining, healthy, inferencePaused int8
+	var connected, draining, healthy, inferencePaused, singleModelPerDevice int8
 	var capsJSON, tasksJSON string
 	var lastHB, leaseExp, connAt, revokedAt, devRevokedAt sql.NullTime
 	err := scanner.Scan(
 		&rec.ID, &rec.OwnerUserID, &rec.DeviceName, &rec.ClientVersion, &rec.ProtocolVersion,
-		&rec.Generation, &connected, &draining, &healthy, &inferencePaused, &rec.OwnerPodID, &rec.OwnerPeerURL,
+		&rec.Generation, &connected, &draining, &healthy, &inferencePaused, &singleModelPerDevice, &rec.OwnerPodID, &rec.OwnerPeerURL,
 		&rec.Capacity, &rec.ActiveCount, &capsJSON, &tasksJSON,
 		&lastHB, &leaseExp, &connAt, &rec.UpdatedAt, &revokedAt, &devRevokedAt,
 	)
@@ -379,6 +397,7 @@ func scanConnector(scanner interface{ Scan(...any) error }) (ConnectorRecord, er
 	rec.Draining = draining != 0
 	rec.Healthy = healthy != 0
 	rec.InferencePaused = inferencePaused != 0
+	rec.SingleModelPerDevice = singleModelPerDevice != 0
 	if lastHB.Valid {
 		t := lastHB.Time.UTC()
 		rec.LastHeartbeatAt = &t
@@ -409,7 +428,7 @@ func scanConnector(scanner interface{ Scan(...any) error }) (ConnectorRecord, er
 
 const selectConnectorCols = `
 	SELECT c.id, c.owner_user_id, c.device_name, c.client_version, c.protocol_version,
-	       c.generation, c.connected, c.draining, c.healthy, c.inference_paused, c.owner_pod_id, c.owner_peer_url,
+	       c.generation, c.connected, c.draining, c.healthy, c.inference_paused, c.single_model_per_device, c.owner_pod_id, c.owner_peer_url,
 	       c.capacity, c.active_count, c.capabilities_json, c.tasks_json,
 	       c.last_heartbeat_at, c.lease_expires_at, c.connected_at, c.updated_at, c.revoked_at,
 	       d.revoked_at

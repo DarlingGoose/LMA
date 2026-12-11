@@ -101,3 +101,45 @@ func TestStructuredStateCannotBeSilentlyDropped(t *testing.T) {
 		t.Fatalf("oversized active state was dropped: %v", err)
 	}
 }
+
+func TestPersistedCompactionPreservesToolReceipt(t *testing.T) {
+	store, err := datastore.OpenLocalStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	conv, err := store.CreateConversation(ctx, datastore.Conversation{ProjectID: "project", OwnerUserID: "owner", Title: "receipts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []datastore.Message{
+		{ProjectID: "project", ConversationID: conv.ID, Role: "assistant", Content: strings.Repeat("old finding ", 400), ToolCalls: []datastore.ToolCallRecord{{CallID: "call-1", ServerID: "shell", ToolName: "run", Status: "failed", Error: "timeout", Summary: "tool-output-artifact:abc"}}},
+		{ProjectID: "project", ConversationID: conv.ID, Role: "user", Content: strings.Repeat("old question ", 400)},
+		{ProjectID: "project", ConversationID: conv.ID, Role: "assistant", Content: "recent answer"},
+		{ProjectID: "project", ConversationID: conv.ID, Role: "user", Content: "current request"},
+	}
+	for i := range history {
+		history[i], err = store.AppendMessage(ctx, history[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	msgs := []map[string]any{{"role": "system", "content": "trusted"}}
+	for _, m := range history {
+		msgs = append(msgs, map[string]any{"role": m.Role, "content": m.Content})
+	}
+	svc := &Service{KeepRecentMessages: 1}
+	updated, _, cp, _, err := svc.compactPromptToBudget(ctx, "tiny", 1024, 1024, nil, msgs, nil, 3, history, nil, store, "project", conv.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp == nil {
+		t.Fatal("expected checkpoint")
+	}
+	for _, want := range []string{"call-1", "failed", "timeout", "tool-output-artifact:abc"} {
+		if !strings.Contains(cp.Summary, want) || !strings.Contains(updated[1]["content"].(string), want) {
+			t.Fatalf("compaction lost %s: %q", want, cp.Summary)
+		}
+	}
+}

@@ -168,7 +168,7 @@ func (s *Service) compactPromptToBudget(
 	}
 	if len(history) > 0 {
 		for _, m := range history[:len(history)-1] {
-			originalSources = append(originalSources, compaction.Item{ID: m.ID, Role: m.Role, Class: compaction.Historical, Content: m.Content, GroupID: m.TurnID, ConversationID: conversationID, WorkspaceID: workspaceID, SourceType: "conversation"})
+			originalSources = append(originalSources, compaction.Item{ID: m.ID, Role: m.Role, Class: compaction.Historical, Content: messageCompactionText(m), GroupID: m.TurnID, ConversationID: conversationID, WorkspaceID: workspaceID, SourceType: "conversation"})
 		}
 	}
 	if s.CompactionSourceProvider != nil {
@@ -215,7 +215,11 @@ func (s *Service) compactPromptToBudget(
 			if i >= priorCount-keep {
 				class = compaction.Recent
 			}
-			items[i] = compaction.Item{ID: id, Role: role, Class: class, Content: promptItemText(msgs[historyStart+i]), GroupID: group}
+			content := promptItemText(msgs[historyStart+i])
+			if i < len(source) && len(source[i].ToolCalls) > 0 {
+				content = messageCompactionText(source[i])
+			}
+			items[i] = compaction.Item{ID: id, Role: role, Class: class, Content: content, GroupID: group}
 		}
 		priorSummary := ""
 		if latest != nil {
@@ -257,6 +261,34 @@ func (s *Service) compactPromptToBudget(
 		}
 		var saved *datastore.CompactionCheckpoint
 		summary := result.Summary
+		if latest != nil {
+			for _, line := range strings.Split(latest.Summary, "\n") {
+				if strings.HasPrefix(line, "[tool receipt:") && !strings.Contains(summary, line) {
+					summary += "\n" + line
+				}
+			}
+		}
+		if coveredCount <= len(source) {
+			var receipts strings.Builder
+			for _, m := range source[:coveredCount] {
+				for _, call := range m.ToolCalls {
+					if call.CallID != "" && strings.Contains(summary, "[tool receipt: call="+call.CallID+" ") {
+						continue
+					}
+					fmt.Fprintf(&receipts, "\n[tool receipt: call=%s tool=%s/%s status=%s", call.CallID, call.ServerID, call.ToolName, call.Status)
+					if call.Error != "" {
+						fmt.Fprintf(&receipts, " error=%s", strings.ReplaceAll(call.Error, "\n", " "))
+					}
+					if call.Summary != "" {
+						fmt.Fprintf(&receipts, " summary=%s", strings.ReplaceAll(call.Summary, "\n", " "))
+					}
+					receipts.WriteString("]")
+				}
+			}
+			if receipts.Len() > 0 {
+				summary += "\nPreserved tool execution receipts:" + receipts.String()
+			}
+		}
 		retainedIDs := make([]string, 0, len(result.Retained))
 		var retrievedIDs []string
 		if strings.Contains(summary, "Retrieved original passages") {
@@ -268,6 +300,9 @@ func (s *Service) compactPromptToBudget(
 		for _, item := range result.Retained {
 			retainedIDs = append(retainedIDs, item.ID)
 			remainingTokens += counter.Count(item.Content) + 4
+		}
+		if remainingTokens > budget.TargetTokens {
+			continue
 		}
 		if store != nil {
 			parentID := ""
@@ -307,4 +342,25 @@ func promptItemText(msg map[string]any) string {
 		return content
 	}
 	return string(raw)
+}
+
+// messageCompactionText includes durable tool receipts in the material handed
+// to compaction. Artifact references and failures must survive summarization.
+func messageCompactionText(m datastore.Message) string {
+	if len(m.ToolCalls) == 0 {
+		return m.Content
+	}
+	var b strings.Builder
+	b.WriteString(m.Content)
+	for _, call := range m.ToolCalls {
+		fmt.Fprintf(&b, "\n[tool receipt: call=%s tool=%s/%s status=%s", call.CallID, call.ServerID, call.ToolName, call.Status)
+		if call.Summary != "" {
+			fmt.Fprintf(&b, " summary=%s", strings.ReplaceAll(call.Summary, "\n", " "))
+		}
+		if call.Error != "" {
+			fmt.Fprintf(&b, " error=%s", strings.ReplaceAll(call.Error, "\n", " "))
+		}
+		b.WriteString("]")
+	}
+	return b.String()
 }
