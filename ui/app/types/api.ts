@@ -144,6 +144,7 @@ export interface ConnectorSummary {
   draining?: boolean
   healthy: boolean
   inference_paused?: boolean
+  single_model_per_device?: boolean
   capacity: number
   active_count: number
   queued_count?: number
@@ -563,6 +564,7 @@ export interface ScopedReliabilityPreference {
   }
   verifier_strategy?: ReliabilityVerifierStrategy | ''
   verifier_model?: string
+  verifier_context_tokens?: number
   delivery?: ReliabilityDelivery | ''
   allow_repair?: boolean
   updated_at?: string
@@ -576,6 +578,7 @@ export interface ReliabilityPreferencesResponse {
   effective_delivery: ReliabilityDelivery
   verifier_strategy: ReliabilityVerifierStrategy | string
   verifier_model?: string
+  verifier_context_tokens?: number
   server_caps?: {
     max_mode?: ReliabilityMode
     allow_model_verification?: boolean
@@ -592,6 +595,19 @@ export interface ChatMessage {
   content: string
   attachments?: AttachmentRef[]
   tool_calls?: ToolCallRecord[]
+  tool_execution?: {
+    limits: { max_rounds: number; max_calls: number; max_parallel_calls: number; max_inline_tokens: number; max_transport_bytes: number }
+    rounds: number
+    calls: number
+    parallel_calls: number
+    failed_calls: number
+    retrieved_bytes: number
+    inline_tokens: number
+    duration_ms: number
+    context_used_tokens: number
+    context_limit_tokens: number
+    exhausted: boolean
+  }
   instruction_revision_id?: string
   interrupted?: boolean
   interrupt_reason?: string
@@ -610,6 +626,7 @@ export interface ConversationSummary {
   project_id: string
   title: string
   compaction_policy?: Record<string, unknown>
+  tool_budget_policy?: { mode?: 'automatic' | 'conservative' | 'extended' | 'custom'; limits?: NonNullable<ChatMessage['tool_execution']>['limits'] }
   model?: string
   connector_id?: string
   archived?: boolean

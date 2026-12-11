@@ -1,6 +1,7 @@
 package security
 
 import (
+	"database/sql"
 	"fmt"
 	"sync"
 	"time"
@@ -45,6 +46,7 @@ type MutationLedger struct {
 	clock   workflow.Clock
 	records map[string]MutationRecord // key: OpID
 	byTask  map[string]string         // key: runID:taskID -> latest OpID
+	db      *sql.DB
 }
 
 // NewMutationLedger creates a MutationLedger.
@@ -59,10 +61,19 @@ func NewMutationLedger(clock workflow.Clock) *MutationLedger {
 	}
 }
 
+func NewSQLMutationLedger(db *sql.DB, clock workflow.Clock) *MutationLedger {
+	m := NewMutationLedger(clock)
+	m.db = db
+	return m
+}
+
 // BeginDispatch registers a mutation dispatch after approval has been consumed.
 // If the task already has an unresolved unknown_effect mutation, BeginDispatch
 // fails closed to prevent duplicate external side effects.
 func (m *MutationLedger) BeginDispatch(runID, taskID, attemptID, capabilityID, approvalID, fingerprint string) (MutationRecord, error) {
+	if m.db != nil {
+		return m.beginSQL(runID, taskID, attemptID, capabilityID, approvalID, fingerprint)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -103,6 +114,9 @@ func (m *MutationLedger) BeginDispatch(runID, taskID, attemptID, capabilityID, a
 // RecordOutcome transitions a dispatched mutation to confirmed_succeeded,
 // confirmed_failed, or unknown_effect (e.g. on network timeout/worker crash).
 func (m *MutationLedger) RecordOutcome(opID string, status MutationStatus, receiptID, note string) (MutationRecord, error) {
+	if m.db != nil {
+		return m.recordOutcomeSQL(opID, status, receiptID, note)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rec, ok := m.records[opID]
@@ -123,6 +137,9 @@ func (m *MutationLedger) RecordOutcome(opID string, status MutationStatus, recei
 // ResolveUnknownEffect records an explicit human reconciliation decision for an
 // unknown_effect mutation so the run can proceed truthfully.
 func (m *MutationLedger) ResolveUnknownEffect(opID string, confirmedSucceeded bool, note string) (MutationRecord, error) {
+	if m.db != nil {
+		return m.resolveUnknownSQL(opID, confirmedSucceeded, note)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rec, ok := m.records[opID]
@@ -145,6 +162,10 @@ func (m *MutationLedger) ResolveUnknownEffect(opID string, confirmedSucceeded bo
 
 // Get returns a copy of a MutationRecord.
 func (m *MutationLedger) Get(opID string) (MutationRecord, bool) {
+	if m.db != nil {
+		rec, ok, _ := m.getSQL(opID)
+		return rec, ok
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rec, ok := m.records[opID]

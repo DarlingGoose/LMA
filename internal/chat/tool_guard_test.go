@@ -130,9 +130,6 @@ func TestSelectInitialToolsKeepsDiscoveryPath(t *testing.T) {
 	if len(loaded) != 1 || loaded[0].Alias != "calendar__events" || loaded[0].Spec.Policy != "ask" {
 		t.Fatalf("hidden authorized tool should remain discoverable with ask policy: %+v", loaded)
 	}
-	if got := ToolOutputBudgetForContext(4096); got != 2<<10 {
-		t.Fatalf("4k context output budget = %d", got)
-	}
 }
 
 func TestPrepareToolCatalogAlwaysExposesDiscovery(t *testing.T) {

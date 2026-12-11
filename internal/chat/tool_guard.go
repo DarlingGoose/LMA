@@ -14,27 +14,6 @@ const (
 	MaxTurnToolOutputBytes = 48 << 10 // 48 KiB total tool output budget per turn
 )
 
-const (
-	DefaultToolRounds = 4
-	MinToolRounds     = 3
-	MaxToolRounds     = 32
-)
-
-func ToolRoundsForContext(contextTokens int) int {
-	if contextTokens <= 0 {
-		return DefaultToolRounds
-	}
-
-	rounds := MinToolRounds
-
-	for contextTokens > 4096 {
-		rounds += 3
-		contextTokens /= 2
-	}
-
-	return min(rounds, MaxToolRounds)
-}
-
 // builtinWebAlias maps the local web connector's common tool names to the
 // built-in web tools. The caller must still resolve the returned alias against
 // the turn's authorized tool map; this function grants no permission itself.
@@ -312,19 +291,6 @@ func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec,
 		selectedSpecs[hit.alias] = hit.spec
 	}
 	return selected, selectedSpecs
-}
-
-func ToolOutputBudgetForContext(contextTokens int) int {
-	switch {
-	case contextTokens <= 4096:
-		return 2 << 10
-	case contextTokens <= 8192:
-		return 4 << 10
-	case contextTokens <= 16384:
-		return 8 << 10
-	default:
-		return 16 << 10
-	}
 }
 
 // PrepareToolCatalog advertises a compact direct set plus permanent discovery

@@ -41,3 +41,7 @@ AGT-21 and 23 may proceed independently after agreeing capability and authorizat
 ## Additional workstream: Kubernetes connector parity
 
 The planned [K8S-01–09 connector implementation archive](lma-k8s-connector-tasks/README.md) covers `lma connect` feature parity in Kubernetes, including persistent files/data/plugins, network integrations, a shared approved Job executor, OpenCode, security and release validation. Its tasks are not completed and do not change the AGT completion records above.
+
+## Additional workstream: Work runtime completion
+
+The planned [WFX-01–04 Work runtime archive](lma-workflow-fix-tasks/README.md) covers durable approval gates and external mutations, local workflow storage, cross-pod control and restart recovery, and the remaining production-path test matrix. These are gaps after the initial `work-flow-fix.md` runtime wiring; the archive makes no completion claim.

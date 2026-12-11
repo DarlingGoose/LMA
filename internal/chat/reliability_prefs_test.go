@@ -157,3 +157,28 @@ func TestResolveScopedPreferencesSchemaAndServerPolicy(t *testing.T) {
 		t.Fatalf("creative RequiredValidators = %v, want %v", resolvedCreative.Effective.RequiredValidators, wantCreative)
 	}
 }
+
+func TestVerifierContextAndRetrievalBudgetPreferences(t *testing.T) {
+	ctx := context.Background()
+	mode := reliability.ModeStrict
+	calls := 100
+	store := &ReliabilityPreferencesStore{}
+	_, err := store.Save(ctx, ScopedReliabilityPreference{
+		ScopeKind: "user", ScopeID: "u1", VerifierContextTokens: 32768,
+		Override: &reliability.PolicyOverride{Mode: &mode, Budget: &reliability.BudgetOverride{MaxRetrievalToolCalls: &calls}},
+	}, "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{ReliabilityPrefs: store}
+	got, err := svc.resolveScopedPreferences(ctx, "u1", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.VerifierContextTokens != 32768 || got.Effective.Budget.MaxRetrievalToolCalls != 32 {
+		t.Fatalf("resolved context=%d retrieval calls=%d", got.VerifierContextTokens, got.Effective.Budget.MaxRetrievalToolCalls)
+	}
+	if err := validateScopedReliabilityPreference(&ScopedReliabilityPreference{ScopeKind: "user", ScopeID: "u1", VerifierContextTokens: 1<<20 + 1}); err == nil {
+		t.Fatal("expected oversized verifier context to be rejected")
+	}
+}

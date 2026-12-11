@@ -402,12 +402,22 @@ func (a *reliabilityResolverAdapter) Resolve(ctx context.Context, auth reliabili
 		RequireIndependentVerifier: req.RequireIndependent,
 		AllowCrossDevice:           req.AllowCrossDevice,
 	}
+	originConnectorID := a.originConnectorID
+	originModel := a.originModel
+	if req.AvoidModel != nil {
+		if originConnectorID == "" {
+			originConnectorID = req.AvoidModel.ConnectorID
+		}
+		if originModel == "" {
+			originModel = req.AvoidModel.Model
+		}
+	}
 	dec, err := a.router.ResolveRoute(ctx, auth, RouteRequest{
 		Scope:             a.scope,
 		TaskID:            "reliability-" + string(req.Role),
 		Requirement:       mreq,
-		OriginConnectorID: a.originConnectorID,
-		OriginModel:       a.originModel,
+		OriginConnectorID: originConnectorID,
+		OriginModel:       originModel,
 		AllowQueueOnBusy:  true,
 	})
 	if err != nil {

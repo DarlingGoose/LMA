@@ -665,6 +665,9 @@ func (h *Hub) executeLocal(
 	env := req.Envelope
 	env.RequestID = reqID
 	env.ConnectorGeneration = ls.generation
+	if req.StreamType == StreamModel {
+		env.SingleModelPerDevice = rec.SingleModelPerDevice
+	}
 	if err := WriteStreamHeader(stream, req.StreamType, env); err != nil {
 		return mapStreamErr(ctx, err)
 	}

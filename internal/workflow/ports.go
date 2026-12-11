@@ -79,6 +79,8 @@ type CapabilityCallRequest struct {
 	Scope        Scope             `json:"scope"`
 	CapabilityID string            `json:"capability_id"`
 	Version      string            `json:"version,omitempty"`
+	ApprovalID   string            `json:"-"`
+	PlanRevision int               `json:"-"`
 	Arguments    json.RawMessage   `json:"arguments,omitempty"`
 	Inputs       map[string][]byte `json:"-"`
 	Timeout      time.Duration     `json:"-"`

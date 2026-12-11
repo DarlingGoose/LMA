@@ -168,6 +168,21 @@ func (g *ExecutionGuard) AuthorizeDispatch(
 			Target:             scope.StorageConnectorID,
 			PolicyRevision:     policyRevision,
 		}
+		if g.approvals.db != nil {
+			// The durable gate is bound before a worker leases an attempt. The
+			// task, plan revision and arguments remain fixed across that lease.
+			binding.AttemptID = ""
+			if g.mutations == nil {
+				return nil, workflow.NewError(workflow.ErrCodeInternal, "mutation ledger is required for external effect")
+			}
+			rec, err := g.approvals.ConsumeAndBeginMutation(ctx, approvalID, binding, g.mutations, attemptID)
+			if err != nil {
+				g.recordAudit(scope, runID, task.ID, "dispatch", capID, false, err.Error())
+				return nil, err
+			}
+			g.recordAudit(scope, runID, task.ID, "dispatch_mutation", capID, true, "op="+rec.OpID)
+			return &rec, nil
+		}
 		if _, err := g.approvals.Consume(ctx, approvalID, binding); err != nil {
 			g.recordAudit(scope, runID, task.ID, "dispatch", capID, false, err.Error())
 			return nil, err

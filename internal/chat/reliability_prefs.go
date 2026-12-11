@@ -17,14 +17,15 @@ import (
 // ScopedReliabilityPreference stores a persisted reliability override for a
 // user, project, or conversation scope. Pointer/empty fields indicate inheritance.
 type ScopedReliabilityPreference struct {
-	ScopeKind        string                      `json:"scope_kind"` // user | project | conversation
-	ScopeID          string                      `json:"scope_id"`
-	Override         *reliability.PolicyOverride `json:"override,omitempty"`
-	VerifierStrategy string                      `json:"verifier_strategy,omitempty"` // "" | auto | same | independent | exact
-	VerifierModel    string                      `json:"verifier_model,omitempty"`
-	Delivery         StreamDeliveryMode          `json:"delivery,omitempty"`
-	AllowRepair      *bool                       `json:"allow_repair,omitempty"`
-	UpdatedAt        time.Time                   `json:"updated_at,omitempty"`
+	ScopeKind             string                      `json:"scope_kind"` // user | project | conversation
+	ScopeID               string                      `json:"scope_id"`
+	Override              *reliability.PolicyOverride `json:"override,omitempty"`
+	VerifierStrategy      string                      `json:"verifier_strategy,omitempty"` // "" | auto | same | independent | exact
+	VerifierModel         string                      `json:"verifier_model,omitempty"`
+	VerifierContextTokens int                         `json:"verifier_context_tokens,omitempty"`
+	Delivery              StreamDeliveryMode          `json:"delivery,omitempty"`
+	AllowRepair           *bool                       `json:"allow_repair,omitempty"`
+	UpdatedAt             time.Time                   `json:"updated_at,omitempty"`
 }
 
 // ReliabilityPreferencesStore persists scoped reliability preferences in MySQL
@@ -137,6 +138,9 @@ func validateScopedReliabilityPreference(pref *ScopedReliabilityPreference) erro
 	if pref.VerifierStrategy == "exact" && strings.TrimSpace(pref.VerifierModel) == "" {
 		return reliability.NewError(reliability.ErrCodeInvalidConfig, "verifier_model is required when verifier_strategy is exact")
 	}
+	if pref.VerifierContextTokens < 0 || pref.VerifierContextTokens > 1<<20 {
+		return reliability.NewError(reliability.ErrCodeInvalidConfig, "verifier_context_tokens must be between 0 and 1048576")
+	}
 	if pref.Delivery != "" && !pref.Delivery.Valid() {
 		return reliability.NewError(reliability.ErrCodeInvalidConfig, fmt.Sprintf("invalid delivery %q", pref.Delivery))
 	}
@@ -189,14 +193,15 @@ func toPolicyOverride(pref *ScopedReliabilityPreference) *reliability.PolicyOver
 
 // ResolvedReliabilityPreferencesResponse is returned by GET/PUT /v1/chat/reliability/preferences.
 type ResolvedReliabilityPreferencesResponse struct {
-	User             *ScopedReliabilityPreference   `json:"user,omitempty"`
-	Project          *ScopedReliabilityPreference   `json:"project,omitempty"`
-	Conversation     *ScopedReliabilityPreference   `json:"conversation,omitempty"`
-	Effective        reliability.Policy             `json:"effective"`
-	EffectiveDeliv   StreamDeliveryMode             `json:"effective_delivery"`
-	VerifierStrategy string                         `json:"verifier_strategy"`
-	VerifierModel    string                         `json:"verifier_model,omitempty"`
-	ServerCaps       *reliability.ServerConstraints `json:"server_caps,omitempty"`
+	User                  *ScopedReliabilityPreference   `json:"user,omitempty"`
+	Project               *ScopedReliabilityPreference   `json:"project,omitempty"`
+	Conversation          *ScopedReliabilityPreference   `json:"conversation,omitempty"`
+	Effective             reliability.Policy             `json:"effective"`
+	EffectiveDeliv        StreamDeliveryMode             `json:"effective_delivery"`
+	VerifierStrategy      string                         `json:"verifier_strategy"`
+	VerifierModel         string                         `json:"verifier_model,omitempty"`
+	VerifierContextTokens int                            `json:"verifier_context_tokens,omitempty"`
+	ServerCaps            *reliability.ServerConstraints `json:"server_caps,omitempty"`
 }
 
 func (s *Service) resolveScopedPreferences(
@@ -249,6 +254,19 @@ func (s *Service) resolveScopedPreferences(
 	if err != nil {
 		return ResolvedReliabilityPreferencesResponse{}, err
 	}
+	// User and project overrides remain bounded even when the operator has not
+	// supplied narrower reliability server caps.
+	effective.Budget.MaxModelCalls = min(effective.Budget.MaxModelCalls, 16)
+	effective.Budget.MaxRepairs = min(effective.Budget.MaxRepairs, 4)
+	effective.Budget.MaxTokens = min(effective.Budget.MaxTokens, 131072)
+	effective.Budget.MaxEvidenceBytes = min(effective.Budget.MaxEvidenceBytes, 2<<20)
+	effective.Budget.MaxConcurrency = min(effective.Budget.MaxConcurrency, 4)
+	if effective.Budget.MaxDuration > 5*time.Minute {
+		effective.Budget.MaxDuration = 5 * time.Minute
+	}
+	effective.Budget.MaxRetrievalRounds = min(effective.Budget.MaxRetrievalRounds, 12)
+	effective.Budget.MaxRetrievalToolCalls = min(effective.Budget.MaxRetrievalToolCalls, 32)
+	effective.Budget.MaxRetrievalEvidenceBytes = min(effective.Budget.MaxRetrievalEvidenceBytes, 1<<20)
 
 	// Delivery inheritance: user -> project -> conversation -> request.
 	explicitDel := StreamDeliveryMode("")
@@ -267,22 +285,27 @@ func (s *Service) resolveScopedPreferences(
 
 	verifierStrategy := "auto"
 	verifierModel := ""
+	verifierContextTokens := 0
 	for _, pref := range []*ScopedReliabilityPreference{userPref, projPref, convPref} {
 		if pref != nil && pref.VerifierStrategy != "" {
 			verifierStrategy = pref.VerifierStrategy
 			verifierModel = pref.VerifierModel
 		}
+		if pref != nil && pref.VerifierContextTokens > 0 {
+			verifierContextTokens = pref.VerifierContextTokens
+		}
 	}
 
 	return ResolvedReliabilityPreferencesResponse{
-		User:             userPref,
-		Project:          projPref,
-		Conversation:     convPref,
-		Effective:        effective,
-		EffectiveDeliv:   effDel,
-		VerifierStrategy: verifierStrategy,
-		VerifierModel:    verifierModel,
-		ServerCaps:       s.ReliabilityServerCaps,
+		User:                  userPref,
+		Project:               projPref,
+		Conversation:          convPref,
+		Effective:             effective,
+		EffectiveDeliv:        effDel,
+		VerifierStrategy:      verifierStrategy,
+		VerifierModel:         verifierModel,
+		VerifierContextTokens: verifierContextTokens,
+		ServerCaps:            s.ReliabilityServerCaps,
 	}, nil
 }
 

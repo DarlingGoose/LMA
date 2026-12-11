@@ -335,9 +335,10 @@ type OllamaAgent struct {
 	client    *http.Client
 	probeHTTP *http.Client
 
-	active atomic.Int64
-	mu     sync.RWMutex
-	tasks  map[string]tunnel.TaskSummary
+	active      atomic.Int64
+	inferenceMu sync.RWMutex
+	mu          sync.RWMutex
+	tasks       map[string]tunnel.TaskSummary
 }
 
 func NewOllamaAgent(cfg OllamaAgentConfig) (*OllamaAgent, error) {
@@ -727,6 +728,14 @@ func (a *OllamaAgent) handleStream(parentCtx context.Context, stream *yamux.Stre
 		var cancelDeadline context.CancelFunc
 		reqCtx, cancelDeadline = context.WithDeadline(reqCtx, env.Deadline)
 		defer cancelDeadline()
+	}
+	if isInferenceEndpoint(env.TargetID) {
+		release, err := guardSingleLoadedModel(reqCtx, &a.inferenceMu, a.client, a.ollamaURL.String(), env, bodyBuf.Bytes())
+		if err != nil {
+			writeStreamErr(stream, tunnel.StreamModel, reqID, gen, tunnel.ErrCodeUpstreamError, err.Error())
+			return
+		}
+		defer release()
 	}
 
 	targetURL := a.ollamaURL.String() + env.TargetID

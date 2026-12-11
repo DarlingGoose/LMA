@@ -150,6 +150,8 @@ func newPluginSearchCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", serverURL)
 			req.Header.Set("Authorization", "Bearer "+token)
 			cli := &http.Client{Timeout: 15 * time.Second}
 			resp, err := cli.Do(req)
@@ -230,6 +232,7 @@ func newPluginPublishCommand() *cobra.Command {
 			}
 			req.Header.Set("Authorization", "Bearer "+token)
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", serverURL)
 			cli := &http.Client{Timeout: 15 * time.Second}
 			resp, err := cli.Do(req)
 			if err != nil {

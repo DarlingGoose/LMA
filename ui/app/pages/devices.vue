@@ -45,6 +45,7 @@ const pulling = ref(false)
 const updatingConnectorId = ref('')
 const savingContextModel = ref('')
 const pausingConnectorId = ref('')
+const savingSingleModelConnectorId = ref('')
 const unloadingConnectorId = ref('')
 const benchmarkingModel = ref('')
 const modelSpeeds = reactive<Record<string, number>>({})
@@ -508,6 +509,31 @@ async function toggleInferencePause(c: ConnectorSummary) {
   }
 }
 
+async function toggleSingleModel(c: ConnectorSummary) {
+  const enabled = !c.single_model_per_device
+  savingSingleModelConnectorId.value = c.id
+  try {
+    const res = await api.request<{ unloaded_models?: string[] }>(`/v1/connectors/${encodeURIComponent(c.id)}/single-model`, {
+      method: 'POST',
+      body: { enabled },
+    })
+    await refreshConnectors()
+    toast.add({
+      title: enabled ? `One loaded model on ${c.device_name}` : `Multiple loaded models allowed on ${c.device_name}`,
+      description: enabled
+        ? ((res.unloaded_models?.length ?? 0) > 0
+            ? `${res.unloaded_models!.length} extra loaded model(s) unloaded. Future requests also enforce this setting.`
+            : 'Other loaded models will be unloaded before future requests.')
+        : undefined,
+      color: 'success',
+    })
+  } catch (e) {
+    toast.add({ title: 'Failed to update model loading', description: String(e), color: 'error' })
+  } finally {
+    savingSingleModelConnectorId.value = ''
+  }
+}
+
 async function unloadConnectorModels(c: ConnectorSummary) {
   unloadingConnectorId.value = c.id
   try {
@@ -847,6 +873,9 @@ onMounted(async () => {
                 >
                   Gaming / Paused
                 </UBadge>
+                <UBadge v-if="c.single_model_per_device" color="primary" variant="soft" size="xs" title="Other Ollama models are unloaded before inference">
+                  One loaded model
+                </UBadge>
                 <UBadge
                   v-if="c.capabilities?.hardware?.external_gpu_busy"
                   color="warning"
@@ -894,6 +923,16 @@ onMounted(async () => {
                   :label="c.inference_paused ? 'Resume inference' : 'Gaming / Pause'"
                   :title="c.inference_paused ? 'Resume auto-routing to this device' : 'Pause inference routing to this device and unload Ollama models from VRAM'"
                   @click="toggleInferencePause(c)"
+                />
+                <UButton
+                  v-if="!c.shared && c.capabilities?.ollama"
+                  size="xs"
+                  :color="c.single_model_per_device ? 'primary' : 'neutral'"
+                  :variant="c.single_model_per_device ? 'solid' : 'outline'"
+                  :loading="savingSingleModelConnectorId === c.id"
+                  :label="c.single_model_per_device ? 'One model: On' : 'One model: Off'"
+                  title="Keep at most one Ollama model loaded for LMA inference on this device"
+                  @click="toggleSingleModel(c)"
                 />
                 <UButton
                   v-if="c.connected && !c.shared && (c.capabilities?.ollama?.running_models?.length ?? 0) > 0"

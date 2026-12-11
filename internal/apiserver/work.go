@@ -9,8 +9,12 @@ import (
 	"net/http"
 
 	"github.com/DarlingGoose/credentials/session"
+	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/models"
 	"github.com/DarlingGoose/lma/internal/reliability"
+	"github.com/DarlingGoose/lma/internal/shares"
+	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/DarlingGoose/lma/internal/workflow"
 	workflowapi "github.com/DarlingGoose/lma/internal/workflow/api"
 	"github.com/DarlingGoose/lma/internal/workflow/artifact"
@@ -24,14 +28,15 @@ import (
 )
 
 type workAuthContext struct {
-	actorID   string
-	scopeID   string
-	projectID string
+	actorID          string
+	scopeID          string
+	projectID        string
+	allowCrossDevice bool
 }
 
 func (a workAuthContext) ActorID() string        { return a.actorID }
 func (a workAuthContext) ScopeID() string        { return a.scopeID }
-func (a workAuthContext) AllowCrossDevice() bool { return false }
+func (a workAuthContext) AllowCrossDevice() bool { return a.allowCrossDevice }
 func (a workAuthContext) Opaque() any            { return a }
 
 var _ reliability.AuthContext = workAuthContext{}
@@ -44,7 +49,7 @@ type workAuthenticator struct {
 
 func isWorkMutationAction(action string) bool {
 	switch action {
-	case "runs:create", "runs:pause", "runs:resume", "runs:cancel",
+	case "runs:create", "runs:pause", "runs:resume", "runs:cancel", "runs:control", "runs:approve",
 		"approvals:decide", "secrets:create", "secrets:revoke", "subscriptions:upsert":
 		return true
 	default:
@@ -107,16 +112,29 @@ func buildWorkService(
 	workspaces workspace.Store,
 	dataSvc datastore.Service,
 	sessionUser func(*http.Request) (*session.UserSessionData, error),
-) (*workflowapi.Service, error) {
+	hub *tunnel.Hub,
+	policy *authz.Policy,
+	shareSvc shares.Service,
+) (*workflowapi.Service, *workRuntime, error) {
 	if err := wfstore.MigrateSQL(ctx, db); err != nil {
-		return nil, fmt.Errorf("migrate workflow tables: %w", err)
+		return nil, nil, fmt.Errorf("migrate workflow tables: %w", err)
+	}
+	if err := security.MigrateSQLBudget(ctx, db); err != nil {
+		return nil, nil, fmt.Errorf("migrate workflow budgets: %w", err)
+	}
+	if err := security.MigrateSQLApprovals(ctx, db); err != nil {
+		return nil, nil, fmt.Errorf("migrate workflow approvals: %w", err)
+	}
+	if err := security.MigrateSQLMutations(ctx, db); err != nil {
+		return nil, nil, fmt.Errorf("migrate workflow mutations: %w", err)
 	}
 	st := &wfstore.SQLStore{DB: db}
-	approvals := security.NewApprovalStore(nil)
+	approvals := security.NewSQLApprovalStore(db, nil)
+	mutations := security.NewSQLMutationLedger(db, nil)
 	budgets := security.NewDurableBudgetLedger(nil)
 	artSvc, err := artifact.NewService(st, budgets, nil)
 	if err != nil {
-		return nil, fmt.Errorf("initialize workflow artifacts: %w", err)
+		return nil, nil, fmt.Errorf("initialize workflow artifacts: %w", err)
 	}
 	lifecycle, err := recovery.NewLifecycleController(recovery.ControllerConfig{
 		Store:     st,
@@ -124,35 +142,44 @@ func buildWorkService(
 		Budgets:   budgets,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("initialize workflow lifecycle: %w", err)
+		return nil, nil, fmt.Errorf("initialize workflow lifecycle: %w", err)
 	}
 	vaultKey := sha256.Sum256([]byte("lma-workflow-vault:" + cfg.SessionSecret))
 	kr, err := broker.NewKeyRing("v1", vaultKey[:])
 	if err != nil {
-		return nil, fmt.Errorf("initialize workflow vault keyring: %w", err)
+		return nil, nil, fmt.Errorf("initialize workflow vault keyring: %w", err)
 	}
 	vault, err := broker.NewSecretVault(kr, nil)
 	if err != nil {
-		return nil, fmt.Errorf("initialize workflow secret vault: %w", err)
+		return nil, nil, fmt.Errorf("initialize workflow secret vault: %w", err)
 	}
 	webhooks := events.NewWebhookReceiver(st, nil)
+	runtime := &workRuntime{db: db, store: st, connectors: tunnel.Store{DB: db}, models: models.Store{DB: db}, hub: hub, policy: policy, workspaces: workspaces, shares: shareSvc, lifecycle: lifecycle, budgets: budgets, budgetDB: &security.SQLBudgetAccountant{DB: db}, approvals: approvals, mutations: mutations, active: map[string]bool{}}
 
 	return workflowapi.NewService(workflowapi.ServiceConfig{
-		Enabled:                    cfg.WorkEnabled,
-		ExecutionUnavailableReason: "Workflow execution is not configured on this server. Runs can be inspected, but new runs cannot start yet.",
-		Store:                      st,
-		Artifacts:                  artSvc,
-		Lifecycle:                  lifecycle,
-		Approvals:                  approvals,
-		Budgets:                    budgets,
-		Vault:                      vault,
-		Webhooks:                   webhooks,
+		Enabled:         cfg.WorkEnabled,
+		GlobalReadiness: runtime.globalReadiness,
+		Readiness: func(ctx context.Context, projectID string, principal workflowapi.AuthenticatedPrincipal) error {
+			if principal.StorageMode == workflow.StorageModeLocal {
+				return workflow.NewError(workflow.ErrCodeStorageOffline, "local workflow storage is not connected to the server runner")
+			}
+			return runtime.readiness(ctx, projectID, principal.PrincipalID)
+		},
+		Dispatch:    runtime.dispatch,
+		BudgetUsage: runtime.budgetDB.Usage,
+		Store:       st,
+		Artifacts:   artSvc,
+		Lifecycle:   lifecycle,
+		Approvals:   approvals,
+		Budgets:     budgets,
+		Vault:       vault,
+		Webhooks:    webhooks,
 		Auth: workAuthenticator{
 			sessionUser: sessionUser,
 			workspaces:  workspaces,
 			dataSvc:     dataSvc,
 		},
-	}), nil
+	}), runtime, nil
 }
 
 func workEndpoints(workSvc *workflowapi.Service) []*mserve.Endpoint {

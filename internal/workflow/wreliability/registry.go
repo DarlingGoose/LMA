@@ -25,13 +25,17 @@ const (
 // NewWorkflowValidatorRegistry creates a reliability.Registry pre-populated with
 // LMA's built-in deterministic and semantic validators plus generic workflow
 // contract validators (no hardcoded domain rules).
-func NewWorkflowValidatorRegistry() (*reliability.Registry, error) {
+func NewWorkflowValidatorRegistry(semantic ...reliability.SemanticVerifier) (*reliability.Registry, error) {
 	reg := reliability.NewRegistry()
+	var verifier reliability.SemanticVerifier
+	if len(semantic) > 0 {
+		verifier = semantic[0]
+	}
 	validators := []reliability.Validator{
 		reliability.NewSchemaValidator(reliability.SchemaOptions{}),
 		reliability.NewCitationValidator(),
 		reliability.NewToolReceiptValidator(),
-		reliability.NewSemanticValidator(nil, nil, nil),
+		reliability.NewSemanticValidator(verifier, reliability.DeterministicClaimExtractor{}, nil),
 		&DeliverableManifestValidator{},
 	}
 	for _, v := range validators {

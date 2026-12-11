@@ -57,11 +57,13 @@ const relRetrieval = ref<'disabled' | 'selective' | 'required'>('disabled')
 const relDelivery = ref<ReliabilityDelivery | ''>('')
 const relVerifierStrategy = ref<ReliabilityVerifierStrategy | ''>('auto')
 const relVerifierModel = ref('')
+const relVerifierContextTokens = ref<number | undefined>(undefined)
 const relAllowRepair = ref(true)
 const relAllowCrossDevice = ref(false)
 const relMaxModelCalls = ref<number | undefined>(undefined)
 const relMaxRepairs = ref<number | undefined>(undefined)
 const relMaxTokens = ref<number | undefined>(undefined)
+const relMaxRetrievalToolCalls = ref<number | undefined>(undefined)
 const relSaving = ref(false)
 
 function hydrateRelForm() {
@@ -71,11 +73,13 @@ function hydrateRelForm() {
   relDelivery.value = src?.delivery ?? ''
   relVerifierStrategy.value = src?.verifier_strategy ?? 'auto'
   relVerifierModel.value = src?.verifier_model ?? ''
+  relVerifierContextTokens.value = src?.verifier_context_tokens || undefined
   relAllowRepair.value = src?.allow_repair ?? true
   relAllowCrossDevice.value = src?.override?.allow_cross_device_transfer ?? false
   relMaxModelCalls.value = src?.override?.budget?.max_model_calls
   relMaxRepairs.value = src?.override?.budget?.max_repairs
   relMaxTokens.value = src?.override?.budget?.max_tokens
+  relMaxRetrievalToolCalls.value = src?.override?.budget?.max_retrieval_tool_calls
 }
 
 watch(relScopeKind, () => hydrateRelForm())
@@ -95,6 +99,7 @@ async function saveReliabilitySettings() {
     if (typeof relMaxModelCalls.value === 'number' && !Number.isNaN(relMaxModelCalls.value)) budget.max_model_calls = relMaxModelCalls.value
     if (typeof relMaxRepairs.value === 'number' && !Number.isNaN(relMaxRepairs.value)) budget.max_repairs = relMaxRepairs.value
     if (typeof relMaxTokens.value === 'number' && !Number.isNaN(relMaxTokens.value)) budget.max_tokens = relMaxTokens.value
+    if (typeof relMaxRetrievalToolCalls.value === 'number' && !Number.isNaN(relMaxRetrievalToolCalls.value)) budget.max_retrieval_tool_calls = relMaxRetrievalToolCalls.value
 
     await saveRelPref({
       scope_kind: relScopeKind.value,
@@ -107,6 +112,7 @@ async function saveReliabilitySettings() {
       },
       verifier_strategy: relVerifierStrategy.value,
       verifier_model: relVerifierStrategy.value === 'exact' ? relVerifierModel.value.trim() : '',
+      verifier_context_tokens: relVerifierContextTokens.value || 0,
       delivery: relDelivery.value,
       allow_repair: relAllowRepair.value,
     })
@@ -2804,6 +2810,12 @@ onMounted(async () => {
             />
           </div>
 
+          <div class="space-y-1">
+            <label class="text-xs font-medium text-highlighted" for="rel-verifier-context">Verifier context window (tokens)</label>
+            <UInput id="rel-verifier-context" v-model.number="relVerifierContextTokens" type="number" min="0" max="1048576" size="sm" placeholder="Automatic (16,384)" />
+            <p class="text-[11px] text-muted">Capped by the selected verifier model's supported context. Leave blank for automatic.</p>
+          </div>
+
           <div class="space-y-2 rounded-lg border border-default/70 bg-elevated/40 p-3 text-xs">
             <label class="flex items-start gap-2 cursor-pointer">
               <input v-model="relAllowRepair" type="checkbox" class="mt-0.5">
@@ -2824,7 +2836,7 @@ onMounted(async () => {
 
           <details class="rounded-lg border border-default/60 p-3 text-xs">
             <summary class="cursor-pointer font-medium text-highlighted">Advanced budgets (optional overrides)</summary>
-            <div class="mt-3 grid gap-3 sm:grid-cols-3">
+            <div class="mt-3 grid gap-3 sm:grid-cols-2">
               <div class="space-y-1">
                 <label class="text-[11px] text-muted" for="rel-max-calls">Max model calls</label>
                 <UInput id="rel-max-calls" v-model.number="relMaxModelCalls" type="number" min="0" size="xs" placeholder="Default" />
@@ -2836,6 +2848,10 @@ onMounted(async () => {
               <div class="space-y-1">
                 <label class="text-[11px] text-muted" for="rel-max-tokens">Max tokens</label>
                 <UInput id="rel-max-tokens" v-model.number="relMaxTokens" type="number" min="0" size="xs" placeholder="Default" />
+              </div>
+              <div class="space-y-1">
+                <label class="text-[11px] text-muted" for="rel-max-retrieval-calls">Max retrieval tool calls</label>
+                <UInput id="rel-max-retrieval-calls" v-model.number="relMaxRetrievalToolCalls" type="number" min="0" size="xs" placeholder="Default (12 balanced / 24 strict)" />
               </div>
             </div>
           </details>

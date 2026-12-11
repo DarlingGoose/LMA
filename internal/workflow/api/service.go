@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -53,16 +54,22 @@ type ServiceConfig struct {
 	// ExecutionUnavailableReason is set by hosts that expose durable Work storage
 	// without a wired workflow executor. Such hosts must not accept inert runs.
 	ExecutionUnavailableReason string
-	Store                      workflow.RunStore
-	Artifacts                  *artifact.Service
-	Lifecycle                  *recovery.LifecycleController
-	Approvals                  *security.ApprovalStore
-	Budgets                    *security.DurableBudgetLedger
-	Vault                      *broker.SecretVault
-	Webhooks                   *events.WebhookReceiver
-	Auth                       Authenticator
-	ServerBudgetCap            workflow.Budget
-	ServerConstraints          *reliability.ServerConstraints
+	GlobalReadiness            func(context.Context) error
+	// Readiness checks dependencies for the authenticated project at submission time.
+	Readiness func(context.Context, string, AuthenticatedPrincipal) error
+	// Dispatch starts or resumes durable execution after a run has been stored.
+	Dispatch          func(workflow.Run)
+	BudgetUsage       func(context.Context, string) (workflow.BudgetUsage, error)
+	Store             workflow.RunStore
+	Artifacts         *artifact.Service
+	Lifecycle         *recovery.LifecycleController
+	Approvals         *security.ApprovalStore
+	Budgets           *security.DurableBudgetLedger
+	Vault             *broker.SecretVault
+	Webhooks          *events.WebhookReceiver
+	Auth              Authenticator
+	ServerBudgetCap   workflow.Budget
+	ServerConstraints *reliability.ServerConstraints
 	// Specialized modes are advertised only after their executor and capabilities
 	// have been wired by the host. A template label alone never enables a mode.
 	CodingEnabled bool
@@ -138,6 +145,7 @@ type WorkflowSelection struct {
 // CreateRunRequest is the strict JSON payload for POST /v1/projects/{projectId}/runs.
 type CreateRunRequest struct {
 	Objective            string                       `json:"objective"`
+	AllowCrossDevice     bool                         `json:"allow_cross_device,omitempty"`
 	Constraints          []string                     `json:"constraints,omitempty"`
 	InitialInputs        []workflow.InputRef          `json:"initial_inputs,omitempty"`
 	Deliverables         []workflow.DeliverableSpec   `json:"deliverables,omitempty"`
@@ -166,7 +174,13 @@ type ApprovalDecisionRequest struct {
 }
 
 // HandleCapabilities serves GET /v1/work/capabilities.
-func (s *Service) HandleCapabilities(w http.ResponseWriter, _ *http.Request) {
+func (s *Service) HandleCapabilities(w http.ResponseWriter, r *http.Request) {
+	reason := s.cfg.ExecutionUnavailableReason
+	if reason == "" && s.cfg.GlobalReadiness != nil {
+		if err := s.cfg.GlobalReadiness(r.Context()); err != nil {
+			reason = err.Error()
+		}
+	}
 	modes := []string{"general"}
 	if s.cfg.Capabilities != nil && s.cfg.CodingEnabled {
 		modes = append(modes, "coding")
@@ -177,10 +191,10 @@ func (s *Service) HandleCapabilities(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, CapabilitiesResponse{
 		SchemaVersion:              workflow.SchemaVersion,
 		Enabled:                    s.cfg.Enabled,
-		ExecutionAvailable:         s.cfg.Enabled && s.cfg.ExecutionUnavailableReason == "",
-		ExecutionUnavailableReason: s.cfg.ExecutionUnavailableReason,
+		ExecutionAvailable:         s.cfg.Enabled && reason == "",
+		ExecutionUnavailableReason: reason,
 		SupportedFormats:           []string{"text/plain", "text/markdown", "application/json", "text/csv", "application/zip"},
-		Features:                   []string{"durable_runs", "sse_cursor_replay", "single_use_approvals", "deterministic_artifacts"},
+		Features:                   []string{"durable_runs", "sse_cursor_replay", "deterministic_artifacts"},
 		SupportedWorkflowModes:     modes,
 		MaxModelCallsLimit:         s.cfg.ServerBudgetCap.MaxModelCalls,
 	})
@@ -201,6 +215,12 @@ func (s *Service) HandleCreateRun(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.authenticate(w, r, projectID, "runs:create")
 	if !ok {
 		return
+	}
+	if s.cfg.Readiness != nil {
+		if err := s.cfg.Readiness(r.Context(), projectID, principal); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{"code": "execution_unavailable", "message": err.Error()}})
+			return
+		}
 	}
 
 	var req CreateRunRequest
@@ -298,6 +318,7 @@ func (s *Service) HandleCreateRun(w http.ResponseWriter, r *http.Request) {
 		SubmissionHash:   subHash,
 		Snapshot: workflow.RunSnapshot{
 			Objective:         req.Objective,
+			AllowCrossDevice:  req.AllowCrossDevice,
 			Constraints:       req.Constraints,
 			InitialInputs:     req.InitialInputs,
 			Deliverables:      req.Deliverables,
@@ -330,6 +351,9 @@ func (s *Service) HandleCreateRun(w http.ResponseWriter, r *http.Request) {
 	dedup := !isNew
 	if s.cfg.Budgets != nil && isNew {
 		s.cfg.Budgets.BindRun(created.ID, effBudget, now)
+	}
+	if s.cfg.Dispatch != nil && isNew {
+		s.cfg.Dispatch(created)
 	}
 
 	status := http.StatusAccepted
@@ -389,6 +413,11 @@ func (s *Service) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
+	}
+	if s.cfg.BudgetUsage != nil {
+		if usage, uerr := s.cfg.BudgetUsage(r.Context(), runID); uerr == nil {
+			run.BudgetUsage = usage
+		}
 	}
 	tasks, err := s.cfg.Store.ListTaskStates(r.Context(), projectID, runID)
 	if err != nil {
@@ -551,6 +580,9 @@ func (s *Service) HandleResumeRun(w http.ResponseWriter, r *http.Request) {
 		writeWorkflowError(w, err)
 		return
 	}
+	if s.cfg.Dispatch != nil {
+		s.cfg.Dispatch(run)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"run": run})
 }
 
@@ -611,6 +643,11 @@ func (s *Service) HandleApprovalDecision(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
+	}
+	if s.cfg.Dispatch != nil {
+		if run, err := s.cfg.Store.GetRun(r.Context(), projectID, runID); err == nil {
+			s.cfg.Dispatch(run)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"approval": rec})
 }

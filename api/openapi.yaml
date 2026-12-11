@@ -1722,7 +1722,7 @@ paths:
     get:
       operationId: getWorkCapabilities
       security: [{ browserSession: [] }, { appToken: [] }]
-      description: Advertises Work API schema version, enabled status, supported artifact formats, supported workflow modes, and server model-call limit. Coding and review modes appear only when the host has explicitly configured their execution services.
+      description: Advertises Work API schema version, live execution readiness and diagnostics, supported artifact formats, supported workflow modes, and server model-call limit. Coding and review modes appear only when the host has explicitly configured their execution services.
       responses:
         '200': { description: Work capability discovery payload }
   /v1/projects/{projectId}/runs:
@@ -1742,7 +1742,7 @@ paths:
     post:
       operationId: createProjectRun
       security: [{ browserSession: [] }, { appToken: [] }]
-      description: Accepts an optional typed `workflow` selection (`coding` suggest with repo_id, or read-only `review` with repo_id and pr_number). The server validates and persists the selected built-in plan. `max_model_calls` is an optional bounded override.
+      description: Creates and dispatches a general workflow using authorized online models and read-only MCP tools. `allow_cross_device` explicitly permits context transfer between authorized connectors. `max_model_calls` is an optional bounded override. Local storage and external mutation tasks return execution diagnostics until their runtimes are connected.
       parameters:
         - { name: projectId, in: path, required: true, schema: { type: string } }
       responses:

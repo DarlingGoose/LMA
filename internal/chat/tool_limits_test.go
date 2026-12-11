@@ -1,0 +1,124 @@
+package chat
+
+import (
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/DarlingGoose/lma/internal/datastore"
+)
+
+func TestAutomaticToolLimitsScale(t *testing.T) {
+	for _, tc := range []struct{ context, rounds, calls, inline int }{
+		{4096, 3, 12, 512}, {8192, 6, 24, 1024},
+		{16384, 9, 36, 2048}, {32768, 12, 48, 4096},
+		{65536, 15, 60, 8192}, {131072, 18, 72, 16384},
+		{262144, 21, 84, 16384}, {524288, 24, 96, 16384},
+		{1048576, 27, 108, 16384},
+	} {
+		got := ToolLimitsForContext(tc.context)
+		if got.MaxRounds != tc.rounds || got.MaxCalls != tc.calls || got.MaxInlineTokens != tc.inline {
+			t.Fatalf("context %d: %+v", tc.context, got)
+		}
+	}
+}
+
+func TestToolLedgerBatchExhaustionAndResize(t *testing.T) {
+	l := newToolExecutionLedger(ToolLimitsForContext(4096))
+	if n := l.reserveBatch(10); n != 10 {
+		t.Fatalf("reserved %d", n)
+	}
+	l.recordResult("result", "result", true, 10*time.Millisecond, "")
+	if l.FailedCalls != 1 || l.Calls != 10 {
+		t.Fatalf("failed call accounting: %+v", l.ToolExecutionStats)
+	}
+	l.resize(ToolLimitsForContext(8192))
+	if l.Calls != 10 || l.Rounds != 1 || l.FailedCalls != 1 {
+		t.Fatalf("resize reset usage: %+v", l.ToolExecutionStats)
+	}
+	if n := l.reserveBatch(20); n != 14 {
+		t.Fatalf("batch bypassed remaining calls: %d", n)
+	}
+	if l.canRound() || !l.Exhausted {
+		t.Fatalf("exhaustion not enforced: %+v", l.ToolExecutionStats)
+	}
+	l.resize(ToolLimitsForContext(16384))
+	if !l.canRound() || l.Calls != 24 || l.Rounds != 2 || l.FailedCalls != 1 {
+		t.Fatalf("larger allocation did not retain usage and restore remaining capacity: %+v", l.ToolExecutionStats)
+	}
+}
+
+func TestToolBudgetConfigLayersAndCaps(t *testing.T) {
+	conservative := &ToolBudgetConfig{Mode: "conservative"}
+	custom := &ToolBudgetConfig{Mode: "custom", Limits: &ToolExecutionLimits{MaxRounds: 7, MaxCalls: 14, MaxParallelCalls: 2, MaxInlineTokens: 700, MaxTransportBytes: 7000}}
+	got := resolveToolLimits(8192, conservative, custom)
+	if got != *custom.Limits {
+		t.Fatalf("custom conversation override lost: %+v", got)
+	}
+	if err := validateToolBudgetConfig(custom); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateToolBudgetConfig(&ToolBudgetConfig{Mode: "custom"}); err == nil {
+		t.Fatal("missing custom limits accepted")
+	}
+}
+
+func TestConcurrentToolReservationsStayWithinCallLimit(t *testing.T) {
+	l := newToolExecutionLedger(ToolLimitsForContext(4096))
+	var wg sync.WaitGroup
+	var accepted [20]int
+	for i := range accepted {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); accepted[i] = l.reserveBatch(1) }(i)
+	}
+	wg.Wait()
+	total := 0
+	for _, n := range accepted {
+		total += n
+	}
+	if total != 3 || l.Calls != 3 || l.Rounds != 3 {
+		t.Fatalf("parallel reservation exceeded round cap: %+v", l.ToolExecutionStats)
+	}
+	limits := ToolLimitsForContext(4096)
+	limits.MaxRounds = 20
+	l = newToolExecutionLedger(limits)
+	for i := range accepted {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); accepted[i] = l.reserveBatch(1) }(i)
+	}
+	wg.Wait()
+	total = 0
+	for _, n := range accepted {
+		total += n
+	}
+	if total != 12 || l.Calls != 12 {
+		t.Fatalf("parallel reservation exceeded call cap: %+v", l.ToolExecutionStats)
+	}
+}
+
+func TestToolLedgerContextAndHardCaps(t *testing.T) {
+	cfg := &ToolBudgetConfig{Mode: "custom", Limits: &ToolExecutionLimits{MaxRounds: 1000, MaxCalls: 1000, MaxParallelCalls: 1000, MaxInlineTokens: 100000, MaxTransportBytes: 1 << 30}}
+	limits := resolveToolLimits(4096, cfg)
+	if limits != serverToolLimits {
+		t.Fatalf("hard caps lost: %+v", limits)
+	}
+	l := newToolExecutionLedger(ToolLimitsForContext(4096))
+	msgs := []map[string]any{{"role": "system", "content": strings.Repeat("instruction ", 3000)}}
+	if n := l.availableInline(4096, "", msgs, nil, nil); n != 0 {
+		t.Fatalf("context overcommit: %d", n)
+	}
+	if got := fitToolText(strings.Repeat("evidence ", 1000), 10, ""); len(got) >= 9000 {
+		t.Fatal("inline output was not bounded")
+	}
+}
+
+func TestMessageCompactionTextKeepsReceipts(t *testing.T) {
+	m := datastore.Message{Content: "partial finding", ToolCalls: []datastore.ToolCallRecord{{CallID: "call-1", ServerID: "shell", ToolName: "run", Status: "failed", Error: "timeout", Summary: "tool-output-artifact:abc"}}}
+	got := messageCompactionText(m)
+	for _, want := range []string{"partial finding", "call-1", "failed", "timeout", "tool-output-artifact:abc"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %q", want, got)
+		}
+	}
+}

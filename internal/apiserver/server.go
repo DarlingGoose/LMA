@@ -122,6 +122,7 @@ type Runtime struct {
 	Presence    presence.Service
 	Chat        *chat.Service
 	Work        *workflowapi.Service
+	workRuntime *workRuntime
 	Audit       *AuditStore
 	Metrics     *Metrics
 	Server      *mserve.Server
@@ -131,6 +132,9 @@ type Runtime struct {
 func (r *Runtime) Close() error {
 	if r == nil {
 		return nil
+	}
+	if r.workRuntime != nil {
+		r.workRuntime.close()
 	}
 	if r.Hub != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -707,9 +711,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		},
 	}
 
-	workSvc, err := buildWorkService(ctx, db, cfg, workspaceSvc.Store, dataSvc, func(r *http.Request) (*session.UserSessionData, error) {
+	workSvc, workRunner, err := buildWorkService(ctx, db, cfg, workspaceSvc.Store, dataSvc, func(r *http.Request) (*session.UserSessionData, error) {
 		return session.GetSessionFromCookieWithKeyRing(r, keys)
-	})
+	}, hub, &policy, shareSvc)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -852,6 +856,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/prefer", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetPreferred},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/default-model", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleSetDefaultModel},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/inference-pause", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSetInferencePaused},
+		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/single-model", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleSetSingleModelPerDevice},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/unload-models", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleUnloadModels},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/benchmark", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleBenchmarkModel},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/speeds", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: chatSvc.HandleGetConnectorSpeeds},
@@ -1028,6 +1033,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		defer cancel()
 		return db.PingContext(checkCtx)
 	}).GenerateOpenAPIDocs()
+	if cfg.WorkEnabled {
+		workRunner.start()
+	}
 
 	return &Runtime{
 		DB:          db,
@@ -1050,6 +1058,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		Presence:    presenceSvc,
 		Chat:        chatSvc,
 		Work:        workSvc,
+		workRuntime: workRunner,
 		Audit:       auditStore,
 		Metrics:     metrics,
 		Server:      s,

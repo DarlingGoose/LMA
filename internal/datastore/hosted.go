@@ -22,6 +22,14 @@ func encodeCompactionPolicy(policy *compaction.Policy) any {
 	return string(raw)
 }
 
+func encodeToolBudgetPolicy(policy *ToolBudgetConfig) any {
+	if policy == nil {
+		return nil
+	}
+	raw, _ := json.Marshal(policy)
+	return string(raw)
+}
+
 type StorageMode string
 
 const (
@@ -68,6 +76,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			preferred_connector_id VARCHAR(36) NOT NULL DEFAULT '',
 			auto_compact TINYINT(1) NOT NULL DEFAULT 1,
 			compaction_policy_json MEDIUMTEXT NULL,
+			tool_budget_policy_json MEDIUMTEXT NULL,
 			instruction_override MEDIUMTEXT NULL,
 			instructions_disabled TINYINT(1) NOT NULL DEFAULT 0,
 			opt_in_private_instructions TINYINT(1) NOT NULL DEFAULT 0,
@@ -90,6 +99,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			connector_id VARCHAR(36) NOT NULL DEFAULT '',
 			instruction_revision_id VARCHAR(64) NOT NULL DEFAULT '',
 			tool_calls_json MEDIUMTEXT NULL,
+			tool_execution_json MEDIUMTEXT NULL,
 			usage_json TEXT NULL,
 			interrupted TINYINT(1) NOT NULL DEFAULT 0,
 			interrupt_reason VARCHAR(255) NOT NULL DEFAULT '',
@@ -170,7 +180,9 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS category VARCHAR(32) NOT NULL DEFAULT 'general'`,
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS embedding_json LONGTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS reliability_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS tool_execution_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_conversations ADD COLUMN IF NOT EXISTS compaction_policy_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_conversations ADD COLUMN IF NOT EXISTS tool_budget_policy_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_checkpoints ADD COLUMN IF NOT EXISTS metadata_json MEDIUMTEXT NULL`,
 		`CREATE TABLE IF NOT EXISTS lma_chat_checkpoint_heads (
 			conversation_id CHAR(36) PRIMARY KEY,
@@ -299,10 +311,10 @@ func (s HostedStore) CreateConversation(ctx context.Context, conv Conversation) 
 	conv.UpdatedAt = now
 	conv.LastActivityAt = now
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT INTO lma_chat_conversations (id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO lma_chat_conversations (id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, tool_budget_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		conv.ID, conv.ProjectID, conv.OwnerUserID, conv.Title, conv.PreferredModel, conv.PreferredConnectorID,
-		boolToInt(conv.AutoCompact), encodeCompactionPolicy(conv.CompactionPolicy), conv.InstructionOverride, boolToInt(conv.InstructionsDisabled),
+		boolToInt(conv.AutoCompact), encodeCompactionPolicy(conv.CompactionPolicy), encodeToolBudgetPolicy(conv.ToolBudgetPolicy), conv.InstructionOverride, boolToInt(conv.InstructionsDisabled),
 		boolToInt(conv.OptInPrivateInstructions), conv.ArchivedAt, conv.LastActivityAt, conv.CreatedAt, conv.UpdatedAt,
 	)
 	if err != nil {
@@ -312,7 +324,7 @@ func (s HostedStore) CreateConversation(ctx context.Context, conv Conversation) 
 }
 
 func (s HostedStore) GetConversation(ctx context.Context, projectID, convID string) (Conversation, error) {
-	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
+	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, tool_budget_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
 	      FROM lma_chat_conversations WHERE id=?`
 	args := []any{convID}
 	if projectID != "" {
@@ -324,7 +336,7 @@ func (s HostedStore) GetConversation(ctx context.Context, projectID, convID stri
 }
 
 func (s HostedStore) ListConversations(ctx context.Context, projectID string, includeArchived bool, limit, offset int) ([]Conversation, error) {
-	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
+	q := `SELECT id, project_id, owner_user_id, title, preferred_model, preferred_connector_id, auto_compact, compaction_policy_json, tool_budget_policy_json, instruction_override, instructions_disabled, opt_in_private_instructions, archived_at, last_activity_at, created_at, updated_at
 	      FROM lma_chat_conversations WHERE project_id=?`
 	if !includeArchived {
 		q += ` AND archived_at IS NULL`
@@ -358,9 +370,9 @@ func (s HostedStore) UpdateConversation(ctx context.Context, conv Conversation) 
 	conv.UpdatedAt = now
 	res, err := s.DB.ExecContext(ctx,
 		`UPDATE lma_chat_conversations
-		 SET title=?, preferred_model=?, preferred_connector_id=?, auto_compact=?, compaction_policy_json=?, instruction_override=?, instructions_disabled=?, opt_in_private_instructions=?, archived_at=?, updated_at=?
+		 SET title=?, preferred_model=?, preferred_connector_id=?, auto_compact=?, compaction_policy_json=?, tool_budget_policy_json=?, instruction_override=?, instructions_disabled=?, opt_in_private_instructions=?, archived_at=?, updated_at=?
 		 WHERE id=? AND project_id=?`,
-		conv.Title, conv.PreferredModel, conv.PreferredConnectorID, boolToInt(conv.AutoCompact), encodeCompactionPolicy(conv.CompactionPolicy),
+		conv.Title, conv.PreferredModel, conv.PreferredConnectorID, boolToInt(conv.AutoCompact), encodeCompactionPolicy(conv.CompactionPolicy), encodeToolBudgetPolicy(conv.ToolBudgetPolicy),
 		conv.InstructionOverride, boolToInt(conv.InstructionsDisabled), boolToInt(conv.OptInPrivateInstructions),
 		conv.ArchivedAt, now, conv.ID, conv.ProjectID,
 	)
@@ -435,14 +447,15 @@ func (s HostedStore) AppendMessage(ctx context.Context, msg Message) (Message, e
 	}
 	attJSON := marshalNullable(msg.Attachments)
 	tcJSON := marshalNullable(msg.ToolCalls)
+	toolExecutionJSON := marshalNullable(msg.ToolExecution)
 	usageJSON := marshalNullable(msg.Usage)
 	relJSON := marshalNullable(msg.Reliability)
 
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT IGNORE INTO lma_chat_messages (id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT IGNORE INTO lma_chat_messages (id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, tool_execution_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		msg.ID, msg.ConversationID, msg.ProjectID, msg.TurnID, msg.Role, msg.Content,
-		attJSON, msg.Model, msg.ConnectorID, msg.InstructionRevisionID, tcJSON, usageJSON, relJSON,
+		attJSON, msg.Model, msg.ConnectorID, msg.InstructionRevisionID, tcJSON, toolExecutionJSON, usageJSON, relJSON,
 		boolToInt(msg.Interrupted), msg.InterruptReason, msg.CreatedAt,
 	)
 	if err != nil {
@@ -453,7 +466,7 @@ func (s HostedStore) AppendMessage(ctx context.Context, msg Message) (Message, e
 		msg.CreatedAt, msg.CreatedAt, msg.ConversationID,
 	)
 	row := s.DB.QueryRowContext(ctx,
-		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, tool_execution_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at
 		 FROM lma_chat_messages WHERE conversation_id=? AND turn_id=? AND role=?`,
 		msg.ConversationID, msg.TurnID, msg.Role,
 	)
@@ -465,7 +478,7 @@ func (s HostedStore) ListMessages(ctx context.Context, projectID, convID string)
 		return nil, err
 	}
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, tool_execution_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at
 		 FROM lma_chat_messages WHERE conversation_id=? ORDER BY created_at ASC`,
 		convID,
 	)
@@ -1307,11 +1320,11 @@ type scanner interface {
 func scanHostedConversation(r scanner) (Conversation, error) {
 	var c Conversation
 	var autoComp, instDis, optIn int
-	var instOver, policyJSON sql.NullString
+	var instOver, policyJSON, toolBudgetJSON sql.NullString
 	var archived sql.NullTime
 	err := r.Scan(
 		&c.ID, &c.ProjectID, &c.OwnerUserID, &c.Title, &c.PreferredModel, &c.PreferredConnectorID,
-		&autoComp, &policyJSON, &instOver, &instDis, &optIn, &archived, &c.LastActivityAt, &c.CreatedAt, &c.UpdatedAt,
+		&autoComp, &policyJSON, &toolBudgetJSON, &instOver, &instDis, &optIn, &archived, &c.LastActivityAt, &c.CreatedAt, &c.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Conversation{}, ErrNotFound
@@ -1326,6 +1339,13 @@ func scanHostedConversation(r scanner) (Conversation, error) {
 			return Conversation{}, err
 		}
 		c.CompactionPolicy = &p
+	}
+	if toolBudgetJSON.Valid && toolBudgetJSON.String != "" {
+		var p ToolBudgetConfig
+		if err := json.Unmarshal([]byte(toolBudgetJSON.String), &p); err != nil {
+			return Conversation{}, err
+		}
+		c.ToolBudgetPolicy = &p
 	}
 	c.InstructionsDisabled = instDis != 0
 	c.OptInPrivateInstructions = optIn != 0
@@ -1342,11 +1362,11 @@ func scanHostedConversation(r scanner) (Conversation, error) {
 
 func scanHostedMessage(r scanner) (Message, error) {
 	var m Message
-	var attJSON, tcJSON, usageJSON, relJSON sql.NullString
+	var attJSON, tcJSON, toolExecutionJSON, usageJSON, relJSON sql.NullString
 	var interrupted int
 	err := r.Scan(
 		&m.ID, &m.ConversationID, &m.ProjectID, &m.TurnID, &m.Role, &m.Content,
-		&attJSON, &m.Model, &m.ConnectorID, &m.InstructionRevisionID, &tcJSON, &usageJSON, &relJSON,
+		&attJSON, &m.Model, &m.ConnectorID, &m.InstructionRevisionID, &tcJSON, &toolExecutionJSON, &usageJSON, &relJSON,
 		&interrupted, &m.InterruptReason, &m.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1361,6 +1381,12 @@ func scanHostedMessage(r scanner) (Message, error) {
 	}
 	if tcJSON.Valid && tcJSON.String != "" {
 		_ = json.Unmarshal([]byte(tcJSON.String), &m.ToolCalls)
+	}
+	if toolExecutionJSON.Valid && toolExecutionJSON.String != "" {
+		var stats ToolExecutionStats
+		if err := json.Unmarshal([]byte(toolExecutionJSON.String), &stats); err == nil {
+			m.ToolExecution = &stats
+		}
 	}
 	if usageJSON.Valid && usageJSON.String != "" {
 		var u TurnUsage
