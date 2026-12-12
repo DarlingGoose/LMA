@@ -109,6 +109,8 @@ type ModelCallRequest struct {
 	Constraints      []string           `json:"constraints,omitempty"`
 	ResolvedInputs   map[string][]byte  `json:"-"`
 	CompactionPolicy *compaction.Policy `json:"-"` // per-task or per-workflow override
+	ContextMode      string             `json:"-"` // run-level Ollama allocation mode
+	ContextMaxTokens int                `json:"-"` // run-level size or automatic cap
 }
 
 // ModelCallResult returns bounded model output and observed route/usage audit data.

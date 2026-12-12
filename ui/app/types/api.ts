@@ -92,9 +92,13 @@ export interface ConnectorCapabilities {
     installed?: Array<{
       id: string
       name?: string
+      description?: string
       kind: string
       enabled: boolean
+      tools?: Array<{ name: string; description?: string; read_only?: boolean; require_confirmation?: boolean }>
+      widget_count?: number
     }>
+    widgets?: Array<{ plugin_id: string; definition: import('~/types/widgets').WidgetDefinition }>
   }
   opencode?: {
     enabled: boolean
@@ -593,6 +597,7 @@ export interface ChatMessage {
   turn_id?: string
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
+  widget_blocks?: import('./widgets').WidgetBlock[]
   attachments?: AttachmentRef[]
   tool_calls?: ToolCallRecord[]
   tool_execution?: {

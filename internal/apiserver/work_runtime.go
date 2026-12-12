@@ -225,7 +225,7 @@ func (w *workRuntime) execute(projectID, runID string) {
 		w.fail(ctx, run, workflow.ErrCodeInternal, err.Error())
 		return
 	}
-	modelRunner := &workPinnedRunner{inner: router, allowCrossDevice: run.Snapshot.AllowCrossDevice}
+	modelRunner := &workPinnedRunner{inner: router, allowCrossDevice: run.Snapshot.AllowCrossDevice, contextMode: run.Snapshot.ContextMode, contextMaxTokens: run.Snapshot.ContextMaxTokens}
 	if prior, perr := w.store.ListAttempts(ctx, projectID, runID, ""); perr == nil {
 		for _, att := range prior {
 			if att.RouteAudit != nil && att.RouteAudit.ConnectorID != "" {
@@ -255,7 +255,7 @@ func (w *workRuntime) execute(projectID, runID string) {
 		for _, view := range views {
 			allowed = append(allowed, workflow.CapabilitySummary{ID: view.ID, Version: view.Version, EffectClass: view.EffectClass, InputSchema: view.InputSchema, OutputSchema: view.OutputSchema})
 		}
-		p, perr := planner.New(planner.Config{Models: planningBudgetRunner{router: modelRunner, budgets: w.budgetDB}, Catalog: registry, Capabilities: planningCapabilityRunner{inner: guarded, budgets: w.budgetDB}, Store: w.store})
+		p, perr := planner.New(planner.Config{Models: planningBudgetRunner{router: modelRunner, budgets: w.budgetDB}, Catalog: registry, Capabilities: planningCapabilityRunner{inner: guarded, budgets: w.budgetDB}, Store: w.store, Limits: planner.DefaultPlanLimits()})
 		if perr != nil {
 			w.fail(ctx, run, workflow.ErrCodeInternal, perr.Error())
 			return
@@ -293,7 +293,7 @@ func (w *workRuntime) execute(projectID, runID string) {
 		w.fail(ctx, run, workflow.ErrCodeInternal, err.Error())
 		return
 	}
-	reliabilityEngine, err := reliability.NewEngine(validators, reliability.WithResolver(router.AsReliabilityResolver(run.Scope, "", "")), reliability.WithExecutor(workReliabilityExecutor{router: router, scope: run.Scope}))
+	reliabilityEngine, err := reliability.NewEngine(validators, reliability.WithResolver(router.AsReliabilityResolver(run.Scope, "", "")), reliability.WithExecutor(workReliabilityExecutor{router: router, scope: run.Scope, contextMode: run.Snapshot.ContextMode, contextMaxTokens: run.Snapshot.ContextMaxTokens}))
 	if err != nil {
 		w.fail(ctx, run, workflow.ErrCodeInternal, err.Error())
 		return
@@ -322,36 +322,34 @@ func (w *workRuntime) reconcileActiveAttempts(ctx context.Context, run workflow.
 			newest = att.UpdatedAt
 		}
 	}
-	if newest.IsZero() {
-		return nil
-	}
-	// A previous worker may still own a live lease on another API process.
-	deadline := newest.Add(2*time.Minute + time.Second)
-	if wait := time.Until(deadline); wait > 0 {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
+	if !newest.IsZero() {
+		// A previous worker may still own a live lease on another API process.
+		deadline := newest.Add(2*time.Minute + time.Second)
+		if wait := time.Until(deadline); wait > 0 {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		_, err = w.lifecycle.ReconcileOnStartup(ctx, run.Scope.ProjectID, run.ID, 2*time.Minute, time.Hour)
+		if err != nil {
+			return err
 		}
 	}
-	_, err = w.lifecycle.ReconcileOnStartup(ctx, run.Scope.ProjectID, run.ID, 2*time.Minute, time.Hour)
+	if w.mutations != nil {
+		_, err = w.mutations.MarkRunDispatchedUnknown(ctx, run.ID, time.Now().UTC().Add(-2*time.Minute))
+	}
 	return err
 }
 
-func planExecutionSupported(plan workflow.PlanRevision) error {
-	for _, task := range plan.Tasks {
-		if task.Kind == workflow.TaskKindApproval || (task.Capability != nil && task.Capability.EffectClass == workflow.EffectExternalMutation) {
-			return workflow.NewError(workflow.ErrCodeApprovalRequired, "this server cannot execute approval or external mutation workflow tasks")
-		}
-	}
-	return nil
-}
-
 type workReliabilityExecutor struct {
-	router workflow.ModelRunner
-	scope  workflow.Scope
+	router           workflow.ModelRunner
+	scope            workflow.Scope
+	contextMode      string
+	contextMaxTokens int
 }
 
 type guardedCapabilities struct {
@@ -419,7 +417,7 @@ func (e workReliabilityExecutor) Execute(ctx context.Context, auth reliability.A
 		role = workflow.ModelRoleGenerator
 	}
 	started := time.Now()
-	res, err := e.router.RunModel(ctx, auth, workflow.ModelCallRequest{RunID: "reliability", TaskID: "verify", AttemptID: "verify-" + uuid.NewString(), Scope: e.scope, Task: workflow.TaskSpec{ID: "verify", Name: "Workflow reliability check", Kind: workflow.TaskKindValidate, Model: &workflow.ModelRequirement{Role: role, PreferredModel: &target, RequireStructuredOutput: len(req.JSONSchema) > 0}, ExpectedOutput: workflow.OutputBounds{OutputName: "validation", MediaType: "application/json", Schema: req.JSONSchema}}, Objective: req.SystemPrompt, ResolvedInputs: map[string][]byte{"verification_prompt": []byte(req.Prompt)}})
+	res, err := e.router.RunModel(ctx, auth, workflow.ModelCallRequest{RunID: "reliability", TaskID: "verify", AttemptID: "verify-" + uuid.NewString(), Scope: e.scope, Task: workflow.TaskSpec{ID: "verify", Name: "Workflow reliability check", Kind: workflow.TaskKindValidate, Model: &workflow.ModelRequirement{Role: role, PreferredModel: &target, RequireStructuredOutput: len(req.JSONSchema) > 0}, ExpectedOutput: workflow.OutputBounds{OutputName: "validation", MediaType: "application/json", Schema: req.JSONSchema}}, Objective: req.SystemPrompt, ResolvedInputs: map[string][]byte{"verification_prompt": []byte(req.Prompt)}, ContextMode: e.contextMode, ContextMaxTokens: e.contextMaxTokens})
 	if err != nil {
 		return reliability.ModelResponse{}, err
 	}
@@ -439,11 +437,15 @@ type workPinnedRunner struct {
 	inner            workflow.ModelRunner
 	connectorID      string
 	allowCrossDevice bool
+	contextMode      string
+	contextMaxTokens int
 }
 
 func (p *workPinnedRunner) RunModel(ctx context.Context, auth reliability.AuthContext, req workflow.ModelCallRequest) (workflow.ModelCallResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	req.ContextMode = p.contextMode
+	req.ContextMaxTokens = p.contextMaxTokens
 	if p.connectorID != "" {
 		req.Scope.StorageConnectorID = p.connectorID
 	}
@@ -480,12 +482,27 @@ func (p planningCapabilityRunner) Execute(ctx context.Context, auth reliability.
 }
 
 func (p planningBudgetRunner) RunModel(ctx context.Context, auth reliability.AuthContext, req workflow.ModelCallRequest) (workflow.ModelCallResult, error) {
-	reservation, err := p.budgets.Reserve(ctx, req.RunID, req.TaskID, 4096, 1, 0)
+	estimatedTokens := int64(len(req.Objective)+len(req.Task.Name)+len(req.Task.Description)) / 4
+	for _, constraint := range req.Constraints {
+		estimatedTokens += int64(len(constraint)) / 4
+	}
+	for _, input := range req.ResolvedInputs {
+		estimatedTokens += int64(len(input)) / 4
+	}
+	estimatedTokens += 2048 // Reserve room for the response and prompt framing.
+	if estimatedTokens < 4096 {
+		estimatedTokens = 4096
+	}
+	reservation, err := p.budgets.Reserve(ctx, req.RunID, req.TaskID, estimatedTokens, 1, 0)
 	if err != nil {
 		return workflow.ModelCallResult{}, err
 	}
 	result, err := p.router.RunModel(ctx, auth, req)
-	if budgetErr := p.budgets.Reconcile(ctx, reservation, wscheduler.ActualUsage{Tokens: 4096, ModelCall: 1}); budgetErr != nil {
+	actualTokens := result.Audit.InputTokens + result.Audit.OutputTokens
+	if actualTokens <= 0 {
+		actualTokens = estimatedTokens
+	}
+	if budgetErr := p.budgets.Reconcile(ctx, reservation, wscheduler.ActualUsage{Tokens: actualTokens, ModelCall: 1}); budgetErr != nil {
 		return workflow.ModelCallResult{}, budgetErr
 	}
 	return result, err
@@ -733,17 +750,24 @@ func (p workCandidates) ListCandidates(ctx context.Context, auth reliability.Aut
 				continue
 			}
 			caps := []string{}
-			ctxLen := m.ContextLength
+			ctxLen := m.RecommendedContextLength
+			if ctxLen <= 0 {
+				ctxLen = m.ContextLength
+			}
 			if v, ok := verified[m.Name]; ok && (v.Digest == "" || v.Digest == m.Digest) {
 				caps = v.Capabilities
-				if v.ContextLength > 0 {
+				if v.ContextLength > 0 && (ctxLen <= 0 || v.ContextLength < ctxLen) {
 					ctxLen = v.ContextLength
 				}
 			}
 			if ctxLen <= 0 {
 				ctxLen = 8192
 			}
-			models[m.Name] = routing.ModelSnapshot{Name: m.Name, Digest: m.Digest, Capabilities: caps, ContextLength: ctxLen, SizeBytes: m.Size}
+			maxCtxLen := m.MaxContextLength
+			if v, ok := verified[m.Name]; ok && (v.Digest == "" || v.Digest == m.Digest) && v.ContextLength > 0 {
+				maxCtxLen = v.ContextLength
+			}
+			models[m.Name] = routing.ModelSnapshot{Name: m.Name, Digest: m.Digest, Capabilities: caps, ContextLength: ctxLen, MaxContextLength: maxCtxLen, SizeBytes: m.Size}
 		}
 		out = append(out, routing.Candidate{ConnectorID: c.ID, DeviceName: c.DeviceName, OwnerUserID: c.OwnerUserID, Permitted: true, Connected: c.IsRoutable(time.Now()), Healthy: c.Healthy, Draining: c.Draining, InferencePaused: c.InferencePaused, Capacity: c.Capacity, ActiveCount: c.ActiveCount, Models: models})
 	}
@@ -781,6 +805,9 @@ func (i workInvoker) Invoke(ctx context.Context, _ reliability.AuthContext, rout
 		prompt.Write(data)
 	}
 	request := map[string]any{"model": route.Model, "stream": false, "messages": []map[string]string{{"role": "user", "content": prompt.String()}}}
+	if route.ContextWindow > 0 && req.ContextMode != "default" {
+		request["options"] = map[string]int{"num_ctx": route.ContextWindow}
+	}
 	if len(req.Task.ExpectedOutput.Schema) > 0 {
 		request["format"] = req.Task.ExpectedOutput.Schema
 	}
@@ -804,7 +831,9 @@ func (i workInvoker) Invoke(ctx context.Context, _ reliability.AuthContext, rout
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
-		Error string `json:"error"`
+		Error           string `json:"error"`
+		PromptEvalCount int64  `json:"prompt_eval_count"`
+		EvalCount       int64  `json:"eval_count"`
 	}
 	if err := json.Unmarshal(result, &response); err != nil {
 		return workflow.ModelCallResult{}, err
@@ -819,7 +848,7 @@ func (i workInvoker) Invoke(ctx context.Context, _ reliability.AuthContext, rout
 	if mediaType == "" {
 		mediaType = "text/plain"
 	}
-	return workflow.ModelCallResult{MediaType: mediaType, Payload: []byte(response.Message.Content)}, nil
+	return workflow.ModelCallResult{MediaType: mediaType, Payload: []byte(response.Message.Content), Audit: workflow.RouteAudit{InputTokens: response.PromptEvalCount, OutputTokens: response.EvalCount}}, nil
 }
 
 var _ workflow.RunStore = (*wfstore.SQLStore)(nil)

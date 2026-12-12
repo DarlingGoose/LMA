@@ -50,6 +50,7 @@ type RouteDecision struct {
 	ConnectorID       string
 	Model             string
 	ContextWindow     int
+	MaxContextWindow  int
 	Digest            string
 	Family            string
 	Capabilities      []string
@@ -231,10 +232,12 @@ func (r *Router) ResolveRoute(ctx context.Context, auth reliability.AuthContext,
 	// Inspect verified model capabilities (distinguished from unverified model name labels).
 	var verifiedCaps []string
 	contextWindow := 0
+	maxContextWindow := 0
 	for _, m := range dec.Selected.Models {
 		if strings.EqualFold(m.Name, dec.Model) {
 			verifiedCaps = append([]string(nil), m.Capabilities...)
 			contextWindow = m.ContextLength
+			maxContextWindow = m.MaxContextLength
 			break
 		}
 	}
@@ -250,6 +253,7 @@ func (r *Router) ResolveRoute(ctx context.Context, auth reliability.AuthContext,
 		ConnectorID:       dec.Selected.ConnectorID,
 		Model:             dec.Model,
 		ContextWindow:     contextWindow,
+		MaxContextWindow:  maxContextWindow,
 		Digest:            dec.Digest,
 		Family:            dec.Family,
 		Capabilities:      verifiedCaps,
@@ -310,6 +314,27 @@ func (r *Router) RunModel(ctx context.Context, auth reliability.AuthContext, req
 	}
 	if req.Task.Model != nil && req.Task.Model.MinContextTokens > window {
 		window = req.Task.Model.MinContextTokens
+	}
+	capTokens := req.ContextMaxTokens
+	if capTokens <= 0 {
+		capTokens = window
+	}
+	if route.MaxContextWindow > 0 && capTokens > route.MaxContextWindow {
+		capTokens = route.MaxContextWindow
+	}
+	switch req.ContextMode {
+	case "default":
+		window = 4096 // Unknown Ollama default: compact conservatively.
+		route.ContextWindow = 0
+	case "fixed", "": // Older runs keep the recommended fixed allocation.
+		window = capTokens
+		route.ContextWindow = window
+	case "auto":
+		window = min(4096, capTokens)
+		for window < estTokens+1024 && window < capTokens {
+			window = min(window*2, capTokens)
+		}
+		route.ContextWindow = window
 	}
 	policy := compaction.ResolvePolicy(r.cfg.CompactionPolicy, req.CompactionPolicy)
 	reserveOutput := window / 8

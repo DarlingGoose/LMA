@@ -82,9 +82,46 @@ func (s *ApprovalStore) listPendingSQL(ctx context.Context, projectID, runID, pr
 	return out, rows.Err()
 }
 
+func (s *ApprovalStore) listForRunSQL(ctx context.Context, projectID, runID, principalID string) ([]ApprovalRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT record_json FROM lma_workflow_approvals WHERE project_id=? AND run_id=? AND principal_id=? ORDER BY created_at,id`, projectID, runID, principalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ApprovalRecord{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var rec ApprovalRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
 func (s *ApprovalStore) approvalByTaskSQL(ctx context.Context, projectID, runID, taskID string) (ApprovalRecord, bool, error) {
 	var raw string
 	err := s.db.QueryRowContext(ctx, `SELECT record_json FROM lma_workflow_approvals WHERE project_id=? AND run_id=? AND task_id=? ORDER BY created_at DESC,id DESC LIMIT 1`, projectID, runID, taskID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ApprovalRecord{}, false, nil
+	}
+	if err != nil {
+		return ApprovalRecord{}, false, err
+	}
+	var rec ApprovalRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		return ApprovalRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func (s *ApprovalStore) approvalForRunSQL(ctx context.Context, projectID, runID, principalID, approvalID string) (ApprovalRecord, bool, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT record_json FROM lma_workflow_approvals WHERE project_id=? AND run_id=? AND principal_id=? AND id=?`, projectID, runID, principalID, approvalID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ApprovalRecord{}, false, nil
 	}

@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import type { EventSubscription, SecretMetadata } from '~/composables/useWorkflow'
+import type { EventSubscription, GitHubRepository, SecretMetadata } from '~/composables/useWorkflow'
 
 const { activeProject, storageMode } = useWorkspaceContext()
 const {
   error,
   listSecrets,
   createSecret,
+  updateSecret,
+  listGitHubRepositories,
   revokeSecret,
   listEventSubscriptions,
   upsertEventSubscription,
@@ -16,17 +18,158 @@ const subscriptions = ref<EventSubscription[]>([])
 const savingSecret = ref(false)
 const savingSub = ref(false)
 const statusMessage = ref('')
+const route = useRoute()
+const activeSection = computed(() => route.query.section === 'automation' ? 'automation' : 'git')
+const sections = [
+  { id: 'git', label: 'Git integration & vault', icon: 'i-lucide-git-branch' },
+  { id: 'automation', label: 'Event automation', icon: 'i-lucide-webhook' },
+] as const
+
+function selectSection(section: 'git' | 'automation') {
+  navigateTo({ path: '/work/integrations', query: { section } })
+  statusMessage.value = ''
+}
+
+const operationOptions = [
+  { id: 'git.repo.inspect', label: 'Inspect repository', description: 'Read repository identity and branch protections.' },
+  { id: 'git.pr.snapshot', label: 'Read pull request', description: 'Read changed files and checks for a pull request.' },
+  { id: 'git.branch.push', label: 'Push feature branch', description: 'Push a verified run-owned branch; requires approval.' },
+  { id: 'git.pr.create', label: 'Create pull request', description: 'Open a draft pull request; requires approval.' },
+  { id: 'pr.review.create', label: 'Publish review', description: 'Post a pull request review; requires a separate grant.' },
+] as const
+
+function toggleOperation(operation: string, selected: boolean) {
+  credOperations.value = selected
+    ? [...new Set([...credOperations.value, operation])]
+    : credOperations.value.filter(item => item !== operation)
+}
 
 // Write-only credential form (masked input, never persisted to browser storage, cleared immediately on submit/error).
 const credProvider = ref('github')
 const credOrigin = ref('https://github.com')
-const credTargets = ref('')
-const credOperations = ref('git.repo.inspect, pr.review.create')
+const credTargets = ref<string[]>([])
+const credOperations = ref<string[]>(['git.repo.inspect', 'pr.review.create'])
 const credSecretValue = ref('')
+const repositories = ref<GitHubRepository[] | null>(null)
+const loadingRepositories = ref(false)
+const repositorySearch = ref('')
+const visibleRepositories = computed(() => repositories.value?.filter(repo =>
+  repo.full_name.toLowerCase().includes(repositorySearch.value.trim().toLowerCase()),
+) ?? [])
+
+const editingSecretId = ref('')
+const editingVersion = ref(0)
+const editingOrigins = ref<string[]>([])
+const editingTargets = ref<string[]>([])
+const editingOperations = ref<string[]>([])
+const otherEditingOperations = computed(() => editingOperations.value.filter(operation =>
+  !operationOptions.some(option => option.id === operation),
+))
+const editingToken = ref('')
+const editingRepositories = ref<GitHubRepository[] | null>(null)
+const editingRepositorySearch = ref('')
+const loadingEditRepositories = ref(false)
+const savingEdit = ref(false)
+const visibleEditRepositories = computed(() => editingRepositories.value?.filter(repo =>
+  repo.full_name.toLowerCase().includes(editingRepositorySearch.value.trim().toLowerCase()),
+) ?? [])
+
+watch(editingToken, () => { editingRepositories.value = null })
+
+function startEditing(secret: SecretMetadata) {
+  if (savingEdit.value) return
+  editingSecretId.value = secret.id
+  editingVersion.value = secret.version
+  editingOrigins.value = [...secret.allowed_origins]
+  editingTargets.value = [...secret.allowed_targets]
+  editingOperations.value = [...secret.allowed_operations]
+  editingToken.value = ''
+  editingRepositories.value = null
+  editingRepositorySearch.value = ''
+  statusMessage.value = ''
+}
+
+function stopEditing() {
+  editingSecretId.value = ''
+  editingToken.value = ''
+  editingRepositories.value = null
+}
+
+function toggleEditingOperation(operation: string, selected: boolean) {
+  editingOperations.value = selected
+    ? [...new Set([...editingOperations.value, operation])]
+    : editingOperations.value.filter(item => item !== operation)
+}
+
+function toggleEditingRepository(repoID: number, selected: boolean) {
+  const id = String(repoID)
+  editingTargets.value = selected
+    ? [...new Set([...editingTargets.value, id])]
+    : editingTargets.value.filter(target => target !== id)
+}
+
+async function discoverEditRepositories() {
+  if (!activeProject.value?.id || !editingToken.value.trim()) return
+  const projectId = activeProject.value.id
+  const token = editingToken.value
+  loadingEditRepositories.value = true
+  try {
+    const found = await listGitHubRepositories(projectId, token)
+    if (editingToken.value === token && activeProject.value?.id === projectId) editingRepositories.value = found
+  } finally {
+    loadingEditRepositories.value = false
+  }
+}
+
+async function handleUpdateSecret() {
+  if (!activeProject.value?.id || !editingSecretId.value) return
+  savingEdit.value = true
+  statusMessage.value = ''
+  const replacementToken = editingToken.value
+  editingToken.value = ''
+  try {
+    const updated = await updateSecret(activeProject.value.id, editingSecretId.value, {
+      expected_version: editingVersion.value,
+      allowed_origins: [...new Set(editingOrigins.value.map(item => item.trim()).filter(Boolean))],
+      allowed_targets: [...new Set(editingTargets.value.map(item => item.trim()).filter(Boolean))],
+      allowed_operations: editingOperations.value,
+      ...(replacementToken ? { secret_value: replacementToken } : {}),
+    })
+    if (updated) {
+      statusMessage.value = `Updated credential ${updated.id}.`
+      stopEditing()
+      await refresh()
+    }
+  } finally {
+    savingEdit.value = false
+  }
+}
+
+watch(credSecretValue, () => { repositories.value = null })
+
+async function discoverRepositories() {
+  if (!activeProject.value?.id || !credSecretValue.value.trim()) return
+  const projectId = activeProject.value.id
+  const token = credSecretValue.value
+  loadingRepositories.value = true
+  try {
+    const found = await listGitHubRepositories(projectId, token)
+    if (credSecretValue.value === token && activeProject.value?.id === projectId) repositories.value = found
+  } finally {
+    loadingRepositories.value = false
+  }
+}
+
+function toggleRepository(repoID: number, selected: boolean) {
+  const id = String(repoID)
+  credTargets.value = selected
+    ? [...new Set([...credTargets.value, id])]
+    : credTargets.value.filter(target => target !== id)
+}
 
 // Event subscription form (disabled by default; independent opt-ins).
 const subRepoId = ref('')
-const subActors = ref('')
+const subActors = ref<string[]>([])
 const subEnabled = ref(false)
 const subAutoComment = ref(false)
 const subAllowFix = ref(false)
@@ -54,8 +197,8 @@ async function handleCreateSecret() {
       provider: credProvider.value.trim(),
       storage_mode: storageMode.value?.mode === 'local' ? 'local' : 'hosted',
       allowed_origins: [credOrigin.value.trim()],
-      allowed_targets: credTargets.value.split(',').map(s => s.trim()).filter(Boolean),
-      allowed_operations: credOperations.value.split(',').map(s => s.trim()).filter(Boolean),
+      allowed_targets: [...new Set(credTargets.value.map(s => s.trim()).filter(Boolean))],
+      allowed_operations: credOperations.value,
       secret_value: rawSecret,
     })
     if (created) {
@@ -86,7 +229,7 @@ async function handleSaveSubscription() {
       provider: 'github',
       repo_immutable_id: subRepoId.value.trim(),
       allowed_events: ['pull_request.opened', 'pull_request.synchronize', 'issue_comment.created'],
-      allowed_actors: subActors.value.split(',').map(s => s.trim()).filter(Boolean),
+      allowed_actors: [...new Set(subActors.value.map(s => s.trim()).filter(Boolean))],
       template_id: 'review.pr_evidence_audit',
       template_version: '1.0.0',
       enabled: subEnabled.value,
@@ -116,9 +259,9 @@ onMounted(refresh)
           Work
         </UButton>
         <div>
-          <h1 class="text-2xl font-semibold tracking-tight">Git Integrations, Vault &amp; Automation</h1>
+          <h1 class="text-2xl font-semibold tracking-tight">Work integrations</h1>
           <p class="text-sm text-muted">
-            Write-only encrypted credentials, branch protection policies, and opt-in webhook triggers.
+            Configure Git credentials and opt-in event automation for this project.
           </p>
         </div>
       </div>
@@ -144,13 +287,28 @@ onMounted(refresh)
       :title="statusMessage"
     />
 
-    <UAlert
-      color="info"
-      variant="subtle"
-      icon="i-lucide-lock"
-      title="Security &amp; Branch Protection Invariants"
-      description="Raw tokens stay inside the encrypted broker vault and are never sent to models, sandboxes, or browser responses. Direct pushes to main, master, default, and protected branches cannot be overridden. Configure GitHub branch rulesets requiring PRs with no agent bypass before enabling remote writes."
-    />
+    <nav aria-label="Work integration settings" class="flex flex-wrap gap-2 border-b border-default pb-3">
+      <UButton
+        v-for="section in sections"
+        :key="section.id"
+        :icon="section.icon"
+        :variant="activeSection === section.id ? 'solid' : 'ghost'"
+        :color="activeSection === section.id ? 'primary' : 'neutral'"
+        :aria-current="activeSection === section.id ? 'page' : undefined"
+        @click="selectSection(section.id)"
+      >
+        {{ section.label }}
+      </UButton>
+    </nav>
+
+    <template v-if="activeSection === 'git'">
+      <UAlert
+        color="info"
+        variant="subtle"
+        icon="i-lucide-lock"
+        title="Security &amp; Branch Protection Invariants"
+        description="Stored tokens stay inside the encrypted broker vault and are never sent to models, sandboxes, or browser responses. Repository discovery sends the entered token to GitHub once through this server. Direct pushes to main, master, default, and protected branches cannot be overridden. Configure GitHub branch rulesets requiring PRs with no agent bypass before enabling remote writes."
+      />
 
     <UCard>
       <template #header>
@@ -164,15 +322,9 @@ onMounted(refresh)
         <UFormField label="Canonical HTTPS Origin">
           <UInput v-model="credOrigin" placeholder="https://github.com" />
         </UFormField>
-        <UFormField label="Allowed Immutable Repository IDs (comma-separated)">
-          <UInput v-model="credTargets" placeholder="gh-repo-123456" />
-        </UFormField>
-        <UFormField label="Allowed Operations (comma-separated)">
-          <UInput v-model="credOperations" placeholder="git.repo.inspect, pr.review.create" />
-        </UFormField>
       </div>
 
-      <UFormField label="Secret Token (Write-Only — masked and cleared immediately on submit)" class="mt-4">
+      <UFormField label="Secret token (write-only)" description="Used to list accessible repositories and cleared immediately after saving." class="mt-4">
         <UInput
           v-model="credSecretValue"
           type="password"
@@ -181,11 +333,63 @@ onMounted(refresh)
         />
       </UFormField>
 
+      <div class="mt-4">
+        <div class="mb-4 flex flex-wrap items-center gap-3">
+          <UButton
+            icon="i-lucide-list"
+            variant="outline"
+            :loading="loadingRepositories"
+            :disabled="!activeProject?.id || !credSecretValue.trim() || credProvider.trim().toLowerCase() !== 'github' || credOrigin.trim() !== 'https://github.com'"
+            @click="discoverRepositories"
+          >
+            List repositories using token
+          </UButton>
+          <span class="text-xs text-muted">Select the repositories this credential can access before storing it.</span>
+        </div>
+        <div v-if="repositories !== null" class="mb-4 rounded-lg border border-default p-3">
+          <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <p class="text-sm font-medium">Repositories available to this token ({{ repositories.length }})</p>
+            <UInput v-model="repositorySearch" icon="i-lucide-search" placeholder="Filter repositories" aria-label="Filter repositories" size="sm" />
+          </div>
+          <p v-if="repositories.length === 0" class="text-sm text-muted">GitHub returned no accessible repositories for this token.</p>
+          <p v-else-if="visibleRepositories.length === 0" class="text-sm text-muted">No repositories match this filter.</p>
+          <div v-else class="max-h-72 space-y-2 overflow-y-auto">
+            <div v-for="repo in visibleRepositories" :key="repo.id" class="rounded-md border border-default p-2">
+              <UCheckbox
+                :model-value="credTargets.includes(String(repo.id))"
+                :label="repo.full_name"
+                :description="`${repo.private ? 'Private' : 'Public'} · GitHub ID ${repo.id}`"
+                @update:model-value="toggleRepository(repo.id, $event === true)"
+              />
+            </div>
+          </div>
+        </div>
+        <WorkEditableStringList
+          v-model="credTargets"
+          label="Allowed immutable repository IDs"
+          placeholder="GitHub numeric repository ID"
+          empty-message="No repository IDs added yet."
+        />
+      </div>
+
+      <fieldset class="mt-5 space-y-3">
+        <legend class="text-sm font-medium text-default">Allowed operations</legend>
+        <p class="text-xs text-muted">Choose the operations this credential may be used for. Write actions still require their own grants and approvals.</p>
+        <div v-for="operation in operationOptions" :key="operation.id" class="rounded-lg border border-default p-3">
+          <UCheckbox
+            :model-value="credOperations.includes(operation.id)"
+            :label="operation.label"
+            :description="`${operation.description} (${operation.id})`"
+            @update:model-value="toggleOperation(operation.id, $event === true)"
+          />
+        </div>
+      </fieldset>
+
       <div class="mt-4 flex justify-end">
         <UButton
           icon="i-lucide-key-round"
           :loading="savingSecret"
-          :disabled="!activeProject?.id || !credSecretValue.trim()"
+          :disabled="!activeProject?.id || !credSecretValue.trim() || credOperations.length === 0 || credTargets.every(target => !target.trim())"
           @click="handleCreateSecret"
         >
           Store Encrypted Credential
@@ -202,7 +406,8 @@ onMounted(refresh)
         No credentials configured for this project. Local read-only and suggest coding still work without Git credentials.
       </div>
       <div v-else class="divide-y divide-default">
-        <div v-for="sec in secrets" :key="sec.id" class="flex flex-wrap items-center justify-between gap-3 py-3">
+        <div v-for="sec in secrets" :key="sec.id" class="py-4">
+          <div class="flex flex-wrap items-start justify-between gap-3">
           <div class="space-y-1 text-sm">
             <div class="flex items-center gap-2">
               <span class="font-medium">{{ sec.provider }}</span>
@@ -213,25 +418,113 @@ onMounted(refresh)
                 {{ sec.storage_mode }} (v{{ sec.version }})
               </UBadge>
             </div>
-            <p class="text-xs text-muted">
-              ID: {{ sec.id }} · Origins: {{ sec.allowed_origins.join(', ') }} · Ops: {{ sec.allowed_operations.join(', ') }}
-            </p>
+            <p class="text-xs text-muted">ID: {{ sec.id }}</p>
+            <p class="text-xs text-muted">Origin and allowed repositories</p>
+            <div class="flex flex-wrap gap-1">
+              <UBadge v-for="origin in sec.allowed_origins" :key="origin" color="neutral" variant="subtle" size="xs">{{ origin }}</UBadge>
+              <UBadge v-for="target in sec.allowed_targets" :key="target" color="info" variant="subtle" size="xs">{{ target }}</UBadge>
+            </div>
+            <p class="text-xs text-muted">Allowed operations</p>
+            <div class="flex flex-wrap gap-1">
+              <UBadge v-for="operation in sec.allowed_operations" :key="operation" color="primary" variant="subtle" size="xs">{{ operation }}</UBadge>
+            </div>
           </div>
-          <UButton
-            v-if="sec.status === 'active'"
-            size="xs"
-            color="error"
-            variant="outline"
-            icon="i-lucide-ban"
-            @click="handleRevoke(sec.id)"
-          >
-            Revoke
-          </UButton>
+          <div v-if="sec.status === 'active'" class="flex gap-2">
+            <UButton size="xs" variant="outline" icon="i-lucide-pencil" @click="startEditing(sec)">Edit</UButton>
+            <UButton
+              size="xs"
+              color="error"
+              variant="outline"
+              icon="i-lucide-ban"
+              @click="handleRevoke(sec.id)"
+            >
+              Revoke
+            </UButton>
+          </div>
+          </div>
+
+          <div v-if="editingSecretId === sec.id" class="mt-4 space-y-4 rounded-lg border border-default bg-elevated p-4">
+            <div>
+              <h3 class="font-medium">Edit credential scope</h3>
+              <p class="text-xs text-muted">The current token stays encrypted. Enter a replacement token only if you want to rotate it or list its accessible repositories again.</p>
+            </div>
+            <WorkEditableStringList
+              v-model="editingOrigins"
+              label="Allowed HTTPS origins"
+              placeholder="https://github.com"
+              empty-message="Add at least one origin."
+            />
+            <UFormField label="Replacement token" description="Optional. Cleared after saving or if the request fails.">
+              <UInput v-model="editingToken" type="password" autocomplete="off" placeholder="Leave empty to keep the current token" />
+            </UFormField>
+            <UButton
+              v-if="sec.provider === 'github'"
+              variant="outline"
+              icon="i-lucide-list"
+              :loading="loadingEditRepositories"
+              :disabled="!editingToken.trim()"
+              @click="discoverEditRepositories"
+            >
+              List repositories using replacement token
+            </UButton>
+            <div v-if="editingRepositories !== null" class="rounded-lg border border-default p-3">
+              <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <p class="text-sm font-medium">Available repositories ({{ editingRepositories.length }})</p>
+                <UInput v-model="editingRepositorySearch" icon="i-lucide-search" placeholder="Filter repositories" aria-label="Filter repositories for credential edit" size="sm" />
+              </div>
+              <p v-if="editingRepositories.length === 0" class="text-sm text-muted">GitHub returned no accessible repositories.</p>
+              <p v-else-if="visibleEditRepositories.length === 0" class="text-sm text-muted">No repositories match this filter.</p>
+              <div v-else class="max-h-72 space-y-2 overflow-y-auto">
+                <div v-for="repo in visibleEditRepositories" :key="repo.id" class="rounded-md border border-default p-2">
+                  <UCheckbox
+                    :model-value="editingTargets.includes(String(repo.id))"
+                    :label="repo.full_name"
+                    :description="`${repo.private ? 'Private' : 'Public'} · GitHub ID ${repo.id}`"
+                    @update:model-value="toggleEditingRepository(repo.id, $event === true)"
+                  />
+                </div>
+              </div>
+            </div>
+            <WorkEditableStringList
+              v-model="editingTargets"
+              label="Allowed immutable repository IDs"
+              placeholder="GitHub numeric repository ID"
+              empty-message="Add at least one repository."
+            />
+            <fieldset class="space-y-3">
+              <legend class="text-sm font-medium text-default">Allowed operations</legend>
+              <div v-for="operation in operationOptions" :key="operation.id" class="rounded-lg border border-default p-3">
+                <UCheckbox
+                  :model-value="editingOperations.includes(operation.id)"
+                  :label="operation.label"
+                  :description="`${operation.description} (${operation.id})`"
+                  @update:model-value="toggleEditingOperation(operation.id, $event === true)"
+                />
+              </div>
+              <div v-if="otherEditingOperations.length" class="space-y-2">
+                <p class="text-xs text-muted">Other operations already on this credential</p>
+                <div v-for="operation in otherEditingOperations" :key="operation" class="flex items-center justify-between gap-2 rounded-lg border border-default p-2 text-sm">
+                  <span>{{ operation }}</span>
+                  <UButton size="xs" color="error" variant="ghost" icon="i-lucide-x" :aria-label="`Remove ${operation}`" @click="toggleEditingOperation(operation, false)" />
+                </div>
+              </div>
+            </fieldset>
+            <div class="flex justify-end gap-2">
+              <UButton variant="ghost" color="neutral" @click="stopEditing">Cancel</UButton>
+              <UButton
+                icon="i-lucide-save"
+                :loading="savingEdit"
+                :disabled="editingOrigins.every(item => !item.trim()) || editingTargets.every(item => !item.trim()) || editingOperations.length === 0"
+                @click="handleUpdateSecret"
+              >Save credential</UButton>
+            </div>
+          </div>
         </div>
       </div>
     </UCard>
+    </template>
 
-    <UCard>
+    <UCard v-else>
       <template #header>
         <h2 class="text-base font-medium">Webhook Event Automation (Opt-In, Disabled by Default)</h2>
       </template>
@@ -249,9 +542,15 @@ onMounted(refresh)
         <UFormField label="Immutable Repository ID">
           <UInput v-model="subRepoId" placeholder="gh-repo-123456" />
         </UFormField>
-        <UFormField label="Allowed GitHub Actors (comma-separated)">
-          <UInput v-model="subActors" placeholder="alice, bob" />
-        </UFormField>
+      </div>
+
+      <div class="mt-4">
+        <WorkEditableStringList
+          v-model="subActors"
+          label="Allowed GitHub actors"
+          placeholder="GitHub username"
+          empty-message="No actor filter: events from any GitHub sender may be accepted."
+        />
       </div>
 
       <UFormField label="Webhook HMAC-SHA256 Secret (Write-Only)" class="mt-4">
@@ -277,8 +576,13 @@ onMounted(refresh)
 
       <div v-if="subscriptions.length > 0" class="mt-6 border-t border-default pt-4 space-y-2">
         <h3 class="text-xs font-medium uppercase text-muted">Active &amp; Saved Subscriptions</h3>
-        <div v-for="sub in subscriptions" :key="sub.id" class="flex items-center justify-between text-xs">
-          <span>{{ sub.id }} · repo={{ sub.repo_immutable_id }} · template={{ sub.template_id }}</span>
+        <div v-for="sub in subscriptions" :key="sub.id" class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="space-y-1">
+            <span>{{ sub.id }} · repo={{ sub.repo_immutable_id }} · template={{ sub.template_id }}</span>
+            <div class="flex flex-wrap gap-1">
+              <UBadge v-for="actor in sub.allowed_actors || []" :key="actor" color="neutral" variant="subtle" size="xs">{{ actor }}</UBadge>
+            </div>
+          </div>
           <UBadge :color="sub.enabled ? 'success' : 'neutral'" variant="subtle" size="xs">
             {{ sub.enabled ? 'Enabled' : 'Disabled' }}
           </UBadge>

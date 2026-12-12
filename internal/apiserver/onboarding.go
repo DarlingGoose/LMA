@@ -63,18 +63,18 @@ var validOnboardingFeatures = map[string]struct{}{
 }
 
 type OnboardingState struct {
-	UserID              string           `json:"user_id"`
-	Version             int              `json:"version"`
-	Status              OnboardingStatus `json:"status"`
-	CurrentStep         string           `json:"current_step"`
-	CompletedSteps      []string         `json:"completed_steps"`
-	SkippedSteps        []string         `json:"skipped_steps"`
-	SelectedFeatures    []string         `json:"selected_features"`
-	GuideEligible       bool             `json:"guide_eligible"`
-	EligibleForAutoPrompt bool           `json:"eligible_for_auto_prompt"`
-	Revision            int64            `json:"revision"`
-	UpdatedAt           time.Time        `json:"updated_at"`
-	CompletedAt         *time.Time       `json:"completed_at,omitempty"`
+	UserID                string           `json:"user_id"`
+	Version               int              `json:"version"`
+	Status                OnboardingStatus `json:"status"`
+	CurrentStep           string           `json:"current_step"`
+	CompletedSteps        []string         `json:"completed_steps"`
+	SkippedSteps          []string         `json:"skipped_steps"`
+	SelectedFeatures      []string         `json:"selected_features"`
+	GuideEligible         bool             `json:"guide_eligible"`
+	EligibleForAutoPrompt bool             `json:"eligible_for_auto_prompt"`
+	Revision              int64            `json:"revision"`
+	UpdatedAt             time.Time        `json:"updated_at"`
+	CompletedAt           *time.Time       `json:"completed_at,omitempty"`
 }
 
 type UserStartPage string
@@ -213,7 +213,7 @@ func MigrateOnboardingState(ctx context.Context, db *sql.DB) error {
 
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS lma_user_ui_preferences (
 		user_id CHAR(36) PRIMARY KEY,
-		start_page VARCHAR(32) NOT NULL DEFAULT 'chat',
+		start_page VARCHAR(32) NOT NULL DEFAULT 'overview',
 		updated_at DATETIME(6) NOT NULL
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`); err != nil {
 		return fmt.Errorf("migrate user ui preferences table: %w", err)
@@ -773,7 +773,7 @@ func (s OnboardingService) updateRowOptimistic(
 	return s.queryState(ctx, userID)
 }
 
-// GetUIPreferences loads the user's account-level UI preferences (defaults to start_page="chat").
+// GetUIPreferences loads the user's account-level UI preferences (defaults to start_page="overview").
 func (s OnboardingService) GetUIPreferences(ctx context.Context, userID string) (UserUIPreferences, error) {
 	var (
 		startPage string
@@ -781,13 +781,13 @@ func (s OnboardingService) GetUIPreferences(ctx context.Context, userID string) 
 	)
 	err := s.DB.QueryRowContext(ctx, `SELECT start_page, updated_at FROM lma_user_ui_preferences WHERE user_id = ?`, userID).Scan(&startPage, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return UserUIPreferences{StartPage: StartPageChat}, nil
+		return UserUIPreferences{StartPage: StartPageOverview}, nil
 	}
 	if err != nil {
 		return UserUIPreferences{}, err
 	}
 	if !IsValidStartPage(startPage) {
-		startPage = string(StartPageChat)
+		startPage = string(StartPageOverview)
 	}
 	t := updatedAt.UTC()
 	return UserUIPreferences{StartPage: UserStartPage(startPage), UpdatedAt: &t}, nil

@@ -91,7 +91,7 @@ describe('ONB-03/04/07 redirect sanitization & post-auth routing', () => {
       '/devices',
     )
 
-    // Returning user default is Chat ("/").
+    // An explicit Chat preference still opens Chat.
     assert.equal(
       resolvePostAuthDestination({
         onboardingEligible: false,
@@ -99,5 +99,6 @@ describe('ONB-03/04/07 redirect sanitization & post-auth routing', () => {
       }),
       '/',
     )
+    assert.equal(resolvePostAuthDestination({ onboardingEligible: false }), '/overview')
   })
 })

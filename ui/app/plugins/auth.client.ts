@@ -31,6 +31,6 @@ export default defineNuxtPlugin(async () => {
     })
   } else if (user.value && isLoginPage) {
     const safeRedirect = sanitizePostAuthRedirect(route.query.redirect)
-    await navigateTo(safeRedirect || '/')
+    await navigateTo(safeRedirect || '/overview')
   }
 })

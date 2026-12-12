@@ -801,6 +801,13 @@ onMounted(() => {
       </div>
       <div class="flex items-center gap-2">
         <UButton
+          to="/widgets"
+          icon="i-lucide-panels-top-left"
+          color="neutral"
+          variant="outline"
+          label="View installed"
+        />
+        <UButton
           icon="i-lucide-file-text"
           color="neutral"
           variant="outline"

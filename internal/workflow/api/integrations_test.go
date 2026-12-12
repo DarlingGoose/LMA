@@ -33,6 +33,7 @@ func TestIntegrationsSecretsWriteOnlyAndWebhookEndpoints(t *testing.T) {
 	r := mux.NewRouter()
 	r.HandleFunc("/v1/projects/{projectId}/secrets", svc.HandleListSecrets).Methods(http.MethodGet)
 	r.HandleFunc("/v1/projects/{projectId}/secrets", svc.HandleCreateSecret).Methods(http.MethodPost)
+	r.HandleFunc("/v1/projects/{projectId}/secrets/{secretId}", svc.HandleUpdateSecret).Methods(http.MethodPut)
 	r.HandleFunc("/v1/projects/{projectId}/secrets/{secretId}", svc.HandleRevokeSecret).Methods(http.MethodDelete)
 	r.HandleFunc("/v1/projects/{projectId}/event-subscriptions", svc.HandleListEventSubscriptions).Methods(http.MethodGet)
 	r.HandleFunc("/v1/projects/{projectId}/event-subscriptions", svc.HandleUpsertEventSubscription).Methods(http.MethodPost)
@@ -63,6 +64,23 @@ func TestIntegrationsSecretsWriteOnlyAndWebhookEndpoints(t *testing.T) {
 	r.ServeHTTP(recList, reqList)
 	if recList.Code != http.StatusOK || strings.Contains(recList.Body.String(), canary) || !strings.Contains(recList.Body.String(), created.Secret.ID) {
 		t.Fatalf("unexpected list secrets response: %d %s", recList.Code, recList.Body.String())
+	}
+
+	// Editing scope preserves write-only token handling and rejects stale saves.
+	updateBody := `{"expected_version":1,"allowed_origins":["https://github.com"],"allowed_targets":["repo-2"],"allowed_operations":["git.pr.snapshot"]}`
+	updateReq := httptest.NewRequest(http.MethodPut, "/v1/projects/proj-1/secrets/"+created.Secret.ID, bytes.NewBufferString(updateBody))
+	updateReq.Header.Set("X-Test-User", "user-1")
+	updateRec := httptest.NewRecorder()
+	r.ServeHTTP(updateRec, updateReq)
+	if updateRec.Code != http.StatusOK || strings.Contains(updateRec.Body.String(), canary) || !strings.Contains(updateRec.Body.String(), `"version":2`) {
+		t.Fatalf("unexpected update response: %d %s", updateRec.Code, updateRec.Body.String())
+	}
+	staleReq := httptest.NewRequest(http.MethodPut, "/v1/projects/proj-1/secrets/"+created.Secret.ID, bytes.NewBufferString(updateBody))
+	staleReq.Header.Set("X-Test-User", "user-1")
+	staleRec := httptest.NewRecorder()
+	r.ServeHTTP(staleRec, staleReq)
+	if staleRec.Code != http.StatusConflict {
+		t.Fatalf("expected stale update conflict, got %d %s", staleRec.Code, staleRec.Body.String())
 	}
 
 	// 3. Revoke secret.

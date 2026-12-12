@@ -106,6 +106,42 @@ tools:
 	}
 }
 
+func TestListInstalledSummariesIncludesDisabledToolDeclarations(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `version: 1
+id: local_tools
+name: Local Tools
+description: Tools kept on this device
+kind: command
+enabled: false
+tools:
+  - name: inspect
+    description: Read a local status value
+    command: echo
+    args: [status]
+    read_only: true
+  - name: change
+    description: Change a local setting
+    command: echo
+    args: [change]
+    require_confirmation: true
+`
+	if err := os.WriteFile(filepath.Join(dir, "local_tools.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	summaries := ListInstalledSummaries(dir)
+	if len(summaries) != 1 {
+		t.Fatalf("expected one installed summary, got %d", len(summaries))
+	}
+	got := summaries[0]
+	if got.Enabled || got.Description != "Tools kept on this device" || len(got.Tools) != 2 {
+		t.Fatalf("disabled plugin metadata missing: %+v", got)
+	}
+	if got.Tools[0].Name != "inspect" || !got.Tools[0].ReadOnly || got.Tools[1].Name != "change" || !got.Tools[1].RequireConfirmation {
+		t.Fatalf("tool declarations missing from installed summary: %+v", got.Tools)
+	}
+}
+
 func TestCommandRunnerSafeArgvAndEnumEnforcement(t *testing.T) {
 	p := Plugin{
 		Version: SchemaVersion,

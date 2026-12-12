@@ -11,8 +11,17 @@ const { reset: resetWorkflow } = useWorkflow()
 const { recordLastVisited, reset: resetUserPrefs } = useUserPreferences()
 
 const mobileNavOpen = ref(false)
+const sidebarPreference = ref<boolean | null>(null)
+const sidebarCollapsed = computed(() => sidebarPreference.value ?? route.path === '/')
 
-const primaryNavItems = [
+function toggleSidebar() {
+  sidebarPreference.value = !sidebarCollapsed.value
+  try {
+    localStorage.setItem('lma-navigation-collapsed', String(sidebarPreference.value))
+  } catch { /* Navigation still works when local storage is unavailable. */ }
+}
+
+const mainNavItems = [
   { label: 'Overview', to: '/overview', icon: 'i-lucide-layout-dashboard' },
   { label: 'Chat', to: '/', icon: 'i-lucide-message-square' },
   { label: 'Work', to: '/work', icon: 'i-lucide-workflow' },
@@ -24,18 +33,19 @@ const primaryNavItems = [
 const toolNavItems = [
   { label: 'MCP servers & tools', to: '/mcp', icon: 'i-lucide-wrench' },
   { label: 'Plugin Store', to: '/plugins', icon: 'i-lucide-blocks' },
+  { label: 'Installed', to: '/widgets', icon: 'i-lucide-panels-top-left' },
 ]
 
-const moreNavItems = [
+const insightNavItems = [
   { label: 'Usage & Stats', to: '/stats', icon: 'i-lucide-bar-chart-3' },
-  { label: 'Settings', to: '/settings', icon: 'i-lucide-settings' },
   { label: 'Docs & guides', to: '/doc', icon: 'i-lucide-book-open' },
 ]
 
-const toolMenuItems = [toolNavItems]
-const moreMenuItems = [moreNavItems]
-const isToolsActive = computed(() => toolNavItems.some(item => isNavActive(item.to)))
-const isMoreActive = computed(() => moreNavItems.some(item => isNavActive(item.to)))
+const workNavItems = [
+  { label: 'Runs', to: '/work', icon: 'i-lucide-list' },
+  { label: 'Templates & Builder', to: '/work/templates', icon: 'i-lucide-blocks' },
+  { label: 'Integrations & Vault', to: '/work/integrations', icon: 'i-lucide-key-round' },
+]
 
 function isNavActive(to: string): boolean {
   if (to === '/work') {
@@ -56,13 +66,10 @@ const accountMenuItems = computed(() => [
   ],
   [
     { label: 'Setup guide', icon: 'i-lucide-rocket', to: '/onboarding' },
-    { label: 'Overview', icon: 'i-lucide-layout-dashboard', to: '/overview' },
-    { label: 'Usage & Stats', icon: 'i-lucide-bar-chart-3', to: '/stats' },
     { label: 'Settings', icon: 'i-lucide-settings', to: '/settings' },
     { label: 'Custom instructions', icon: 'i-lucide-sliders-horizontal', to: '/settings?tab=instructions' },
     { label: 'Sharing & Apps', icon: 'i-lucide-share-2', to: '/settings?tab=sharing' },
     { label: 'Theme & Appearance', icon: 'i-lucide-palette', to: '/settings?tab=appearance' },
-    { label: 'Docs & guides', icon: 'i-lucide-book-open', to: '/doc' },
     { label: 'GitHub', icon: 'i-lucide-github', to: GITHUB_REPO_URL, target: '_blank' },
   ],
   [
@@ -92,6 +99,10 @@ async function initAuthenticatedState() {
 }
 
 onMounted(async () => {
+  try {
+    const saved = localStorage.getItem('lma-navigation-collapsed')
+    if (saved === 'true' || saved === 'false') sidebarPreference.value = saved === 'true'
+  } catch { /* Use the route default. */ }
   await initAuthenticatedState()
   if (user.value?.id) {
     recordLastVisited(user.value.id, route.fullPath)
@@ -138,8 +149,7 @@ watch(() => route.fullPath, (fullPath) => {
   <div class="min-h-screen flex flex-col bg-default text-default">
     <header class="sticky top-0 z-40 h-14 border-b border-muted bg-elevated/95 backdrop-blur">
       <div class="h-full w-full px-3 sm:px-5 flex items-center justify-between gap-2">
-        <!-- Left: mobile menu + brand + primary navigation -->
-        <div class="flex items-center gap-2 sm:gap-4 min-w-0">
+        <div class="flex min-w-0 items-center gap-2 sm:gap-3">
           <UButton
             class="lg:hidden"
             icon="i-lucide-menu"
@@ -149,75 +159,30 @@ watch(() => route.fullPath, (fullPath) => {
             aria-label="Open navigation menu"
             @click="mobileNavOpen = true"
           />
+          <UButton
+            class="hidden lg:inline-flex"
+            :icon="sidebarCollapsed ? 'i-lucide-panel-left-open' : 'i-lucide-panel-left-close'"
+            color="neutral"
+            variant="ghost"
+            size="sm"
+            :aria-label="sidebarCollapsed ? 'Expand navigation sidebar' : 'Collapse navigation sidebar'"
+            :aria-expanded="!sidebarCollapsed"
+            aria-controls="app-navigation"
+            @click="toggleSidebar"
+          />
 
           <NuxtLink
             to="/"
-            class="flex items-center gap-2 focus-visible:outline-2 focus-visible:outline-primary rounded-md"
+            class="min-w-0 rounded-md focus-visible:outline-2 focus-visible:outline-primary"
+            aria-label="Local Model Anywhere home"
           >
             <BrandMark size="sm" show-wordmark />
           </NuxtLink>
-
-          <nav class="hidden lg:flex items-center gap-1" aria-label="Main navigation">
-            <UButton
-              v-for="item in primaryNavItems"
-              :key="item.to"
-              :to="item.to"
-              :icon="item.icon"
-              :label="item.label"
-              size="sm"
-              :color="isNavActive(item.to) ? 'primary' : 'neutral'"
-              :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
-            />
-            <UDropdownMenu :items="toolMenuItems">
-              <UButton
-                icon="i-lucide-wrench"
-                label="Tools"
-                trailing-icon="i-lucide-chevron-down"
-                size="sm"
-                :color="isToolsActive ? 'primary' : 'neutral'"
-                :variant="isToolsActive ? 'soft' : 'ghost'"
-              />
-            </UDropdownMenu>
-            <UDropdownMenu :items="moreMenuItems">
-              <UButton
-                icon="i-lucide-ellipsis"
-                label="More"
-                trailing-icon="i-lucide-chevron-down"
-                size="sm"
-                :color="isMoreActive ? 'primary' : 'neutral'"
-                :variant="isMoreActive ? 'soft' : 'ghost'"
-              />
-            </UDropdownMenu>
-          </nav>
         </div>
 
-        <!-- Right: storage badge, compact connector activity indicator, account -->
-        <div class="flex items-center gap-2 shrink-0">
-          <NuxtLink
-            v-if="storageMode"
-            to="/settings?tab=storage"
-            class="hidden md:inline-flex"
-            aria-label="Data storage mode status"
-          >
-            <UBadge
-              :color="isLocalOffline ? 'warning' : (storageMode.mode === 'local' ? 'primary' : 'neutral')"
-              variant="soft"
-              size="sm"
-              class="gap-1"
-            >
-              <UIcon :name="storageMode.mode === 'local' ? 'i-lucide-hard-drive' : 'i-lucide-cloud'" class="size-3.5" />
-              <span>
-                {{ storageMode.mode === 'local'
-                  ? (storageMode.online ? 'Local store' : 'Local offline · Unsaved')
-                  : 'Hosted store' }}
-              </span>
-            </UBadge>
-          </NuxtLink>
-
+        <div class="flex shrink-0 items-center gap-1 sm:gap-2">
           <NotificationsPopover />
-
           <ConnectorActivityIndicator />
-
           <UDropdownMenu v-if="user" :items="accountMenuItems">
             <UButton
               color="neutral"
@@ -234,21 +199,104 @@ watch(() => route.fullPath, (fullPath) => {
       </div>
     </header>
 
-    <!-- Mobile slideover navigation -->
+    <div class="flex min-w-0 flex-1 items-stretch">
+      <aside
+        id="app-navigation"
+        class="sticky top-14 hidden h-[calc(100dvh-3.5rem)] shrink-0 flex-col border-r border-muted bg-elevated/60 transition-[width] duration-200 lg:flex"
+        :class="sidebarCollapsed ? 'w-16' : 'w-56 xl:w-60'"
+        aria-label="App navigation"
+      >
+        <nav class="min-h-0 flex-1 space-y-5 overflow-y-auto px-2 py-4" aria-label="Main navigation">
+          <div class="space-y-1">
+            <p v-if="!sidebarCollapsed" class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Main</p>
+            <template v-for="item in mainNavItems" :key="item.to">
+              <UTooltip v-if="sidebarCollapsed" :text="item.label" :content="{ side: 'right' }">
+                <UButton
+                  :to="item.to"
+                  :icon="item.icon"
+                  :aria-label="item.label"
+                  :aria-current="isNavActive(item.to) ? 'page' : undefined"
+                  class="w-full justify-center"
+                  size="sm"
+                  :color="isNavActive(item.to) ? 'primary' : 'neutral'"
+                  :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
+                />
+              </UTooltip>
+              <UButton
+                v-else
+                :to="item.to"
+                :icon="item.icon"
+                :label="item.label"
+                :aria-current="isNavActive(item.to) ? 'page' : undefined"
+                class="w-full justify-start"
+                size="sm"
+                :color="isNavActive(item.to) ? 'primary' : 'neutral'"
+                :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
+              />
+              <div v-if="item.to === '/work' && isNavActive('/work') && !sidebarCollapsed" class="space-y-0.5 border-l border-muted ml-5 pl-2">
+                <UButton
+                  v-for="subItem in workNavItems"
+                  :key="subItem.to"
+                  :to="subItem.to"
+                  :label="subItem.label"
+                  :aria-current="route.path === subItem.to ? 'page' : undefined"
+                  class="w-full justify-start text-xs"
+                  size="xs"
+                  :color="route.path === subItem.to ? 'primary' : 'neutral'"
+                  :variant="route.path === subItem.to ? 'soft' : 'ghost'"
+                />
+              </div>
+            </template>
+          </div>
+
+          <div class="space-y-1 border-t border-muted pt-4">
+            <p v-if="!sidebarCollapsed" class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Tools</p>
+            <template v-for="item in toolNavItems" :key="item.to">
+              <UTooltip v-if="sidebarCollapsed" :text="item.label" :content="{ side: 'right' }">
+                <UButton :to="item.to" :icon="item.icon" :aria-label="item.label" :aria-current="isNavActive(item.to) ? 'page' : undefined" class="w-full justify-center" size="sm" :color="isNavActive(item.to) ? 'primary' : 'neutral'" :variant="isNavActive(item.to) ? 'soft' : 'ghost'" />
+              </UTooltip>
+              <UButton v-else :to="item.to" :icon="item.icon" :label="item.label" :aria-current="isNavActive(item.to) ? 'page' : undefined" class="w-full justify-start" size="sm" :color="isNavActive(item.to) ? 'primary' : 'neutral'" :variant="isNavActive(item.to) ? 'soft' : 'ghost'" />
+            </template>
+          </div>
+
+          <div class="space-y-1 border-t border-muted pt-4">
+            <p v-if="!sidebarCollapsed" class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Explore</p>
+            <template v-for="item in insightNavItems" :key="item.to">
+              <UTooltip v-if="sidebarCollapsed" :text="item.label" :content="{ side: 'right' }">
+                <UButton :to="item.to" :icon="item.icon" :aria-label="item.label" :aria-current="isNavActive(item.to) ? 'page' : undefined" class="w-full justify-center" size="sm" :color="isNavActive(item.to) ? 'primary' : 'neutral'" :variant="isNavActive(item.to) ? 'soft' : 'ghost'" />
+              </UTooltip>
+              <UButton v-else :to="item.to" :icon="item.icon" :label="item.label" :aria-current="isNavActive(item.to) ? 'page' : undefined" class="w-full justify-start" size="sm" :color="isNavActive(item.to) ? 'primary' : 'neutral'" :variant="isNavActive(item.to) ? 'soft' : 'ghost'" />
+            </template>
+          </div>
+        </nav>
+
+        <NuxtLink
+          v-if="storageMode"
+          to="/settings?tab=storage"
+          class="flex items-center gap-2 border-t border-muted px-4 py-3 text-xs text-muted hover:text-default"
+          :class="sidebarCollapsed ? 'justify-center' : ''"
+          :aria-label="`Storage: ${storageMode.mode === 'local' ? (isLocalOffline ? 'Local offline' : 'Local') : 'Hosted'}`"
+          :title="sidebarCollapsed ? 'Storage settings' : undefined"
+        >
+          <UIcon :name="storageMode.mode === 'local' ? 'i-lucide-hard-drive' : 'i-lucide-cloud'" class="size-4 shrink-0" />
+          <span v-if="!sidebarCollapsed" class="truncate">{{ storageMode.mode === 'local' ? (isLocalOffline ? 'Local offline' : 'Local storage') : 'Hosted storage' }}</span>
+        </NuxtLink>
+      </aside>
+
+      <main class="min-w-0 flex min-h-0 flex-1 flex-col">
+        <slot />
+      </main>
+    </div>
+
     <USlideover v-model:open="mobileNavOpen" side="left" title="Navigation">
       <template #body>
         <nav class="flex flex-col gap-1.5" aria-label="Mobile navigation">
-          <UButton
-            v-for="item in primaryNavItems"
-            :key="item.to"
-            :to="item.to"
-            :icon="item.icon"
-            :label="item.label"
-            block
-            class="justify-start"
-            :color="isNavActive(item.to) ? 'primary' : 'neutral'"
-            :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
-          />
+          <template v-for="item in mainNavItems" :key="item.to">
+            <UButton :to="item.to" :icon="item.icon" :label="item.label" :aria-current="isNavActive(item.to) ? 'page' : undefined" block class="justify-start" :color="isNavActive(item.to) ? 'primary' : 'neutral'" :variant="isNavActive(item.to) ? 'soft' : 'ghost'" />
+            <div v-if="item.to === '/work' && isNavActive('/work')" class="ml-5 space-y-1 border-l border-muted pl-2">
+              <UButton v-for="subItem in workNavItems" :key="subItem.to" :to="subItem.to" :label="subItem.label" :aria-current="route.path === subItem.to ? 'page' : undefined" block class="justify-start" size="xs" :color="route.path === subItem.to ? 'primary' : 'neutral'" :variant="route.path === subItem.to ? 'soft' : 'ghost'" />
+            </div>
+          </template>
           <div class="pt-3 mt-2 border-t border-muted space-y-1.5">
             <p class="px-2 text-xs font-semibold text-muted">Tools</p>
             <UButton
@@ -264,9 +312,9 @@ watch(() => route.fullPath, (fullPath) => {
             />
           </div>
           <div class="pt-3 mt-2 border-t border-muted space-y-1.5">
-            <p class="px-2 text-xs font-semibold text-muted">More</p>
+            <p class="px-2 text-xs font-semibold text-muted">Explore</p>
             <UButton
-              v-for="item in moreNavItems"
+              v-for="item in insightNavItems"
               :key="item.to"
               :to="item.to"
               :icon="item.icon"
@@ -277,12 +325,12 @@ watch(() => route.fullPath, (fullPath) => {
               :variant="isNavActive(item.to) ? 'soft' : 'ghost'"
             />
           </div>
+          <NuxtLink v-if="storageMode" to="/settings?tab=storage" class="mt-3 flex items-center gap-2 border-t border-muted px-3 pt-4 text-xs text-muted">
+            <UIcon :name="storageMode.mode === 'local' ? 'i-lucide-hard-drive' : 'i-lucide-cloud'" class="size-4" />
+            {{ storageMode.mode === 'local' ? (isLocalOffline ? 'Local storage offline' : 'Local storage') : 'Hosted storage' }}
+          </NuxtLink>
         </nav>
       </template>
     </USlideover>
-
-    <main class="flex-1 flex flex-col min-h-0">
-      <slot />
-    </main>
   </div>
 </template>

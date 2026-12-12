@@ -12,8 +12,8 @@ import (
 func TestWorkEndpointsAdvertiseCapabilities(t *testing.T) {
 	svc := workflowapi.NewService(workflowapi.ServiceConfig{Enabled: true})
 	eps := workEndpoints(svc)
-	if len(eps) != 18 {
-		t.Fatalf("expected 18 work endpoints, got %d", len(eps))
+	if len(eps) != 21 {
+		t.Fatalf("expected 21 work endpoints, got %d", len(eps))
 	}
 
 	var foundCap bool

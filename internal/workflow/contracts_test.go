@@ -293,6 +293,20 @@ func TestFailClosedValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("invalid_context_allocation", func(t *testing.T) {
+		bad := run
+		bad.Snapshot.ContextMode = "fixed"
+		bad.Snapshot.ContextMaxTokens = 200000
+		if err := bad.Validate(); workflow.CodeOf(err) != workflow.ErrCodeInvalidContract {
+			t.Fatalf("expected invalid context size, got %v", err)
+		}
+		bad = run
+		bad.Snapshot.ContextMode = "unlimited"
+		if err := bad.Validate(); workflow.CodeOf(err) != workflow.ErrCodeInvalidContract {
+			t.Fatalf("expected invalid context mode, got %v", err)
+		}
+	})
+
 	t.Run("unknown_task_kind", func(t *testing.T) {
 		badPlan := plan
 		badPlan.Tasks = append([]workflow.TaskSpec(nil), plan.Tasks...)

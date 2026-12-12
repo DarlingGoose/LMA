@@ -195,8 +195,8 @@ func TestOnboardingAPIAndMigrationIntegration(t *testing.T) {
 	}
 	var prefs UserUIPreferences
 	_ = json.Unmarshal(body, &prefs)
-	if prefs.StartPage != StartPageChat {
-		t.Fatalf("default start_page = %q, want chat", prefs.StartPage)
+	if prefs.StartPage != StartPageOverview {
+		t.Fatalf("default start_page = %q, want overview", prefs.StartPage)
 	}
 	resp, body = doOnboardingJSON(t, aliceClient, http.MethodPatch, base+"/v1/user/preferences", map[string]any{
 		"start_page": "overview",

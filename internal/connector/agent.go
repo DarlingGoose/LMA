@@ -398,6 +398,7 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 			AllowRemoteEdit:       !a.cfg.DisableRemotePluginEdit,
 			AllowRemoteConfigEdit: a.cfg.AllowRemoteConfigEdit,
 			Installed:             plugins.ListInstalledSummaries(a.cfg.PluginsDir),
+			Widgets:               a.cfg.PluginRunner.WidgetSummaries(),
 			Skills:                plugins.CollectLocalSkills(a.cfg.PluginsDir, a.cfg.SkillsDir, a.log),
 		}
 	}

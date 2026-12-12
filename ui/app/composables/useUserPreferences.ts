@@ -8,7 +8,7 @@ function lastVisitedStorageKey(userId: string): string {
 export function useUserPreferences() {
   const api = useApi()
   const prefs = useState<UserUIPreferences>('lma-user-ui-prefs', () => ({
-    start_page: 'chat',
+    start_page: 'overview',
   }))
   const loaded = useState<boolean>('lma-user-ui-prefs-loaded', () => false)
   const loading = useState<boolean>('lma-user-ui-prefs-loading', () => false)
@@ -75,7 +75,7 @@ export function useUserPreferences() {
   }
 
   function reset() {
-    prefs.value = { start_page: 'chat' }
+    prefs.value = { start_page: 'overview' }
     loaded.value = false
     loading.value = false
     saving.value = false

@@ -74,6 +74,20 @@ type CreateSecretRequest struct {
 	SecretBytes        []byte
 }
 
+// UpdateSecretRequest changes the scope of an active credential and optionally
+// replaces its token. ExpectedVersion prevents stale settings from overwriting
+// a newer edit or rotation.
+type UpdateSecretRequest struct {
+	ProjectID         string
+	OwnerPrincipalID  string
+	SecretID          string
+	ExpectedVersion   int
+	AllowedOrigins    []string
+	AllowedTargets    []string
+	AllowedOperations []string
+	NewSecretBytes    []byte
+}
+
 type vaultRecord struct {
 	Meta       SecretMetadata
 	Nonce      []byte
@@ -150,11 +164,11 @@ func (k *KeyRing) get(version string) ([]byte, error) {
 // owner, and storage host (local connector vs hosted). Local secrets never fall
 // back to hosted storage when their connector is offline.
 type SecretVault struct {
-	mu           sync.Mutex
-	keyRing      *KeyRing
-	records      map[string]*vaultRecord
-	localOnline  map[string]bool // connectorID -> online (defaults true if unset unless marked offline)
-	clock        workflow.Clock
+	mu          sync.Mutex
+	keyRing     *KeyRing
+	records     map[string]*vaultRecord
+	localOnline map[string]bool // connectorID -> online (defaults true if unset unless marked offline)
+	clock       workflow.Clock
 }
 
 // NewSecretVault creates a generic encrypted SecretVault.
@@ -280,6 +294,79 @@ func (v *SecretVault) Rotate(projectID, ownerPrincipalID, secretID string, newSe
 	rec.Nonce = nonce
 	rec.Ciphertext = ct
 	return cloneMeta(rec.Meta), nil
+}
+
+// Update changes an active credential's policy without exposing its token.
+// Re-encryption and metadata replacement are committed together under the lock.
+func (v *SecretVault) Update(req UpdateSecretRequest) (SecretMetadata, error) {
+	origins := normalizeSlice(req.AllowedOrigins)
+	targets := normalizeSlice(req.AllowedTargets)
+	operations := normalizeSlice(req.AllowedOperations)
+	if req.ExpectedVersion < 1 || len(origins) == 0 || len(targets) == 0 || len(operations) == 0 {
+		return SecretMetadata{}, workflow.FieldError(workflow.ErrCodeInvalidArguments, "secret", "version, origin, repository, and operation are required")
+	}
+	for i, origin := range origins {
+		canonical, err := ValidateCanonicalOrigin(origin)
+		if err != nil {
+			return SecretMetadata{}, err
+		}
+		origins[i] = canonical
+	}
+	origins = normalizeSlice(origins)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	rec, err := v.lookupOwnerLocked(req.ProjectID, req.OwnerPrincipalID, req.SecretID)
+	if err != nil {
+		return SecretMetadata{}, err
+	}
+	if rec.Meta.Status != SecretStatusActive || (rec.Meta.ExpiresAt != nil && v.clock.Now().UTC().After(*rec.Meta.ExpiresAt)) {
+		return SecretMetadata{}, workflow.NewError(workflow.ErrCodeForbidden, "only active credentials can be edited")
+	}
+	if rec.Meta.Version != req.ExpectedVersion {
+		return SecretMetadata{}, workflow.NewError(workflow.ErrCodeConflict, "credential changed; reload before editing")
+	}
+	if err := v.checkStorageHostLocked(rec.Meta.StorageMode, rec.Meta.StorageConnectorID); err != nil {
+		return SecretMetadata{}, err
+	}
+	oldKey, err := v.keyRing.get(rec.Meta.KeyVersion)
+	if err != nil {
+		return SecretMetadata{}, err
+	}
+	plain, err := openWithAAD(oldKey, rec.Nonce, rec.Ciphertext, buildAAD(rec.Meta))
+	if err != nil {
+		return SecretMetadata{}, workflow.WrapError(workflow.ErrCodeValidationFailed, "secret ciphertext authentication failed", err)
+	}
+	defer func() {
+		for i := range plain {
+			plain[i] = 0
+		}
+	}()
+	if len(req.NewSecretBytes) > 0 {
+		for i := range plain {
+			plain[i] = 0
+		}
+		plain = append([]byte(nil), req.NewSecretBytes...)
+	}
+	keyVersion, newKey, err := v.keyRing.active()
+	if err != nil {
+		return SecretMetadata{}, err
+	}
+	next := cloneMeta(rec.Meta)
+	next.AllowedOrigins = origins
+	next.AllowedTargets = targets
+	next.AllowedOperations = operations
+	next.Version++
+	next.PolicyVersion++
+	next.KeyVersion = keyVersion
+	next.UpdatedAt = v.clock.Now().UTC()
+	nonce, ciphertext, err := sealWithAAD(newKey, plain, buildAAD(next))
+	if err != nil {
+		return SecretMetadata{}, err
+	}
+	rec.Meta = next
+	rec.Nonce = nonce
+	rec.Ciphertext = ciphertext
+	return cloneMeta(next), nil
 }
 
 // Revoke permanently invalidates a credential and wipes its ciphertext from memory.

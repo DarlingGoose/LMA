@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import type { DashboardWidget } from '~/composables/useWidgetDashboard'
+import type { WidgetBlock, WidgetDefinition } from '~/types/widgets'
+
 usePageSeo({
   title: 'Overview — Local Model Anywhere',
   description: 'Overview of your connected local models, workspaces, configuration, and recent conversations.',
@@ -9,6 +12,60 @@ usePageSeo({
 const { user } = useAuth()
 const { connectors } = useConnectors()
 const { activeProjectId } = useWorkspaceContext()
+const { dashboard, loading: widgetsLoading, error: widgetsError, load: loadWidgets, save: saveWidgets } = useWidgetDashboard()
+const selectedWidget = ref('')
+const draftParams = reactive<Record<string, string>>({})
+const catalog = computed(() => connectors.value.flatMap(connector => {
+  if (connector.shared || !connector.connected || !connector.healthy) return []
+  return (connector.capabilities?.plugins?.widgets ?? []).filter(item => connector.capabilities?.plugins?.installed?.some(plugin => plugin.id === item.plugin_id && plugin.enabled)).map(item => ({
+    key: `${connector.id}/${item.plugin_id}/${item.definition.id}@${item.definition.revision}`,
+    connectorId: connector.id,
+    pluginId: item.plugin_id,
+    connectorName: connector.device_name || connector.id,
+    definition: item.definition,
+  }))
+}))
+const chosen = computed(() => catalog.value.find(item => item.key === selectedWidget.value))
+watch(chosen, item => {
+  for (const key of Object.keys(draftParams)) delete draftParams[key]
+  for (const [key, spec] of Object.entries(item?.definition.parameters ?? {})) draftParams[key] = spec.default ?? ''
+})
+function paramsFor(definition: WidgetDefinition, raw: Record<string, string>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(definition.parameters ?? {}).filter(([key]) => raw[key] !== '').map(([key, spec]) => [key, spec.type === 'integer' ? Number(raw[key]) : spec.type === 'boolean' ? raw[key] === 'true' : raw[key]]))
+}
+async function addWidget() {
+  const item = chosen.value
+  if (!item || !activeProjectId.value) return
+  const block: WidgetBlock = { instance_id: crypto.randomUUID(), connector_id: item.connectorId, plugin_id: item.pluginId, widget_id: item.definition.id, revision: item.definition.revision, parameters: paramsFor(item.definition, draftParams), mode: 'live', label: item.definition.name }
+  try { await saveWidgets([...dashboard.value.widgets, { block, size: 'normal' }]) } catch { /* surfaced by widgetsError */ }
+}
+async function editWidget(index: number, update: Partial<DashboardWidget>) {
+  const widgets = dashboard.value.widgets.map((item, position) => position === index ? { ...item, ...update } : item)
+  try { await saveWidgets(widgets) } catch { /* surfaced by widgetsError */ }
+}
+async function removeWidget(index: number) { try { await saveWidgets(dashboard.value.widgets.filter((_, position) => position !== index)) } catch { /* surfaced by widgetsError */ } }
+async function moveWidget(index: number, direction: number) {
+  const widgets = [...dashboard.value.widgets]
+  const target = index + direction
+  if (target < 0 || target >= widgets.length) return
+  ;[widgets[index], widgets[target]] = [widgets[target]!, widgets[index]!]
+  try { await saveWidgets(widgets) } catch { /* surfaced by widgetsError */ }
+}
+function replaceWidget(index: number, key: string) {
+  const item = catalog.value.find(entry => entry.key === key)
+  if (!item) return
+  const block: WidgetBlock = { instance_id: dashboard.value.widgets[index]!.block.instance_id, connector_id: item.connectorId, plugin_id: item.pluginId, widget_id: item.definition.id, revision: item.definition.revision, parameters: {}, mode: 'live', label: item.definition.name }
+  void editWidget(index, { block })
+}
+function changeParameter(index: number, key: string, value: string) {
+  const item = dashboard.value.widgets[index]
+  const def = catalog.value.find(entry => entry.connectorId === item?.block.connector_id && entry.pluginId === item?.block.plugin_id && entry.definition.id === item?.block.widget_id && entry.definition.revision === item?.block.revision)?.definition
+  const type = def?.parameters?.[key]?.type
+  const normalized = type === 'integer' ? Number(value) : type === 'boolean' ? value === 'true' : value
+  if (!item) return
+  void editWidget(index, { block: { ...item.block, parameters: { ...item.block.parameters, [key]: normalized }, snapshot: undefined } })
+}
+watch(activeProjectId, id => { if (id) void loadWidgets(id, true) }, { immediate: true })
 const {
   retention,
   retentionError,
@@ -118,6 +175,29 @@ watch(() => activeProjectId.value, (id, prevId) => {
 
     <!-- Optional workspace usage stats card -->
     <OverviewUsageCard :retention="retention" />
+
+    <section class="space-y-3" aria-label="Project widgets">
+      <div class="flex items-center justify-between"><h2 class="text-lg font-semibold text-highlighted">Project widgets</h2><span class="text-xs text-muted">{{ dashboard.widgets.length }}/24</span></div>
+      <p v-if="widgetsError" role="alert" class="text-sm text-error">{{ widgetsError }}</p>
+      <p v-if="widgetsLoading" role="status" class="text-sm text-muted">Loading widgets…</p>
+      <div class="lma-panel space-y-3 p-4">
+        <label class="block text-sm">Add a widget
+          <select v-model="selectedWidget" class="mt-1 w-full rounded-md border border-default bg-default p-2"><option value="">Choose an installed widget</option><option v-for="item in catalog" :key="item.key" :value="item.key">{{ item.definition.name }} · {{ item.connectorName }}</option></select>
+        </label>
+        <div v-if="chosen" class="grid gap-2 sm:grid-cols-2">
+          <label v-for="(spec, key) in chosen.definition.parameters" :key="key" class="text-sm">{{ key }}<select v-if="spec.type === 'boolean' || spec.enum?.length" v-model="draftParams[key]" class="mt-1 w-full rounded-md border border-default bg-default p-2"><option v-for="value in spec.enum?.length ? spec.enum : ['true', 'false']" :key="value" :value="value">{{ value }}</option></select><input v-else v-model="draftParams[key]" :type="spec.type === 'integer' ? 'number' : 'text'" :min="spec.minimum" :maxlength="spec.max_length || 512" class="mt-1 w-full rounded-md border border-default bg-default p-2"></label>
+        </div>
+        <UButton size="sm" icon="i-lucide-plus" :disabled="!chosen || dashboard.widgets.length >= 24" @click="addWidget">Add widget</UButton>
+      </div>
+      <p v-if="!widgetsLoading && !dashboard.widgets.length" class="text-sm text-muted">No widgets pinned to this project yet.</p>
+      <div class="grid gap-4 lg:grid-cols-2">
+        <div v-for="(item, index) in dashboard.widgets" :key="item.block.instance_id" class="min-w-0 space-y-2" :class="item.size === 'wide' ? 'lg:col-span-2' : ''">
+          <div class="flex flex-wrap items-center gap-1"><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated disabled:opacity-40" :disabled="index === 0" :aria-label="`Move ${item.block.label} earlier`" @click="moveWidget(index, -1)">↑</button><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated disabled:opacity-40" :disabled="index === dashboard.widgets.length - 1" :aria-label="`Move ${item.block.label} later`" @click="moveWidget(index, 1)">↓</button><select :value="item.size" :aria-label="`Size of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(index, { size: ($event.target as HTMLSelectElement).value as DashboardWidget['size'] })"><option value="compact">Compact</option><option value="normal">Normal</option><option value="wide">Wide</option></select><select :value="item.block.mode" :aria-label="`Mode of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(index, { block: { ...item.block, mode: ($event.target as HTMLSelectElement).value as WidgetBlock['mode'], snapshot: undefined } })"><option value="live">Live</option><option value="snapshot">Snapshot</option></select><button type="button" class="ml-auto rounded px-2 py-1 text-xs text-error hover:bg-elevated" :aria-label="`Remove ${item.block.label}`" @click="removeWidget(index)">Remove</button></div>
+          <details class="text-xs text-muted"><summary class="cursor-pointer">Device and parameters</summary><select :value="`${item.block.connector_id}/${item.block.plugin_id}/${item.block.widget_id}@${item.block.revision}`" class="mt-2 w-full rounded border border-default bg-default p-1" @change="replaceWidget(index, ($event.target as HTMLSelectElement).value)"><option v-for="entry in catalog" :key="entry.key" :value="entry.key">{{ entry.definition.name }} · {{ entry.connectorName }}</option></select><div v-for="(value, key) in item.block.parameters" :key="key" class="mt-2"><label>{{ key }}<input :value="String(value)" class="mt-1 w-full rounded border border-default bg-default p-1" @change="changeParameter(index, String(key), ($event.target as HTMLInputElement).value)"></label></div></details>
+          <WidgetsWidgetInstance :block="item.block" :size="item.size" />
+        </div>
+      </div>
+    </section>
 
     <!-- Main dashboard grid -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">

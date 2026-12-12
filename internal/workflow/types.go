@@ -846,6 +846,8 @@ type TaskState struct {
 type RunSnapshot struct {
 	Objective         string              `json:"objective"`
 	AllowCrossDevice  bool                `json:"allow_cross_device,omitempty"`
+	ContextMode       string              `json:"context_mode,omitempty"`
+	ContextMaxTokens  int                 `json:"context_max_tokens,omitempty"`
 	Constraints       []string            `json:"constraints,omitempty"`
 	InitialInputs     []InputRef          `json:"initial_inputs,omitempty"`
 	Deliverables      []DeliverableSpec   `json:"deliverables,omitempty"`
@@ -856,6 +858,12 @@ type RunSnapshot struct {
 }
 
 func (s RunSnapshot) Validate(expectedProjectID string) error {
+	if s.ContextMode != "" && s.ContextMode != "default" && s.ContextMode != "auto" && s.ContextMode != "fixed" {
+		return FieldError(ErrCodeInvalidContract, "snapshot.context_mode", "must be default, auto, or fixed")
+	}
+	if s.ContextMaxTokens != 0 && (s.ContextMaxTokens < 4096 || s.ContextMaxTokens > 131072) {
+		return FieldError(ErrCodeInvalidContract, "snapshot.context_max_tokens", "must be 0 or between 4096 and 131072")
+	}
 	if strings.TrimSpace(s.Objective) == "" {
 		return FieldError(ErrCodeInvalidContract, "snapshot.objective", "objective is required")
 	}

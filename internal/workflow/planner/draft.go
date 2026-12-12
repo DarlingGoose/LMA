@@ -211,12 +211,35 @@ func ParseDraft(raw []byte) (PlanDraft, error) {
 	if len(trimmed) > MaxDraftJSONBytes {
 		return PlanDraft{}, workflow.NewError(workflow.ErrCodePayloadTooLarge, fmt.Sprintf("planner response %d bytes exceeds limit %d", len(trimmed), MaxDraftJSONBytes))
 	}
+	// Some structured-output providers return the requested object inside a
+	// single "value" envelope. Accept only that exact envelope; the inner
+	// object still undergoes the full schema and semantic checks below.
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &envelope) == nil && len(envelope) == 1 {
+		if value, ok := envelope["value"]; ok {
+			value = bytes.TrimSpace(value)
+			if len(value) > 0 && value[0] == '{' {
+				trimmed = value
+			}
+		}
+	}
 
 	// Deterministic schema validation via internal/reliability.
-	if checkRes, err := reliability.ValidateJSONAgainstSchema(trimmed, PlanDraftSchema, reliability.SchemaOptions{MaxPayloadBytes: MaxDraftJSONBytes}); err != nil {
+	if checkRes, err := reliability.ValidateJSONAgainstSchema(PlanDraftSchema, trimmed, reliability.SchemaOptions{MaxPayloadBytes: MaxDraftJSONBytes}); err != nil {
 		return PlanDraft{}, workflow.WrapError(workflow.ErrCodePlanInvalid, "plan draft failed schema validation", err)
 	} else if checkRes.Status == reliability.StatusFailed {
-		return PlanDraft{}, workflow.NewError(workflow.ErrCodePlanInvalid, fmt.Sprintf("plan draft schema violation: %s", checkRes.Summary))
+		details := make([]string, 0, min(len(checkRes.Issues), 3))
+		for _, issue := range checkRes.Issues {
+			if len(details) == 3 {
+				break
+			}
+			details = append(details, issue.Path+": "+issue.Message)
+		}
+		summary := checkRes.Summary
+		if len(details) > 0 {
+			summary = strings.Join(details, "; ")
+		}
+		return PlanDraft{}, workflow.NewError(workflow.ErrCodePlanInvalid, "plan draft schema violation: "+summary)
 	}
 
 	var draft PlanDraft
@@ -227,6 +250,9 @@ func ParseDraft(raw []byte) (PlanDraft, error) {
 	}
 	if !draft.Status.Valid() {
 		return PlanDraft{}, workflow.FieldError(workflow.ErrCodePlanInvalid, "status", fmt.Sprintf("unknown draft status %q", draft.Status))
+	}
+	if draft.Status == DraftStatusReady && len(draft.Tasks) == 0 {
+		return PlanDraft{}, workflow.FieldError(workflow.ErrCodePlanInvalid, "tasks", "a ready plan must contain at least one task; use blocked or needs_clarification if no task is possible")
 	}
 	if containsInjection(draft.Summary) {
 		return PlanDraft{}, workflow.NewError(workflow.ErrCodePlanInvalid, "plan summary contains disallowed instruction override pattern")

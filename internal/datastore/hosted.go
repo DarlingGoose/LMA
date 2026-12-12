@@ -101,6 +101,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			tool_calls_json MEDIUMTEXT NULL,
 			tool_execution_json MEDIUMTEXT NULL,
 			usage_json TEXT NULL,
+			widget_blocks_json MEDIUMTEXT NULL,
 			interrupted TINYINT(1) NOT NULL DEFAULT 0,
 			interrupt_reason VARCHAR(255) NOT NULL DEFAULT '',
 			created_at DATETIME(6) NOT NULL,
@@ -180,6 +181,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS category VARCHAR(32) NOT NULL DEFAULT 'general'`,
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS embedding_json LONGTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS reliability_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS widget_blocks_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS tool_execution_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_conversations ADD COLUMN IF NOT EXISTS compaction_policy_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_conversations ADD COLUMN IF NOT EXISTS tool_budget_policy_json MEDIUMTEXT NULL`,
@@ -450,12 +452,13 @@ func (s HostedStore) AppendMessage(ctx context.Context, msg Message) (Message, e
 	toolExecutionJSON := marshalNullable(msg.ToolExecution)
 	usageJSON := marshalNullable(msg.Usage)
 	relJSON := marshalNullable(msg.Reliability)
+	widgetJSON := marshalNullable(msg.WidgetBlocks)
 
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT IGNORE INTO lma_chat_messages (id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, tool_execution_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT IGNORE INTO lma_chat_messages (id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, tool_execution_json, usage_json, reliability_json, widget_blocks_json, interrupted, interrupt_reason, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		msg.ID, msg.ConversationID, msg.ProjectID, msg.TurnID, msg.Role, msg.Content,
-		attJSON, msg.Model, msg.ConnectorID, msg.InstructionRevisionID, tcJSON, toolExecutionJSON, usageJSON, relJSON,
+		attJSON, msg.Model, msg.ConnectorID, msg.InstructionRevisionID, tcJSON, toolExecutionJSON, usageJSON, relJSON, widgetJSON,
 		boolToInt(msg.Interrupted), msg.InterruptReason, msg.CreatedAt,
 	)
 	if err != nil {
@@ -466,7 +469,7 @@ func (s HostedStore) AppendMessage(ctx context.Context, msg Message) (Message, e
 		msg.CreatedAt, msg.CreatedAt, msg.ConversationID,
 	)
 	row := s.DB.QueryRowContext(ctx,
-		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, tool_execution_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, tool_execution_json, usage_json, reliability_json, widget_blocks_json, interrupted, interrupt_reason, created_at
 		 FROM lma_chat_messages WHERE conversation_id=? AND turn_id=? AND role=?`,
 		msg.ConversationID, msg.TurnID, msg.Role,
 	)
@@ -478,7 +481,7 @@ func (s HostedStore) ListMessages(ctx context.Context, projectID, convID string)
 		return nil, err
 	}
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, tool_execution_json, usage_json, reliability_json, interrupted, interrupt_reason, created_at
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, tool_execution_json, usage_json, reliability_json, widget_blocks_json, interrupted, interrupt_reason, created_at
 		 FROM lma_chat_messages WHERE conversation_id=? ORDER BY created_at ASC`,
 		convID,
 	)
@@ -1362,11 +1365,11 @@ func scanHostedConversation(r scanner) (Conversation, error) {
 
 func scanHostedMessage(r scanner) (Message, error) {
 	var m Message
-	var attJSON, tcJSON, toolExecutionJSON, usageJSON, relJSON sql.NullString
+	var attJSON, tcJSON, toolExecutionJSON, usageJSON, relJSON, widgetJSON sql.NullString
 	var interrupted int
 	err := r.Scan(
 		&m.ID, &m.ConversationID, &m.ProjectID, &m.TurnID, &m.Role, &m.Content,
-		&attJSON, &m.Model, &m.ConnectorID, &m.InstructionRevisionID, &tcJSON, &toolExecutionJSON, &usageJSON, &relJSON,
+		&attJSON, &m.Model, &m.ConnectorID, &m.InstructionRevisionID, &tcJSON, &toolExecutionJSON, &usageJSON, &relJSON, &widgetJSON,
 		&interrupted, &m.InterruptReason, &m.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1376,6 +1379,9 @@ func scanHostedMessage(r scanner) (Message, error) {
 		return Message{}, err
 	}
 	m.Interrupted = interrupted != 0
+	if widgetJSON.Valid && widgetJSON.String != "" {
+		_ = json.Unmarshal([]byte(widgetJSON.String), &m.WidgetBlocks)
+	}
 	if attJSON.Valid && attJSON.String != "" {
 		_ = json.Unmarshal([]byte(attJSON.String), &m.Attachments)
 	}

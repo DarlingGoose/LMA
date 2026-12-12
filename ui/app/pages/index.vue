@@ -4,6 +4,7 @@ import { parseContentSegments } from '~/utils/markdown'
 import type { SlashCommandItem } from '~/components/ChatComposer.vue'
 import type { ChatPluginSuggestion } from '~/components/PluginSuggestionCard.vue'
 import type { ChatPluginDraft, EphemeralSkillPayload } from '~/components/PluginDraftCard.vue'
+import type { WidgetBlock } from '~/types/widgets'
 import type {
   ActivityEventItem,
   AttachmentRef,
@@ -61,6 +62,14 @@ const {
   discoveryState: connectorDiscoveryState,
 } = useConnectors()
 const { workspaces, projects, activeProject, activeProjectId, isLocalOffline, selectProject, refreshAll: refreshWorkspaces } = useWorkspaceContext()
+const { pin: pinOverviewWidget } = useWidgetDashboard()
+async function pinChatWidget(block: WidgetBlock) {
+  if (!activeProjectId.value) { toast.add({ title: 'Choose a project first', color: 'warning' }); return }
+  try {
+    await pinOverviewWidget(block, activeProjectId.value)
+    toast.add({ title: 'Widget pinned to Overview', color: 'success' })
+  } catch (error) { toast.add({ title: 'Could not pin widget', description: extractApiError(error).message, color: 'error' }) }
+}
 const {
   artifact: activeArtifact,
   panelOpen: artifactPanelOpen,
@@ -2776,6 +2785,12 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             payload.error,
             failed ? 'failed' : 'completed',
           )
+        } else if (ev.event === 'widget_block') {
+          const block = payload.block as WidgetBlock | undefined
+          if (block?.instance_id && block.connector_id && block.plugin_id && block.widget_id) {
+            if (!assistantMsg.widget_blocks) assistantMsg.widget_blocks = []
+            if (!assistantMsg.widget_blocks.some(item => item.instance_id === block.instance_id)) assistantMsg.widget_blocks.push(block)
+          }
         } else if (ev.event === 'plugin_suggestions') {
           const list = Array.isArray(payload.plugins) ? (payload.plugins as ChatPluginSuggestion[]) : []
           if (list.length > 0) {
@@ -2861,6 +2876,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           if (payload.message?.content !== undefined) {
             assistantMsg.content = String(payload.message.content)
           }
+          if (Array.isArray(payload.message?.widget_blocks)) assistantMsg.widget_blocks = payload.message.widget_blocks as WidgetBlock[]
           assistantMsg.provisional = false
           if (payload.reliability || payload.message?.reliability) {
             assistantMsg.reliability = payload.reliability || payload.message.reliability
@@ -4564,6 +4580,10 @@ onMounted(async () => {
               :content="msg.content"
               :streaming="streaming && msgIdx === messages.length - 1"
             />
+            <div v-for="block in (msg.widget_blocks || [])" :key="block.instance_id" class="space-y-1">
+              <WidgetsWidgetInstance :block="block" size="normal" />
+              <UButton size="xs" variant="ghost" icon="i-lucide-pin" @click="pinChatWidget(block)">Pin to Overview</UButton>
+            </div>
             <ReliabilityReportCard
               v-if="msg.role === 'assistant' && msg.reliability"
               :record="msg.reliability"

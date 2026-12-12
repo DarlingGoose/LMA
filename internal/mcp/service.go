@@ -23,12 +23,12 @@ import (
 // Service exposes the /v1/mcp/* browser/gateway endpoints backed by the
 // shared MySQL MCP registry and replicated tunnel.Hub.
 type Service struct {
-	Store         Store
-	Connectors    tunnel.Store
-	Hub           *tunnel.Hub
-	Policy        authz.Policy
-	SessionUser   func(r *http.Request) (*session.UserSessionData, error)
-	TokenAuth     func(ctx context.Context, rawToken string) (deviceID, userID string, err error)
+	Store                 Store
+	Connectors            tunnel.Store
+	Hub                   *tunnel.Hub
+	Policy                authz.Policy
+	SessionUser           func(r *http.Request) (*session.UserSessionData, error)
+	TokenAuth             func(ctx context.Context, rawToken string) (deviceID, userID string, err error)
 	RateLimiter           *RateLimiter
 	OAuthResolver         *pluginoauth.Resolver
 	CheckProjectMCPServer func(ctx context.Context, userID, projectID, serverID string) error
@@ -114,15 +114,15 @@ type APIToolView struct {
 }
 
 type APIServerView struct {
-	ID              string                  `json:"id"`
-	ConnectorID     string                  `json:"connector_id"`
-	Name            string                  `json:"name"`
-	Transport       string                  `json:"transport"`
-	OwnerScope      string                  `json:"owner_scope,omitempty"`
-	ProtocolVersion string                  `json:"protocol_version,omitempty"`
-	Enabled         bool                    `json:"enabled"`
-	Healthy         bool                    `json:"healthy"`
-	Revision        string                  `json:"revision"`
+	ID              string                    `json:"id"`
+	ConnectorID     string                    `json:"connector_id"`
+	Name            string                    `json:"name"`
+	Transport       string                    `json:"transport"`
+	OwnerScope      string                    `json:"owner_scope,omitempty"`
+	ProtocolVersion string                    `json:"protocol_version,omitempty"`
+	Enabled         bool                      `json:"enabled"`
+	Healthy         bool                      `json:"healthy"`
+	Revision        string                    `json:"revision"`
 	Auth            *tunnel.MCPAuthMetadata   `json:"auth,omitempty"`
 	Tools           []APIToolView             `json:"tools"`
 	Prompts         []tunnel.MCPPromptSummary `json:"prompts,omitempty"`
@@ -615,6 +615,7 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 			ServerID:    serverID,
 			ToolName:    toolName,
 			Scope:       scope,
+			Origin:      callOrigin(r.Context()),
 			Outcome:     outcome,
 			ErrorCode:   errCode,
 			DurationMS:  durMS,
@@ -628,6 +629,7 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 				"tool_name":    toolName,
 				"error_code":   errCode,
 				"duration_ms":  durMS,
+				"origin":       callOrigin(r.Context()),
 			})
 		}
 	}

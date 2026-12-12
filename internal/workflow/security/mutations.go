@@ -1,6 +1,7 @@
 package security
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"sync"
@@ -170,4 +171,20 @@ func (m *MutationLedger) Get(opID string) (MutationRecord, bool) {
 	defer m.mu.Unlock()
 	rec, ok := m.records[opID]
 	return rec, ok
+}
+
+// ListForRun returns durable operation outcomes for a scoped run.
+func (m *MutationLedger) ListForRun(ctx context.Context, runID string) ([]MutationRecord, error) {
+	if m.db != nil {
+		return m.listForRunSQL(ctx, runID)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]MutationRecord, 0)
+	for _, rec := range m.records {
+		if rec.RunID == runID {
+			out = append(out, rec)
+		}
+	}
+	return out, nil
 }

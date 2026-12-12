@@ -1,0 +1,188 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/plugins"
+	"github.com/google/uuid"
+)
+
+const (
+	WidgetServerID    = "lma_widgets"
+	ToolSearchWidgets = "lma_widgets__search_widgets"
+	ToolShowWidget    = "lma_widgets__show_widget"
+)
+
+type widgetCandidate struct {
+	ConnectorID string                   `json:"connector_id"`
+	PluginID    string                   `json:"plugin_id"`
+	Definition  plugins.WidgetDefinition `json:"-"`
+	DeviceName  string                   `json:"device_name"`
+}
+
+func (c widgetCandidate) ref() string {
+	return fmt.Sprintf("%s/%s/%s@%d", c.ConnectorID, c.PluginID, c.Definition.ID, c.Definition.Revision)
+}
+
+func registerWidgetTools(defs []map[string]any, byName map[string]allowedToolSpec, denied map[string]bool) ([]map[string]any, map[string]allowedToolSpec) {
+	if byName == nil {
+		byName = make(map[string]allowedToolSpec)
+	}
+	for _, item := range []struct {
+		name, tool, desc string
+		properties       map[string]any
+		required         []string
+	}{
+		{ToolSearchWidgets, "search_widgets", "Search authorized installed widgets by name or capability. Returns compact widget references. Call before show_widget.", map[string]any{"query": map[string]any{"type": "string"}, "offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, nil},
+		{ToolShowWidget, "show_widget", "Display one previously found widget in chat. Use the exact widget_ref returned by search_widgets. This does not inspect live data unless mode is snapshot.", map[string]any{"widget_ref": map[string]any{"type": "string"}, "mode": map[string]any{"type": "string", "enum": []string{"live", "snapshot"}}, "parameters": map[string]any{"type": "object"}}, []string{"widget_ref"}},
+	} {
+		if denied[item.name] {
+			continue
+		}
+		byName[item.name] = allowedToolSpec{ServerID: WidgetServerID, ToolName: item.tool, Policy: "allow"}
+		defs = append(defs, map[string]any{"type": "function", "function": map[string]any{"name": item.name, "description": item.desc, "parameters": map[string]any{"type": "object", "properties": item.properties, "required": item.required}}})
+	}
+	return defs, byName
+}
+
+func (s *Service) availableWidgets(ctx context.Context, userID string) ([]widgetCandidate, error) {
+	if s.Connectors.DB == nil {
+		return nil, nil
+	}
+	connectors, err := s.Connectors.ListByOwner(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]widgetCandidate, 0)
+	for _, conn := range connectors {
+		if !conn.IsRoutable(time.Now()) || conn.Capabilities.Plugins == nil {
+			continue
+		}
+		for _, item := range conn.Capabilities.Plugins.Widgets {
+			var def plugins.WidgetDefinition
+			if json.Unmarshal(item.Definition, &def) != nil || def.ID == "" || def.Revision < 1 {
+				continue
+			}
+			out = append(out, widgetCandidate{ConnectorID: conn.ID, PluginID: item.PluginID, Definition: def, DeviceName: conn.DeviceName})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ref() < out[j].ref() })
+	return out, nil
+}
+
+func (s *Service) runWidgetTool(ctx context.Context, request *http.Request, userID, tool string, args map[string]any, allowedServers []string) (string, *datastore.WidgetBlock, error) {
+	candidates, err := s.availableWidgets(ctx, userID)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(allowedServers) > 0 {
+		allowed := make(map[string]bool, len(allowedServers))
+		for _, name := range allowedServers {
+			allowed[strings.ToLower(strings.TrimSpace(name))] = true
+		}
+		filtered := candidates[:0]
+		for _, candidate := range candidates {
+			if allowed[strings.ToLower(candidate.PluginID)] {
+				filtered = append(filtered, candidate)
+			}
+		}
+		candidates = filtered
+	}
+	return s.runWidgetToolWithCandidates(ctx, request, candidates, tool, args)
+}
+
+func (s *Service) runWidgetToolWithCandidates(ctx context.Context, request *http.Request, candidates []widgetCandidate, tool string, args map[string]any) (string, *datastore.WidgetBlock, error) {
+	switch tool {
+	case "search_widgets":
+		query, _ := args["query"].(string)
+		query = strings.ToLower(strings.TrimSpace(query))
+		if len(query) > 128 {
+			return "", nil, errors.New("widget query is too long")
+		}
+		offset, limit := 0, 6
+		if raw, ok := args["offset"].(float64); ok && raw >= 0 && raw <= 100 && raw == float64(int(raw)) {
+			offset = int(raw)
+		}
+		if raw, ok := args["limit"].(float64); ok && raw >= 1 && raw <= 10 && raw == float64(int(raw)) {
+			limit = int(raw)
+		}
+		matched := make([]widgetCandidate, 0)
+		for _, c := range candidates {
+			text := c.Definition.Name + " " + c.Definition.Description + " " + c.PluginID
+			for _, source := range c.Definition.Sources {
+				text += " " + source.Tool
+			}
+			for _, action := range c.Definition.Actions {
+				text += " " + action.Tool
+			}
+			if query == "" || strings.Contains(strings.ToLower(text), query) {
+				matched = append(matched, c)
+			}
+		}
+		items := make([]map[string]any, 0, limit)
+		for i := offset; i < len(matched) && len(items) < limit; i++ {
+			c := matched[i]
+			items = append(items, map[string]any{"widget_ref": c.ref(), "name": c.Definition.Name, "description": c.Definition.Description, "device": c.DeviceName, "parameters": c.Definition.Parameters})
+		}
+		encoded, _ := json.Marshal(map[string]any{"items": items, "total": len(matched), "next_offset": offset + len(items)})
+		return string(encoded), nil, nil
+	case "show_widget":
+		ref, _ := args["widget_ref"].(string)
+		mode, _ := args["mode"].(string)
+		if mode == "" {
+			mode = "live"
+		}
+		if mode != "live" && mode != "snapshot" {
+			return "", nil, errors.New("widget mode must be live or snapshot")
+		}
+		var chosen *widgetCandidate
+		for i := range candidates {
+			if candidates[i].ref() == ref {
+				chosen = &candidates[i]
+				break
+			}
+		}
+		if chosen == nil {
+			return "", nil, errors.New("widget not found or no longer authorized; search again")
+		}
+		params, _ := args["parameters"].(map[string]any)
+		normalized, err := plugins.ValidateWidgetParameters(chosen.Definition, params)
+		if err != nil {
+			return "", nil, err
+		}
+		block := datastore.WidgetBlock{InstanceID: uuid.NewString(), ConnectorID: chosen.ConnectorID, PluginID: chosen.PluginID, WidgetID: chosen.Definition.ID, Revision: chosen.Definition.Revision, Parameters: normalized, Mode: mode, Label: chosen.Definition.Name}
+		if mode == "snapshot" {
+			if s.WidgetSnapshot == nil {
+				return "", nil, errors.New("widget snapshot is unavailable")
+			}
+			block.Snapshot = make(map[string]datastore.WidgetSourceSnapshot)
+			for _, source := range chosen.Definition.Sources {
+				data, timestamp, err := s.WidgetSnapshot(ctx, request, block, source.ID)
+				if err != nil {
+					return "", nil, fmt.Errorf("widget snapshot failed: %w", err)
+				}
+				block.Snapshot[source.ID] = datastore.WidgetSourceSnapshot{Data: data, Timestamp: timestamp}
+			}
+			encoded, err := json.Marshal(block.Snapshot)
+			if err != nil || len(encoded) > 32<<10 {
+				return "", nil, errors.New("widget snapshot exceeds limit")
+			}
+		}
+		result := map[string]any{"instance_id": block.InstanceID, "widget_ref": ref, "mode": mode, "displayed": true, "data_inspected": mode == "snapshot"}
+		if mode == "snapshot" {
+			result["snapshot"] = block.Snapshot
+		}
+		encoded, _ := json.Marshal(result)
+		return string(encoded), &block, nil
+	default:
+		return "", nil, errors.New("unknown widget tool")
+	}
+}

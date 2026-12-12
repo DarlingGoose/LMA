@@ -1742,7 +1742,7 @@ paths:
     post:
       operationId: createProjectRun
       security: [{ browserSession: [] }, { appToken: [] }]
-      description: Creates and dispatches a general workflow using authorized online models and read-only MCP tools. `allow_cross_device` explicitly permits context transfer between authorized connectors. `max_model_calls` is an optional bounded override. Local storage and external mutation tasks return execution diagnostics until their runtimes are connected.
+      description: Creates and dispatches a general workflow using authorized online models and MCP tools. External mutations pause for a single-use approval bound to the exact task, arguments, capability version, connector, and principal. `allow_cross_device` explicitly permits context transfer between authorized connectors. `max_model_calls` is an optional bounded override. `context_mode` (`default`, `auto`, or `fixed`) and `context_max_tokens` (0 for the device recommendation, or 4096–131072) configure model context for this run. Local storage tasks return execution diagnostics until their runtime is connected.
       parameters:
         - { name: projectId, in: path, required: true, schema: { type: string } }
       responses:
@@ -1761,7 +1761,7 @@ paths:
         - { name: projectId, in: path, required: true, schema: { type: string } }
         - { name: runId, in: path, required: true, schema: { type: string } }
       responses:
-        '200': { description: Scoped workflow run, active plan revision, task states, latest attempt summaries, and pending approvals bound to the authenticated principal }
+        '200': { description: Scoped workflow run, active plan revision, task states, latest attempt summaries, pending approvals, approval history, and external mutation outcomes }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
   /v1/projects/{projectId}/runs/{runId}/tasks:
@@ -1837,6 +1837,30 @@ paths:
         '200': { description: Single-use approval decision recorded }
         '403': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/runs/{runId}/mutations/{opId}/reconcile:
+    post:
+      operationId: reconcileProjectRunMutation
+      security: [{ browserSession: [] }]
+      description: Records an authorized human determination after an external effect has an unknown outcome. This never retries the mutation.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: runId, in: path, required: true, schema: { type: string } }
+        - { name: opId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmed_succeeded, note]
+              properties:
+                confirmed_succeeded: { type: boolean }
+                note: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        '200': { description: Unknown effect explicitly resolved with a recorded note }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /v1/projects/{projectId}/runs/{runId}/artifacts/{artifactId}/content:
     get:
       operationId: downloadProjectRunArtifact
@@ -1878,6 +1902,16 @@ paths:
         '201': { description: Redacted secret metadata (zero secret bytes) }
         '403': { $ref: '#/components/responses/Error' }
   /v1/projects/{projectId}/secrets/{secretId}:
+    put:
+      operationId: updateProjectSecret
+      security: [{ browserSession: [] }]
+      description: Updates an active credential's origins, repository IDs, and operations with an expected version. An optional write-only secret_value replaces the token. Returns redacted metadata.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+        - { name: secretId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Updated redacted secret metadata }
+        '409': { $ref: '#/components/responses/Error' }
     delete:
       operationId: revokeProjectSecret
       security: [{ browserSession: [] }]
@@ -1888,6 +1922,15 @@ paths:
       responses:
         '200': { description: Revoked secret metadata }
         '403': { $ref: '#/components/responses/Error' }
+  /v1/projects/{projectId}/secrets/github-repositories:
+    post:
+      operationId: discoverGitHubRepositories
+      security: [{ browserSession: [] }]
+      description: Lists repositories accessible to a submitted GitHub token before storing or replacing a credential. The token is never returned or stored by this endpoint.
+      parameters:
+        - { name: projectId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Repository IDs, names, and visibility available to the token }
   /v1/projects/{projectId}/event-subscriptions:
     get:
       operationId: listProjectEventSubscriptions

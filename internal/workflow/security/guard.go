@@ -165,7 +165,7 @@ func (g *ExecutionGuard) AuthorizeDispatch(
 			CapabilityID:       capID,
 			CapabilityVersion:  capVer,
 			NormalizedArgsHash: argsHash,
-			Target:             scope.StorageConnectorID,
+			Target:             ApprovalTarget(capID, scope),
 			PolicyRevision:     policyRevision,
 		}
 		if g.approvals.db != nil {

@@ -141,6 +141,9 @@ func CheckNoEmbeddedSecrets(p Plugin) error {
 	if err := checkEnv(p.Env); err != nil {
 		return err
 	}
+	if err := checkEnv(p.Headers); err != nil {
+		return err
+	}
 	for _, t := range p.Tools {
 		if err := checkEnv(t.Env); err != nil {
 			return err

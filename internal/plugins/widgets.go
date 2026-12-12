@@ -1,0 +1,582 @@
+package plugins
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// WidgetDefinition is a versioned, declarative view owned by one plugin.
+// Data and actions always resolve to tools already registered by that plugin.
+type WidgetDefinition struct {
+	ID          string               `yaml:"id" json:"id"`
+	Name        string               `yaml:"name" json:"name"`
+	Description string               `yaml:"description,omitempty" json:"description,omitempty"`
+	Revision    int                  `yaml:"revision" json:"revision"`
+	Parameters  map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
+	Sources     []WidgetSource       `yaml:"sources,omitempty" json:"sources,omitempty"`
+	Actions     []WidgetAction       `yaml:"actions,omitempty" json:"actions,omitempty"`
+	Root        WidgetNode           `yaml:"root" json:"root"`
+}
+
+type WidgetSource struct {
+	ID              string         `yaml:"id" json:"id"`
+	Tool            string         `yaml:"tool" json:"tool"`
+	Arguments       map[string]any `yaml:"arguments,omitempty" json:"arguments,omitempty"`
+	Decoder         string         `yaml:"decoder,omitempty" json:"decoder,omitempty"` // json | text
+	Refresh         string         `yaml:"refresh,omitempty" json:"refresh,omitempty"` // manual | polling | event | stream
+	IntervalSeconds int            `yaml:"interval_seconds,omitempty" json:"interval_seconds,omitempty"`
+	TimeoutSeconds  int            `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
+	HistoryLimit    int            `yaml:"history_limit,omitempty" json:"history_limit,omitempty"`
+	OutputSchema    map[string]any `yaml:"output_schema,omitempty" json:"output_schema,omitempty"`
+}
+
+type WidgetAction struct {
+	ID             string         `yaml:"id" json:"id"`
+	Tool           string         `yaml:"tool" json:"tool"`
+	Arguments      map[string]any `yaml:"arguments,omitempty" json:"arguments,omitempty"`
+	Confirm        bool           `yaml:"confirm,omitempty" json:"confirm,omitempty"`
+	ResultSource   string         `yaml:"result_source,omitempty" json:"result_source,omitempty"`
+	RefreshSources []string       `yaml:"refresh_sources,omitempty" json:"refresh_sources,omitempty"`
+}
+
+// WidgetNode has a bounded component vocabulary and data bindings only.
+type WidgetNode struct {
+	ID          string       `yaml:"id,omitempty" json:"id,omitempty"`
+	Type        string       `yaml:"type" json:"type"`
+	Label       string       `yaml:"label,omitempty" json:"label,omitempty"`
+	Text        string       `yaml:"text,omitempty" json:"text,omitempty"`
+	Value       string       `yaml:"value,omitempty" json:"value,omitempty"`
+	Items       string       `yaml:"items,omitempty" json:"items,omitempty"`
+	Options     string       `yaml:"options,omitempty" json:"options,omitempty"`
+	OptionLabel string       `yaml:"option_label,omitempty" json:"option_label,omitempty"`
+	OptionValue string       `yaml:"option_value,omitempty" json:"option_value,omitempty"`
+	Placeholder string       `yaml:"placeholder,omitempty" json:"placeholder,omitempty"`
+	Visible     string       `yaml:"visible,omitempty" json:"visible,omitempty"`
+	ActionID    string       `yaml:"action_id,omitempty" json:"action_id,omitempty"`
+	Format      string       `yaml:"format,omitempty" json:"format,omitempty"`
+	Unit        string       `yaml:"unit,omitempty" json:"unit,omitempty"`
+	Min         *float64     `yaml:"min,omitempty" json:"min,omitempty"`
+	Max         *float64     `yaml:"max,omitempty" json:"max,omitempty"`
+	Children    []WidgetNode `yaml:"children,omitempty" json:"children,omitempty"`
+}
+
+var widgetBinding = regexp.MustCompile(`^\$(sources|params|item|event|state)(\.[A-Za-z_][A-Za-z0-9_]*)+$`)
+
+var widgetTypes = map[string]bool{
+	"row": true, "column": true, "grid": true, "card": true, "tabs": true,
+	"text": true, "markdown": true, "image": true, "badge": true, "statistic": true,
+	"progress": true, "gauge": true, "chart": true, "table": true, "list": true,
+	"logs": true, "button": true, "slider": true, "toggle": true, "select": true, "input": true,
+}
+
+func validatePluginWidgets(p Plugin) error {
+	if len(p.Widgets) > 32 {
+		return fmt.Errorf("plugin may define at most 32 widgets")
+	}
+	if len(p.Widgets) > 0 && strings.EqualFold(p.Kind, "skill") {
+		return fmt.Errorf("skill plugins cannot define widgets without executable tools")
+	}
+	tools := map[string]CommandToolSpec{}
+	for _, t := range p.Tools {
+		tools[t.Name] = t
+	}
+	seen := map[string]bool{}
+	for _, w := range p.Widgets {
+		if encoded, err := json.Marshal(w); err != nil || len(encoded) > 64<<10 {
+			return fmt.Errorf("widget %q exceeds 64 KiB definition limit or contains invalid JSON", w.ID)
+		}
+		if !reToolName.MatchString(w.ID) || seen[w.ID] || w.Revision < 1 || strings.TrimSpace(w.Name) == "" {
+			return fmt.Errorf("invalid or duplicate widget %q", w.ID)
+		}
+		seen[w.ID] = true
+		if len(w.Sources) > 8 || len(w.Actions) > 16 || len(w.Parameters) > 16 {
+			return fmt.Errorf("widget %q exceeds source, action, or parameter limit", w.ID)
+		}
+		sources := map[string]bool{}
+		for _, s := range w.Sources {
+			if !reToolName.MatchString(s.ID) || sources[s.ID] {
+				return fmt.Errorf("widget %q has invalid or duplicate source %q", w.ID, s.ID)
+			}
+			sources[s.ID] = true
+			if err := validateWidgetTool(p, tools, s.Tool, true); err != nil {
+				return fmt.Errorf("widget %q source %q: %w", w.ID, s.ID, err)
+			}
+			if err := validateWidgetToolArguments(tools[s.Tool], s.Arguments); err != nil {
+				return fmt.Errorf("widget %q source %q: %w", w.ID, s.ID, err)
+			}
+			switch s.Decoder {
+			case "", "json", "text":
+			default:
+				return fmt.Errorf("widget %q source %q has unsupported decoder %q", w.ID, s.ID, s.Decoder)
+			}
+			switch s.Refresh {
+			case "", "manual":
+			case "polling":
+				if s.IntervalSeconds < 2 || s.IntervalSeconds > 3600 {
+					return fmt.Errorf("widget %q source %q polling interval must be 2..3600 seconds", w.ID, s.ID)
+				}
+			case "event", "stream":
+				return fmt.Errorf("widget %q source %q requires an event/stream adapter that is not available", w.ID, s.ID)
+			default:
+				return fmt.Errorf("widget %q source %q has invalid refresh mode", w.ID, s.ID)
+			}
+			if s.TimeoutSeconds < 0 || s.TimeoutSeconds > MaxTimeoutSeconds || s.HistoryLimit < 0 || s.HistoryLimit > 120 {
+				return fmt.Errorf("widget %q source %q exceeds timeout or history limit", w.ID, s.ID)
+			}
+			// Sources may depend on instance parameters only. This keeps refresh
+			// scheduling acyclic and prevents a source from reading its own output.
+			if err := validateWidgetBindings(s.Arguments, nil, w.Parameters, false); err != nil {
+				return fmt.Errorf("widget %q source %q: %w", w.ID, s.ID, err)
+			}
+			if len(s.OutputSchema) > 0 {
+				if kind, ok := s.OutputSchema["type"].(string); !ok || (kind != "object" && kind != "array" && kind != "string" && kind != "number") {
+					return fmt.Errorf("widget %q source %q has invalid output_schema type", w.ID, s.ID)
+				}
+			}
+		}
+		state := map[string]bool{}
+		if err := collectWidgetState(w.Root, state); err != nil {
+			return fmt.Errorf("widget %q: %w", w.ID, err)
+		}
+		actions := map[string]bool{}
+		for _, a := range w.Actions {
+			if !reToolName.MatchString(a.ID) || actions[a.ID] {
+				return fmt.Errorf("widget %q has invalid or duplicate action %q", w.ID, a.ID)
+			}
+			actions[a.ID] = true
+			if err := validateWidgetTool(p, tools, a.Tool, false); err != nil {
+				return fmt.Errorf("widget %q action %q: %w", w.ID, a.ID, err)
+			}
+			if err := validateWidgetToolArguments(tools[a.Tool], a.Arguments); err != nil {
+				return fmt.Errorf("widget %q action %q: %w", w.ID, a.ID, err)
+			}
+			if t, ok := tools[a.Tool]; ok && (!t.ReadOnly || t.Dangerous) && !a.Confirm {
+				return fmt.Errorf("widget %q action %q must require confirmation for mutation", w.ID, a.ID)
+			}
+			if err := validateWidgetActionBindings(a.Arguments, sources, w.Parameters, state); err != nil {
+				return fmt.Errorf("widget %q action %q: %w", w.ID, a.ID, err)
+			}
+			for _, id := range a.RefreshSources {
+				if !sources[id] {
+					return fmt.Errorf("widget %q action %q references unknown source %q", w.ID, a.ID, id)
+				}
+			}
+			if a.ResultSource != "" {
+				if !reToolName.MatchString(a.ResultSource) || sources[a.ResultSource] {
+					return fmt.Errorf("widget %q action %q has invalid or duplicate result_source", w.ID, a.ID)
+				}
+				sources[a.ResultSource] = true
+			}
+		}
+		count := 0
+		if err := validateWidgetNode(w.Root, sources, w.Parameters, state, actions, 0, &count); err != nil {
+			return fmt.Errorf("widget %q: %w", w.ID, err)
+		}
+	}
+	return nil
+}
+
+func validateWidgetTool(p Plugin, tools map[string]CommandToolSpec, name string, read bool) error {
+	if !reToolName.MatchString(name) {
+		return fmt.Errorf("invalid tool reference %q", name)
+	}
+	if strings.EqualFold(p.Kind, "mcp") {
+		return fmt.Errorf("MCP widget tool %q needs live catalog resolution before registration", name)
+	}
+	t, ok := tools[name]
+	if !ok {
+		return fmt.Errorf("tool %q is not registered in plugin", name)
+	}
+	if read && (!t.ReadOnly || t.Dangerous) {
+		return fmt.Errorf("tool %q is not read-only", name)
+	}
+	return nil
+}
+
+func validateWidgetToolArguments(tool CommandToolSpec, args map[string]any) error {
+	for name, value := range args {
+		spec, ok := tool.Parameters[name]
+		if !ok {
+			return fmt.Errorf("argument %q is not declared by tool %q", name, tool.Name)
+		}
+		if binding, ok := value.(string); ok && strings.HasPrefix(binding, "$") {
+			continue
+		}
+		if _, err := validateParamValue(name, spec, value); err != nil {
+			return err
+		}
+	}
+	for name, spec := range tool.Parameters {
+		if spec.Required && spec.Default == "" {
+			if _, ok := args[name]; !ok {
+				return fmt.Errorf("required tool argument %q is missing", name)
+			}
+		}
+	}
+	return nil
+}
+
+func validateWidgetBindings(value any, sources map[string]bool, params map[string]ParamSpec, allowEvent bool) error {
+	switch v := value.(type) {
+	case map[string]any:
+		for _, item := range v {
+			if err := validateWidgetBindings(item, sources, params, allowEvent); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if err := validateWidgetBindings(item, sources, params, allowEvent); err != nil {
+				return err
+			}
+		}
+	case string:
+		if strings.HasPrefix(v, "$") {
+			return validateWidgetBinding(v, sources, params, allowEvent)
+		}
+		if strings.Contains(v, "{{") || strings.Contains(v, "<script") {
+			return fmt.Errorf("widget argument contains unsupported template or script")
+		}
+	}
+	return nil
+}
+
+func validateWidgetActionBindings(value any, sources map[string]bool, params map[string]ParamSpec, state map[string]bool) error {
+	switch v := value.(type) {
+	case map[string]any:
+		for _, item := range v {
+			if err := validateWidgetActionBindings(item, sources, params, state); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if err := validateWidgetActionBindings(item, sources, params, state); err != nil {
+				return err
+			}
+		}
+	case string:
+		if strings.HasPrefix(v, "$state.") {
+			if !widgetBinding.MatchString(v) || !state[strings.Split(v[7:], ".")[0]] {
+				return fmt.Errorf("binding references unknown input state %q", v)
+			}
+			return nil
+		}
+		return validateWidgetBindings(v, sources, params, true)
+	}
+	return nil
+}
+
+func validateWidgetBinding(path string, sources map[string]bool, params map[string]ParamSpec, allowEvent bool) error {
+	if !widgetBinding.MatchString(path) {
+		return fmt.Errorf("invalid widget binding %q", path)
+	}
+	parts := strings.Split(strings.TrimPrefix(path, "$"), ".")
+	switch parts[0] {
+	case "sources":
+		if len(parts) < 2 || !sources[parts[1]] {
+			return fmt.Errorf("binding references unknown source %q", path)
+		}
+	case "params":
+		if len(parts) < 2 {
+			return fmt.Errorf("invalid parameter binding %q", path)
+		}
+		if _, ok := params[parts[1]]; !ok {
+			return fmt.Errorf("binding references unknown parameter %q", path)
+		}
+	case "event":
+		if !allowEvent {
+			return fmt.Errorf("event binding is only valid in actions")
+		}
+	case "state":
+		if !allowEvent {
+			return fmt.Errorf("state binding is only valid in actions")
+		}
+	}
+	return nil
+}
+
+func collectWidgetState(node WidgetNode, state map[string]bool) error {
+	if node.Type == "input" && node.ID != "" {
+		if state[node.ID] {
+			return fmt.Errorf("duplicate input id %q", node.ID)
+		}
+		state[node.ID] = true
+	}
+	for _, child := range node.Children {
+		if err := collectWidgetState(child, state); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[string]ParamSpec, state map[string]bool, actions map[string]bool, depth int, count *int) error {
+	*count++
+	if depth > 8 || *count > 128 {
+		return fmt.Errorf("component tree exceeds depth or node limit")
+	}
+	if !widgetTypes[node.Type] {
+		return fmt.Errorf("unknown component type %q", node.Type)
+	}
+	if len(node.Label) > 256 || len(node.Text) > 2000 {
+		return fmt.Errorf("component label or text is too long")
+	}
+	if node.Format != "" && !map[string]bool{"text": true, "number": true, "percent": true, "bytes": true, "duration": true, "date": true}[node.Format] {
+		return fmt.Errorf("invalid component format %q", node.Format)
+	}
+	if len(node.Unit) > 32 || strings.ContainsAny(node.Unit, "<>\n\r") {
+		return fmt.Errorf("invalid component unit")
+	}
+	if node.Min != nil && node.Max != nil && *node.Min >= *node.Max {
+		return fmt.Errorf("component min must be less than max")
+	}
+	if (node.Min != nil && (math.IsNaN(*node.Min) || math.IsInf(*node.Min, 0))) || (node.Max != nil && (math.IsNaN(*node.Max) || math.IsInf(*node.Max, 0))) {
+		return fmt.Errorf("component range must be finite")
+	}
+	if node.Type == "slider" && ((node.Min != nil && *node.Min < 0) || (node.Max != nil && *node.Max > 100)) {
+		return fmt.Errorf("slider range must remain within 0 and 100")
+	}
+	if node.Type == "slider" && ((node.Min != nil && *node.Min >= 100) || (node.Max != nil && *node.Max <= 0)) {
+		return fmt.Errorf("slider range must be nonempty")
+	}
+	for _, value := range []string{node.Value, node.Items, node.Visible, node.Options} {
+		if value != "" {
+			if err := validateWidgetBinding(value, sources, params, false); err != nil {
+				return err
+			}
+		}
+	}
+	if node.ID != "" && !reToolName.MatchString(node.ID) {
+		return fmt.Errorf("invalid component id %q", node.ID)
+	}
+	if node.Type == "input" && node.ID == "" {
+		return fmt.Errorf("input requires id for state binding")
+	}
+	if node.Type == "select" {
+		if node.Options == "" || node.OptionLabel == "" || node.OptionValue == "" {
+			return fmt.Errorf("select requires options, option_label, and option_value")
+		}
+		for _, field := range []string{node.OptionLabel, node.OptionValue} {
+			if !regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`).MatchString(field) {
+				return fmt.Errorf("invalid select option field %q", field)
+			}
+		}
+	}
+	if len(node.Placeholder) > 256 {
+		return fmt.Errorf("component placeholder is too long")
+	}
+	if node.ActionID != "" && !actions[node.ActionID] {
+		return fmt.Errorf("component references unknown action %q", node.ActionID)
+	}
+	switch node.Type {
+	case "button", "slider", "toggle", "select":
+		if node.ActionID == "" {
+			return fmt.Errorf("control %q requires action_id", node.Type)
+		}
+	}
+	for _, child := range node.Children {
+		if err := validateWidgetNode(child, sources, params, state, actions, depth+1, count); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type RegisteredWidget struct {
+	ConnectorID string           `json:"connector_id"`
+	PluginID    string           `json:"plugin_id"`
+	Definition  WidgetDefinition `json:"definition"`
+	Fingerprint string           `json:"fingerprint"`
+}
+
+// WidgetRegistry stores immutable connector-scoped definition revisions.
+type WidgetRegistry struct {
+	mu      sync.RWMutex
+	entries map[string]RegisteredWidget
+}
+
+func NewWidgetRegistry() *WidgetRegistry {
+	return &WidgetRegistry{entries: map[string]RegisteredWidget{}}
+}
+
+func widgetKey(connectorID, pluginID, widgetID string, revision int) string {
+	return fmt.Sprintf("%s/%s/%s@%d", connectorID, pluginID, widgetID, revision)
+}
+
+func (r *WidgetRegistry) Register(connectorID string, p Plugin) error {
+	if connectorID == "" {
+		return fmt.Errorf("connector id is required")
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := make(map[string]RegisteredWidget, len(p.Widgets))
+	for _, w := range p.Widgets {
+		b, err := json.Marshal(w)
+		if err != nil {
+			return fmt.Errorf("encode widget %q: %w", w.ID, err)
+		}
+		sum := sha256.Sum256(b)
+		fingerprint := hex.EncodeToString(sum[:])
+		key := widgetKey(connectorID, p.ID, w.ID, w.Revision)
+		if old, ok := r.entries[key]; ok && old.Fingerprint != fingerprint {
+			return fmt.Errorf("widget %q revision %d is immutable", w.ID, w.Revision)
+		}
+		var copy WidgetDefinition
+		if err := json.Unmarshal(b, &copy); err != nil {
+			return fmt.Errorf("decode widget %q: %w", w.ID, err)
+		}
+		pending[key] = RegisteredWidget{ConnectorID: connectorID, PluginID: p.ID, Definition: copy, Fingerprint: fingerprint}
+	}
+	for key, entry := range pending {
+		r.entries[key] = entry
+	}
+	return nil
+}
+
+func cloneRegisteredWidget(entry RegisteredWidget) RegisteredWidget {
+	b, _ := json.Marshal(entry.Definition)
+	var copy WidgetDefinition
+	_ = json.Unmarshal(b, &copy)
+	entry.Definition = copy
+	return entry
+}
+
+// ValidateWidgetParameters normalizes instance parameters before any source is read.
+// It rejects undeclared values so a model or browser cannot smuggle tool arguments.
+func ValidateWidgetParameters(def WidgetDefinition, provided map[string]any) (map[string]any, error) {
+	if len(provided) > 32 {
+		return nil, fmt.Errorf("too many widget parameters")
+	}
+	for key := range provided {
+		if _, ok := def.Parameters[key]; !ok {
+			return nil, fmt.Errorf("unknown widget parameter %q", key)
+		}
+	}
+	out := make(map[string]any, len(def.Parameters))
+	for key, spec := range def.Parameters {
+		value, ok := provided[key]
+		if !ok || value == nil {
+			if spec.Default == "" {
+				if spec.Required {
+					return nil, fmt.Errorf("widget parameter %q is required", key)
+				}
+				continue
+			}
+			value = spec.Default
+		}
+		switch spec.Type {
+		case "string":
+			text, valid := value.(string)
+			if !valid || len(text) > 512 || (spec.MaxLength > 0 && len(text) > spec.MaxLength) {
+				return nil, fmt.Errorf("invalid widget parameter %q", key)
+			}
+			if len(spec.Enum) > 0 {
+				found := false
+				for _, allowed := range spec.Enum {
+					if text == allowed {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return nil, fmt.Errorf("invalid widget parameter %q", key)
+				}
+			}
+			out[key] = text
+		case "integer":
+			var number float64
+			switch v := value.(type) {
+			case float64:
+				number = v
+			case int:
+				number = float64(v)
+			case string:
+				parsed, err := strconv.ParseFloat(v, 64)
+				if err != nil {
+					return nil, fmt.Errorf("invalid widget parameter %q", key)
+				}
+				number = parsed
+			default:
+				return nil, fmt.Errorf("invalid widget parameter %q", key)
+			}
+			if math.IsNaN(number) || math.IsInf(number, 0) || math.Trunc(number) != number || (spec.Minimum != nil && number < *spec.Minimum) {
+				return nil, fmt.Errorf("invalid widget parameter %q", key)
+			}
+			out[key] = int64(number)
+		case "boolean":
+			if text, ok := value.(string); ok {
+				parsed, err := strconv.ParseBool(text)
+				if err != nil {
+					return nil, fmt.Errorf("invalid widget parameter %q", key)
+				}
+				value = parsed
+			}
+			boolean, valid := value.(bool)
+			if !valid {
+				return nil, fmt.Errorf("invalid widget parameter %q", key)
+			}
+			out[key] = boolean
+		default:
+			return nil, fmt.Errorf("invalid widget parameter type %q", spec.Type)
+		}
+	}
+	return out, nil
+}
+
+// Find and Search require the caller to supply its authorization decision.
+func (r *WidgetRegistry) Find(connectorID, pluginID, widgetID string, revision int, allow func(string, string) bool) (RegisteredWidget, bool) {
+	if allow == nil || !allow(connectorID, pluginID) {
+		return RegisteredWidget{}, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	entry, ok := r.entries[widgetKey(connectorID, pluginID, widgetID, revision)]
+	if !ok {
+		return RegisteredWidget{}, false
+	}
+	return cloneRegisteredWidget(entry), true
+}
+
+func (r *WidgetRegistry) Search(query string, allow func(string, string) bool, limit int) []RegisteredWidget {
+	if allow == nil {
+		return nil
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	query = strings.ToLower(strings.TrimSpace(query))
+	keys := make([]string, 0, len(r.entries))
+	for key := range r.entries {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]RegisteredWidget, 0)
+	for _, key := range keys {
+		entry := r.entries[key]
+		if !allow(entry.ConnectorID, entry.PluginID) {
+			continue
+		}
+		if query != "" && !strings.Contains(strings.ToLower(entry.Definition.Name+" "+entry.Definition.Description+" "+entry.PluginID), query) {
+			continue
+		}
+		out = append(out, cloneRegisteredWidget(entry))
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}

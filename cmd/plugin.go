@@ -30,7 +30,7 @@ func resolvePluginsDirFlag(cmd *cobra.Command) (string, error) {
 func newPluginCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "plugin",
-		Short: "Manage local YAML plugins (MCP packs & allowlisted command tools) in ~/.config/lma/plugins/",
+		Short: "Manage local YAML plugins (MCP, command, HTTP, skill) in ~/.config/lma/plugins/",
 		Long:  "List, install, scaffold, enable, disable, validate, or remove local YAML plugins in ~/.config/lma/plugins/. Plugins are auto-loaded by `lma connect`.",
 	}
 	cmd.AddCommand(

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/DarlingGoose/lma/internal/workflow"
 	"github.com/google/uuid"
@@ -114,4 +115,75 @@ func (m *MutationLedger) getSQL(opID string) (MutationRecord, bool, error) {
 		return MutationRecord{}, false, err
 	}
 	return rec, true, nil
+}
+
+func (m *MutationLedger) listForRunSQL(ctx context.Context, runID string) ([]MutationRecord, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT record_json FROM lma_workflow_mutations WHERE run_id=? ORDER BY op_id`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MutationRecord{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var rec MutationRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// MarkRunDispatchedUnknown closes operation records left by a crashed worker.
+// The caller must own the run's execution lock before invoking this method.
+func (m *MutationLedger) MarkRunDispatchedUnknown(ctx context.Context, runID string, olderThan time.Time) (int, error) {
+	if m == nil || m.db == nil {
+		return 0, workflow.NewError(workflow.ErrCodeInternal, "durable mutation ledger unavailable")
+	}
+	rows, err := m.db.QueryContext(ctx, `SELECT op_id,record_json FROM lma_workflow_mutations WHERE run_id=? AND status=?`, runID, string(MutationDispatched))
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		var rec MutationRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if !rec.UpdatedAt.After(olderThan) {
+			ids = append(ids, id)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, id := range ids {
+		_, err := m.mutateSQL(id, func(rec *MutationRecord) error {
+			if rec.Status != MutationDispatched || rec.UpdatedAt.After(olderThan) {
+				return nil
+			}
+			rec.Status = MutationUnknownEffect
+			rec.ResolutionNote = "worker lease expired before external outcome was confirmed"
+			rec.UpdatedAt = m.clock.Now().UTC()
+			count++
+			return nil
+		})
+		if err != nil {
+			return count, err
+		}
+	}
+	return count, nil
 }

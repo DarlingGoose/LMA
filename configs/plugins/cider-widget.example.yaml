@@ -1,0 +1,70 @@
+version: 1
+id: cider
+name: Cider Music
+description: Cider local HTTP API with a declarative player widget
+kind: http
+enabled: true
+base_url: http://localhost:10767/api/v2
+headers:
+  apptoken: "${CIDER_TOKEN}"
+tools:
+  - name: now_playing
+    description: Current song and artwork
+    method: GET
+    path: /playback/now-playing
+    read_only: true
+  - name: player_state
+    description: Playback state and progress
+    method: GET
+    path: /playback
+    read_only: true
+  - name: playback
+    description: Control music playback
+    method: POST
+    path: /playback/{{action}}
+    parameters:
+      action:
+        type: string
+        required: true
+        enum: [play, pause, next, previous, stop]
+widgets:
+  - id: player
+    name: Cider player
+    description: Current song and playback controls
+    revision: 1
+    sources:
+      - id: current
+        tool: now_playing
+        decoder: json
+        refresh: polling
+        interval_seconds: 5
+      - id: state
+        tool: player_state
+        decoder: json
+        refresh: polling
+        interval_seconds: 5
+    actions:
+      - id: play
+        tool: playback
+        confirm: true
+        arguments:
+          action: play
+        refresh_sources: [current, state]
+      - id: pause
+        tool: playback
+        confirm: true
+        arguments:
+          action: pause
+        refresh_sources: [current, state]
+    root:
+      type: card
+      children:
+        - type: text
+          label: Current song
+          value: $sources.current.name
+        - type: button
+          label: Play
+          action_id: play
+        - type: button
+          label: Pause
+          action_id: pause

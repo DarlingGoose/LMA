@@ -188,6 +188,7 @@ type Message struct {
 	TurnID                string              `json:"turn_id"`
 	Role                  string              `json:"role"`
 	Content               string              `json:"content"`
+	WidgetBlocks          []WidgetBlock       `json:"widget_blocks,omitempty"`
 	Attachments           []AttachmentRef     `json:"attachments,omitempty"`
 	Model                 string              `json:"model,omitempty"`
 	ConnectorID           string              `json:"connector_id,omitempty"`
@@ -199,6 +200,24 @@ type Message struct {
 	Interrupted           bool                `json:"interrupted,omitempty"`
 	InterruptReason       string              `json:"interrupt_reason,omitempty"`
 	CreatedAt             time.Time           `json:"created_at"`
+}
+
+// WidgetBlock is a server-created display reference. Live samples are never stored.
+type WidgetBlock struct {
+	InstanceID  string                          `json:"instance_id"`
+	ConnectorID string                          `json:"connector_id"`
+	PluginID    string                          `json:"plugin_id"`
+	WidgetID    string                          `json:"widget_id"`
+	Revision    int                             `json:"revision"`
+	Parameters  map[string]any                  `json:"parameters,omitempty"`
+	Mode        string                          `json:"mode"`
+	Label       string                          `json:"label"`
+	Snapshot    map[string]WidgetSourceSnapshot `json:"snapshot,omitempty"`
+}
+
+type WidgetSourceSnapshot struct {
+	Data      any       `json:"data"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 type CompactionCheckpoint struct {
