@@ -1,16 +1,10 @@
 <script setup lang="ts">
 import type { WidgetBlock, WidgetDefinition } from '~/types/widgets'
+import { resolvePlacedWidget } from '~/utils/widgetPlacement'
 
 const props = defineProps<{ block: WidgetBlock; size?: 'compact' | 'normal' | 'wide' }>()
 const { connectors, refresh, hasValidSnapshot } = useConnectors()
-const connector = computed(() => connectors.value.find(item => item.id === props.block.connector_id && !item.shared))
-const definition = computed<WidgetDefinition | null>(() => {
-  const record = connector.value
-  if (!record?.connected || !record.healthy) return null
-  const installed = record.capabilities?.plugins?.installed?.find(item => item.id === props.block.plugin_id && item.enabled)
-  if (!installed) return null
-  return record.capabilities?.plugins?.widgets?.find(item => item.plugin_id === props.block.plugin_id && item.definition.id === props.block.widget_id && item.definition.revision === props.block.revision)?.definition ?? null
-})
+const definition = computed<WidgetDefinition | null>(() => resolvePlacedWidget(connectors.value, props.block))
 onMounted(() => { if (!hasValidSnapshot.value) void refresh() })
 </script>
 

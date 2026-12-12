@@ -1,0 +1,108 @@
+version: 1
+id: mpris-player
+name: Linux media player
+description: MPRIS playback for Sidra and other compatible players
+kind: command
+enabled: true
+dependencies:
+  - name: lma
+  - name: playerctl
+  - name: busctl
+tools:
+  - name: current
+    description: Read current MPRIS player, track, playback position and supported controls
+    command: lma
+    args: [widget-data, mpris, '{{player}}']
+    timeout_seconds: 10
+    read_only: true
+    parameters:
+      player:
+        type: string
+        description: Exact MPRIS player name; blank selects the first available
+        default: ''
+        max_length: 128
+  - name: control
+    description: Invoke one supported MPRIS control
+    command: lma
+    args: [widget-data, mpris-control, '{{player}}', '{{action}}']
+    timeout_seconds: 10
+    parameters:
+      player:
+        type: string
+        required: true
+        max_length: 128
+      action:
+        type: string
+        required: true
+        enum: [play, pause, next, previous]
+widgets:
+  - id: player
+    name: Media player
+    description: Current track and playback controls
+    revision: 1
+    parameters:
+      player:
+        type: string
+        description: Exact player name such as Sidra; blank selects the first available
+        default: ''
+        max_length: 128
+    sources:
+      - id: current
+        tool: current
+        arguments: {player: '$params.player'}
+        decoder: json
+        refresh: polling
+        interval_seconds: 3
+    actions:
+      - id: play
+        tool: control
+        confirm: true
+        arguments: {player: '$sources.current.player', action: play}
+        refresh_sources: [current]
+      - id: pause
+        tool: control
+        confirm: true
+        arguments: {player: '$sources.current.player', action: pause}
+        refresh_sources: [current]
+      - id: next
+        tool: control
+        confirm: true
+        arguments: {player: '$sources.current.player', action: next}
+        refresh_sources: [current]
+      - id: previous
+        tool: control
+        confirm: true
+        arguments: {player: '$sources.current.player', action: previous}
+        refresh_sources: [current]
+    root:
+      type: column
+      children:
+        - type: text
+          value: $sources.current.title
+          variant: title
+        - type: text
+          value: $sources.current.artist
+          variant: muted
+        - type: timer
+          label: Playback
+          value: $sources.current.elapsed_seconds
+          max_value: $sources.current.duration_seconds
+          running: $sources.current.state
+        - type: row
+          children:
+            - type: button
+              label: Previous
+              action_id: previous
+              visible: $sources.current.can_previous
+            - type: button
+              label: Play
+              action_id: play
+              visible: $sources.current.can_play
+            - type: button
+              label: Pause
+              action_id: pause
+              visible: $sources.current.can_pause
+            - type: button
+              label: Next
+              action_id: next
+              visible: $sources.current.can_next

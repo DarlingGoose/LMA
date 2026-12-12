@@ -124,6 +124,20 @@ func TestCiderWidgetExampleManifest(t *testing.T) {
 	}
 }
 
+func TestCiderV1WidgetExampleManifest(t *testing.T) {
+	raw, err := os.ReadFile("../../configs/plugins/cider-v1-widget.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ParseYAML(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.BaseURL != "http://localhost:10767/api/v1" || len(p.Widgets) != 1 || p.Widgets[0].Root.Type != "column" {
+		t.Fatalf("unexpected Cider v1 example: %+v", p)
+	}
+}
+
 func TestControlsExampleManifest(t *testing.T) {
 	raw, err := os.ReadFile("../../configs/plugins/widget-controls.example.yaml")
 	if err != nil {

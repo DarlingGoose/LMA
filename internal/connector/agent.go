@@ -401,6 +401,9 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 			Widgets:               a.cfg.PluginRunner.WidgetSummaries(),
 			Skills:                plugins.CollectLocalSkills(a.cfg.PluginsDir, a.cfg.SkillsDir, a.log),
 		}
+		if a.cfg.MCPManager != nil && strings.TrimSpace(a.cfg.PluginsDir) != "" {
+			pluginsCap.Widgets = append(pluginsCap.Widgets, plugins.MCPWidgetSummaries(plugins.LoadDir(a.cfg.PluginsDir, nil).Plugins, mcpCap)...)
+		}
 	}
 
 	var hw *tunnel.HardwareSummary

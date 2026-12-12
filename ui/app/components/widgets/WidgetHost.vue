@@ -19,17 +19,30 @@ const state = reactive<Record<string, unknown>>({})
 const sourceStatus = reactive<Record<string, string>>({})
 const sourceErrors = reactive<Record<string, string>>({})
 const lastUpdated = reactive<Record<string, string>>({})
+const now = ref(Date.now())
 const busy = ref(false)
 const actionError = ref('')
 const actionNotice = ref('')
+function widgetErrorMessage(error: unknown): string {
+  const status = (error as { statusCode?: number; status?: number; response?: { status?: number } } | null)?.statusCode
+    ?? (error as { status?: number; response?: { status?: number } } | null)?.status
+    ?? (error as { response?: { status?: number } } | null)?.response?.status
+  if (status === 401) return 'Session expired. Sign in again.'
+  if (status === 403) return 'Access to this widget was denied.'
+  if (status === 404) return 'Widget route or revision was not found. Refresh the connector.'
+  if (status === 503) return 'The connector is offline. Check the device running this plugin.'
+  if (!status && /NetworkError|Failed to fetch|<no response>|\[(?:GET|POST|DELETE)\]/i.test(extractApiError(error).message)) return 'Cannot reach the widget API. Check your connection and retry.'
+  return extractApiError(error).message
+}
 const params = computed(() => {
   const defaults = Object.fromEntries(Object.entries(props.definition.parameters ?? {}).map(([name, spec]) => [name, spec.default ?? '']))
   return { ...defaults, ...(props.parameters ?? {}) }
 })
-const context = computed<WidgetContext>(() => ({ sources: data, state, params: params.value }))
+const context = computed<WidgetContext>(() => ({ sources: data, state, params: params.value, updated: lastUpdated, now: now.value }))
 const releases = new Map<string, () => void>()
 const inFlight = new Set<string>()
 let observer: IntersectionObserver | null = null
+let clock: ReturnType<typeof setInterval> | null = null
 let active = true
 
 interface ToolCallResponse {
@@ -63,7 +76,7 @@ async function refreshSource(source: WidgetSource) {
     if (active) {
       const status = (error as { statusCode?: number; status?: number }).statusCode ?? (error as { status?: number }).status
       sourceStatus[source.id] = status === 401 || status === 403 ? 'permission_denied' : data[source.id] === undefined ? 'error' : 'stale'
-      sourceErrors[source.id] = extractApiError(error).message
+      sourceErrors[source.id] = widgetErrorMessage(error)
       if (sourceStatus[source.id] === 'permission_denied') delete data[source.id]
     }
   } finally { inFlight.delete(source.id) }
@@ -74,7 +87,7 @@ function startPolling(source: WidgetSource) {
   if (!active || !visible.value || document.hidden || releases.has(source.id) || props.mode === 'snapshot') return
   const path = `${widgetPath.value}/sources/${encodeURIComponent(source.id)}/subscriptions`
   const body = widgetRequest.value
-  releases.set(source.id, acquireWidgetSubscription(JSON.stringify([path, body]), api.request, path, body, source.interval_seconds || 2, envelope => acceptEnvelope(source, envelope)))
+  releases.set(source.id, acquireWidgetSubscription(JSON.stringify([path, body]), api.request, path, body, source.interval_seconds || 2, envelope => acceptEnvelope(source, { ...envelope, error: envelope.error ? widgetErrorMessage({ message: envelope.error }) : undefined })))
 }
 function onDocumentVisibility() {
   if (props.snapshot) return
@@ -89,7 +102,6 @@ async function invoke(actionId: string, eventValue?: unknown) {
   if (!action || busy.value) return
   actionError.value = ''
   actionNotice.value = ''
-  if (action.confirm && !window.confirm(`Run ${actionId.replaceAll('_', ' ')}?`)) return
   busy.value = true
   try {
     let approvalId: string | undefined
@@ -106,10 +118,11 @@ async function invoke(actionId: string, eventValue?: unknown) {
       const source = props.definition.sources?.find(item => item.id === id)
       return source ? refreshSource(source) : Promise.resolve()
     }))
-  } catch (error) { actionError.value = extractApiError(error).message }
+  } catch (error) { actionError.value = widgetErrorMessage(error) }
   finally { busy.value = false }
 }
 onMounted(() => {
+  clock = setInterval(() => { now.value = Date.now() }, 1000)
   if (props.snapshot) for (const [id, value] of Object.entries(props.snapshot)) {
     data[id] = value.data
     lastUpdated[id] = value.timestamp
@@ -128,7 +141,7 @@ onMounted(() => {
   })
   if (root.value) observer.observe(root.value)
 })
-onUnmounted(() => { active = false; document.removeEventListener('visibilitychange', onDocumentVisibility); observer?.disconnect(); stopPolling() })
+onUnmounted(() => { active = false; if (clock) clearInterval(clock); document.removeEventListener('visibilitychange', onDocumentVisibility); observer?.disconnect(); stopPolling() })
 </script>
 
 <template>

@@ -1,0 +1,30 @@
+version: 1
+id: mcp-widget-fixture
+name: MCP sample widget
+description: Local read-only MCP provider demonstrating widget catalog resolution
+kind: mcp
+enabled: true
+transport: stdio
+command: lma
+args: [widget-mcp-fixture]
+dependencies:
+  - name: lma
+tools:
+  - name: sample_metrics
+    description: Read a bounded fixture sample
+    read_only: true
+widgets:
+  - id: sample
+    name: MCP sample
+    description: A live counter read through the MCP catalog
+    revision: 1
+    sources:
+      - id: metrics
+        tool: sample_metrics
+        decoder: json
+        refresh: polling
+        interval_seconds: 2
+    root:
+      type: statistic
+      label: Sample
+      value: $sources.metrics.value

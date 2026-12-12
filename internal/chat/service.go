@@ -645,9 +645,15 @@ type allowedToolSpec struct {
 	ToolName            string            `json:"tool_name"`
 	ConnectorID         string            `json:"connector_id,omitempty"`
 	Policy              string            `json:"policy,omitempty"` // "allow" (default) | "ask"
-	DeviceTargets       map[string]string `json:"-"`                // lowercase device name / connector_id -> connector_id
-	DeviceNames         []string          `json:"-"`                // sorted online device names hosting this tool
-	InjectedDeviceParam bool              `json:"-"`                // true if we injected optional "device" param
+	ApprovalReason      string            `json:"-"`
+	AlwaysConfirm       bool              `json:"-"`
+	DeviceTargets       map[string]string `json:"-"` // lowercase device name / connector_id -> connector_id
+	DeviceNames         []string          `json:"-"` // sorted online device names hosting this tool
+	InjectedDeviceParam bool              `json:"-"` // true if we injected optional "device" param
+}
+
+func requiresToolApproval(spec allowedToolSpec, approvedForTurn, isPullModel bool) bool {
+	return (strings.EqualFold(spec.Policy, "ask") && (spec.AlwaysConfirm || !approvedForTurn)) || isPullModel
 }
 
 func injectMultiDeviceParam(params any, deviceNames []string, defaultDevice string) (any, bool) {
@@ -698,25 +704,26 @@ func (s *Service) HandleStreamTurn(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userID string, queued bool) {
 	var req struct {
-		ProjectID             string                    `json:"project_id"`
-		ConversationID        string                    `json:"conversation_id"`
-		TurnID                string                    `json:"turn_id"`
-		Content               string                    `json:"content"`
-		Attachments           []datastore.AttachmentRef `json:"attachments"`
-		ConnectorID           string                    `json:"connector_id"`
-		Model                 string                    `json:"model"`
-		AllowedTools          []allowedToolSpec         `json:"allowed_tools"`
-		EphemeralMessages     []ephemeralMsg            `json:"ephemeral_messages"`
-		AllowUnsaved          bool                      `json:"allow_unsaved"`
-		AutoCompact           *bool                     `json:"auto_compact"`
-		ContextMode           string                    `json:"context_mode"`
-		ContextMaxTokens      int                       `json:"context_max_tokens"`
-		Compaction            *compaction.Policy        `json:"compaction,omitempty"`
-		ToolBudget            *ToolBudgetConfig         `json:"tool_budget,omitempty"`
-		ContinuationLimit     *int                      `json:"continuation_limit"`
-		Timezone              string                    `json:"timezone"`
-		TruncateFromMessageID string                    `json:"truncate_from_message_id"`
-		ActiveDocument        *struct {
+		ProjectID                   string                    `json:"project_id"`
+		ConversationID              string                    `json:"conversation_id"`
+		TurnID                      string                    `json:"turn_id"`
+		Content                     string                    `json:"content"`
+		Attachments                 []datastore.AttachmentRef `json:"attachments"`
+		ConnectorID                 string                    `json:"connector_id"`
+		Model                       string                    `json:"model"`
+		AllowedTools                []allowedToolSpec         `json:"allowed_tools"`
+		FollowDiscoveredMCPPolicies bool                      `json:"follow_discovered_mcp_policies"`
+		EphemeralMessages           []ephemeralMsg            `json:"ephemeral_messages"`
+		AllowUnsaved                bool                      `json:"allow_unsaved"`
+		AutoCompact                 *bool                     `json:"auto_compact"`
+		ContextMode                 string                    `json:"context_mode"`
+		ContextMaxTokens            int                       `json:"context_max_tokens"`
+		Compaction                  *compaction.Policy        `json:"compaction,omitempty"`
+		ToolBudget                  *ToolBudgetConfig         `json:"tool_budget,omitempty"`
+		ContinuationLimit           *int                      `json:"continuation_limit"`
+		Timezone                    string                    `json:"timezone"`
+		TruncateFromMessageID       string                    `json:"truncate_from_message_id"`
+		ActiveDocument              *struct {
 			Kind     string `json:"kind"`
 			Language string `json:"language"`
 			Title    string `json:"title"`
@@ -1143,7 +1150,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		}
 	}
 	ollamaTools, toolMap := s.resolveAllowedMCPTools(r.Context(), userID, activeConnectorID, req.AllowedTools, proj.AllowedMCPServers)
-	discDefs, discMap := s.resolveDiscoverableMCPTools(r.Context(), userID, activeConnectorID, toolMap, deniedTools, proj.AllowedMCPServers)
+	discDefs, discMap := s.resolveDiscoverableMCPTools(r.Context(), userID, activeConnectorID, toolMap, deniedTools, proj.AllowedMCPServers, req.FollowDiscoveredMCPPolicies)
 
 	var lazyCatalog *LazyToolCatalog
 	if !unsaved && backend != nil {
@@ -2209,7 +2216,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			// an explicit decision via POST /v1/chat/tool-approvals/{callId}.
 			approvalKey := spec.ServerID + "::" + spec.ToolName
 			approvalDenied := false
-			needsApproval := (strings.EqualFold(spec.Policy, "ask") && !turnApprovedTools[approvalKey]) || (isPullModel && pullEarlyErr == nil && pullEarlyResult == "")
+			needsApproval := requiresToolApproval(spec, turnApprovedTools[approvalKey], isPullModel && pullEarlyErr == nil && pullEarlyResult == "")
 			if needsApproval && !(isPullModel && (pullEarlyErr != nil || pullEarlyResult != "")) {
 				approvalArgs := tc.Function.Arguments
 				if spec.ServerID == "lma_sandbox" && len(sandboxAttachedFiles) > 0 {
@@ -2231,16 +2238,22 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					approvalArgs = cloned
 				}
 				sendEvent("status", map[string]any{"state": "awaiting_approval", "tool_name": spec.ToolName, "server_id": spec.ServerID})
+				approvalReason := spec.ApprovalReason
+				if approvalReason == "" {
+					approvalReason = "This tool is set to ask before running."
+				}
 				sendEvent("tool_approval_required", map[string]any{
-					"call_id":   callID,
-					"server_id": spec.ServerID,
-					"tool_name": spec.ToolName,
-					"arguments": approvalArgs,
+					"call_id":              callID,
+					"server_id":            spec.ServerID,
+					"tool_name":            spec.ToolName,
+					"reason":               approvalReason,
+					"allow_chat_available": !spec.AlwaysConfirm && !isPullModel,
+					"arguments":            approvalArgs,
 				})
 				decision, waitErr := s.waitForToolApproval(turnCtx, userID, callID)
 				if waitErr != nil || (decision != "allow_once" && decision != "allow_chat") {
 					approvalDenied = true
-				} else if decision == "allow_chat" && !isPullModel {
+				} else if decision == "allow_chat" && !isPullModel && !spec.AlwaysConfirm {
 					turnApprovedTools[approvalKey] = true
 				}
 			}
@@ -3281,12 +3294,16 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 		if spec.ServerID == BuiltinServerID {
 			continue
 		}
+		if strings.EqualFold(spec.Policy, "deny") {
+			continue
+		}
 		if !projFilter.IsMCPServerAllowed(spec.ServerID) {
 			continue
 		}
 		var best *mcpServerCandidate
 		deviceTargets := map[string]string{}
 		deviceNamesSet := map[string]string{} // connectorID -> display name
+		policyByConnector := map[string]allowedToolSpec{}
 		for _, entry := range servers {
 			srv := entry.srv
 			if srv.ServerID != spec.ServerID {
@@ -3303,6 +3320,18 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 				if t.Name != spec.ToolName {
 					continue
 				}
+				saved, err := s.MCPStore.GetToolPolicy(ctx, srv.ConnectorID, srv.ServerID, t.Name)
+				if err != nil || (saved != nil && !saved.Allowed) {
+					continue
+				}
+				grantConfirm := false
+				if !entry.isOwned {
+					grant, err := s.MCPStore.FindActiveGrant(ctx, srv.ConnectorID, srv.ServerID, t.Name, "user:"+userID)
+					if err != nil || grant == nil || (grant.SchemaHash != "" && grant.SchemaHash != t.SchemaHash) {
+						continue
+					}
+					grantConfirm = grant.RequireConfirmation
+				}
 				online := srv.Enabled && srv.Healthy && now.Before(srv.LeaseExpiresAt)
 				activeCount := 0
 				devName := srv.ConnectorID
@@ -3314,6 +3343,8 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 					}
 				}
 				if online {
+					policy, reason, alwaysConfirm, _ := discoveredMCPPolicy(true, saved, t, grantConfirm)
+					policyByConnector[srv.ConnectorID] = allowedToolSpec{Policy: policy, ApprovalReason: reason, AlwaysConfirm: alwaysConfirm}
 					deviceTargets[strings.ToLower(srv.ConnectorID)] = srv.ConnectorID
 					deviceTargets[strings.ToLower(devName)] = srv.ConnectorID
 					deviceNamesSet[srv.ConnectorID] = devName
@@ -3341,8 +3372,15 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 		}
 		emitted[alias] = true
 		effectivePolicy := spec.Policy
-		if best.tool.RequireConfirmation || best.tool.DestructiveHint {
-			effectivePolicy = "ask"
+		approvalReason := ""
+		alwaysConfirm := false
+		for _, candidatePolicy := range policyByConnector {
+			if candidatePolicy.AlwaysConfirm {
+				effectivePolicy = "ask"
+				approvalReason = candidatePolicy.ApprovalReason
+				alwaysConfirm = true
+				break
+			}
 		}
 		devNames := make([]string, 0, len(deviceNamesSet))
 		for _, n := range deviceNamesSet {
@@ -3362,6 +3400,8 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 			ToolName:            best.tool.Name,
 			ConnectorID:         best.server.ConnectorID,
 			Policy:              effectivePolicy,
+			ApprovalReason:      approvalReason,
+			AlwaysConfirm:       alwaysConfirm,
 			DeviceTargets:       deviceTargets,
 			DeviceNames:         devNames,
 			InjectedDeviceParam: injectedDev,
@@ -3378,16 +3418,33 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 	return defs, byName
 }
 
-// resolveDiscoverableMCPTools returns authorized, online, non-denied MCP tools that were
-// not explicitly enabled in the chat. They are loaded into LazyToolCatalog with Policy: "ask"
-// so the model can discover them on demand via lma_mcp__find_tools and prompt the user for
-// interactive approval before executing them.
+// discoveredMCPPolicy applies the saved MCP policy when requested. An absent policy
+// has the MCP server's default Allow behavior. Server and grant confirmations
+// remain mandatory regardless of the chat setting.
+func discoveredMCPPolicy(followSaved bool, saved *mcp.ToolPolicy, tool mcp.RegisteredTool, grantConfirm bool) (policy, reason string, alwaysConfirm, include bool) {
+	if saved != nil && !saved.Allowed {
+		return "", "", false, false
+	}
+	if tool.RequireConfirmation || tool.DestructiveHint || grantConfirm {
+		return "ask", "This MCP tool requires confirmation at the server or in its grant.", true, true
+	}
+	if followSaved {
+		if saved != nil && saved.RequireConfirmation {
+			return "ask", "This MCP tool is set to Ask in MCP settings.", true, true
+		}
+		return "allow", "", false, true
+	}
+	return "ask", "This MCP tool was discovered during the chat but was not enabled in the chat's tool list.", false, true
+}
+
+// resolveDiscoverableMCPTools returns authorized, online MCP tools for lazy search.
 func (s *Service) resolveDiscoverableMCPTools(
 	ctx context.Context,
 	userID, activeConnectorID string,
 	alreadyLoaded map[string]allowedToolSpec,
 	denied map[string]bool,
 	projectAllowedServers []string,
+	followSavedPolicies bool,
 ) ([]map[string]any, map[string]allowedToolSpec) {
 	if s.MCPStore.DB == nil {
 		return nil, nil
@@ -3429,6 +3486,7 @@ func (s *Service) resolveDiscoverableMCPTools(
 	bestByAlias := make(map[string]mcpServerCandidate)
 	targetsByAlias := make(map[string]map[string]string)
 	namesByAlias := make(map[string]map[string]string)
+	policyByAlias := make(map[string]map[string]allowedToolSpec)
 	for _, entry := range servers {
 		srv := entry.srv
 		if !projFilter.IsMCPServerAllowed(srv.ServerID) {
@@ -3459,10 +3517,28 @@ func (s *Service) resolveDiscoverableMCPTools(
 			if denied[alias] {
 				continue
 			}
+			saved, err := s.MCPStore.GetToolPolicy(ctx, srv.ConnectorID, srv.ServerID, t.Name)
+			if err != nil {
+				continue
+			}
+			grantConfirm := false
+			if !entry.isOwned {
+				grant, err := s.MCPStore.FindActiveGrant(ctx, srv.ConnectorID, srv.ServerID, t.Name, "user:"+userID)
+				if err != nil || grant == nil || (grant.SchemaHash != "" && grant.SchemaHash != t.SchemaHash) {
+					continue
+				}
+				grantConfirm = grant.RequireConfirmation
+			}
+			policy, reason, alwaysConfirm, include := discoveredMCPPolicy(followSavedPolicies, saved, t, grantConfirm)
+			if !include {
+				continue
+			}
 			if targetsByAlias[alias] == nil {
 				targetsByAlias[alias] = map[string]string{}
 				namesByAlias[alias] = map[string]string{}
+				policyByAlias[alias] = map[string]allowedToolSpec{}
 			}
+			policyByAlias[alias][srv.ConnectorID] = allowedToolSpec{Policy: policy, ApprovalReason: reason, AlwaysConfirm: alwaysConfirm}
 			targetsByAlias[alias][strings.ToLower(srv.ConnectorID)] = srv.ConnectorID
 			targetsByAlias[alias][strings.ToLower(devName)] = srv.ConnectorID
 			namesByAlias[alias][srv.ConnectorID] = devName
@@ -3486,6 +3562,18 @@ func (s *Service) resolveDiscoverableMCPTools(
 	var defs []map[string]any
 	byName := make(map[string]allowedToolSpec, len(bestByAlias))
 	for alias, best := range bestByAlias {
+		selection := policyByAlias[alias][best.server.ConnectorID]
+		// A device can be selected in the call arguments. Use the strictest policy
+		// across every device that can receive this alias.
+		for _, candidatePolicy := range policyByAlias[alias] {
+			if candidatePolicy.AlwaysConfirm {
+				selection = candidatePolicy
+				break
+			}
+			if candidatePolicy.Policy == "ask" {
+				selection = candidatePolicy
+			}
+		}
 		devNames := make([]string, 0, len(namesByAlias[alias]))
 		for _, n := range namesByAlias[alias] {
 			devNames = append(devNames, n)
@@ -3503,16 +3591,22 @@ func (s *Service) resolveDiscoverableMCPTools(
 			ServerID:            best.server.ServerID,
 			ToolName:            best.tool.Name,
 			ConnectorID:         best.server.ConnectorID,
-			Policy:              "ask", // Always require explicit user approval for tools not pre-enabled in the chat!
+			Policy:              selection.Policy,
+			ApprovalReason:      selection.ApprovalReason,
+			AlwaysConfirm:       selection.AlwaysConfirm,
 			DeviceTargets:       targetsByAlias[alias],
 			DeviceNames:         devNames,
 			InjectedDeviceParam: injectedDev,
+		}
+		descriptionPrefix := "[Untrusted MCP tool description] "
+		if selection.Policy == "ask" {
+			descriptionPrefix = "[Untrusted MCP tool description — requires user approval] "
 		}
 		defs = append(defs, map[string]any{
 			"type": "function",
 			"function": map[string]any{
 				"name":        alias,
-				"description": "[Untrusted MCP tool description — requires user approval] " + best.tool.Description,
+				"description": descriptionPrefix + best.tool.Description,
 				"parameters":  params,
 			},
 		})

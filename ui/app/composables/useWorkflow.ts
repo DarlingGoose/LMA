@@ -142,9 +142,12 @@ export interface WorkflowRun {
   }
   snapshot: {
     objective: string
+    allow_cross_device?: boolean
     context_mode?: 'default' | 'auto' | 'fixed'
     context_max_tokens?: number
     constraints?: string[]
+    initial_inputs?: Record<string, unknown>[]
+    deliverables?: Record<string, unknown>[]
     reliability_policy: {
       mode: 'off' | 'fast' | 'balanced' | 'strict'
       profile: string
@@ -174,7 +177,9 @@ export interface WorkflowTaskState {
 export interface WorkflowPlanTask {
   id: string
   name: string
+  description?: string
   kind: string
+  model?: { role?: string }
   capability?: { capability_id: string }
   expected_output: { output_name: string; media_type: string }
 }
@@ -191,6 +196,15 @@ export interface WorkflowAttempt {
   validation_status: string
   source_coverage: string
   error_message?: string
+  started_at?: string
+  completed_at?: string
+  route_audit?: {
+    model?: string
+    connector_id?: string
+    input_tokens?: number
+    output_tokens?: number
+    duration_ms?: number
+  }
   reliability_report?: {
     checks?: Array<{ validator: string; status: string; summary?: string }>
     extracted_claims?: number
@@ -233,6 +247,10 @@ export interface CreateWorkRunInput {
   context_mode?: 'default' | 'auto' | 'fixed'
   context_max_tokens?: number
   constraints?: string[]
+  allow_cross_device?: boolean
+  initial_inputs?: Record<string, unknown>[]
+  deliverables?: Record<string, unknown>[]
+  template?: { template_id: string; template_version: string; template_hash?: string }
   reliability_mode?: 'off' | 'fast' | 'balanced' | 'strict'
   budget?: Partial<WorkflowBudget>
   max_model_calls?: number
@@ -341,7 +359,7 @@ export function useWorkflow() {
     loading.value = true
     error.value = ''
     try {
-      const res = await api.request<{ run: WorkflowRun; tasks: WorkflowTaskState[]; plan?: WorkflowPlan; attempts?: WorkflowAttempt[]; approvals?: WorkflowApproval[]; approval_history?: WorkflowApproval[]; mutation_outcomes?: WorkflowMutation[] }>(
+      const res = await api.request<{ run: WorkflowRun; tasks: WorkflowTaskState[]; plan?: WorkflowPlan; attempts?: WorkflowAttempt[]; approvals?: WorkflowApproval[]; approval_history?: WorkflowApproval[]; mutation_outcomes?: WorkflowMutation[]; events?: WorkflowEvent[] }>(
         `/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`,
       )
       currentRun.value = res.run ?? null
@@ -351,6 +369,7 @@ export function useWorkflow() {
       currentApprovals.value = Array.isArray(res.approvals) ? res.approvals : []
       approvalHistory.value = Array.isArray(res.approval_history) ? res.approval_history : []
       mutationOutcomes.value = Array.isArray(res.mutation_outcomes) ? res.mutation_outcomes : []
+      events.value = Array.isArray(res.events) ? res.events : []
     } catch (err) {
       error.value = extractApiError(err).message
       currentRun.value = null
@@ -360,6 +379,7 @@ export function useWorkflow() {
       currentApprovals.value = []
       approvalHistory.value = []
       mutationOutcomes.value = []
+      events.value = []
     } finally {
       loading.value = false
     }

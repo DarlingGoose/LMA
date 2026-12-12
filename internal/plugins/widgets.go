@@ -65,6 +65,11 @@ type WidgetNode struct {
 	Unit        string       `yaml:"unit,omitempty" json:"unit,omitempty"`
 	Min         *float64     `yaml:"min,omitempty" json:"min,omitempty"`
 	Max         *float64     `yaml:"max,omitempty" json:"max,omitempty"`
+	MaxValue    string       `yaml:"max_value,omitempty" json:"max_value,omitempty"`
+	Running     string       `yaml:"running,omitempty" json:"running,omitempty"`
+	MaxScale    *float64     `yaml:"max_scale,omitempty" json:"max_scale,omitempty"`
+	ImageSize   string       `yaml:"image_size,omitempty" json:"image_size,omitempty"`
+	Variant     string       `yaml:"variant,omitempty" json:"variant,omitempty"`
 	Children    []WidgetNode `yaml:"children,omitempty" json:"children,omitempty"`
 }
 
@@ -73,8 +78,8 @@ var widgetBinding = regexp.MustCompile(`^\$(sources|params|item|event|state)(\.[
 var widgetTypes = map[string]bool{
 	"row": true, "column": true, "grid": true, "card": true, "tabs": true,
 	"text": true, "markdown": true, "image": true, "badge": true, "statistic": true,
-	"progress": true, "gauge": true, "chart": true, "table": true, "list": true,
-	"logs": true, "button": true, "slider": true, "toggle": true, "select": true, "input": true,
+	"progress": true, "gauge": true, "timer": true, "chart": true, "table": true, "list": true,
+	"logs": true, "button": true, "slider": true, "toggle": true, "select": true, "choice": true, "input": true,
 }
 
 func validatePluginWidgets(p Plugin) error {
@@ -86,6 +91,14 @@ func validatePluginWidgets(p Plugin) error {
 	}
 	tools := map[string]CommandToolSpec{}
 	for _, t := range p.Tools {
+		if strings.EqualFold(p.Kind, "mcp") {
+			if !reToolName.MatchString(t.Name) || tools[t.Name].Name != "" {
+				return fmt.Errorf("invalid or duplicate MCP tool contract %q", t.Name)
+			}
+			if t.Command != "" || len(t.Args) != 0 || t.Method != "" || t.Path != "" {
+				return fmt.Errorf("MCP tool contract %q may declare metadata only", t.Name)
+			}
+		}
 		tools[t.Name] = t
 	}
 	seen := map[string]bool{}
@@ -189,7 +202,14 @@ func validateWidgetTool(p Plugin, tools map[string]CommandToolSpec, name string,
 		return fmt.Errorf("invalid tool reference %q", name)
 	}
 	if strings.EqualFold(p.Kind, "mcp") {
-		return fmt.Errorf("MCP widget tool %q needs live catalog resolution before registration", name)
+		t, ok := tools[name]
+		if !ok {
+			return fmt.Errorf("MCP widget tool %q needs a declared tool contract", name)
+		}
+		if read && (!t.ReadOnly || t.Dangerous) {
+			return fmt.Errorf("MCP widget tool %q is not declared read-only", name)
+		}
+		return nil
 	}
 	t, ok := tools[name]
 	if !ok {
@@ -305,7 +325,7 @@ func validateWidgetBinding(path string, sources map[string]bool, params map[stri
 }
 
 func collectWidgetState(node WidgetNode, state map[string]bool) error {
-	if node.Type == "input" && node.ID != "" {
+	if (node.Type == "input" || node.Type == "choice") && node.ID != "" {
 		if state[node.ID] {
 			return fmt.Errorf("duplicate input id %q", node.ID)
 		}
@@ -333,6 +353,12 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 	if node.Format != "" && !map[string]bool{"text": true, "number": true, "percent": true, "bytes": true, "duration": true, "date": true}[node.Format] {
 		return fmt.Errorf("invalid component format %q", node.Format)
 	}
+	if node.ImageSize != "" && !map[string]bool{"small": true, "medium": true, "large": true, "full": true}[node.ImageSize] {
+		return fmt.Errorf("invalid image_size %q", node.ImageSize)
+	}
+	if node.Variant != "" && !map[string]bool{"default": true, "title": true, "muted": true}[node.Variant] {
+		return fmt.Errorf("invalid component variant %q", node.Variant)
+	}
 	if len(node.Unit) > 32 || strings.ContainsAny(node.Unit, "<>\n\r") {
 		return fmt.Errorf("invalid component unit")
 	}
@@ -342,26 +368,32 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 	if (node.Min != nil && (math.IsNaN(*node.Min) || math.IsInf(*node.Min, 0))) || (node.Max != nil && (math.IsNaN(*node.Max) || math.IsInf(*node.Max, 0))) {
 		return fmt.Errorf("component range must be finite")
 	}
+	if node.MaxScale != nil && (*node.MaxScale <= 0 || math.IsNaN(*node.MaxScale) || math.IsInf(*node.MaxScale, 0)) {
+		return fmt.Errorf("component max_scale must be positive and finite")
+	}
 	if node.Type == "slider" && ((node.Min != nil && *node.Min < 0) || (node.Max != nil && *node.Max > 100)) {
 		return fmt.Errorf("slider range must remain within 0 and 100")
 	}
 	if node.Type == "slider" && ((node.Min != nil && *node.Min >= 100) || (node.Max != nil && *node.Max <= 0)) {
 		return fmt.Errorf("slider range must be nonempty")
 	}
-	for _, value := range []string{node.Value, node.Items, node.Visible, node.Options} {
+	for _, value := range []string{node.Value, node.Items, node.Visible, node.Options, node.MaxValue, node.Running} {
 		if value != "" {
 			if err := validateWidgetBinding(value, sources, params, false); err != nil {
 				return err
 			}
 		}
 	}
+	if node.Type == "timer" && (node.Value == "" || node.MaxValue == "") {
+		return fmt.Errorf("timer requires value and max_value bindings")
+	}
 	if node.ID != "" && !reToolName.MatchString(node.ID) {
 		return fmt.Errorf("invalid component id %q", node.ID)
 	}
-	if node.Type == "input" && node.ID == "" {
-		return fmt.Errorf("input requires id for state binding")
+	if (node.Type == "input" || node.Type == "choice") && node.ID == "" {
+		return fmt.Errorf("input or choice requires id for state binding")
 	}
-	if node.Type == "select" {
+	if node.Type == "select" || node.Type == "choice" {
 		if node.Options == "" || node.OptionLabel == "" || node.OptionValue == "" {
 			return fmt.Errorf("select requires options, option_label, and option_value")
 		}

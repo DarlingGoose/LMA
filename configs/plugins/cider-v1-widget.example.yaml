@@ -1,0 +1,154 @@
+version: 1
+id: cider
+name: Cider Music
+description: Native Cider music playback controls
+kind: http
+enabled: true
+
+base_url: http://localhost:10767/api/v1
+
+headers:
+  apptoken: "${CIDER_TOKEN}"
+  Content-Type: application/json
+
+tools:
+  - name: now_playing
+    description: Current song and artwork
+    method: GET
+    path: /playback/now-playing
+    timeout_seconds: 15
+    read_only: true
+
+  - name: player_state
+    description: Current playback state, volume and progress
+    method: GET
+    path: /playback/is-playing
+    timeout_seconds: 15
+    read_only: true
+
+  - name: playback
+    description: Control music playback
+    method: POST
+    path: /playback/{{action}}
+    timeout_seconds: 15
+    read_only: false
+    parameters:
+      action:
+        type: string
+        required: true
+        enum:
+          - play
+          - pause
+          - next
+          - previous
+          - stop
+
+  - name: play_song
+    description: Play a song using a verified catalog ID
+    method: POST
+    path: /playback/play-item
+    timeout_seconds: 15
+    read_only: false
+    body:
+      type: songs
+      id: "{{id}}"
+    parameters:
+      id:
+        type: string
+        required: true
+
+  - name: seek
+    description: Seek to a position in seconds
+    method: POST
+    path: /playback/seek
+    timeout_seconds: 15
+    read_only: false
+    body:
+      position: "{{position}}"
+    parameters:
+      position:
+        type: number
+        required: true
+        minimum: 0
+
+widgets:
+  - id: player
+    name: Cider player
+    description: Current song and playback controls
+    revision: 1
+    sources:
+      - id: current
+        tool: now_playing
+        decoder: json
+        refresh: polling
+        interval_seconds: 5
+      - id: state
+        tool: player_state
+        decoder: json
+        refresh: polling
+        interval_seconds: 5
+    actions:
+      - id: previous
+        tool: playback
+        confirm: true
+        arguments:
+          action: previous
+        refresh_sources: [current, state]
+      - id: play
+        tool: playback
+        confirm: true
+        arguments:
+          action: play
+        refresh_sources: [current, state]
+      - id: pause
+        tool: playback
+        confirm: true
+        arguments:
+          action: pause
+        refresh_sources: [current, state]
+      - id: next
+        tool: playback
+        confirm: true
+        arguments:
+          action: next
+        refresh_sources: [current, state]
+    root:
+      type: column
+      children:
+        - type: row
+          children:
+            - type: image
+              label: Album artwork
+              image_size: medium
+              value: $sources.current.info.artwork.url
+            - type: column
+              children:
+                - type: text
+                  variant: title
+                  value: $sources.current.info.name
+                - type: text
+                  variant: muted
+                  value: $sources.current.info.artistName
+                - type: text
+                  variant: muted
+                  value: $sources.current.info.albumName
+        - type: timer
+          label: Playback
+          value: $sources.current.info.currentPlaybackTime
+          max_value: $sources.current.info.durationInMillis
+          max_scale: 0.001
+          running: $sources.state.is_playing
+        - type: row
+          children:
+            - type: button
+              label: Previous
+              action_id: previous
+            - type: button
+              label: Play
+              action_id: play
+            - type: button
+              label: Pause
+              action_id: pause
+            - type: button
+              label: Next
+              action_id: next

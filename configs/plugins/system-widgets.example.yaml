@@ -1,0 +1,79 @@
+version: 1
+id: system-widgets
+name: System metrics
+description: Structured CPU, memory, disk and GPU snapshots from this connector
+kind: command
+enabled: true
+dependencies:
+  - name: lma
+    description: LMA widget-data helper
+tools:
+  - name: system_metrics
+    description: Sample CPU load and read memory and root filesystem usage
+    command: lma
+    args: [widget-data, system]
+    timeout_seconds: 10
+    read_only: true
+  - name: gpu_metrics
+    description: Read available NVIDIA and AMD GPU metrics
+    command: lma
+    args: [widget-data, gpu]
+    timeout_seconds: 10
+    read_only: true
+widgets:
+  - id: machine
+    name: System
+    description: CPU, memory and disk on this device
+    revision: 1
+    sources:
+      - id: metrics
+        tool: system_metrics
+        decoder: json
+        refresh: polling
+        interval_seconds: 5
+    root:
+      type: column
+      children:
+        - type: row
+          children:
+            - type: statistic
+              label: CPU
+              value: $sources.metrics.cpu_usage
+              format: percent
+            - type: statistic
+              label: Memory
+              value: $sources.metrics.memory_usage
+              format: percent
+            - type: statistic
+              label: Disk
+              value: $sources.metrics.disk_usage
+              format: percent
+        - type: row
+          children:
+            - type: text
+              label: RAM used
+              value: $sources.metrics.memory_used_bytes
+              format: bytes
+            - type: text
+              label: RAM total
+              value: $sources.metrics.memory_total_bytes
+              format: bytes
+  - id: graphics
+    name: GPUs
+    description: Available NVIDIA and AMD graphics devices
+    revision: 1
+    sources:
+      - id: metrics
+        tool: gpu_metrics
+        decoder: json
+        refresh: polling
+        interval_seconds: 5
+    root:
+      type: column
+      children:
+        - type: text
+          label: GPUs detected
+          value: $sources.metrics.available
+        - type: table
+          label: GPU metrics
+          items: $sources.metrics.gpus

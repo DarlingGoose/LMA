@@ -29,6 +29,8 @@ func NewRootCommand() *cobra.Command {
 	root.AddCommand(newDataCommand())
 	root.AddCommand(newFilesCommand())
 	root.AddCommand(newPluginCommand())
+	root.AddCommand(newWidgetDataCommand())
+	root.AddCommand(newWidgetMCPFixtureCommand())
 	root.AddCommand(newOpenCodeCommand())
 	root.AddCommand(newWebCommand())
 	root.AddCommand(newSpeechCommand())

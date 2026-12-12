@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { chartBars, formatWidgetValue, resolveWidgetPath, safeWidgetImageUrl, widgetColumns, widgetRows } from '../app/types/widgets.ts'
+import { chartBars, clockTime, formatWidgetValue, playbackPosition, resolveWidgetPath, safeWidgetImageUrl, widgetColumns, widgetRows } from '../app/types/widgets.ts'
 import { renderSafeMarkdown } from '../app/utils/markdown.ts'
 import { acquireWidgetSubscription, widgetSubscriptionCount } from '../app/utils/widgetSubscriptions.ts'
 
@@ -21,9 +21,18 @@ describe('generic widget content', () => {
     assert.equal(safeWidgetImageUrl('javascript:alert(1)', 'https://example.test'), null)
     assert.equal(safeWidgetImageUrl('//evil.test/images/p.png', 'https://example.test'), null)
     assert.equal(safeWidgetImageUrl('/images/p.png', 'https://example.test'), 'https://example.test/images/p.png')
+    assert.equal(safeWidgetImageUrl('https://is1-ssl.mzstatic.com/image/thumb/album/cover.jpg', 'https://example.test'), 'https://is1-ssl.mzstatic.com/image/thumb/album/cover.jpg')
+    assert.equal(safeWidgetImageUrl('https://is1-ssl.mzstatic.com.evil.test/image/thumb/cover.jpg', 'https://example.test'), null)
     const html = renderSafeMarkdown('<script>alert(1)</script> [bad](javascript:alert(1))')
     assert.ok(!html.includes('<script>'))
     assert.ok(!html.includes('href="javascript:'))
+  })
+  it('advances playback time between polls and stops at the duration', () => {
+    const stamp = '2026-12-12T12:00:00Z'
+    assert.deepEqual(playbackPosition(12, 100, true, stamp, Date.parse(stamp) + 3000), { current: 15, duration: 100, percent: 15 })
+    assert.equal(playbackPosition(12, 100, false, stamp, Date.parse(stamp) + 3000)?.current, 12)
+    assert.equal(playbackPosition(99, 100, true, stamp, Date.parse(stamp) + 3000)?.current, 100)
+    assert.equal(clockTime(75), '1:15')
   })
 })
 

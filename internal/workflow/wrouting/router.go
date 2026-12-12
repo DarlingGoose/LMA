@@ -322,6 +322,12 @@ func (r *Router) RunModel(ctx context.Context, auth reliability.AuthContext, req
 	if route.MaxContextWindow > 0 && capTokens > route.MaxContextWindow {
 		capTokens = route.MaxContextWindow
 	}
+	outputReserve := 1024
+	if req.Task.Model != nil && req.Task.Model.Role == workflow.ModelRolePlanner {
+		// A plan is a JSON object with nested tasks. Leave enough room for it to
+		// close even when the input context itself is relatively small.
+		outputReserve = 4096
+	}
 	switch req.ContextMode {
 	case "default":
 		window = 4096 // Unknown Ollama default: compact conservatively.
@@ -331,18 +337,28 @@ func (r *Router) RunModel(ctx context.Context, auth reliability.AuthContext, req
 		route.ContextWindow = window
 	case "auto":
 		window = min(4096, capTokens)
-		for window < estTokens+1024 && window < capTokens {
+		for window < estTokens+outputReserve && window < capTokens {
 			window = min(window*2, capTokens)
 		}
 		route.ContextWindow = window
 	}
 	policy := compaction.ResolvePolicy(r.cfg.CompactionPolicy, req.CompactionPolicy)
 	reserveOutput := window / 8
+	if req.Task.Model != nil && req.Task.Model.Role == workflow.ModelRolePlanner && outputReserve > reserveOutput {
+		reserveOutput = outputReserve
+	}
 	if reserveOutput < 128 {
 		reserveOutput = 128
 	}
-	if reserveOutput > 2048 {
-		reserveOutput = 2048
+	maxReserveOutput := 2048
+	if req.Task.Model != nil && req.Task.Model.Role == workflow.ModelRolePlanner {
+		maxReserveOutput = 4096
+	}
+	if reserveOutput > maxReserveOutput {
+		reserveOutput = maxReserveOutput
+	}
+	if reserveOutput > window/2 {
+		reserveOutput = window / 2
 	}
 	reserveSystem := window / 8
 	if reserveSystem > 512 {

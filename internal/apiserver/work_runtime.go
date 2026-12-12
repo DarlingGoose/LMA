@@ -805,8 +805,22 @@ func (i workInvoker) Invoke(ctx context.Context, _ reliability.AuthContext, rout
 		prompt.Write(data)
 	}
 	request := map[string]any{"model": route.Model, "stream": false, "messages": []map[string]string{{"role": "user", "content": prompt.String()}}}
+	options := map[string]int{}
 	if route.ContextWindow > 0 && req.ContextMode != "default" {
-		request["options"] = map[string]int{"num_ctx": route.ContextWindow}
+		options["num_ctx"] = route.ContextWindow
+	}
+	if req.Task.Model != nil && req.Task.Model.Role == workflow.ModelRolePlanner {
+		predictionLimit := 4096
+		if req.ContextMode == "default" {
+			predictionLimit = 2048
+		}
+		if route.ContextWindow > 0 && route.ContextWindow/2 < predictionLimit {
+			predictionLimit = route.ContextWindow / 2
+		}
+		options["num_predict"] = predictionLimit
+	}
+	if len(options) > 0 {
+		request["options"] = options
 	}
 	if len(req.Task.ExpectedOutput.Schema) > 0 {
 		request["format"] = req.Task.ExpectedOutput.Schema
