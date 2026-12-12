@@ -1,0 +1,33 @@
+version: 1
+id: containers-widget
+name: Container monitor
+description: Bounded read-only Docker container status and resource data
+kind: command
+enabled: true
+dependencies:
+  - name: lma
+    description: LMA widget-data helper
+  - name: docker
+    description: Docker CLI with existing read-only daemon access
+tools:
+  - name: list
+    description: List up to 50 running containers with one-shot resource data
+    command: lma
+    args: [widget-data, containers]
+    timeout_seconds: 15
+    read_only: true
+widgets:
+  - id: running
+    name: Containers
+    description: Running containers on this device
+    revision: 1
+    sources:
+      - id: containers
+        tool: list
+        decoder: json
+        refresh: polling
+        interval_seconds: 10
+    root:
+      type: table
+      label: Running containers
+      items: $sources.containers.containers

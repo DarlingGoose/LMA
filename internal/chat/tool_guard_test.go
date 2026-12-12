@@ -4,7 +4,52 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/DarlingGoose/lma/internal/mcp"
 )
+
+func TestDiscoveredMCPPolicy(t *testing.T) {
+	tests := []struct {
+		name         string
+		follow       bool
+		saved        *mcp.ToolPolicy
+		tool         mcp.RegisteredTool
+		grantConfirm bool
+		wantPolicy   string
+		wantAlways   bool
+		wantInclude  bool
+	}{
+		{"legacy defaults to ask", false, nil, mcp.RegisteredTool{}, false, "ask", false, true},
+		{"saved default allows", true, nil, mcp.RegisteredTool{}, false, "allow", false, true},
+		{"saved allow", true, &mcp.ToolPolicy{Allowed: true}, mcp.RegisteredTool{}, false, "allow", false, true},
+		{"saved ask", true, &mcp.ToolPolicy{Allowed: true, RequireConfirmation: true}, mcp.RegisteredTool{}, false, "ask", true, true},
+		{"saved deny", true, &mcp.ToolPolicy{Allowed: false}, mcp.RegisteredTool{}, false, "", false, false},
+		{"legacy still denies", false, &mcp.ToolPolicy{Allowed: false}, mcp.RegisteredTool{}, false, "", false, false},
+		{"server confirms", true, &mcp.ToolPolicy{Allowed: true}, mcp.RegisteredTool{RequireConfirmation: true}, false, "ask", true, true},
+		{"destructive confirms", true, nil, mcp.RegisteredTool{DestructiveHint: true}, false, "ask", true, true},
+		{"grant confirms", true, nil, mcp.RegisteredTool{}, true, "ask", true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy, _, always, include := discoveredMCPPolicy(tt.follow, tt.saved, tt.tool, tt.grantConfirm)
+			if policy != tt.wantPolicy || always != tt.wantAlways || include != tt.wantInclude {
+				t.Fatalf("got policy=%q always=%v include=%v", policy, always, include)
+			}
+		})
+	}
+}
+
+func TestServerConfirmationCannotBeSuppressedForChat(t *testing.T) {
+	if !requiresToolApproval(allowedToolSpec{Policy: "ask", AlwaysConfirm: true}, true, false) {
+		t.Fatal("server confirmation must require approval on every call")
+	}
+	if requiresToolApproval(allowedToolSpec{Policy: "ask"}, true, false) {
+		t.Fatal("ordinary ask tool should use the chat approval")
+	}
+	if requiresToolApproval(allowedToolSpec{Policy: "allow"}, false, false) {
+		t.Fatal("allowed tool should not prompt")
+	}
+}
 
 func TestToolCallBudgetRepeatAndClamp(t *testing.T) {
 	b := NewToolCallBudget(20)

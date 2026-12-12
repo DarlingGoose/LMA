@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { WidgetContext, WidgetNode as Node } from '~/types/widgets'
-import { chartBars, formatWidgetValue, resolveWidgetPath, safeWidgetImageUrl, widgetColumns, widgetRows, widgetText } from '~/types/widgets'
+import { chartBars, clockTime, formatWidgetValue, playbackPosition, resolveWidgetPath, safeWidgetImageUrl, widgetColumns, widgetRows, widgetText } from '~/types/widgets'
 import { renderSafeMarkdown } from '~/utils/markdown'
 
 defineOptions({ name: 'WidgetNode' })
@@ -21,6 +21,10 @@ const numeric = computed(() => Number(value.value))
 const min = computed(() => Number.isFinite(props.node.min) ? Number(props.node.min) : 0)
 const max = computed(() => Number.isFinite(props.node.max) ? Number(props.node.max) : 100)
 const progress = computed(() => Number.isFinite(numeric.value) && max.value > min.value ? Math.min(100, Math.max(0, (numeric.value - min.value) / (max.value - min.value) * 100)) : 0)
+const timer = computed(() => {
+  const source = /^\$sources\.([A-Za-z_][A-Za-z0-9_]*)\./.exec(props.node.value ?? '')?.[1]
+  return playbackPosition(value.value, Number(resolveWidgetPath(props.node.max_value, props.context)) * (props.node.max_scale ?? 1), resolveWidgetPath(props.node.running, props.context), source ? props.context.updated?.[source] : undefined, props.context.now ?? Date.now())
+})
 function field(item: unknown, name: string | undefined): string {
   if (name && item && typeof item === 'object' && !Array.isArray(item)) return widgetText((item as Record<string, unknown>)[name])
   return widgetText(item)
@@ -30,6 +34,7 @@ function cell(item: unknown, column: string): string {
 }
 function emitAction(id: string | undefined, payload?: unknown) { if (id && !props.busy) emit('action', id, payload, props.context.item) }
 function changeSelect(event: Event) { emitAction(props.node.action_id, (event.target as HTMLSelectElement).value); (event.target as HTMLSelectElement).value = value.value == null ? '' : String(value.value) }
+function changeChoice(event: Event) { if (props.node.id) emit('input', props.node.id, (event.target as HTMLSelectElement).value) }
 function changeToggle(event: Event) { emitAction(props.node.action_id, (event.target as HTMLInputElement).checked); (event.target as HTMLInputElement).checked = Boolean(value.value) }
 function changeSlider(event: Event) { emitAction(props.node.action_id, Number((event.target as HTMLInputElement).value)); (event.target as HTMLInputElement).value = Number.isFinite(numeric.value) ? String(numeric.value) : String(min.value) }
 function moveTab(event: KeyboardEvent) {
@@ -66,7 +71,7 @@ function moveTab(event: KeyboardEvent) {
     </template>
     <template v-else-if="node.type === 'text' || node.type === 'badge' || node.type === 'statistic'">
       <span v-if="node.label" class="block text-xs text-muted">{{ node.label }}</span>
-      <span :class="node.type === 'statistic' ? 'text-2xl font-semibold tabular-nums' : node.type === 'badge' ? 'inline-block rounded-md bg-elevated px-2 py-0.5 text-xs' : 'text-sm whitespace-pre-wrap break-words'" class="text-highlighted">{{ display }}</span>
+      <span :class="[node.type === 'statistic' ? 'text-2xl font-semibold tabular-nums' : node.type === 'badge' ? 'inline-block rounded-md bg-elevated px-2 py-0.5 text-xs' : node.variant === 'title' ? 'text-lg font-semibold leading-tight' : 'text-sm whitespace-pre-wrap break-words', node.variant === 'muted' ? 'text-muted' : 'text-highlighted']">{{ display }}</span>
     </template>
     <template v-else-if="node.type === 'markdown'">
       <span v-if="node.label" class="block text-xs text-muted">{{ node.label }}</span>
@@ -76,9 +81,14 @@ function moveTab(event: KeyboardEvent) {
       <span class="block text-xs text-muted">{{ node.label || 'Progress' }}: {{ display }}</span>
       <div role="progressbar" :aria-label="node.label || 'Progress'" :aria-valuenow="Number.isFinite(numeric) ? numeric : undefined" :aria-valuemin="min" :aria-valuemax="max" class="h-2 overflow-hidden rounded-full bg-elevated"><div class="h-full bg-primary" :style="{ width: `${progress}%` }" /></div>
     </template>
+    <template v-else-if="node.type === 'timer'">
+      <div class="space-y-1.5">
+        <div class="flex justify-between gap-2 text-xs tabular-nums text-muted"><span>{{ node.label || 'Playback' }}</span><span>{{ timer ? `${clockTime(timer.current)} / ${clockTime(timer.duration)}` : 'Unavailable' }}</span></div>
+        <div role="progressbar" :aria-label="node.label || 'Playback'" :aria-valuenow="timer ? Math.round(timer.current) : undefined" :aria-valuemin="0" :aria-valuemax="timer ? Math.round(timer.duration) : undefined" class="h-1.5 overflow-hidden rounded-full bg-elevated"><div class="h-full rounded-full bg-primary transition-[width] duration-1000" :style="{ width: `${timer?.percent ?? 0}%` }" /></div>
+      </div>
+    </template>
     <template v-else-if="node.type === 'image'">
-      <span v-if="node.label" class="block text-xs text-muted">{{ node.label }}</span>
-      <img v-if="imageUrl" :src="imageUrl" :alt="node.label || 'Widget image'" loading="lazy" referrerpolicy="no-referrer" class="max-h-64 max-w-full object-contain">
+      <img v-if="imageUrl" :src="imageUrl" :alt="node.label || 'Widget image'" loading="lazy" referrerpolicy="no-referrer" class="rounded-xl object-cover" :class="node.image_size === 'small' ? 'h-16 w-16' : node.image_size === 'medium' ? 'h-28 w-28' : node.image_size === 'large' ? 'h-40 w-40' : 'max-h-64 max-w-full object-contain'">
       <p v-else class="text-sm text-muted">Image unavailable</p>
     </template>
     <template v-else-if="node.type === 'chart'">
@@ -105,6 +115,7 @@ function moveTab(event: KeyboardEvent) {
     </template>
     <button v-else-if="node.type === 'button'" type="button" class="rounded-md border border-default px-3 py-1.5 text-sm hover:bg-elevated disabled:opacity-50" :disabled="busy" @click="emitAction(node.action_id)">{{ node.label || 'Run' }}</button>
     <label v-else-if="node.type === 'select'" class="flex flex-col gap-1 text-sm"><span>{{ node.label || 'Select' }}</span><select class="rounded-md border border-default bg-default px-2 py-1.5" :disabled="busy || !options.length" :value="value == null ? '' : String(value)" @change="changeSelect"><option value="" disabled>{{ node.placeholder || 'Choose an option' }}</option><option v-for="(option, index) in options" :key="index" :value="field(option, node.option_value)">{{ field(option, node.option_label) }}</option></select></label>
+    <label v-else-if="node.type === 'choice'" class="flex flex-col gap-1 text-sm"><span>{{ node.label || 'Choose' }}</span><select class="rounded-md border border-default bg-default px-2 py-1.5" :disabled="busy || !options.length" :value="node.id ? String(context.state[node.id] ?? '') : ''" @change="changeChoice"><option value="" disabled>{{ node.placeholder || 'Choose an option' }}</option><option v-for="(option, index) in options" :key="index" :value="field(option, node.option_value)">{{ field(option, node.option_label) }}</option></select></label>
     <label v-else-if="node.type === 'input'" class="flex flex-col gap-1 text-sm"><span>{{ node.label || 'Search' }}</span><input type="search" class="rounded-md border border-default bg-default px-2 py-1.5" :placeholder="node.placeholder || ''" :value="node.id ? String(context.state[node.id] ?? '') : ''" :disabled="busy" maxlength="512" @input="node.id && emit('input', node.id, ($event.target as HTMLInputElement).value)" @keyup.enter="emitAction(node.action_id, node.id ? context.state[node.id] : undefined)"></label>
     <label v-else-if="node.type === 'toggle'" class="inline-flex items-center gap-2 text-sm"><input type="checkbox" :checked="Boolean(value)" :disabled="busy" @change="changeToggle">{{ node.label || 'Toggle' }}</label>
     <label v-else-if="node.type === 'slider'" class="flex flex-col gap-1 text-sm"><span>{{ node.label || 'Value' }}: {{ display }}</span><input type="range" :min="min" :max="max" :value="Number.isFinite(numeric) ? numeric : min" :disabled="busy" @change="changeSlider"></label>

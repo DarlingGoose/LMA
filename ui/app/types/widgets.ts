@@ -15,6 +15,11 @@ export interface WidgetNode {
   unit?: string
   min?: number
   max?: number
+  max_value?: string
+  running?: string
+  max_scale?: number
+  image_size?: 'small' | 'medium' | 'large' | 'full'
+  variant?: 'default' | 'title' | 'muted'
   children?: WidgetNode[]
 }
 
@@ -65,6 +70,23 @@ export interface WidgetContext {
   state: Record<string, unknown>
   item?: unknown
   event?: unknown
+  updated?: Record<string, string>
+  now?: number
+}
+
+export function playbackPosition(seconds: unknown, duration: unknown, playing: unknown, updated: string | undefined, now: number): { current: number; duration: number; percent: number } | null {
+  const base = Number(seconds)
+  const total = Number(duration)
+  if (!Number.isFinite(base) || !Number.isFinite(total) || total <= 0) return null
+  const stamp = updated ? Date.parse(updated) : Number.NaN
+  const advance = (playing === 'playing' || playing === true) && Number.isFinite(stamp) ? Math.max(0, Math.min(30, (now - stamp) / 1000)) : 0
+  const current = Math.min(total, Math.max(0, base + advance))
+  return { current, duration: total, percent: current / total * 100 }
+}
+
+export function clockTime(seconds: number): string {
+  const value = Math.floor(Math.max(0, seconds))
+  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`
 }
 
 export function resolveWidgetPath(path: string | undefined, context: WidgetContext): unknown {
@@ -113,9 +135,11 @@ export function formatWidgetValue(value: unknown, format: WidgetNode['format'] =
 }
 
 export function safeWidgetImageUrl(value: unknown, origin: string): string | null {
-  if (typeof value !== 'string' || value.length > 2048 || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null
+  if (typeof value !== 'string' || value.length > 2048 || value.includes('\\')) return null
   try {
     const url = new URL(value, origin)
+    if (/^https:\/\/is\d+(?:-ssl)?\.mzstatic\.com\/image\/thumb\//.test(url.href) && !url.username && !url.password) return url.href
+    if (!value.startsWith('/') || value.startsWith('//')) return null
     if (url.origin !== origin || !/^\/(?:api\/)?(?:v1\/)?(?:files|images|assets)\//.test(url.pathname)) return null
     return url.href
   } catch { return null }

@@ -21,7 +21,7 @@ const statusMessage = ref('')
 const route = useRoute()
 const activeSection = computed(() => route.query.section === 'automation' ? 'automation' : 'git')
 const sections = [
-  { id: 'git', label: 'Git integration & vault', icon: 'i-lucide-git-branch' },
+  { id: 'git', label: 'Credentials & Git', icon: 'i-lucide-key-round' },
   { id: 'automation', label: 'Event automation', icon: 'i-lucide-webhook' },
 ] as const
 
@@ -46,6 +46,7 @@ function toggleOperation(operation: string, selected: boolean) {
 
 // Write-only credential form (masked input, never persisted to browser storage, cleared immediately on submit/error).
 const credProvider = ref('github')
+const isGitHubCredential = computed(() => credProvider.value.trim().toLowerCase() === 'github')
 const credOrigin = ref('https://github.com')
 const credTargets = ref<string[]>([])
 const credOperations = ref<string[]>(['git.repo.inspect', 'pr.review.create'])
@@ -261,7 +262,7 @@ onMounted(refresh)
         <div>
           <h1 class="text-2xl font-semibold tracking-tight">Work integrations</h1>
           <p class="text-sm text-muted">
-            Configure Git credentials and opt-in event automation for this project.
+            Configure scoped project credentials and opt-in event automation.
           </p>
         </div>
       </div>
@@ -306,9 +307,11 @@ onMounted(refresh)
         color="info"
         variant="subtle"
         icon="i-lucide-lock"
-        title="Security &amp; Branch Protection Invariants"
-        description="Stored tokens stay inside the encrypted broker vault and are never sent to models, sandboxes, or browser responses. Repository discovery sends the entered token to GitHub once through this server. Direct pushes to main, master, default, and protected branches cannot be overridden. Configure GitHub branch rulesets requiring PRs with no agent bypass before enabling remote writes."
+        title="Credential scope"
+        description="Credential values are write-only and never sent to models or browser responses. Each credential is limited to a provider, HTTPS origin, resource IDs, and operations. GitHub repository discovery sends the entered token to GitHub through this server. Other providers require a server-side adapter before their credentials can be used."
       />
+
+      <p class="mt-2 text-xs text-muted">This Work vault currently keeps encrypted credentials in server memory. Credentials must be added again after a server restart.</p>
 
     <UCard>
       <template #header>
@@ -324,16 +327,16 @@ onMounted(refresh)
         </UFormField>
       </div>
 
-      <UFormField label="Secret token (write-only)" description="Used to list accessible repositories and cleared immediately after saving." class="mt-4">
+      <UFormField label="Secret value (write-only)" description="Cleared immediately after saving. GitHub tokens can also be used to list accessible repositories." class="mt-4">
         <UInput
           v-model="credSecretValue"
           type="password"
           autocomplete="off"
-          placeholder="Fine-grained PAT or GitHub App installation token"
+          :placeholder="isGitHubCredential ? 'Fine-grained PAT or GitHub App installation token' : 'API key or bearer token'"
         />
       </UFormField>
 
-      <div class="mt-4">
+      <div v-if="isGitHubCredential" class="mt-4">
         <div class="mb-4 flex flex-wrap items-center gap-3">
           <UButton
             icon="i-lucide-list"
@@ -372,10 +375,19 @@ onMounted(refresh)
         />
       </div>
 
+      <div v-else class="mt-4">
+        <WorkEditableStringList
+          v-model="credTargets"
+          label="Allowed resource IDs"
+          placeholder="Stable resource or account ID"
+          empty-message="Add at least one resource ID."
+        />
+      </div>
+
       <fieldset class="mt-5 space-y-3">
         <legend class="text-sm font-medium text-default">Allowed operations</legend>
         <p class="text-xs text-muted">Choose the operations this credential may be used for. Write actions still require their own grants and approvals.</p>
-        <div v-for="operation in operationOptions" :key="operation.id" class="rounded-lg border border-default p-3">
+        <div v-for="operation in (isGitHubCredential ? operationOptions : [])" :key="operation.id" class="rounded-lg border border-default p-3">
           <UCheckbox
             :model-value="credOperations.includes(operation.id)"
             :label="operation.label"
@@ -383,13 +395,20 @@ onMounted(refresh)
             @update:model-value="toggleOperation(operation.id, $event === true)"
           />
         </div>
+        <WorkEditableStringList
+          v-if="!isGitHubCredential"
+          v-model="credOperations"
+          label="Allowed operation IDs"
+          placeholder="provider.operation"
+          empty-message="Add at least one operation ID."
+        />
       </fieldset>
 
       <div class="mt-4 flex justify-end">
         <UButton
           icon="i-lucide-key-round"
           :loading="savingSecret"
-          :disabled="!activeProject?.id || !credSecretValue.trim() || credOperations.length === 0 || credTargets.every(target => !target.trim())"
+          :disabled="!activeProject?.id || !credProvider.trim() || !credOrigin.trim() || !credSecretValue.trim() || credOperations.every(operation => !operation.trim()) || credTargets.every(target => !target.trim())"
           @click="handleCreateSecret"
         >
           Store Encrypted Credential
@@ -419,7 +438,7 @@ onMounted(refresh)
               </UBadge>
             </div>
             <p class="text-xs text-muted">ID: {{ sec.id }}</p>
-            <p class="text-xs text-muted">Origin and allowed repositories</p>
+            <p class="text-xs text-muted">Origins and allowed {{ sec.provider === 'github' ? 'repositories' : 'resources' }}</p>
             <div class="flex flex-wrap gap-1">
               <UBadge v-for="origin in sec.allowed_origins" :key="origin" color="neutral" variant="subtle" size="xs">{{ origin }}</UBadge>
               <UBadge v-for="target in sec.allowed_targets" :key="target" color="info" variant="subtle" size="xs">{{ target }}</UBadge>
@@ -487,13 +506,13 @@ onMounted(refresh)
             </div>
             <WorkEditableStringList
               v-model="editingTargets"
-              label="Allowed immutable repository IDs"
-              placeholder="GitHub numeric repository ID"
-              empty-message="Add at least one repository."
+              :label="sec.provider === 'github' ? 'Allowed immutable repository IDs' : 'Allowed resource IDs'"
+              :placeholder="sec.provider === 'github' ? 'GitHub numeric repository ID' : 'Stable resource or account ID'"
+              :empty-message="sec.provider === 'github' ? 'Add at least one repository.' : 'Add at least one resource ID.'"
             />
             <fieldset class="space-y-3">
               <legend class="text-sm font-medium text-default">Allowed operations</legend>
-              <div v-for="operation in operationOptions" :key="operation.id" class="rounded-lg border border-default p-3">
+              <div v-for="operation in (sec.provider === 'github' ? operationOptions : [])" :key="operation.id" class="rounded-lg border border-default p-3">
                 <UCheckbox
                   :model-value="editingOperations.includes(operation.id)"
                   :label="operation.label"
@@ -501,7 +520,14 @@ onMounted(refresh)
                   @update:model-value="toggleEditingOperation(operation.id, $event === true)"
                 />
               </div>
-              <div v-if="otherEditingOperations.length" class="space-y-2">
+              <WorkEditableStringList
+                v-if="sec.provider !== 'github'"
+                v-model="editingOperations"
+                label="Allowed operation IDs"
+                placeholder="provider.operation"
+                empty-message="Add at least one operation ID."
+              />
+              <div v-if="sec.provider === 'github' && otherEditingOperations.length" class="space-y-2">
                 <p class="text-xs text-muted">Other operations already on this credential</p>
                 <div v-for="operation in otherEditingOperations" :key="operation" class="flex items-center justify-between gap-2 rounded-lg border border-default p-2 text-sm">
                   <span>{{ operation }}</span>
@@ -514,7 +540,7 @@ onMounted(refresh)
               <UButton
                 icon="i-lucide-save"
                 :loading="savingEdit"
-                :disabled="editingOrigins.every(item => !item.trim()) || editingTargets.every(item => !item.trim()) || editingOperations.length === 0"
+                :disabled="editingOrigins.every(item => !item.trim()) || editingTargets.every(item => !item.trim()) || editingOperations.every(item => !item.trim())"
                 @click="handleUpdateSecret"
               >Save credential</UButton>
             </div>

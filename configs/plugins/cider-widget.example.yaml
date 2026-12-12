@@ -44,6 +44,12 @@ widgets:
         refresh: polling
         interval_seconds: 5
     actions:
+      - id: previous
+        tool: playback
+        confirm: true
+        arguments:
+          action: previous
+        refresh_sources: [current, state]
       - id: play
         tool: playback
         confirm: true
@@ -56,15 +62,43 @@ widgets:
         arguments:
           action: pause
         refresh_sources: [current, state]
+      - id: next
+        tool: playback
+        confirm: true
+        arguments:
+          action: next
+        refresh_sources: [current, state]
     root:
-      type: card
+      type: column
       children:
-        - type: text
-          label: Current song
-          value: $sources.current.name
-        - type: button
-          label: Play
-          action_id: play
-        - type: button
-          label: Pause
-          action_id: pause
+        - type: row
+          children:
+            - type: image
+              label: Album artwork
+              image_size: medium
+              value: $sources.current.data.artwork.url
+            - type: column
+              children:
+                - type: text
+                  variant: title
+                  value: $sources.current.data.name
+                - type: text
+                  variant: muted
+                  value: $sources.current.data.artistName
+                - type: text
+                  variant: muted
+                  value: $sources.current.data.albumName
+        - type: row
+          children:
+            - type: button
+              label: Previous
+              action_id: previous
+            - type: button
+              label: Play
+              action_id: play
+            - type: button
+              label: Pause
+              action_id: pause
+            - type: button
+              label: Next
+              action_id: next

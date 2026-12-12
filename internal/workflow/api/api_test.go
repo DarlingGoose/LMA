@@ -54,6 +54,38 @@ func buildTestRouter(svc *api.Service) *mux.Router {
 	return r
 }
 
+func TestRunDetailShowsSafeActivityEvents(t *testing.T) {
+	st := store.NewMemoryStore()
+	svc := api.NewService(api.ServiceConfig{Enabled: true, Store: st, Auth: &testAuth{allowedProjects: map[string]bool{"proj-1": true}}})
+	router := buildTestRouter(svc)
+	create := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/projects/proj-1/runs", bytes.NewBufferString(`{"objective":"Inspect a project"}`))
+	request.Header.Set("X-Test-User", "user-1")
+	router.ServeHTTP(create, request)
+	if create.Code != http.StatusAccepted {
+		t.Fatalf("create run: %d %s", create.Code, create.Body.String())
+	}
+	var created api.CreateRunResponse
+	if err := json.Unmarshal(create.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	next := created.Run
+	next.Status = workflow.RunStatusQueued
+	if _, err := st.TransitionRun(context.Background(), "proj-1", next.ID, next.Version, next, &workflow.OutboxEvent{Type: "run.queued", RunID: next.ID, ProjectID: "proj-1", Meta: map[string]string{"private": "secret-canary"}}); err != nil {
+		t.Fatal(err)
+	}
+	get := httptest.NewRecorder()
+	getRequest := httptest.NewRequest(http.MethodGet, "/v1/projects/proj-1/runs/"+next.ID, nil)
+	getRequest.Header.Set("X-Test-User", "user-1")
+	router.ServeHTTP(get, getRequest)
+	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), `"type":"run.queued"`) {
+		t.Fatalf("missing activity event: %d %s", get.Code, get.Body.String())
+	}
+	if strings.Contains(get.Body.String(), "secret-canary") {
+		t.Fatal("run detail exposed private event metadata")
+	}
+}
+
 func TestWorkAPIRejectsRunsWithoutExecutor(t *testing.T) {
 	st := store.NewMemoryStore()
 	svc := api.NewService(api.ServiceConfig{

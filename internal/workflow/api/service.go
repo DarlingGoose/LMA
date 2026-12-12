@@ -116,15 +116,36 @@ type runCheckSummary struct {
 }
 
 type runAttemptSummary struct {
-	ID                string `json:"id"`
-	TaskID            string `json:"task_id"`
-	Status            string `json:"status"`
-	ValidationStatus  string `json:"validation_status"`
-	SourceCoverage    string `json:"source_coverage"`
-	ErrorMessage      string `json:"error_message,omitempty"`
+	ID                string           `json:"id"`
+	TaskID            string           `json:"task_id"`
+	Status            string           `json:"status"`
+	ValidationStatus  string           `json:"validation_status"`
+	SourceCoverage    string           `json:"source_coverage"`
+	ErrorMessage      string           `json:"error_message,omitempty"`
+	RouteAudit        *runRouteSummary `json:"route_audit,omitempty"`
+	StartedAt         time.Time        `json:"started_at"`
+	CompletedAt       *time.Time       `json:"completed_at,omitempty"`
 	ReliabilityReport *struct {
 		Checks []runCheckSummary `json:"checks"`
 	} `json:"reliability_report,omitempty"`
+}
+
+type runRouteSummary struct {
+	Model        string `json:"model,omitempty"`
+	ConnectorID  string `json:"connector_id,omitempty"`
+	InputTokens  int64  `json:"input_tokens,omitempty"`
+	OutputTokens int64  `json:"output_tokens,omitempty"`
+	DurationMS   int64  `json:"duration_ms,omitempty"`
+}
+
+type runEventSummary struct {
+	Sequence  int64     `json:"sequence"`
+	EventID   string    `json:"event_id"`
+	Type      string    `json:"type"`
+	TaskID    string    `json:"task_id,omitempty"`
+	AttemptID string    `json:"attempt_id,omitempty"`
+	Status    string    `json:"status,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type runApprovalSummary struct {
@@ -464,7 +485,10 @@ func (s *Service) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
-		summary := runAttemptSummary{ID: att.ID, TaskID: att.TaskID, Status: string(att.Status), ValidationStatus: string(att.ValidationStatus), SourceCoverage: string(att.SourceCoverage), ErrorMessage: att.ErrorMessage}
+		summary := runAttemptSummary{ID: att.ID, TaskID: att.TaskID, Status: string(att.Status), ValidationStatus: string(att.ValidationStatus), SourceCoverage: string(att.SourceCoverage), ErrorMessage: att.ErrorMessage, StartedAt: att.StartedAt, CompletedAt: att.CompletedAt}
+		if att.RouteAudit != nil {
+			summary.RouteAudit = &runRouteSummary{Model: att.RouteAudit.Model, ConnectorID: att.RouteAudit.ConnectorID, InputTokens: att.RouteAudit.InputTokens, OutputTokens: att.RouteAudit.OutputTokens, DurationMS: att.RouteAudit.DurationMS}
+		}
 		if att.ReliabilityReport != nil {
 			summary.ReliabilityReport = &struct {
 				Checks []runCheckSummary `json:"checks"`
@@ -512,6 +536,15 @@ func (s *Service) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 			plan = &p
 		}
 	}
+	storedEvents, err := s.cfg.Store.ListEvents(r.Context(), projectID, runID, 0, 500)
+	if err != nil {
+		writeWorkflowError(w, err)
+		return
+	}
+	eventSummaries := make([]runEventSummary, 0, len(storedEvents))
+	for _, ev := range storedEvents {
+		eventSummaries = append(eventSummaries, runEventSummary{Sequence: ev.Sequence, EventID: ev.EventID, Type: ev.Type, TaskID: ev.TaskID, AttemptID: ev.AttemptID, Status: ev.Status, CreatedAt: ev.CreatedAt})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run":               run,
 		"plan":              plan,
@@ -520,6 +553,7 @@ func (s *Service) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 		"approvals":         approvals,
 		"approval_history":  approvalHistory,
 		"mutation_outcomes": mutationOutcomes,
+		"events":            eventSummaries,
 	})
 }
 

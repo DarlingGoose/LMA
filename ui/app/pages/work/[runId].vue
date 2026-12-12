@@ -1,5 +1,6 @@
 <script setup lang="ts">
 const route = useRoute()
+const router = useRouter()
 const api = useApi()
 const { activeProject } = useWorkspaceContext()
 const {
@@ -11,10 +12,12 @@ const {
   currentApprovals,
   approvalHistory,
   mutationOutcomes,
+  events,
   loading,
   error,
   fetchCapabilities,
   fetchRunDetail,
+  createRun,
   pauseRun,
   resumeRun,
   cancelRun,
@@ -25,6 +28,7 @@ const {
 
 const runId = computed(() => String(route.params.runId || ''))
 const cancelNotice = ref('')
+const retrying = ref(false)
 const decidingApproval = ref('')
 const reconcilingMutation = ref('')
 const reconciliationNotes = ref<Record<string, string>>({})
@@ -37,6 +41,7 @@ const isTerminal = computed(() => {
   const st = currentRun.value?.status
   return st === 'completed' || st === 'completed_with_warnings' || st === 'partial' || st === 'failed' || st === 'canceled'
 })
+const canRetryPlanning = computed(() => currentRun.value?.status === 'failed' && currentRun.value.active_plan_revision === 0 && currentTasks.value.length === 0 && capabilities.value?.execution_available !== false)
 const isActive = computed(() => !!currentRun.value && !isTerminal.value && currentRun.value.status !== 'paused' && !(capabilities.value?.execution_available === false && ['created', 'queued'].includes(currentRun.value.status)))
 const statusTitle = computed(() => {
   switch (currentRun.value?.status) {
@@ -88,6 +93,27 @@ const taskRows = computed(() => (currentPlan.value?.tasks || []).map(spec => ({
   state: currentTasks.value.find(task => task.task_id === spec.id),
   attempt: [...currentAttempts.value].reverse().find(attempt => attempt.task_id === spec.id),
 })))
+const activeTask = computed(() => taskRows.value.find(task => ['leased', 'running', 'validating', 'waiting'].includes(task.state?.status || '')))
+const recentEvents = computed(() => [...events.value].sort((a, b) => b.sequence - a.sequence).slice(0, 30))
+function eventLabel(type: string): string {
+  const labels: Record<string, string> = {
+    'run.created': 'Run created',
+    'run.planning': 'Planning started',
+    'run.queued': 'Run queued',
+    'run.running': 'Execution started',
+    'run.completed': 'Run completed',
+    'run.completed_with_warnings': 'Run completed with warnings',
+    'run.failed': 'Run failed',
+    'run.canceled': 'Run canceled',
+    'task.accepted': 'Step completed',
+    'task.skipped': 'Step skipped',
+  }
+  return labels[type] || type.replaceAll('.', ' · ').replaceAll('_', ' ')
+}
+function eventTaskName(taskId?: string): string {
+  if (!taskId) return ''
+  return currentPlan.value?.tasks.find(task => task.id === taskId)?.name || taskId
+}
 const acceptedCount = computed(() => currentTasks.value.filter(task => task.status === 'accepted').length)
 const checkResults = computed(() => currentAttempts.value.flatMap(attempt =>
   (attempt.reliability_report?.checks || []).map(check => ({ ...check, taskId: attempt.task_id })),
@@ -158,6 +184,32 @@ async function handleResume() {
   await resumeRun(activeProject.value.id, runId.value)
 }
 
+async function handleRetry() {
+  const run = currentRun.value
+  const projectId = activeProject.value?.id
+  if (!run || !projectId || !canRetryPlanning.value || retrying.value) return
+  retrying.value = true
+  try {
+    const snapshot = run.snapshot
+    const created = await createRun(projectId, {
+      objective: snapshot.objective,
+      constraints: snapshot.constraints,
+      allow_cross_device: snapshot.allow_cross_device,
+      initial_inputs: snapshot.initial_inputs,
+      deliverables: snapshot.deliverables,
+      template: snapshot.template,
+      reliability_mode: snapshot.reliability_policy.mode,
+      context_mode: snapshot.context_mode,
+      context_max_tokens: snapshot.context_max_tokens,
+      budget: snapshot.budget,
+      idempotency_key: `retry-${run.id}-${Date.now()}`,
+    })
+    if (created) await router.push(`/work/${encodeURIComponent(created.id)}`)
+  } finally {
+    retrying.value = false
+  }
+}
+
 async function handleCancel() {
   if (!activeProject.value?.id || !runId.value) return
   cancelNotice.value = await cancelRun(activeProject.value.id, runId.value)
@@ -220,6 +272,16 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
           @click="handleResume"
         >
           Resume
+        </UButton>
+        <UButton
+          v-if="canRetryPlanning"
+          size="sm"
+          variant="outline"
+          icon="i-lucide-rotate-cw"
+          :loading="retrying"
+          @click="handleRetry"
+        >
+          Retry as new run
         </UButton>
         <UButton
           v-if="!isTerminal"
@@ -336,6 +398,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
 
       <UCard v-if="currentApprovals.length">
         <template #header><h2 class="text-base font-medium">Decisions needed</h2></template>
+        <p v-if="currentApprovals.some(approval => approval.capability_id.startsWith('mcp.'))" class="pb-2 text-xs text-muted">MCP Allow permits access to a tool. Work still asks before a call if the tool is not marked read only, is marked destructive, or requires confirmation.</p>
         <ul class="divide-y divide-default">
           <li v-for="approval in currentApprovals" :key="approval.id" class="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
             <div class="min-w-0 flex-1 break-words">
@@ -382,6 +445,16 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
         <template #header>
           <h2 class="text-base font-medium">Activity and steps</h2>
         </template>
+        <div v-if="currentRun.status === 'planning' || activeTask" class="mb-4 rounded-lg border border-primary/30 bg-primary/5 p-3 text-sm" role="status">
+          <div class="flex items-start gap-2">
+            <UIcon name="i-lucide-loader-circle" class="mt-0.5 size-4 shrink-0 animate-spin text-primary" />
+            <div class="min-w-0">
+              <p class="font-medium">{{ currentRun.status === 'planning' ? 'Model is preparing a plan' : activeTask?.state?.status === 'validating' ? 'Checking step output' : activeTask?.state?.status === 'leased' ? 'Starting step' : activeTask?.capability ? 'Tool step in progress' : 'Model step in progress' }}</p>
+              <p class="mt-1 break-words text-xs text-muted">{{ currentRun.status === 'planning' ? `${currentRun.budget_usage.model_calls} model call${currentRun.budget_usage.model_calls === 1 ? '' : 's'} used so far` : `${activeTask?.name || ''}${activeTask?.capability?.capability_id ? ` · ${activeTask.capability.capability_id}` : ''}` }}</p>
+            </div>
+          </div>
+        </div>
+        <p class="mb-3 text-xs text-muted">This view shows recorded steps and calls. Model reasoning is private; step descriptions show what the run is working on.</p>
         <div v-if="currentTasks.length === 0" class="flex items-start gap-3 py-5 text-sm">
           <UIcon name="i-lucide-list-todo" class="mt-0.5 size-5 shrink-0 text-muted" />
           <div>
@@ -390,20 +463,35 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
           </div>
         </div>
         <ul v-else class="divide-y divide-default">
-          <li v-for="task in (taskRows.length ? taskRows : currentTasks.map(state => ({ id: state.task_id, name: state.task_id, capability: undefined, state, attempt: undefined })))" :key="task.id" class="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
+          <li v-for="task in (taskRows.length ? taskRows : currentTasks.map(state => ({ id: state.task_id, name: state.task_id, description: undefined, model: undefined, capability: undefined, state, attempt: undefined })))" :key="task.id" class="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
             <div class="min-w-0 flex-1 break-words">
               <p class="font-medium">{{ task.name }}</p>
+              <p v-if="task.description" class="mt-1 text-xs text-muted">{{ task.description }}</p>
               <p class="break-all text-xs text-muted">
-                <span v-if="task.capability?.capability_id">Tool: {{ task.capability.capability_id }} · </span>
+                <span v-if="task.capability?.capability_id">Tool call: {{ task.capability.capability_id }} · </span>
+                <span v-else-if="task.model?.role">Model: {{ task.model.role }} · </span>
                 Attempts: {{ task.state?.attempt_count || 0 }} · Validation: {{ task.state?.validation_status || 'not_run' }}
                 <span v-if="task.attempt?.status"> · Latest attempt: {{ task.attempt.status }}</span>
                 <span v-if="task.state?.error_message"> · {{ task.state.error_message }}</span>
                 <span v-else-if="task.attempt?.error_message"> · {{ task.attempt.error_message }}</span>
               </p>
+              <p v-if="task.attempt?.route_audit" class="mt-1 break-all text-xs text-muted">
+                {{ task.attempt.route_audit.model || 'Model' }}<span v-if="task.attempt.route_audit.connector_id"> · {{ task.attempt.route_audit.connector_id }}</span><span v-if="task.attempt.route_audit.input_tokens || task.attempt.route_audit.output_tokens"> · {{ task.attempt.route_audit.input_tokens || 0 }} in / {{ task.attempt.route_audit.output_tokens || 0 }} out tokens</span>
+              </p>
             </div>
             <UBadge variant="subtle">{{ task.state?.status || 'pending' }}</UBadge>
           </li>
         </ul>
+        <div v-if="recentEvents.length" class="mt-5 border-t border-default pt-4">
+          <h3 class="mb-2 text-sm font-medium">Recent events</h3>
+          <ol class="space-y-2">
+            <li v-for="event in recentEvents" :key="event.sequence" class="flex flex-wrap items-start gap-x-2 text-xs text-muted">
+              <time class="shrink-0 tabular-nums" :datetime="event.created_at">{{ new Date(event.created_at).toLocaleTimeString() }}</time>
+              <span class="font-medium text-default">{{ eventLabel(event.type) }}</span>
+              <span v-if="event.task_id" class="min-w-0 break-words">{{ eventTaskName(event.task_id) }}</span>
+            </li>
+          </ol>
+        </div>
       </UCard>
 
       <UCard v-if="publishedDeliverables.length || isTerminal">

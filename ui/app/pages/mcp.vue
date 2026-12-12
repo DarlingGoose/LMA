@@ -41,10 +41,17 @@ function resolveServerStatus(srv: MCPServerRecord): string {
 }
 
 function resolveToolPolicyMode(tool: MCPToolRecord): 'allow' | 'ask' | 'deny' {
-  if (tool.policy?.mode) return tool.policy.mode
   if (tool.allowed === false) return 'deny'
   if (tool.require_confirmation) return 'ask'
+  if (tool.policy?.mode) return tool.policy.mode
   return 'allow'
+}
+
+function approvalNote(tool: MCPToolRecord): string {
+  if (tool.destructive_hint) return 'This tool is marked destructive by its server, so calls require approval.'
+  if (tool.require_confirmation) return 'This tool requires confirmation at its MCP server or connector; Allow here cannot turn that off.'
+  if (!tool.read_only_hint) return 'Work runs require approval because this tool is not marked read only by its MCP server.'
+  return ''
 }
 
 function schemaProperties(tool: MCPToolRecord): Array<{ name: string; type: string; description?: string; required: boolean }> {
@@ -217,8 +224,10 @@ async function setToolPolicy(server: MCPServerRecord, toolName: string, mode: 'a
         },
       },
     )
-    toast.add({ title: `Policy for ${toolName} set to ${mode}`, color: 'success' })
     await loadAll()
+    const updated = servers.value.find(s => serverKey(s) === serverKey(server))?.tools?.find(t => t.name === toolName)
+    const effectiveMode = updated ? resolveToolPolicyMode(updated) : mode
+    toast.add({ title: effectiveMode === mode ? `Policy for ${toolName} set to ${mode}` : `${toolName} still requires approval`, description: updated ? approvalNote(updated) : undefined, color: effectiveMode === mode ? 'success' : 'warning' })
   } catch (e) {
     toast.add({ title: 'Failed to update policy', description: String(e), color: 'error' })
   }
@@ -570,6 +579,7 @@ onMounted(loadAll)
                         <p class="text-muted leading-relaxed">
                           {{ tool.description || 'No description provided.' }}
                         </p>
+                        <p v-if="approvalNote(tool)" class="text-warning leading-relaxed">{{ approvalNote(tool) }}</p>
                       </div>
 
                       <div class="flex items-center gap-1 shrink-0" role="group" :aria-label="`Policy for ${tool.name}`">
@@ -580,6 +590,7 @@ onMounted(loadAll)
                           :color="resolveToolPolicyMode(tool) === mode ? 'primary' : 'neutral'"
                           :variant="resolveToolPolicyMode(tool) === mode ? 'soft' : 'ghost'"
                           :label="mode"
+                          :disabled="mode === 'allow' && Boolean(tool.require_confirmation)"
                           @click="setToolPolicy(srv, tool.name, mode)"
                         />
                       </div>

@@ -1,0 +1,111 @@
+version: 1
+id: audio
+name: PipeWire and AirPlay outputs
+description: Select local or RAOP AirPlay sinks with a 15% initial-volume guard
+kind: command
+enabled: true
+dependencies:
+  - name: lma
+  - name: pactl
+    description: PulseAudio-compatible PipeWire CLI
+tools:
+  - name: list_outputs
+    description: List available local and AirPlay sinks
+    command: lma
+    args: [widget-data, audio-outputs]
+    timeout_seconds: 10
+    read_only: true
+  - name: list_streams
+    description: List active playback streams
+    command: lma
+    args: [widget-data, audio-streams]
+    timeout_seconds: 10
+    read_only: true
+  - name: get_volume
+    description: Read sink volume for the safety guard
+    command: lma
+    args: [widget-data, audio-get-volume, '{{sink}}']
+    timeout_seconds: 10
+    read_only: true
+    parameters:
+      sink: {type: string, required: true}
+  - name: set_volume
+    description: Set sink volume explicitly
+    command: lma
+    args: [widget-data, audio-set-volume, '{{sink}}', '{{volume}}']
+    timeout_seconds: 10
+    parameters:
+      sink: {type: string, required: true}
+      volume: {type: string, required: true}
+  - name: set_default_output
+    description: Lower an unsafe sink volume before setting it as default
+    command: lma
+    args: [widget-data, audio-set-default, '{{sink}}']
+    timeout_seconds: 10
+    parameters:
+      sink: {type: string, required: true}
+  - name: move_stream
+    description: Lower an unsafe sink volume before moving an active stream
+    command: lma
+    args: [widget-data, audio-move-stream, '{{stream}}', '{{sink}}']
+    timeout_seconds: 10
+    parameters:
+      stream: {type: string, required: true}
+      sink: {type: string, required: true}
+widgets:
+  - id: outputs
+    name: Audio outputs
+    description: Choose a local or AirPlay destination
+    revision: 1
+    sources:
+      - id: available
+        tool: list_outputs
+        decoder: json
+        refresh: polling
+        interval_seconds: 5
+      - id: streams
+        tool: list_streams
+        decoder: json
+        refresh: polling
+        interval_seconds: 5
+    actions:
+      - id: route
+        tool: set_default_output
+        confirm: true
+        arguments: {sink: '$event.value'}
+        refresh_sources: [available, streams]
+      - id: move
+        tool: move_stream
+        confirm: true
+        arguments: {stream: '$state.stream', sink: '$event.value'}
+        refresh_sources: [available, streams]
+    root:
+      type: column
+      children:
+        - type: select
+          label: Default output
+          options: $sources.available.items
+          option_label: name
+          option_value: id
+          action_id: route
+          placeholder: Choose an output
+        - type: table
+          label: Outputs
+          items: $sources.available.items
+        - type: choice
+          id: stream
+          label: Playback stream
+          options: $sources.streams.items
+          option_label: name
+          option_value: id
+          placeholder: Select a stream
+        - type: select
+          label: Move selected stream to
+          options: $sources.available.items
+          option_label: name
+          option_value: id
+          action_id: move
+          placeholder: Select an output
+        - type: table
+          label: Playback streams
+          items: $sources.streams.items

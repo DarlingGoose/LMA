@@ -496,6 +496,7 @@ function setCodingWorkspacePlacement(next: 'inline' | 'side') {
 }
 const mcpServers = ref<MCPServerRecord[]>([])
 const selectedToolKeys = ref<string[]>([])
+const followDiscoveredMCPPolicies = ref(false)
 const routePreview = ref<RoutePreviewResponse | null>(null)
 
 // Built-in tool permission policies: 'allow' (Auto), 'ask' (Prompt before running), 'off' (Disabled)
@@ -524,6 +525,8 @@ interface PendingToolApproval {
   call_id: string
   server_id: string
   tool_name: string
+  reason?: string
+  allow_chat_available?: boolean
   arguments?: Record<string, unknown>
 }
 const pendingToolApproval = ref<PendingToolApproval | null>(null)
@@ -2609,6 +2612,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     content,
     attachments: attachmentsToSend,
     allowed_tools: allowedTools,
+    follow_discovered_mcp_policies: followDiscoveredMCPPolicies.value,
     context_mode: contextMode.value,
     context_max_tokens: contextMaxTokens.value,
     compaction: effectiveCompaction.value,
@@ -2737,6 +2741,8 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             call_id: callId,
             server_id: serverId,
             tool_name: toolName,
+            reason: payload.reason ? String(payload.reason) : undefined,
+            allow_chat_available: payload.allow_chat_available !== false,
             arguments: payload.arguments && typeof payload.arguments === 'object' ? payload.arguments : undefined,
           }
           const convId = String(
@@ -3265,6 +3271,15 @@ watch(selectedToolKeys, (keys) => {
   }
 }, { deep: true })
 
+watch(followDiscoveredMCPPolicies, (enabled) => {
+  if (!import.meta.client) return
+  try {
+    localStorage.setItem('lma-follow-discovered-mcp-policies', enabled ? '1' : '0')
+  } catch {
+    // Ignore storage failures.
+  }
+})
+
 async function copyMessageContent(content: string) {
   try {
     await navigator.clipboard.writeText(content)
@@ -3410,6 +3425,7 @@ onMounted(async () => {
   if (import.meta.client) {
     try {
       webPreviewsEnabled.value = localStorage.getItem('lma-web-previews') === '1'
+      followDiscoveredMCPPolicies.value = localStorage.getItem('lma-follow-discovered-mcp-policies') === '1'
       const savedContext = JSON.parse(localStorage.getItem('lma-chat-context') || '{}')
       if (['default', 'auto', 'fixed'].includes(savedContext.mode)) contextMode.value = savedContext.mode
       if ([0, ...contextChoices].includes(Number(savedContext.max))) contextMaxTokens.value = Number(savedContext.max)
@@ -4141,6 +4157,13 @@ onMounted(async () => {
 
                   <div class="border-t border-muted pt-2.5 space-y-1.5">
                     <p class="text-xs font-semibold text-highlighted">Allowed MCP tools</p>
+                    <label class="flex items-start gap-2 text-xs text-default cursor-pointer">
+                      <input v-model="followDiscoveredMCPPolicies" type="checkbox" class="mt-0.5 rounded border-default">
+                      <span>
+                        Use MCP policies for tools found through search
+                        <span class="block text-[11px] text-muted">Allow runs automatically; Ask prompts; Deny hides the tool. Tools without a saved policy default to Allow. Server confirmation still prompts.</span>
+                      </span>
+                    </label>
                     <p v-if="mcpAvailableTools.length === 0" class="text-xs text-muted">
                       No MCP tools available. Configure servers in <NuxtLink to="/mcp" class="text-primary underline">MCP</NuxtLink>.
                     </p>
@@ -4880,7 +4903,7 @@ onMounted(async () => {
                   Allow <code class="font-mono text-primary">{{ pendingToolApproval.tool_name }}</code>?
                 </p>
                 <p class="text-muted">
-                  The model is asking permission to run this tool.
+                  {{ pendingToolApproval.reason || 'This tool requires your approval before it runs.' }}
                 </p>
               </div>
               <UBadge color="warning" variant="soft" size="xs">Approval required</UBadge>
@@ -4907,6 +4930,7 @@ onMounted(async () => {
                 @click="respondToolApproval('allow_once')"
               />
               <UButton
+                v-if="pendingToolApproval.allow_chat_available"
                 size="xs"
                 color="primary"
                 :loading="respondingApproval"

@@ -617,6 +617,61 @@ func (r *CommandRunner) WidgetSummaries() []tunnel.WidgetManifestSummary {
 	return out
 }
 
+// MCPWidgetSummaries advertises a declared MCP widget only when its live tool
+// catalog still matches the manifest's source and action contract.
+func MCPWidgetSummaries(list []Plugin, catalog *tunnel.MCPCapability) []tunnel.WidgetManifestSummary {
+	if catalog == nil {
+		return nil
+	}
+	live := make(map[string]tunnel.MCPServerSummary, len(catalog.Servers))
+	for _, server := range catalog.Servers {
+		if server.Healthy {
+			live[server.ID] = server
+		}
+	}
+	var out []tunnel.WidgetManifestSummary
+	totalBytes := 0
+	for _, p := range list {
+		if !p.Enabled || !strings.EqualFold(p.Kind, "mcp") || p.Validate() != nil {
+			continue
+		}
+		server, ok := live[p.ID]
+		if !ok {
+			continue
+		}
+		tools := make(map[string]tunnel.MCPToolSummary, len(server.Tools))
+		for _, tool := range server.Tools {
+			tools[tool.Name] = tool
+		}
+		for _, widget := range p.Widgets {
+			valid := true
+			for _, source := range widget.Sources {
+				tool, ok := tools[source.Tool]
+				if !ok || !tool.ReadOnlyHint || tool.DestructiveHint {
+					valid = false
+					break
+				}
+			}
+			for _, action := range widget.Actions {
+				tool, ok := tools[action.Tool]
+				if !ok || tool.RequireConfirmation != action.Confirm || (!action.Confirm && (!tool.ReadOnlyHint || tool.DestructiveHint)) {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				continue
+			}
+			encoded, err := json.Marshal(widget)
+			if err == nil && totalBytes+len(encoded) <= 256<<10 {
+				out = append(out, tunnel.WidgetManifestSummary{PluginID: p.ID, Definition: encoded})
+				totalBytes += len(encoded)
+			}
+		}
+	}
+	return out
+}
+
 func (r *CommandRunner) Handles(serverID string) bool {
 	if r == nil {
 		return false
