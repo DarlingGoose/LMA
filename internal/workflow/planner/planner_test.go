@@ -3,6 +3,7 @@ package planner_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,6 +212,43 @@ func TestRepairInvalidJSONCycleMissingDeliverableAndUnsupportedTool(t *testing.T
 		"tasks":[{"id":"t1","name":"Write doc","kind":"generate","expected_output":{"output_name":"doc","media_type":"text/markdown"}}],
 		"deliverables":[{"name":"out.md","required":true,"media_type":"text/markdown","source_task_id":"t1","output_name":"doc"}]
 	}`
+
+	t.Run("accepts_wrapped_value_when_inner_plan_is_valid", func(t *testing.T) {
+		wrapped := `{"value":` + validPlan + `}`
+		draft, err := planner.ParseDraft([]byte(wrapped))
+		if err != nil || draft.Status != planner.DraftStatusReady || len(draft.Tasks) != 1 {
+			t.Fatalf("expected valid wrapped plan, got draft=%+v err=%v", draft, err)
+		}
+	})
+
+	t.Run("reports_wrapped_value_schema_fields", func(t *testing.T) {
+		_, err := planner.ParseDraft([]byte(`{"value":{"schema_version":"1","status":"ready","summary":"Write doc"}}`))
+		if workflow.CodeOf(err) != workflow.ErrCodePlanInvalid || !strings.Contains(err.Error(), "tasks") {
+			t.Fatalf("expected actionable plan_invalid schema error, got %v", err)
+		}
+	})
+
+	t.Run("repairs_empty_ready_plan_and_wrapped_value", func(t *testing.T) {
+		runner := &scriptedModelRunner{responses: [][]byte{
+			[]byte(`{"schema_version":"1","status":"ready","summary":"Write doc","tasks":[]}`),
+			[]byte(`{"value":{"schema_version":"1","status":"ready","summary":"Write doc"}}`),
+			[]byte(validPlan),
+		}}
+		p, _ := planner.New(planner.Config{
+			Models: runner, Catalog: reg,
+			Limits: planner.PlanLimits{MaxRounds: 3, MaxRepairRetries: 2, MaxTokens: 10000},
+		})
+		preview, err := p.PreviewPlan(ctx, nil, workflow.PlannerRequest{Run: testRun("r-shapes", "Write doc", validDeliverable)}, "")
+		if err != nil {
+			t.Fatalf("expected successful repair, got %v", err)
+		}
+		if preview.Outcome != planner.PlanOutcomeReady || preview.RepairRetriesUsed != 2 || runner.calls != 3 {
+			t.Fatalf("expected ready after two repairs, got outcome=%s retries=%d calls=%d", preview.Outcome, preview.RepairRetriesUsed, runner.calls)
+		}
+		if !strings.Contains(runner.inputs[1], "at least one task") || !strings.Contains(runner.inputs[2], "at least one task") {
+			t.Fatalf("expected actionable repair feedback, got second=%s third=%s", runner.inputs[1], runner.inputs[2])
+		}
+	})
 
 	t.Run("repairs_invalid_json_then_cycle_within_limits", func(t *testing.T) {
 		cyclicPlan := `{

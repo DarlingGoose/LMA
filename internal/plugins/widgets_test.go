@@ -1,0 +1,232 @@
+package plugins
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+const musicWidgetYAML = `
+version: 1
+id: music
+kind: http
+enabled: true
+base_url: http://127.0.0.1:10767/api/v2
+tools:
+  - name: now_playing
+    description: Current song
+    method: GET
+    path: /playback/now-playing
+    read_only: true
+  - name: playback
+    description: Playback action
+    method: POST
+    path: /playback/{{action}}
+    parameters:
+      action:
+        type: string
+        required: true
+        enum: [play, pause]
+widgets:
+  - id: player
+    name: Music player
+    revision: 1
+    sources:
+      - id: current
+        tool: now_playing
+        decoder: json
+        refresh: polling
+        interval_seconds: 5
+    actions:
+      - id: pause
+        tool: playback
+        confirm: true
+        arguments:
+          action: pause
+        refresh_sources: [current]
+    root:
+      type: card
+      children:
+        - type: text
+          value: $sources.current.name
+        - type: button
+          label: Pause
+          action_id: pause
+`
+
+func TestWidgetManifestRoundTripAndRegistry(t *testing.T) {
+	p, err := ParseYAML(musicWidgetYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := yaml.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = ParseYAML(string(encoded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := NewWidgetRegistry()
+	if err := registry.Register("connector-a", p); err != nil {
+		t.Fatal(err)
+	}
+	if got := registry.Search("music", nil, 10); len(got) != 0 {
+		t.Fatal("unauthorized search returned widgets")
+	}
+	allowA := func(connector, plugin string) bool { return connector == "connector-a" && plugin == "music" }
+	if got := registry.Search("music", allowA, 10); len(got) != 1 {
+		t.Fatalf("search returned %d widgets", len(got))
+	}
+	entry, ok := registry.Find("connector-a", "music", "player", 1, allowA)
+	if !ok || entry.Definition.Name != "Music player" {
+		t.Fatalf("pinned revision missing: %+v, %v", entry, ok)
+	}
+	entry.Definition.Name = "changed"
+	entry.Definition.Sources[0].Tool = "changed"
+	entry, _ = registry.Find("connector-a", "music", "player", 1, allowA)
+	if entry.Definition.Name != "Music player" || entry.Definition.Sources[0].Tool != "now_playing" {
+		t.Fatal("returned widget mutated the registry")
+	}
+	p.Widgets[0].Name = "changed"
+	if err := registry.Register("connector-a", p); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("expected immutable revision error, got %v", err)
+	}
+	p.Widgets[0].Revision = 2
+	if err := registry.Register("connector-a", p); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := registry.Find("connector-b", "music", "player", 1, allowA); ok {
+		t.Fatal("widget leaked across connectors")
+	}
+}
+
+func TestCiderWidgetExampleManifest(t *testing.T) {
+	raw, err := os.ReadFile("../../configs/plugins/cider-widget.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ParseYAML(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Kind != "http" || len(p.Widgets) != 1 || len(p.Widgets[0].Sources) != 2 {
+		t.Fatalf("unexpected Cider example: %+v", p)
+	}
+	runner := NewCommandRunner([]Plugin{p}, nil)
+	summaries := runner.WidgetSummaries()
+	if len(summaries) != 1 || summaries[0].PluginID != "cider" || !strings.Contains(string(summaries[0].Definition), `"id":"player"`) {
+		t.Fatalf("widget was not advertised: %+v", summaries)
+	}
+}
+
+func TestControlsExampleManifest(t *testing.T) {
+	raw, err := os.ReadFile("../../configs/plugins/widget-controls.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ParseYAML(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Widgets) != 1 || p.Widgets[0].Actions[1].ResultSource != "results" {
+		t.Fatalf("bad controls example: %+v", p.Widgets)
+	}
+	p.Enabled = true
+	runner := NewCommandRunner([]Plugin{p}, nil)
+	confirmed := false
+	for _, tool := range runner.MCPSummaries()[0].Tools {
+		if tool.Name == "choose_output" {
+			confirmed = tool.RequireConfirmation
+		}
+	}
+	if !confirmed {
+		t.Fatal("widget mutation tool did not require server-side confirmation")
+	}
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"outputs", nil, "Headphones"},
+		{"search_catalog", map[string]any{"query": "blue"}, "Blue Train"},
+	} {
+		result, err := runner.CallMCP(context.Background(), p.ID, tc.tool, tc.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(result.Result.Content[0]["text"].(string)), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(result.Result.Content[0]["text"].(string), tc.want) {
+			t.Fatalf("%s returned %+v", tc.tool, payload)
+		}
+	}
+}
+
+func TestWidgetManifestRejectsUnsafeDefinitions(t *testing.T) {
+	tests := []struct{ name, old, replacement string }{
+		{"write polling", "tool: now_playing", "tool: playback"},
+		{"unknown action", "action_id: pause", "action_id: erase"},
+		{"unknown source", "$sources.current.name", "$sources.unknown.name"},
+		{"expression", "$sources.current.name", "${process.env.SECRET}"},
+		{"source cycle", "tool: now_playing\n        decoder:", "tool: now_playing\n        arguments: {x: '$sources.current.name'}\n        decoder:"},
+		{"unsafe refresh", "refresh: polling", "refresh: stream"},
+		{"unconfirmed mutation", "confirm: true", "confirm: false"},
+		{"unknown tool argument", "action: pause", "unexpected: pause"},
+		{"invalid static tool argument", "action: pause", "action: erase"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseYAML(strings.Replace(musicWidgetYAML, tt.old, tt.replacement, 1))
+			if err == nil {
+				t.Fatal("expected invalid manifest")
+			}
+		})
+	}
+}
+
+func TestWidgetDisplayFieldsValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		node  WidgetNode
+		valid bool
+	}{
+		{"formatted metric", WidgetNode{Type: "statistic", Format: "bytes", Unit: "VRAM"}, true},
+		{"unknown format", WidgetNode{Type: "statistic", Format: "javascript"}, false},
+		{"unsafe unit", WidgetNode{Type: "statistic", Unit: "<img>"}, false},
+		{"invalid slider range", WidgetNode{Type: "slider", ActionID: "set", Min: floatPtr(101)}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			count := 0
+			err := validateWidgetNode(tt.node, nil, nil, nil, map[string]bool{"set": true}, 0, &count)
+			if (err == nil) != tt.valid {
+				t.Fatalf("valid=%v, error=%v", tt.valid, err)
+			}
+		})
+	}
+}
+
+func floatPtr(value float64) *float64 { return &value }
+
+func TestValidateWidgetParameters(t *testing.T) {
+	def := WidgetDefinition{Parameters: map[string]ParamSpec{
+		"device":   {Type: "string", Required: true, Enum: []string{"gpu0", "gpu1"}},
+		"interval": {Type: "integer", Default: "5", Minimum: floatPtr(1)},
+		"enabled":  {Type: "boolean", Default: "true"},
+	}}
+	params, err := ValidateWidgetParameters(def, map[string]any{"device": "gpu0"})
+	if err != nil || params["interval"] != int64(5) || params["enabled"] != true {
+		t.Fatalf("defaults: %+v, %v", params, err)
+	}
+	for _, invalid := range []map[string]any{{"device": "gpu2"}, {"device": "gpu0", "interval": 0}, {"device": "gpu0", "unknown": 1}, {"device": true}} {
+		if _, err := ValidateWidgetParameters(def, invalid); err == nil {
+			t.Fatalf("accepted invalid parameters: %+v", invalid)
+		}
+	}
+}

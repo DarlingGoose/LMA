@@ -39,6 +39,6 @@ export default defineNuxtRouteMiddleware(async (to) => {
 
   if (user.value && isLoginPage) {
     const safeRedirect = sanitizePostAuthRedirect(to.query.redirect)
-    return navigateTo(safeRedirect || '/')
+    return navigateTo(safeRedirect || '/overview')
   }
 })

@@ -51,11 +51,47 @@ type fakeInvoker struct {
 	err error
 }
 
-type captureInvoker struct{ request workflow.ModelCallRequest }
+type captureInvoker struct {
+	request workflow.ModelCallRequest
+	route   wrouting.RouteDecision
+}
 
-func (c *captureInvoker) Invoke(_ context.Context, _ reliability.AuthContext, _ wrouting.RouteDecision, req workflow.ModelCallRequest) (workflow.ModelCallResult, error) {
+func (c *captureInvoker) Invoke(_ context.Context, _ reliability.AuthContext, route wrouting.RouteDecision, req workflow.ModelCallRequest) (workflow.ModelCallResult, error) {
 	c.request = req
+	c.route = route
 	return workflow.ModelCallResult{MediaType: "text/plain", Payload: []byte("ok")}, nil
+}
+
+func TestRouterUsesPerRunContextAllocation(t *testing.T) {
+	invoker := &captureInvoker{}
+	router, err := wrouting.NewRouter(wrouting.RouterConfig{
+		Candidates: staticCandidates{list: []routing.Candidate{{ConnectorID: "conn-1", Permitted: true, Connected: true, Healthy: true, Capacity: 1, Models: modelsMap(routing.ModelSnapshot{Name: "model:latest", ContextLength: 8192, MaxContextLength: 32768})}}},
+		Invoker:    invoker,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode      string
+		max, want int
+	}{
+		{"auto", 16384, 4096},
+		{"fixed", 16384, 16384},
+		{"fixed", 65536, 32768},
+		{"default", 0, 0},
+	} {
+		_, err := router.RunModel(context.Background(), fakeAuth{actorID: "user-1", scopeID: "proj-1"}, workflow.ModelCallRequest{
+			RunID: "run-1", TaskID: "task-1", Scope: baseScope(), Objective: "Short task",
+			Task:        workflow.TaskSpec{ID: "task-1", Name: "Task", Model: &workflow.ModelRequirement{Role: workflow.ModelRoleGenerator}},
+			ContextMode: tc.mode, ContextMaxTokens: tc.max,
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.mode, err)
+		}
+		if invoker.route.ContextWindow != tc.want {
+			t.Fatalf("%s max %d: context = %d, want %d", tc.mode, tc.max, invoker.route.ContextWindow, tc.want)
+		}
+	}
 }
 
 func TestRouterCompactsOversizedInputsBeforeInference(t *testing.T) {

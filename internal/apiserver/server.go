@@ -264,6 +264,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := migrateWidgetDashboards(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate widget dashboards: %w", err)
+	}
 	if err := plugins.MigrateStore(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -770,6 +774,9 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		},
 	}
 
+	widgetSvc := &widgetRuntime{connectors: tunnel.Store{DB: db}, mcp: mcpSvc}
+	chatSvc.WidgetSnapshot = widgetSvc.snapshotForChat
+	widgetDashboardSvc := widgetDashboardService{DB: db, Workspaces: workspaceSvc.Store, Connectors: tunnel.Store{DB: db}, Runtime: widgetSvc, SessionUser: mcpSvc.SessionUser}
 	if err := s.AddEndpoints(ctx,
 		&mserve.Endpoint{Path: "/v1/plugins/store", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleList},
 		&mserve.Endpoint{Path: "/v1/plugins/store", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandlePublish},
@@ -916,6 +923,12 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}/commands", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleRequestCommand},
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}/commands/{cmdId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleRespondCommand},
 		&mserve.Endpoint{Path: "/v1/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleInferenceStream},
+		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/snapshot", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSnapshot},
+		&mserve.Endpoint{Path: "/v1/widgets/dashboard", Methods: []string{http.MethodGet, http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.Handle},
+		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/subscriptions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscribe},
+		&mserve.Endpoint{Path: "/v1/widgets/subscriptions/{subscriptionId}", Methods: []string{http.MethodGet, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscription},
+		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/actions/{actionId}/approve", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleApprove},
+		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/actions/{actionId}/invoke", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleAction},
 		&mserve.Endpoint{Path: "/v1/mcp/servers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServers},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}", Methods: []string{http.MethodPut, http.MethodPatch}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleUpdateServer},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleDeleteServer},

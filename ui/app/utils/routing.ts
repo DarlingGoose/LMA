@@ -138,7 +138,7 @@ export interface PostAuthDestinationInput {
  * Resolves the post-authentication destination with strict precedence:
  * 1. Validated explicit deep link / invitation route always wins.
  * 2. Eligible new / in-progress accounts are offered guided setup (/onboarding).
- * 3. Returning users respect their start page preference (default: Chat "/").
+ * 3. Returning users respect their start page preference (default: Overview).
  */
 export function resolvePostAuthDestination(input: PostAuthDestinationInput): string {
   const safeExplicit = sanitizePostAuthRedirect(input.explicitRedirect)
@@ -159,5 +159,5 @@ export function resolvePostAuthDestination(input: PostAuthDestinationInput): str
     if (safeLast) return safeLast
   }
 
-  return '/'
+  return input.startPage === 'chat' ? '/' : '/overview'
 }

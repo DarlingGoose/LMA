@@ -48,6 +48,12 @@ export interface SecretMetadata {
   updated_at: string
 }
 
+export interface GitHubRepository {
+  id: number
+  full_name: string
+  private: boolean
+}
+
 export interface EventSubscription {
   id: string
   project_id: string
@@ -136,6 +142,8 @@ export interface WorkflowRun {
   }
   snapshot: {
     objective: string
+    context_mode?: 'default' | 'auto' | 'fixed'
+    context_max_tokens?: number
     constraints?: string[]
     reliability_policy: {
       mode: 'off' | 'fast' | 'balanced' | 'strict'
@@ -196,6 +204,16 @@ export interface WorkflowApproval {
   target?: string
   reason: string
   expires_at: string
+  state?: 'pending' | 'approved' | 'denied' | 'consumed' | 'expired'
+}
+
+export interface WorkflowMutation {
+  op_id: string
+  task_id: string
+  capability_id: string
+  status: 'dispatched' | 'confirmed_succeeded' | 'confirmed_failed' | 'unknown_effect'
+  provider_receipt_id?: string
+  resolution_note?: string
 }
 
 export interface WorkflowEvent {
@@ -212,6 +230,8 @@ export interface WorkflowEvent {
 
 export interface CreateWorkRunInput {
   objective: string
+  context_mode?: 'default' | 'auto' | 'fixed'
+  context_max_tokens?: number
   constraints?: string[]
   reliability_mode?: 'off' | 'fast' | 'balanced' | 'strict'
   budget?: Partial<WorkflowBudget>
@@ -236,6 +256,8 @@ export function useWorkflow() {
   const currentPlan = useState<WorkflowPlan | null>('work-current-plan', () => null)
   const currentAttempts = useState<WorkflowAttempt[]>('work-current-attempts', () => [])
   const currentApprovals = useState<WorkflowApproval[]>('work-current-approvals', () => [])
+  const approvalHistory = useState<WorkflowApproval[]>('work-approval-history', () => [])
+  const mutationOutcomes = useState<WorkflowMutation[]>('work-mutation-outcomes', () => [])
   const events = useState<WorkflowEvent[]>('work-events', () => [])
   const lastSequence = useState<number>('work-last-seq', () => 0)
   const loading = useState<boolean>('work-loading', () => false)
@@ -250,6 +272,8 @@ export function useWorkflow() {
     currentPlan.value = null
     currentAttempts.value = []
     currentApprovals.value = []
+    approvalHistory.value = []
+    mutationOutcomes.value = []
     events.value = []
     lastSequence.value = 0
     loading.value = false
@@ -317,7 +341,7 @@ export function useWorkflow() {
     loading.value = true
     error.value = ''
     try {
-      const res = await api.request<{ run: WorkflowRun; tasks: WorkflowTaskState[]; plan?: WorkflowPlan; attempts?: WorkflowAttempt[]; approvals?: WorkflowApproval[] }>(
+      const res = await api.request<{ run: WorkflowRun; tasks: WorkflowTaskState[]; plan?: WorkflowPlan; attempts?: WorkflowAttempt[]; approvals?: WorkflowApproval[]; approval_history?: WorkflowApproval[]; mutation_outcomes?: WorkflowMutation[] }>(
         `/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`,
       )
       currentRun.value = res.run ?? null
@@ -325,6 +349,8 @@ export function useWorkflow() {
       currentPlan.value = res.plan ?? null
       currentAttempts.value = Array.isArray(res.attempts) ? res.attempts : []
       currentApprovals.value = Array.isArray(res.approvals) ? res.approvals : []
+      approvalHistory.value = Array.isArray(res.approval_history) ? res.approval_history : []
+      mutationOutcomes.value = Array.isArray(res.mutation_outcomes) ? res.mutation_outcomes : []
     } catch (err) {
       error.value = extractApiError(err).message
       currentRun.value = null
@@ -332,6 +358,8 @@ export function useWorkflow() {
       currentPlan.value = null
       currentAttempts.value = []
       currentApprovals.value = []
+      approvalHistory.value = []
+      mutationOutcomes.value = []
     } finally {
       loading.value = false
     }
@@ -392,6 +420,20 @@ export function useWorkflow() {
     }
   }
 
+  async function reconcileMutation(projectId: string, runId: string, opId: string, confirmedSucceeded: boolean, note: string): Promise<boolean> {
+    error.value = ''
+    try {
+      await api.request(
+        `/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/mutations/${encodeURIComponent(opId)}/reconcile`,
+        { method: 'POST', body: { confirmed_succeeded: confirmedSucceeded, note } },
+      )
+      return true
+    } catch (err) {
+      error.value = extractApiError(err).message
+      return false
+    }
+  }
+
   function artifactDownloadUrl(projectId: string, runId: string, artifactId: string): string {
     return api.resolveUrl(
       `/v1/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/content`,
@@ -431,6 +473,42 @@ export function useWorkflow() {
         body: body as unknown as Record<string, unknown>,
       })
       return res.secret ?? null
+    } catch (err) {
+      error.value = extractApiError(err).message
+      return null
+    }
+  }
+
+  async function updateSecret(projectId: string, secretId: string, body: {
+    expected_version: number
+    allowed_origins: string[]
+    allowed_targets: string[]
+    allowed_operations: string[]
+    secret_value?: string
+  }): Promise<SecretMetadata | null> {
+    if (!projectId || !secretId) return null
+    error.value = ''
+    try {
+      const res = await api.request<{ secret: SecretMetadata }>(
+        `/v1/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(secretId)}`,
+        { method: 'PUT', body },
+      )
+      return res.secret ?? null
+    } catch (err) {
+      error.value = extractApiError(err).message
+      return null
+    }
+  }
+
+  async function listGitHubRepositories(projectId: string, secretValue: string): Promise<GitHubRepository[] | null> {
+    if (!projectId || !secretValue) return null
+    error.value = ''
+    try {
+      const res = await api.request<{ repositories: GitHubRepository[] }>(
+        `/v1/projects/${encodeURIComponent(projectId)}/secrets/github-repositories`,
+        { method: 'POST', body: { secret_value: secretValue } },
+      )
+      return Array.isArray(res.repositories) ? res.repositories : []
     } catch (err) {
       error.value = extractApiError(err).message
       return null
@@ -488,6 +566,8 @@ export function useWorkflow() {
     currentPlan,
     currentAttempts,
     currentApprovals,
+    approvalHistory,
+    mutationOutcomes,
     events,
     lastSequence,
     loading,
@@ -501,10 +581,13 @@ export function useWorkflow() {
     resumeRun,
     cancelRun,
     decideApproval,
+    reconcileMutation,
     artifactDownloadUrl,
     appendUniqueEvent,
     listSecrets,
     createSecret,
+    updateSecret,
+    listGitHubRepositories,
     revokeSecret,
     listEventSubscriptions,
     upsertEventSubscription,

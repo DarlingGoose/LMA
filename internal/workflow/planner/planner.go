@@ -168,12 +168,12 @@ func (p *DynamicPlanner) PreviewPlan(ctx context.Context, auth reliability.AuthC
 	}
 
 	var (
-		repairFeedback  string
-		discoveryNotes  []map[string]any
-		discoveryCount  int
-		repairRetries   int
-		tokensUsed      int
-		lastErr         error
+		repairFeedback string
+		discoveryNotes []map[string]any
+		discoveryCount int
+		repairRetries  int
+		tokensUsed     int
+		lastErr        error
 	)
 
 	for round := 1; round <= limits.MaxRounds; round++ {
@@ -193,11 +193,12 @@ func (p *DynamicPlanner) PreviewPlan(ctx context.Context, auth reliability.AuthC
 		}
 
 		planTask := workflow.TaskSpec{
-			ID:         fmt.Sprintf("plan-round-%d", round),
-			Name:       "Dynamic plan generation",
-			Kind:       workflow.TaskKindReason,
-			RetryClass: workflow.RetryNone,
-			Model:      &workflow.ModelRequirement{Role: workflow.ModelRolePlanner, RequireStructuredOutput: true},
+			ID:          fmt.Sprintf("plan-round-%d", round),
+			Name:        "Dynamic plan generation",
+			Description: "Return one JSON object matching the supplied PlanDraft schema. For status ready, include at least one executable task with id, name, kind, and expected_output (output_name and media_type). Include deliverables for requested outputs. Use only listed capabilities; if the work cannot be done with them, return status blocked and explain why. If essential user information is missing, return status needs_clarification with questions. Never wrap the object in a value field or markdown fence. Apply repair_feedback from planner_context when present.",
+			Kind:        workflow.TaskKindReason,
+			RetryClass:  workflow.RetryNone,
+			Model:       &workflow.ModelRequirement{Role: workflow.ModelRolePlanner, RequireStructuredOutput: true},
 			ExpectedOutput: workflow.OutputBounds{
 				OutputName: "plan_draft",
 				MediaType:  "application/json",

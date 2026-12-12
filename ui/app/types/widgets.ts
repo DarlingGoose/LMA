@@ -1,0 +1,143 @@
+export interface WidgetNode {
+  id?: string
+  type: string
+  label?: string
+  text?: string
+  value?: string
+  items?: string
+  options?: string
+  option_label?: string
+  option_value?: string
+  placeholder?: string
+  visible?: string
+  action_id?: string
+  format?: 'text' | 'number' | 'percent' | 'bytes' | 'duration' | 'date'
+  unit?: string
+  min?: number
+  max?: number
+  children?: WidgetNode[]
+}
+
+export interface WidgetSource {
+  id: string
+  tool: string
+  arguments?: Record<string, unknown>
+  decoder?: 'json' | 'text'
+  refresh?: 'manual' | 'polling'
+  interval_seconds?: number
+}
+
+export interface WidgetAction {
+  id: string
+  tool: string
+  arguments?: Record<string, unknown>
+  confirm?: boolean
+  result_source?: string
+  refresh_sources?: string[]
+}
+
+export interface WidgetDefinition {
+  id: string
+  name: string
+  description?: string
+  revision: number
+  parameters?: Record<string, { type: string; default?: string; required?: boolean; description?: string; enum?: string[]; minimum?: number; max_length?: number }>
+  sources?: WidgetSource[]
+  actions?: WidgetAction[]
+  root: WidgetNode
+}
+
+export interface WidgetBlock {
+  instance_id: string
+  connector_id: string
+  plugin_id: string
+  widget_id: string
+  revision: number
+  parameters?: Record<string, unknown>
+  mode: 'live' | 'snapshot'
+  label: string
+  snapshot?: Record<string, { data: unknown; timestamp: string }>
+}
+
+export interface WidgetContext {
+  sources: Record<string, unknown>
+  params: Record<string, unknown>
+  state: Record<string, unknown>
+  item?: unknown
+  event?: unknown
+}
+
+export function resolveWidgetPath(path: string | undefined, context: WidgetContext): unknown {
+  if (!path || !/^\$(sources|params|state|item|event)(\.[A-Za-z_][A-Za-z0-9_]*)+$/.test(path)) return undefined
+  const [scope, ...parts] = path.slice(1).split('.')
+  let value: unknown = scope === 'item' ? context.item : scope === 'event' ? context.event : context[scope as 'sources' | 'params' | 'state']
+  for (const part of parts) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value) || !Object.prototype.hasOwnProperty.call(value, part)) return undefined
+    value = (value as Record<string, unknown>)[part]
+  }
+  return value
+}
+
+export function resolveWidgetArguments(value: unknown, context: WidgetContext): unknown {
+  if (typeof value === 'string' && value.startsWith('$')) return resolveWidgetPath(value, context)
+  if (Array.isArray(value)) return value.map(item => resolveWidgetArguments(item, context))
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveWidgetArguments(item, context)]))
+  }
+  return value
+}
+
+export function widgetText(value: unknown): string {
+  if (value === null || value === undefined || value === '') return 'Unavailable'
+  if (typeof value === 'string') return value.slice(0, 2000)
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  return JSON.stringify(value).slice(0, 2000)
+}
+
+export function formatWidgetValue(value: unknown, format: WidgetNode['format'] = 'text', unit = ''): string {
+  if (value === null || value === undefined || value === '') return 'Unavailable'
+  let result: string
+  if (format === 'date') {
+    const date = new Date(value as string | number)
+    result = Number.isNaN(date.getTime()) ? 'Unavailable' : date.toLocaleString()
+  } else if (format !== 'text') {
+    const number = typeof value === 'number' ? value : Number(value)
+    if (!Number.isFinite(number)) return 'Unavailable'
+    if (format === 'bytes') {
+      const magnitude = number === 0 ? 0 : Math.min(4, Math.max(0, Math.floor(Math.log(Math.abs(number)) / Math.log(1024))))
+      result = `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(number / 1024 ** magnitude)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][magnitude]}`
+    } else if (format === 'duration') result = `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(number)} s`
+    else result = new Intl.NumberFormat(undefined, { maximumFractionDigits: format === 'percent' ? 1 : 2 }).format(format === 'percent' ? number * 100 : number) + (format === 'percent' ? '%' : '')
+  } else result = widgetText(value)
+  return result === 'Unavailable' || !unit ? result : `${result} ${unit.slice(0, 32)}`
+}
+
+export function safeWidgetImageUrl(value: unknown, origin: string): string | null {
+  if (typeof value !== 'string' || value.length > 2048 || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null
+  try {
+    const url = new URL(value, origin)
+    if (url.origin !== origin || !/^\/(?:api\/)?(?:v1\/)?(?:files|images|assets)\//.test(url.pathname)) return null
+    return url.href
+  } catch { return null }
+}
+
+export function widgetRows(value: unknown, limit = 100): unknown[] {
+  return Array.isArray(value) ? value.slice(0, limit) : []
+}
+
+export function widgetColumns(rows: unknown[]): string[] {
+  const first = rows.find(row => row && typeof row === 'object' && !Array.isArray(row))
+  return first ? Object.keys(first).filter(key => !key.startsWith('_')).slice(0, 12) : ['Value']
+}
+
+export function chartBars(rows: unknown[]): Array<{ label: string; value: number; width: number }> {
+  const points = rows.slice(0, 32).map((row, index) => {
+    if (typeof row === 'number') return { label: String(index + 1), value: row }
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+    const item = row as Record<string, unknown>
+    const value = Number(item.value)
+    return Number.isFinite(value) ? { label: widgetText(item.label ?? item.name ?? index + 1).slice(0, 64), value } : null
+  }).filter((point): point is { label: string; value: number } => point !== null && Number.isFinite(point.value))
+  const max = Math.max(1, ...points.map(point => Math.abs(point.value)))
+  return points.map(point => ({ ...point, width: Math.min(100, Math.abs(point.value) / max * 100) }))
+}

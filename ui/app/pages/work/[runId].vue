@@ -9,6 +9,8 @@ const {
   currentPlan,
   currentAttempts,
   currentApprovals,
+  approvalHistory,
+  mutationOutcomes,
   loading,
   error,
   fetchCapabilities,
@@ -17,12 +19,15 @@ const {
   resumeRun,
   cancelRun,
   decideApproval,
+  reconcileMutation,
   artifactDownloadUrl,
 } = useWorkflow()
 
 const runId = computed(() => String(route.params.runId || ''))
 const cancelNotice = ref('')
 const decidingApproval = ref('')
+const reconcilingMutation = ref('')
+const reconciliationNotes = ref<Record<string, string>>({})
 const previewText = ref('')
 const previewError = ref('')
 const lastCheckedAt = ref<Date | null>(null)
@@ -168,6 +173,18 @@ async function handleApproval(approvalId: string, approve: boolean) {
   }
 }
 
+async function handleReconcile(opId: string, confirmedSucceeded: boolean) {
+  if (!activeProject.value?.id || reconcilingMutation.value) return
+  const note = reconciliationNotes.value[opId]?.trim() || ''
+  if (!note) return
+  reconcilingMutation.value = opId
+  try {
+    if (await reconcileMutation(activeProject.value.id, runId.value, opId, confirmedSucceeded, note)) await refresh()
+  } finally {
+    reconcilingMutation.value = ''
+  }
+}
+
 watch([() => activeProject.value?.id, runId], refresh)
 onMounted(() => {
   void fetchCapabilities()
@@ -180,7 +197,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
 </script>
 
 <template>
-  <div class="mx-auto max-w-5xl space-y-6 px-4 py-6">
+  <div class="mx-auto min-w-0 max-w-5xl space-y-5 px-3 py-5 sm:space-y-6 sm:px-6 sm:py-8">
     <div class="space-y-3">
       <UButton to="/work" variant="ghost" size="sm" icon="i-lucide-arrow-left">All runs</UButton>
       <h1 class="max-w-4xl break-words text-xl font-semibold tracking-tight sm:text-2xl">{{ currentRun?.snapshot.objective || runId }}</h1>
@@ -217,7 +234,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
         <UButton size="sm" variant="ghost" icon="i-lucide-refresh-cw" :loading="loading" @click="refresh">
           Refresh
         </UButton>
-        <span v-if="lastCheckedAt" class="text-xs text-muted">{{ isActive ? 'Auto-updating' : 'Updated' }} · {{ lastCheckedAt.toLocaleTimeString() }}</span>
+        <span v-if="lastCheckedAt" class="basis-full text-xs text-muted sm:basis-auto">{{ isActive ? 'Auto-updating' : 'Updated' }} · {{ lastCheckedAt.toLocaleTimeString() }}</span>
       </div>
     </div>
 
@@ -239,11 +256,11 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
     />
 
     <template v-if="currentRun">
-      <section class="rounded-xl border border-default bg-elevated/30 p-5" aria-live="polite">
+      <section class="min-w-0 rounded-xl border border-default bg-elevated/30 p-4 sm:p-5" aria-live="polite">
         <div class="flex flex-wrap items-start justify-between gap-3">
-          <div class="flex items-start gap-3">
-            <UIcon :name="isActive ? 'i-lucide-loader-circle' : isTerminal ? 'i-lucide-circle-check' : 'i-lucide-circle-pause'" :class="['mt-0.5 size-5 text-primary', isActive && capabilities?.execution_available !== false ? 'animate-spin' : '']" />
-            <div>
+          <div class="flex min-w-0 items-start gap-3">
+            <UIcon :name="isActive ? 'i-lucide-loader-circle' : isTerminal ? 'i-lucide-circle-check' : 'i-lucide-circle-pause'" :class="['mt-0.5 size-5 shrink-0 text-primary', isActive && capabilities?.execution_available !== false ? 'animate-spin' : '']" />
+            <div class="min-w-0 break-words">
               <h2 class="font-semibold">{{ statusTitle }}</h2>
               <p class="mt-1 max-w-2xl text-sm text-muted">{{ statusDescription }}</p>
             </div>
@@ -262,8 +279,9 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
             <span>Validation: {{ currentRun.validation_status.replaceAll('_', ' ') }}</span>
             <span>Source coverage: {{ currentRun.source_coverage.replaceAll('_', ' ') }}</span>
             <span>Reliability mode: {{ currentRun.snapshot.reliability_policy.mode }}</span>
+            <span>Model context: {{ currentRun.snapshot.context_mode === 'default' ? 'Ollama default' : currentRun.snapshot.context_mode === 'auto' ? 'Auto' : currentRun.snapshot.context_mode === 'fixed' ? 'Fixed' : 'Recommended' }}{{ currentRun.snapshot.context_mode !== 'default' ? ` · ${currentRun.snapshot.context_max_tokens ? currentRun.snapshot.context_max_tokens.toLocaleString() : 'device recommendation'} tokens` : '' }}</span>
             <span>Model calls: {{ currentRun.budget_usage.model_calls }} / {{ currentRun.snapshot.budget.max_model_calls }}</span>
-            <span>Tokens: {{ currentRun.budget_usage.tokens }} / {{ currentRun.snapshot.budget.max_tokens }}</span>
+            <span>Run tokens used: {{ currentRun.budget_usage.tokens }} / {{ currentRun.snapshot.budget.max_tokens }}</span>
             <span>Created: {{ new Date(currentRun.created_at).toLocaleString() }}</span>
           </div>
         </details>
@@ -285,13 +303,13 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
           <p v-if="checkTasks.length === 0" class="text-xs text-muted">No software test execution is recorded for this run.</p>
           <div v-else class="space-y-1">
             <p class="font-medium">Software checks</p>
-            <p v-for="task in checkTasks" :key="task.id" class="text-xs">
+            <p v-for="task in checkTasks" :key="task.id" class="break-words text-xs">
               {{ task.name }}: {{ task.state?.status || 'pending' }}<span v-if="task.attempt?.error_message"> · {{ task.attempt.error_message }}</span>
             </p>
           </div>
           <div v-if="checkResults.length" class="space-y-1">
             <p class="font-medium">Reliability checks</p>
-            <p v-for="(check, index) in checkResults" :key="`${check.taskId}-${index}`" class="text-xs">
+            <p v-for="(check, index) in checkResults" :key="`${check.taskId}-${index}`" class="break-words text-xs">
               {{ check.taskId }} · {{ check.validator }}: {{ check.status }}<span v-if="check.summary"> · {{ check.summary }}</span>
             </p>
           </div>
@@ -299,7 +317,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
             <p class="font-medium">{{ workflowKind === 'coding' ? 'Proposed diff' : 'Review report' }}</p>
             <p v-if="previewError" class="text-xs text-muted">{{ previewError }}</p>
             <template v-if="previewText">
-              <p v-if="workflowKind === 'coding' && changedFiles.length" class="text-xs text-muted">Changed files: {{ changedFiles.join(', ') }}</p>
+              <p v-if="workflowKind === 'coding' && changedFiles.length" class="break-all text-xs text-muted">Changed files: {{ changedFiles.join(', ') }}</p>
               <ul v-if="workflowKind === 'review' && reviewFindings.length" class="space-y-2">
                 <li v-for="(finding, index) in reviewFindings" :key="index" class="rounded border border-default p-2 text-xs">
                   <strong>{{ finding.severity || 'Finding' }}</strong> · {{ finding.path || 'Report' }}<span v-if="finding.start_line">:{{ finding.start_line }}</span>
@@ -320,13 +338,41 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
         <template #header><h2 class="text-base font-medium">Decisions needed</h2></template>
         <ul class="divide-y divide-default">
           <li v-for="approval in currentApprovals" :key="approval.id" class="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
-            <div>
+            <div class="min-w-0 flex-1 break-words">
               <p class="font-medium">{{ approval.reason }}</p>
-              <p class="text-xs text-muted">{{ approval.capability_id }} · {{ approval.target || approval.task_id }} · Expires {{ new Date(approval.expires_at).toLocaleString() }}</p>
+              <p class="break-all text-xs text-muted">{{ approval.capability_id }} · {{ approval.target || approval.task_id }} · Expires {{ new Date(approval.expires_at).toLocaleString() }}</p>
             </div>
             <div class="flex gap-2">
               <UButton size="xs" variant="outline" color="error" :loading="decidingApproval === approval.id" @click="handleApproval(approval.id, false)">Deny</UButton>
               <UButton size="xs" :loading="decidingApproval === approval.id" @click="handleApproval(approval.id, true)">Approve once</UButton>
+            </div>
+          </li>
+        </ul>
+      </UCard>
+
+      <UCard v-if="approvalHistory.length || mutationOutcomes.length">
+        <template #header><h2 class="text-base font-medium">Approvals and external changes</h2></template>
+        <ul v-if="approvalHistory.length" class="divide-y divide-default">
+          <li v-for="approval in approvalHistory" :key="approval.id" class="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+            <span class="min-w-0 flex-1 break-all">{{ approval.reason }} · {{ approval.target || approval.task_id }}</span>
+            <UBadge class="shrink-0" :color="approval.state === 'denied' || approval.state === 'expired' ? 'error' : approval.state === 'pending' ? 'warning' : 'success'" variant="subtle">{{ approval.state || 'pending' }}</UBadge>
+          </li>
+        </ul>
+        <ul v-if="mutationOutcomes.length" class="divide-y divide-default">
+          <li v-for="mutation in mutationOutcomes" :key="mutation.op_id" class="space-y-2 py-3 text-sm">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="min-w-0 flex-1 break-all">{{ mutation.capability_id }} · {{ mutation.task_id }}</span>
+              <UBadge :color="mutation.status === 'unknown_effect' ? 'warning' : mutation.status === 'confirmed_failed' ? 'error' : 'success'" variant="subtle">{{ mutation.status.replaceAll('_', ' ') }}</UBadge>
+            </div>
+            <p v-if="mutation.provider_receipt_id" class="text-xs text-muted">Provider receipt: {{ mutation.provider_receipt_id }}</p>
+            <p v-if="mutation.resolution_note" class="text-xs text-muted">{{ mutation.resolution_note }}</p>
+            <div v-if="mutation.status === 'unknown_effect'" class="space-y-2 rounded border border-default p-3">
+              <p class="text-xs text-warning">Check the provider before recording the outcome. This action will not run again automatically.</p>
+              <UInput v-model="reconciliationNotes[mutation.op_id]" placeholder="What did you verify with the provider?" maxlength="500" />
+              <div class="flex flex-wrap gap-2">
+                <UButton size="xs" :disabled="!reconciliationNotes[mutation.op_id]?.trim()" :loading="reconcilingMutation === mutation.op_id" @click="handleReconcile(mutation.op_id, true)">Confirmed succeeded</UButton>
+                <UButton size="xs" variant="outline" color="error" :disabled="!reconciliationNotes[mutation.op_id]?.trim()" :loading="reconcilingMutation === mutation.op_id" @click="handleReconcile(mutation.op_id, false)">Confirmed failed</UButton>
+              </div>
             </div>
           </li>
         </ul>
@@ -345,9 +391,9 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
         </div>
         <ul v-else class="divide-y divide-default">
           <li v-for="task in (taskRows.length ? taskRows : currentTasks.map(state => ({ id: state.task_id, name: state.task_id, capability: undefined, state, attempt: undefined })))" :key="task.id" class="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
-            <div>
+            <div class="min-w-0 flex-1 break-words">
               <p class="font-medium">{{ task.name }}</p>
-              <p class="text-xs text-muted">
+              <p class="break-all text-xs text-muted">
                 <span v-if="task.capability?.capability_id">Tool: {{ task.capability.capability_id }} · </span>
                 Attempts: {{ task.state?.attempt_count || 0 }} · Validation: {{ task.state?.validation_status || 'not_run' }}
                 <span v-if="task.attempt?.status"> · Latest attempt: {{ task.attempt.status }}</span>
@@ -373,9 +419,9 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer) })
             :key="item.deliverableName"
             class="flex flex-wrap items-center justify-between gap-2 py-3 text-sm"
           >
-            <div>
-              <p class="font-medium">{{ item.deliverableName }}</p>
-              <p class="text-xs text-muted">
+            <div class="min-w-0 flex-1 break-words">
+              <p class="break-all font-medium">{{ item.deliverableName }}</p>
+              <p class="break-all text-xs text-muted">
                 {{ item.media_type }} · {{ item.byte_size }} bytes · SHA-256: {{ item.content_hash.slice(0, 16) }}…
               </p>
             </div>

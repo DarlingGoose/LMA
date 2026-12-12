@@ -1,0 +1,75 @@
+version: 1
+id: widget-controls-demo
+name: Widget controls demo
+kind: command
+enabled: false
+tools:
+  - name: outputs
+    description: Return sample output choices
+    command: python3
+    args: [-c, 'import json; print(json.dumps({"items":[{"id":"desk","name":"Desk speakers"},{"id":"headphones","name":"Headphones"}]}))']
+    read_only: true
+  - name: choose_output
+    description: Demonstrate selection without changing system audio
+    command: python3
+    args: [-c, 'import json,sys; print(json.dumps({"selected":sys.argv[1]}))', '{{output}}']
+    parameters:
+      output:
+        type: string
+        required: true
+        enum: [desk, headphones]
+  - name: search_catalog
+    description: Search a small sample catalog
+    command: python3
+    args: [-c, 'import json,sys; print(json.dumps({"items":[{"name":x} for x in ["Blue Train","Kind of Blue","Time Out"] if sys.argv[1].lower() in x.lower()]}))', '{{query}}']
+    read_only: true
+    parameters:
+      query:
+        type: string
+        required: true
+        max_length: 100
+widgets:
+  - id: controls
+    name: Output picker and search
+    description: Demonstrates dynamic options and search results
+    revision: 1
+    sources:
+      - id: outputs
+        tool: outputs
+        decoder: json
+        refresh: manual
+    actions:
+      - id: choose
+        tool: choose_output
+        confirm: true
+        arguments:
+          output: $event.value
+      - id: search
+        tool: search_catalog
+        arguments:
+          query: $state.query
+        result_source: results
+    root:
+      type: column
+      children:
+        - type: select
+          label: Audio output
+          placeholder: Choose an output
+          options: $sources.outputs.items
+          option_label: name
+          option_value: id
+          action_id: choose
+        - type: input
+          id: query
+          label: Search music
+          placeholder: Enter a song title
+          action_id: search
+        - type: button
+          label: Search
+          action_id: search
+        - type: list
+          label: Results
+          items: $sources.results.items
+          children:
+            - type: text
+              value: $item.name

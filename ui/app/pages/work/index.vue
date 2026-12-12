@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import type { SecretMetadata } from '~/composables/useWorkflow'
+
 const router = useRouter()
 const { activeProject, storageMode, isLocalOffline } = useWorkspaceContext()
 const { connectors } = useConnectors()
@@ -11,7 +13,14 @@ const {
   fetchCapabilities,
   listRuns,
   createRun,
+  listSecrets,
 } = useWorkflow()
+
+const projectSecrets = ref<SecretMetadata[]>([])
+const activeGitHubCredentials = computed(() => projectSecrets.value.filter(secret => secret.provider === 'github' && secret.status === 'active'))
+const specializedModeMessage = computed(() => activeGitHubCredentials.value.length > 0
+  ? `This project has ${activeGitHubCredentials.value.length} active GitHub credential${activeGitHubCredentials.value.length === 1 ? '' : 's'}. Credentials authorize access, but this server has not registered the coding session and live PR review execution services. Coding and review runs cannot start here yet.`
+  : 'This server has not registered coding session and live PR review execution services. A GitHub credential is also needed for GitHub access, but adding one alone cannot enable these modes.')
 
 const objective = ref('')
 const constraintsText = ref('')
@@ -21,6 +30,9 @@ const targetRepo = ref('')
 const targetPR = ref<number | undefined>()
 const reliabilityMode = ref<'off' | 'fast' | 'balanced' | 'strict'>('fast')
 const maxModelCalls = ref(40)
+const contextMode = ref<'default' | 'auto' | 'fixed'>('auto')
+const contextMaxTokens = ref(0)
+const contextChoices = [4096, 8192, 16384, 32768, 65536, 131072]
 const submitting = ref(false)
 const createRunOpen = ref(false)
 const submitError = ref('')
@@ -83,7 +95,11 @@ async function refresh() {
     maxModelCalls.value = capabilities.value.max_model_calls_limit
   }
   if (activeProject.value?.id && capabilities.value?.enabled) {
-    await listRuns(activeProject.value.id)
+    const projectId = activeProject.value.id
+    const [, secrets] = await Promise.all([listRuns(projectId), listSecrets(projectId)])
+    if (activeProject.value?.id === projectId) projectSecrets.value = secrets
+  } else {
+    projectSecrets.value = []
   }
 }
 
@@ -108,6 +124,8 @@ async function handleSubmit() {
       constraints,
       workflow,
       reliability_mode: reliabilityMode.value,
+      context_mode: contextMode.value,
+      context_max_tokens: contextMode.value === 'default' ? 0 : contextMaxTokens.value,
       max_model_calls: capabilities.value?.max_model_calls_limit ? maxModelCalls.value : undefined,
       idempotency_key: `ui-${Date.now()}`,
     })
@@ -133,38 +151,58 @@ watch(
       workMode.value = 'general'
     }
     if (pid && capabilities.value?.enabled) {
-      await listRuns(pid)
+      const [, secrets] = await Promise.all([listRuns(pid), listSecrets(pid)])
+      if (activeProject.value?.id === pid) projectSecrets.value = secrets
+    } else {
+      projectSecrets.value = []
     }
   },
 )
 
-onMounted(refresh)
+watch([contextMode, contextMaxTokens], () => {
+  if (import.meta.client) localStorage.setItem('lma-work-context', JSON.stringify({ mode: contextMode.value, max: contextMaxTokens.value }))
+})
+onMounted(() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem('lma-work-context') || '{}')
+    if (['default', 'auto', 'fixed'].includes(saved.mode)) contextMode.value = saved.mode
+    if ([0, ...contextChoices].includes(Number(saved.max))) contextMaxTokens.value = Number(saved.max)
+  } catch { /* Keep defaults when local settings are unavailable. */ }
+  refresh()
+})
 </script>
 
 <template>
-  <div class="mx-auto max-w-5xl space-y-6 px-4 py-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
+  <div class="mx-auto min-w-0 max-w-5xl space-y-5 px-3 py-5 sm:space-y-6 sm:px-6 sm:py-8">
+    <div class="space-y-4 sm:flex sm:items-start sm:justify-between sm:gap-4 sm:space-y-0">
+      <div class="min-w-0">
         <h1 class="text-2xl font-semibold tracking-tight">Work</h1>
-        <p class="text-sm text-muted">
+        <p class="mt-1 max-w-2xl text-sm text-muted">
           Multi-stage durable workflows with explicit budgets, validation reports, and verifiable downloadable artifacts.
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="shrink-0 sm:flex sm:justify-end">
         <UButton
           v-if="capabilities?.enabled"
+          class="w-full justify-center sm:w-auto"
           icon="i-lucide-plus"
           :disabled="!canCreateRun"
           @click="createRunOpen = true"
         >
           New run
         </UButton>
+      </div>
+    </div>
+    <div class="space-y-3">
+      <div class="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2 sm:flex sm:flex-wrap">
         <UButton to="/work/integrations" size="xs" variant="outline" icon="i-lucide-key-round">
           Integrations &amp; Vault
         </UButton>
         <UButton to="/work/templates" size="xs" variant="outline" icon="i-lucide-blocks">
           Templates &amp; Builder
         </UButton>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
         <UBadge :color="storageMode?.mode === 'local' ? (isLocalOffline ? 'warning' : 'info') : 'neutral'" variant="subtle">
           Storage: {{ storageMode?.mode === 'local' ? (isLocalOffline ? 'Local (Offline)' : 'Local') : 'Hosted' }}
         </UBadge>
@@ -207,7 +245,7 @@ onMounted(refresh)
       variant="subtle"
       icon="i-lucide-info"
       title="Coding and PR review workflows are not available on this server"
-      description="General workflows are available. Coding and review appear here after their execution services are configured."
+      :description="specializedModeMessage"
     />
 
     <UAlert
@@ -229,10 +267,10 @@ onMounted(refresh)
 
     <UCard>
       <template #header>
-        <div class="flex items-center justify-between">
-          <div>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0">
             <h2 class="text-base font-medium">Project runs</h2>
-            <p v-if="activeProject" class="text-xs text-muted">{{ activeProject.name }}</p>
+            <p v-if="activeProject" class="truncate text-xs text-muted">{{ activeProject.name }}</p>
           </div>
           <UButton variant="ghost" size="xs" icon="i-lucide-refresh-cw" :loading="loading" @click="refresh">
             Refresh
@@ -266,20 +304,23 @@ onMounted(refresh)
         <li
           v-for="run in runs"
           :key="run.id"
-          class="flex flex-wrap items-center justify-between gap-3 py-3"
+          class="space-y-3 py-4 sm:flex sm:items-center sm:justify-between sm:gap-4 sm:space-y-0"
         >
-          <div class="min-w-0 flex-1">
+          <div class="min-w-0 flex-1 space-y-2">
             <NuxtLink
               :to="`/work/${encodeURIComponent(run.id)}`"
-              class="block truncate font-medium hover:underline"
+              class="block break-words font-medium hover:underline sm:line-clamp-2"
             >
               {{ run.snapshot.objective }}
             </NuxtLink>
-            <p class="mt-0.5 text-xs text-muted">
-              {{ run.id }} · Validation: {{ run.validation_status }} · Coverage: {{ run.source_coverage }} · Mode: {{ run.snapshot.reliability_policy.mode }}
-            </p>
+            <div class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted">
+              <span>Validation: {{ run.validation_status.replaceAll('_', ' ') }}</span>
+              <span>Coverage: {{ run.source_coverage.replaceAll('_', ' ') }}</span>
+              <span>Mode: {{ run.snapshot.reliability_policy.mode }}</span>
+            </div>
+            <p class="truncate font-mono text-[11px] text-dimmed" :title="run.id">{{ run.id }}</p>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="flex items-center justify-between gap-2 sm:shrink-0 sm:justify-end">
             <UBadge :color="statusColor(run.status)" variant="subtle">
               {{ run.status }}
             </UBadge>
@@ -302,7 +343,7 @@ onMounted(refresh)
       :ui="{ content: 'sm:max-w-2xl' }"
     >
       <template #body>
-        <form class="max-h-[min(75vh,48rem)] space-y-5 overflow-y-auto pr-1" @submit.prevent="handleSubmit">
+        <form class="max-h-[calc(100dvh-9rem)] min-w-0 space-y-5 overflow-y-auto pr-1 sm:max-h-[min(75vh,48rem)]" @submit.prevent="handleSubmit">
           <UAlert v-if="submitError" color="error" variant="subtle" icon="i-lucide-alert-circle" :title="submitError" />
           <UFormField label="Workflow mode">
             <USelect v-model="workMode" :items="workModeOptions" value-key="value" label-key="label" class="w-full" :disabled="isLocalOffline" />
@@ -352,12 +393,20 @@ onMounted(refresh)
                   <UInput v-model.number="maxModelCalls" type="number" min="1" :max="capabilities.max_model_calls_limit" class="w-full" :disabled="isLocalOffline" />
                 </UFormField>
               </div>
+              <div class="grid gap-4 sm:grid-cols-2">
+                <UFormField label="Model context allocation" description="Applies to every model call in this run.">
+                  <USelect v-model="contextMode" :items="[{ label: 'Ollama default', value: 'default' }, { label: 'Auto: grow when needed', value: 'auto' }, { label: 'Fixed size', value: 'fixed' }]" value-key="value" label-key="label" class="w-full" :disabled="isLocalOffline" />
+                </UFormField>
+                <UFormField v-if="contextMode !== 'default'" :label="contextMode === 'auto' ? 'Maximum context' : 'Context size'">
+                  <USelect v-model.number="contextMaxTokens" :items="[{ label: 'Recommended for the device', value: 0 }, ...contextChoices.map(size => ({ label: `${size.toLocaleString()} tokens`, value: size }))]" value-key="value" label-key="label" class="w-full" :disabled="isLocalOffline" />
+                </UFormField>
+              </div>
             </div>
           </details>
 
           <div class="flex flex-col gap-3 border-t border-default pt-4 sm:flex-row sm:items-center sm:justify-between">
             <p class="max-w-sm text-xs text-muted">External changes require explicit approval during the run.</p>
-            <div class="flex justify-end gap-2">
+            <div class="flex flex-wrap justify-end gap-2">
               <UButton color="neutral" variant="ghost" :disabled="submitting" @click="createRunOpen = false">Cancel</UButton>
               <UButton
                 type="submit"

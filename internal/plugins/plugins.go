@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,10 +32,10 @@ const (
 )
 
 var (
-	rePluginID   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	reToolName   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	reArgToken   = regexp.MustCompile(`\{\{([a-zA-Z0-9_]+)\}\}`)
-	reservedIDs  = map[string]bool{
+	rePluginID  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	reToolName  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	reArgToken  = regexp.MustCompile(`\{\{([a-zA-Z0-9_]+)\}\}`)
+	reservedIDs = map[string]bool{
 		"lma_builtin": true,
 		"lma_files":   true,
 		"lma_chat":    true,
@@ -50,6 +51,7 @@ type ParamSpec struct {
 	Default     string   `yaml:"default,omitempty" json:"default,omitempty"`
 	Enum        []string `yaml:"enum,omitempty" json:"enum,omitempty"`
 	MaxLength   int      `yaml:"max_length,omitempty" json:"max_length,omitempty"`
+	Minimum     *float64 `yaml:"minimum,omitempty" json:"minimum,omitempty"`
 }
 
 type CommandToolSpec struct {
@@ -70,6 +72,9 @@ type CommandToolSpec struct {
 	AllowPatterns       []string             `yaml:"allow_patterns,omitempty" json:"allow_patterns,omitempty"`
 	DenyPatterns        []string             `yaml:"deny_patterns,omitempty" json:"deny_patterns,omitempty"`
 	Parameters          map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
+	Method              string               `yaml:"method,omitempty" json:"method,omitempty"`
+	Path                string               `yaml:"path,omitempty" json:"path,omitempty"`
+	Body                map[string]any       `yaml:"body,omitempty" json:"body,omitempty"`
 }
 
 type DependencySpec struct {
@@ -89,7 +94,7 @@ type Plugin struct {
 	ID          string `yaml:"id" json:"id"`
 	Name        string `yaml:"name" json:"name"`
 	Description string `yaml:"description,omitempty" json:"description,omitempty"`
-	Kind        string `yaml:"kind" json:"kind"` // mcp | command | skill
+	Kind        string `yaml:"kind" json:"kind"` // mcp | command | http | skill
 	Enabled     bool   `yaml:"enabled" json:"enabled"`
 
 	// Required system binaries checked before installing the plugin.
@@ -102,11 +107,13 @@ type Plugin struct {
 	URL       string            `yaml:"url,omitempty" json:"url,omitempty"`
 	Env       map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
 	Headers   map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	BaseURL   string            `yaml:"base_url,omitempty" json:"base_url,omitempty"`
 	Auth      *mcp.AuthConfig   `yaml:"auth,omitempty" json:"auth,omitempty"`
 	Workdir   string            `yaml:"workdir,omitempty" json:"workdir,omitempty"`
 
 	// For kind: command
-	Tools []CommandToolSpec `yaml:"tools,omitempty" json:"tools,omitempty"`
+	Tools   []CommandToolSpec  `yaml:"tools,omitempty" json:"tools,omitempty"`
+	Widgets []WidgetDefinition `yaml:"widgets,omitempty" json:"widgets,omitempty"`
 
 	// For kind: skill (and optional guidance attached to mcp/command plugins)
 	Instructions string   `yaml:"instructions,omitempty" json:"instructions,omitempty"`
@@ -260,12 +267,16 @@ func (p Plugin) Validate() error {
 				if pt == "" {
 					pt = "string"
 				}
-				if pt != "string" && pt != "integer" && pt != "boolean" {
+				if pt != "string" && pt != "integer" && pt != "number" && pt != "boolean" {
 					return fmt.Errorf("tool %q parameter %q has invalid type %q", tn, pname, pspec.Type)
 				}
 			}
 		}
 		if err := p.Auth.Validate("command"); err != nil {
+			return err
+		}
+	case "http":
+		if err := validateHTTPPlugin(p); err != nil {
 			return err
 		}
 	case "skill":
@@ -277,9 +288,9 @@ func (p Plugin) Validate() error {
 			return fmt.Errorf("skill instructions exceed %d bytes", MaxSkillInstructionsBytes)
 		}
 	default:
-		return fmt.Errorf("invalid plugin kind %q (must be mcp, command, or skill)", p.Kind)
+		return fmt.Errorf("invalid plugin kind %q (must be mcp, command, http, or skill)", p.Kind)
 	}
-	return nil
+	return validatePluginWidgets(p)
 }
 
 func (p Plugin) DisplayName() string {
@@ -339,7 +350,7 @@ func (r LoadResult) MCPConfigs() []mcp.ServerConfig {
 func (r LoadResult) CommandPlugins() []Plugin {
 	var out []Plugin
 	for _, p := range r.Plugins {
-		if strings.EqualFold(p.Kind, "command") {
+		if strings.EqualFold(p.Kind, "command") || strings.EqualFold(p.Kind, "http") {
 			out = append(out, p)
 		}
 	}
@@ -495,11 +506,29 @@ func ListInstalledSummaries(dir string) []tunnel.InstalledPluginSummary {
 		if err != nil || p.Validate() != nil {
 			continue
 		}
+		widgetMutations := make(map[string]bool)
+		for _, widget := range p.Widgets {
+			for _, action := range widget.Actions {
+				widgetMutations[action.Tool] = true
+			}
+		}
+		tools := make([]tunnel.InstalledPluginToolSummary, 0, len(p.Tools))
+		for _, tool := range p.Tools {
+			tools = append(tools, tunnel.InstalledPluginToolSummary{
+				Name:                tool.Name,
+				Description:         tool.Description,
+				ReadOnly:            tool.ReadOnly && !tool.Dangerous,
+				RequireConfirmation: tool.RequireConfirmation || tool.Dangerous || (!tool.ReadOnly && (p.Kind == "http" || widgetMutations[tool.Name])),
+			})
+		}
 		out = append(out, tunnel.InstalledPluginSummary{
-			ID:      p.ID,
-			Name:    p.DisplayName(),
-			Kind:    p.Kind,
-			Enabled: p.Enabled,
+			ID:          p.ID,
+			Name:        p.DisplayName(),
+			Description: p.Description,
+			Kind:        p.Kind,
+			Enabled:     p.Enabled,
+			Tools:       tools,
+			WidgetCount: len(p.Widgets),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -545,7 +574,7 @@ func (r *CommandRunner) Reload(list []Plugin) {
 	next := make(map[string]Plugin, len(list))
 	order := make([]string, 0, len(list))
 	for _, p := range list {
-		if !strings.EqualFold(p.Kind, "command") || !p.Enabled {
+		if !(strings.EqualFold(p.Kind, "command") || strings.EqualFold(p.Kind, "http")) || !p.Enabled {
 			continue
 		}
 		next[p.ID] = p
@@ -564,6 +593,28 @@ func (r *CommandRunner) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.order)
+}
+
+// WidgetSummaries publishes only validated, enabled widget definitions.
+func (r *CommandRunner) WidgetSummaries() []tunnel.WidgetManifestSummary {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []tunnel.WidgetManifestSummary
+	totalBytes := 0
+	for _, id := range r.order {
+		p := r.plugins[id]
+		for _, w := range p.Widgets {
+			b, err := json.Marshal(w)
+			if err == nil && totalBytes+len(b) <= 256<<10 {
+				out = append(out, tunnel.WidgetManifestSummary{PluginID: p.ID, Definition: b})
+				totalBytes += len(b)
+			}
+		}
+	}
+	return out
 }
 
 func (r *CommandRunner) Handles(serverID string) bool {
@@ -588,6 +639,12 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 	out := make([]tunnel.MCPServerSummary, 0, len(r.order))
 	for _, id := range r.order {
 		p := r.plugins[id]
+		widgetMutations := map[string]bool{}
+		for _, widget := range p.Widgets {
+			for _, action := range widget.Actions {
+				widgetMutations[action.Tool] = true
+			}
+		}
 		tools := make([]tunnel.MCPToolSummary, 0, len(p.Tools))
 		for _, t := range p.Tools {
 			props := make(map[string]any, len(t.Parameters))
@@ -603,6 +660,9 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 				}
 				if len(pspec.Enum) > 0 {
 					prop["enum"] = pspec.Enum
+				}
+				if pspec.Minimum != nil && (pt == "integer" || pt == "number") {
+					prop["minimum"] = *pspec.Minimum
 				}
 				props[pname] = prop
 				if pspec.Required && pspec.Default == "" {
@@ -641,13 +701,17 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 				InputSchema:         schemaRaw,
 				ReadOnlyHint:        t.ReadOnly && !t.Dangerous,
 				DestructiveHint:     t.Dangerous,
-				RequireConfirmation: t.RequireConfirmation || t.Dangerous,
+				RequireConfirmation: t.RequireConfirmation || t.Dangerous || (!t.ReadOnly && (p.Kind == "http" || widgetMutations[t.Name])),
 			})
+		}
+		transport := "plugin-command"
+		if p.Kind == "http" {
+			transport = "plugin-http"
 		}
 		out = append(out, tunnel.MCPServerSummary{
 			ID:              p.ID,
 			Name:            p.DisplayName(),
-			Transport:       "plugin-command",
+			Transport:       transport,
 			CatalogRevision: 1,
 			Healthy:         true,
 			Auth:            p.Auth.ToMetadata(p.ID, p.URL),
@@ -729,6 +793,9 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 	}
 	if tool == nil {
 		return mcp.CallResponse{}, fmt.Errorf("unknown tool %q in plugin %q", toolName, serverID)
+	}
+	if p.Kind == "http" {
+		return callHTTPPlugin(ctx, p, *tool, args)
 	}
 
 	finalArgs, err := RenderCommandToolArgs(*tool, args)
@@ -858,12 +925,12 @@ func validateParamValue(name string, spec ParamSpec, raw any) (string, error) {
 	}
 	if raw == nil || raw == "" {
 		if spec.Default != "" {
-			return spec.Default, nil
-		}
-		if spec.Required {
+			raw = spec.Default
+		} else if spec.Required {
 			return "", fmt.Errorf("parameter %q is required", name)
+		} else {
+			return "", nil
 		}
-		return "", nil
 	}
 
 	var strVal string
@@ -871,6 +938,9 @@ func validateParamValue(name string, spec ParamSpec, raw any) (string, error) {
 	case "integer":
 		switch v := raw.(type) {
 		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < math.MinInt64 || v >= 9223372036854775808 {
+				return "", fmt.Errorf("parameter %q must be an integer", name)
+			}
 			strVal = strconv.FormatInt(int64(v), 10)
 		case int:
 			strVal = strconv.Itoa(v)
@@ -898,6 +968,24 @@ func validateParamValue(name string, spec ParamSpec, raw any) (string, error) {
 		default:
 			return "", fmt.Errorf("parameter %q must be a boolean", name)
 		}
+	case "number":
+		switch v := raw.(type) {
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return "", fmt.Errorf("parameter %q must be a finite number", name)
+			}
+			strVal = strconv.FormatFloat(v, 'f', -1, 64)
+		case int:
+			strVal = strconv.Itoa(v)
+		case string:
+			n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+				return "", fmt.Errorf("parameter %q must be a number", name)
+			}
+			strVal = strconv.FormatFloat(n, 'f', -1, 64)
+		default:
+			return "", fmt.Errorf("parameter %q must be a number", name)
+		}
 	default:
 		strVal = fmt.Sprint(raw)
 	}
@@ -916,6 +1004,12 @@ func validateParamValue(name string, spec ParamSpec, raw any) (string, error) {
 	}
 	if len(strVal) > maxLen {
 		return "", fmt.Errorf("parameter %q exceeds max length %d", name, maxLen)
+	}
+	if spec.Minimum != nil && (pt == "number" || pt == "integer") {
+		n, err := strconv.ParseFloat(strVal, 64)
+		if err != nil || n < *spec.Minimum {
+			return "", fmt.Errorf("parameter %q must be at least %g", name, *spec.Minimum)
+		}
 	}
 	if len(spec.Enum) > 0 {
 		matched := false
@@ -1124,9 +1218,9 @@ func BuiltinPresets() []Plugin {
 			},
 			Tools: []CommandToolSpec{
 				{
-					Name:           "search_local_models",
-					Description:    "Search https://ollama.com/search?c=local and return clean extracted model names, capabilities, parameter sizes, downloads, and descriptions.",
-					Command:        "python3",
+					Name:        "search_local_models",
+					Description: "Search https://ollama.com/search?c=local and return clean extracted model names, capabilities, parameter sizes, downloads, and descriptions.",
+					Command:     "python3",
 					Args: []string{
 						"-c",
 						`import sys, re, html, urllib.request, urllib.parse
@@ -1182,9 +1276,9 @@ for i, (href, inner) in enumerate(items[:max_n], 1):
 					},
 				},
 				{
-					Name:           "model_tags",
-					Description:    "List pullable tags, download sizes, and context windows for a specific model on https://ollama.com/library/<model>/tags.",
-					Command:        "python3",
+					Name:        "model_tags",
+					Description: "List pullable tags, download sizes, and context windows for a specific model on https://ollama.com/library/<model>/tags.",
+					Command:     "python3",
 					Args: []string{
 						"-c",
 						`import sys, re, html, urllib.request

@@ -74,6 +74,7 @@ type Service struct {
 	UsernameLookup           func(ctx context.Context, userID string) string
 	Skills                   SkillProvider
 	PluginStore              PluginStoreProvider
+	WidgetSnapshot           func(context.Context, *http.Request, datastore.WidgetBlock, string) (any, time.Time, error)
 	RepoRoot                 string
 	WebSearchURL             string
 	OllamaCatalogURL         string
@@ -1320,6 +1321,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	}
 	var pluginToolsRegistered bool
 	ollamaTools, toolMap, pluginToolsRegistered = registerPluginTools(ollamaTools, toolMap, deniedTools, s.PluginStore != nil)
+	ollamaTools, toolMap = registerWidgetTools(ollamaTools, toolMap, deniedTools)
 	if pluginToolsRegistered && len(ollamaMessages) > 0 {
 		pluginHint := "When the user asks for an integration, skill, or capability not covered by currently enabled tools, call `lma_plugins__search_store` to search the LMA Plugin Store and present an inline install card. If no suitable plugin exists or the user asks you to create one, call `lma_plugins__draft` with a valid LMA plugin YAML manifest so the user can inspect, download, or test it directly in chat (prefer `kind: skill` for workflow instructions or `kind: command` with `execution_target: sandbox` for safe offline testing). Never claim a plugin was automatically installed."
 		if ollamaMessages[0]["role"] == "system" {
@@ -1612,6 +1614,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		sourceRefs           []sourceRef
 		evidenceLedger       = reliability.NewEvidenceLedger(projID, reliability.DefaultEvidenceLimits())
 		toolRecords          []datastore.ToolCallRecord
+		widgetBlocks         []datastore.WidgetBlock
 		finalUsage           *datastore.TurnUsage
 		lastCompactionBudget *compaction.Budget
 		interrupted          bool
@@ -2380,6 +2383,17 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					userTimezone:    req.Timezone,
 					ephemeralSkills: ephemeralSkills,
 				}, spec, tc.Function.Arguments)
+			} else if spec.ServerID == WidgetServerID {
+				if spec.ToolName == "show_widget" && len(widgetBlocks) >= 8 {
+					toolErr = errors.New("too many widgets in one response")
+				} else {
+					var block *datastore.WidgetBlock
+					toolOut, block, toolErr = s.runWidgetTool(turnCtx, r, userID, spec.ToolName, tc.Function.Arguments, proj.AllowedMCPServers)
+					if toolErr == nil && block != nil {
+						widgetBlocks = append(widgetBlocks, *block)
+						sendEvent("widget_block", map[string]any{"block": block})
+					}
+				}
 			} else if spec.ServerID == PluginServerID {
 				var pluginEv *pluginToolEvent
 				toolOut, pluginEv, _, toolErr = s.invokePluginTool(turnCtx, userID, userSkills, spec, tc.Function.Arguments)
@@ -2800,13 +2814,21 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, nil, lastCompactionBudget)
 	toolStats := toolLedger.ToolExecutionStats
 
+	finalContent := fin.FinalContent
+	for _, block := range widgetBlocks {
+		fallback := "Widget: " + block.Label + " (" + block.Mode + " view)"
+		if !strings.Contains(finalContent, fallback) {
+			finalContent += "\n\n" + fallback
+		}
+	}
 	assistantMsg := datastore.Message{
 		ID:                    uuid.NewString(),
 		ConversationID:        conv.ID,
 		ProjectID:             projID,
 		TurnID:                turnID,
 		Role:                  "assistant",
-		Content:               fin.FinalContent,
+		Content:               finalContent,
+		WidgetBlocks:          widgetBlocks,
 		Model:                 req.Model,
 		ConnectorID:           req.ConnectorID,
 		InstructionRevisionID: instRevID,

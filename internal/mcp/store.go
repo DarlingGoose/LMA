@@ -13,6 +13,7 @@ import (
 
 	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/tunnel"
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 )
 
@@ -104,6 +105,7 @@ type CallAuditRecord struct {
 	ServerID    string    `json:"server_id"`
 	ToolName    string    `json:"tool_name"`
 	Scope       string    `json:"scope"`
+	Origin      string    `json:"origin"`
 	Outcome     string    `json:"outcome"`
 	ErrorCode   string    `json:"error_code,omitempty"`
 	DurationMS  int64     `json:"duration_ms"`
@@ -213,6 +215,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			server_id VARCHAR(128) NOT NULL,
 			tool_name VARCHAR(128) NOT NULL,
 			scope VARCHAR(128) NOT NULL,
+			origin VARCHAR(128) NOT NULL DEFAULT 'api',
 			outcome VARCHAR(32) NOT NULL,
 			error_code VARCHAR(64) NOT NULL DEFAULT '',
 			duration_ms BIGINT NOT NULL DEFAULT 0,
@@ -228,6 +231,12 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	}
 	// Backfill prompts_json on existing installations (ignore duplicate-column error).
 	_, _ = db.ExecContext(ctx, `ALTER TABLE lma_mcp_servers ADD COLUMN prompts_json MEDIUMTEXT NULL`)
+	if _, err := db.ExecContext(ctx, `ALTER TABLE lma_mcp_call_audit ADD COLUMN origin VARCHAR(128) NOT NULL DEFAULT 'api'`); err != nil {
+		var myErr *mysql.MySQLError
+		if !errors.As(err, &myErr) || myErr.Number != 1060 {
+			return fmt.Errorf("migrate mcp audit origin: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -956,11 +965,14 @@ func (s Store) RecordCallAudit(ctx context.Context, rec CallAuditRecord) error {
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now().UTC()
 	}
+	if rec.Origin == "" {
+		rec.Origin = "api"
+	}
 	_, err := s.DB.ExecContext(ctx, `INSERT INTO lma_mcp_call_audit
-		(request_id, actor_user_id, connector_id, server_id, tool_name, scope, outcome, error_code, duration_ms, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		(request_id, actor_user_id, connector_id, server_id, tool_name, scope, origin, outcome, error_code, duration_ms, created_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 		rec.RequestID, rec.ActorUserID, rec.ConnectorID, rec.ServerID, rec.ToolName,
-		rec.Scope, rec.Outcome, rec.ErrorCode, rec.DurationMS, rec.CreatedAt,
+		rec.Scope, SanitizeText(rec.Origin, 128), rec.Outcome, rec.ErrorCode, rec.DurationMS, rec.CreatedAt,
 	)
 	return err
 }
@@ -997,7 +1009,7 @@ func (s Store) ListCallAudit(ctx context.Context, actorUserID string, limit int)
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT request_id, actor_user_id, connector_id, server_id, tool_name, scope, outcome, error_code, duration_ms, created_at
+	rows, err := s.DB.QueryContext(ctx, `SELECT request_id, actor_user_id, connector_id, server_id, tool_name, scope, origin, outcome, error_code, duration_ms, created_at
 		FROM lma_mcp_call_audit
 		WHERE actor_user_id=?
 		ORDER BY created_at DESC LIMIT ?`, actorUserID, limit)
@@ -1008,7 +1020,7 @@ func (s Store) ListCallAudit(ctx context.Context, actorUserID string, limit int)
 	out := []CallAuditRecord{}
 	for rows.Next() {
 		var r CallAuditRecord
-		if err := rows.Scan(&r.RequestID, &r.ActorUserID, &r.ConnectorID, &r.ServerID, &r.ToolName, &r.Scope, &r.Outcome, &r.ErrorCode, &r.DurationMS, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.RequestID, &r.ActorUserID, &r.ConnectorID, &r.ServerID, &r.ToolName, &r.Scope, &r.Origin, &r.Outcome, &r.ErrorCode, &r.DurationMS, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

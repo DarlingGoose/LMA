@@ -50,7 +50,7 @@ type workAuthenticator struct {
 func isWorkMutationAction(action string) bool {
 	switch action {
 	case "runs:create", "runs:pause", "runs:resume", "runs:cancel", "runs:control", "runs:approve",
-		"approvals:decide", "secrets:create", "secrets:revoke", "subscriptions:upsert":
+		"approvals:decide", "secrets:create", "secrets:update", "secrets:revoke", "subscriptions:upsert":
 		return true
 	default:
 		return false
@@ -171,6 +171,7 @@ func buildWorkService(
 		Artifacts:   artSvc,
 		Lifecycle:   lifecycle,
 		Approvals:   approvals,
+		Mutations:   mutations,
 		Budgets:     budgets,
 		Vault:       vault,
 		Webhooks:    webhooks,
@@ -194,11 +195,14 @@ func workEndpoints(workSvc *workflowapi.Service) []*mserve.Endpoint {
 		{Path: "/v1/projects/{projectId}/runs/{runId}/resume", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleResumeRun},
 		{Path: "/v1/projects/{projectId}/runs/{runId}/cancel", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleCancelRun},
 		{Path: "/v1/projects/{projectId}/runs/{runId}/approvals/{approvalId}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleApprovalDecision},
+		{Path: "/v1/projects/{projectId}/runs/{runId}/mutations/{opId}/reconcile", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleMutationReconcile},
 		{Path: "/v1/projects/{projectId}/runs/{runId}/artifacts/{artifactId}/content", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleDownloadArtifact},
 		{Path: "/v1/projects/{projectId}/templates/validate", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleValidateTemplate},
 		{Path: "/v1/projects/{projectId}/secrets", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleListSecrets},
 		{Path: "/v1/projects/{projectId}/secrets", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleCreateSecret},
+		{Path: "/v1/projects/{projectId}/secrets/github-repositories", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleListGitHubRepositories},
 		{Path: "/v1/projects/{projectId}/secrets/{secretId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleRevokeSecret},
+		{Path: "/v1/projects/{projectId}/secrets/{secretId}", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleUpdateSecret},
 		{Path: "/v1/projects/{projectId}/event-subscriptions", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleListEventSubscriptions},
 		{Path: "/v1/projects/{projectId}/event-subscriptions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: workSvc.HandleUpsertEventSubscription},
 		{Path: "/v1/webhooks/github/{subscriptionId}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: workSvc.HandleGitHubWebhook},

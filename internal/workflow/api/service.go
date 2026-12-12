@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/reliability"
 	"github.com/DarlingGoose/lma/internal/workflow"
 	"github.com/DarlingGoose/lma/internal/workflow/artifact"
@@ -64,6 +65,7 @@ type ServiceConfig struct {
 	Artifacts         *artifact.Service
 	Lifecycle         *recovery.LifecycleController
 	Approvals         *security.ApprovalStore
+	Mutations         *security.MutationLedger
 	Budgets           *security.DurableBudgetLedger
 	Vault             *broker.SecretVault
 	Webhooks          *events.WebhookReceiver
@@ -132,6 +134,16 @@ type runApprovalSummary struct {
 	Target       string    `json:"target,omitempty"`
 	Reason       string    `json:"reason"`
 	ExpiresAt    time.Time `json:"expires_at"`
+	State        string    `json:"state,omitempty"`
+}
+
+type runMutationSummary struct {
+	OpID              string `json:"op_id"`
+	TaskID            string `json:"task_id"`
+	CapabilityID      string `json:"capability_id"`
+	Status            string `json:"status"`
+	ProviderReceiptID string `json:"provider_receipt_id,omitempty"`
+	ResolutionNote    string `json:"resolution_note,omitempty"`
 }
 
 // WorkflowSelection is a typed, server-validated selection of a built-in plan.
@@ -155,6 +167,8 @@ type CreateRunRequest struct {
 	ReliabilityProfile   *reliability.Profile         `json:"reliability_profile,omitempty"`
 	Budget               *workflow.Budget             `json:"budget,omitempty"`
 	MaxModelCalls        *int                         `json:"max_model_calls,omitempty"`
+	ContextMode          string                       `json:"context_mode,omitempty"`
+	ContextMaxTokens     int                          `json:"context_max_tokens,omitempty"`
 	IdempotencyKey       string                       `json:"idempotency_key,omitempty"`
 	ConversationOriginID string                       `json:"conversation_origin_id,omitempty"`
 }
@@ -173,6 +187,11 @@ type ApprovalDecisionRequest struct {
 	Note    string `json:"note,omitempty"`
 }
 
+type MutationReconcileRequest struct {
+	ConfirmedSucceeded *bool  `json:"confirmed_succeeded"`
+	Note               string `json:"note"`
+}
+
 // HandleCapabilities serves GET /v1/work/capabilities.
 func (s *Service) HandleCapabilities(w http.ResponseWriter, r *http.Request) {
 	reason := s.cfg.ExecutionUnavailableReason
@@ -188,13 +207,17 @@ func (s *Service) HandleCapabilities(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Capabilities != nil && s.cfg.ReviewEnabled {
 		modes = append(modes, "review")
 	}
+	features := []string{"durable_runs", "sse_cursor_replay", "deterministic_artifacts"}
+	if s.cfg.Enabled && s.cfg.Approvals != nil && s.cfg.Mutations != nil {
+		features = append(features, "single_use_approvals")
+	}
 	writeJSON(w, http.StatusOK, CapabilitiesResponse{
 		SchemaVersion:              workflow.SchemaVersion,
 		Enabled:                    s.cfg.Enabled,
 		ExecutionAvailable:         s.cfg.Enabled && reason == "",
 		ExecutionUnavailableReason: reason,
 		SupportedFormats:           []string{"text/plain", "text/markdown", "application/json", "text/csv", "application/zip"},
-		Features:                   []string{"durable_runs", "sse_cursor_replay", "deterministic_artifacts"},
+		Features:                   features,
 		SupportedWorkflowModes:     modes,
 		MaxModelCallsLimit:         s.cfg.ServerBudgetCap.MaxModelCalls,
 	})
@@ -319,6 +342,8 @@ func (s *Service) HandleCreateRun(w http.ResponseWriter, r *http.Request) {
 		Snapshot: workflow.RunSnapshot{
 			Objective:         req.Objective,
 			AllowCrossDevice:  req.AllowCrossDevice,
+			ContextMode:       req.ContextMode,
+			ContextMaxTokens:  req.ContextMaxTokens,
 			Constraints:       req.Constraints,
 			InitialInputs:     req.InitialInputs,
 			Deliverables:      req.Deliverables,
@@ -451,9 +476,34 @@ func (s *Service) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 		attemptSummaries = append(attemptSummaries, summary)
 	}
 	approvals := make([]runApprovalSummary, 0)
+	approvalHistory := make([]runApprovalSummary, 0)
 	if s.cfg.Approvals != nil {
-		for _, rec := range s.cfg.Approvals.ListPending(projectID, runID, principal.PrincipalID) {
-			approvals = append(approvals, runApprovalSummary{ID: rec.ID, TaskID: rec.Binding.TaskID, CapabilityID: rec.Binding.CapabilityID, Target: rec.Binding.Target, Reason: rec.Reason, ExpiresAt: rec.ExpiresAt})
+		records, err := s.cfg.Approvals.ListForRun(r.Context(), projectID, runID, principal.PrincipalID)
+		if err != nil {
+			writeWorkflowError(w, err)
+			return
+		}
+		for _, rec := range records {
+			state := string(rec.State)
+			if (rec.State == security.ApprovalPending || rec.State == security.ApprovalApproved) && !s.cfg.Clock.Now().UTC().Before(rec.ExpiresAt) {
+				state = string(security.ApprovalExpired)
+			}
+			summary := runApprovalSummary{ID: rec.ID, TaskID: rec.Binding.TaskID, CapabilityID: rec.Binding.CapabilityID, Target: rec.Binding.Target, Reason: rec.Reason, ExpiresAt: rec.ExpiresAt, State: state}
+			approvalHistory = append(approvalHistory, summary)
+			if state == string(security.ApprovalPending) {
+				approvals = append(approvals, summary)
+			}
+		}
+	}
+	mutationOutcomes := make([]runMutationSummary, 0)
+	if s.cfg.Mutations != nil {
+		operations, err := s.cfg.Mutations.ListForRun(r.Context(), runID)
+		if err != nil {
+			writeWorkflowError(w, err)
+			return
+		}
+		for _, op := range operations {
+			mutationOutcomes = append(mutationOutcomes, runMutationSummary{OpID: op.OpID, TaskID: op.TaskID, CapabilityID: op.CapabilityID, Status: string(op.Status), ProviderReceiptID: op.ProviderReceiptID, ResolutionNote: op.ResolutionNote})
 		}
 	}
 	var plan *workflow.PlanRevision
@@ -463,11 +513,13 @@ func (s *Service) HandleGetRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"run":       run,
-		"plan":      plan,
-		"tasks":     tasks,
-		"attempts":  attemptSummaries,
-		"approvals": approvals,
+		"run":               run,
+		"plan":              plan,
+		"tasks":             tasks,
+		"attempts":          attemptSummaries,
+		"approvals":         approvals,
+		"approval_history":  approvalHistory,
+		"mutation_outcomes": mutationOutcomes,
 	})
 }
 
@@ -628,15 +680,13 @@ func (s *Service) HandleApprovalDecision(w http.ResponseWriter, r *http.Request)
 		writeWorkflowError(w, err)
 		return
 	}
-	boundToRun := false
-	for _, pending := range s.cfg.Approvals.ListPending(projectID, runID, principal.PrincipalID) {
-		if pending.ID == approvalID {
-			boundToRun = true
-			break
-		}
+	_, found, err := s.cfg.Approvals.FindForRun(r.Context(), projectID, runID, principal.PrincipalID, approvalID)
+	if err != nil {
+		writeWorkflowError(w, err)
+		return
 	}
-	if !boundToRun {
-		writeWorkflowError(w, workflow.NewError(workflow.ErrCodeNotFound, "pending approval not found for this run"))
+	if !found {
+		writeWorkflowError(w, workflow.NewError(workflow.ErrCodeNotFound, "approval not found for this run"))
 		return
 	}
 	rec, err := s.cfg.Approvals.Decide(approvalID, principal.PrincipalID, req.Approve)
@@ -650,6 +700,58 @@ func (s *Service) HandleApprovalDecision(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"approval": rec})
+}
+
+// HandleMutationReconcile records an authorized, explicit outcome for a lost
+// provider response. It never retries the external operation.
+func (s *Service) HandleMutationReconcile(w http.ResponseWriter, r *http.Request) {
+	if !s.requireEnabled(w) {
+		return
+	}
+	vars := mux.Vars(r)
+	projectID, runID, opID := vars["projectId"], vars["runId"], vars["opId"]
+	if _, ok := s.authenticate(w, r, projectID, "runs:approve"); !ok {
+		return
+	}
+	if s.cfg.Mutations == nil {
+		writeWorkflowError(w, workflow.NewError(workflow.ErrCodeInternal, "mutation ledger unavailable"))
+		return
+	}
+	if _, err := s.cfg.Store.GetRun(r.Context(), projectID, runID); err != nil {
+		writeWorkflowError(w, err)
+		return
+	}
+	var req MutationReconcileRequest
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeWorkflowError(w, err)
+		return
+	}
+	if req.ConfirmedSucceeded == nil || strings.TrimSpace(req.Note) == "" || len(req.Note) > 500 {
+		writeWorkflowError(w, workflow.NewError(workflow.ErrCodeInvalidArguments, "a reconciliation note of at most 500 characters is required"))
+		return
+	}
+	operations, err := s.cfg.Mutations.ListForRun(r.Context(), runID)
+	if err != nil {
+		writeWorkflowError(w, err)
+		return
+	}
+	found := false
+	for _, op := range operations {
+		if op.OpID == opID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeWorkflowError(w, workflow.NewError(workflow.ErrCodeNotFound, "mutation operation not found for this run"))
+		return
+	}
+	op, err := s.cfg.Mutations.ResolveUnknownEffect(opID, *req.ConfirmedSucceeded, mcp.RedactSecrets(req.Note, nil))
+	if err != nil {
+		writeWorkflowError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mutation": runMutationSummary{OpID: op.OpID, TaskID: op.TaskID, CapabilityID: op.CapabilityID, Status: string(op.Status), ProviderReceiptID: op.ProviderReceiptID, ResolutionNote: op.ResolutionNote}})
 }
 
 // HandleDownloadArtifact serves GET /v1/projects/{projectId}/runs/{runId}/artifacts/{artifactId}/content.

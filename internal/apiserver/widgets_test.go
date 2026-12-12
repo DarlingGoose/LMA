@@ -1,0 +1,241 @@
+package apiserver
+
+import (
+	"context"
+	"github.com/DarlingGoose/lma/internal/mcp"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/DarlingGoose/lma/internal/plugins"
+)
+
+func TestWidgetBindingResolution(t *testing.T) {
+	req := widgetRequest{
+		Parameters: map[string]any{"query": "music"},
+		State:      map[string]any{"search": "track"},
+		Event:      "speaker-1",
+		Sources:    map[string]any{"outputs": map[string]any{"active": "speaker-2"}},
+	}
+	for path, want := range map[string]string{
+		"$params.query": "music", "$state.search": "track", "$event.value": "speaker-1", "$sources.outputs.active": "speaker-2",
+	} {
+		got, err := resolveWidgetValue(path, req)
+		if err != nil || got != want {
+			t.Fatalf("%s: got %v, %v; want %q", path, got, err, want)
+		}
+	}
+	if _, err := resolveWidgetValue("$item.token", req); err == nil {
+		t.Fatal("client item binding must not enter a server action")
+	}
+	if _, err := resolveWidgetValue("$state.missing", req); err == nil {
+		t.Fatal("missing state should fail")
+	}
+}
+
+func TestWidgetActionEventTypes(t *testing.T) {
+	root := plugins.WidgetNode{Type: "column", Children: []plugins.WidgetNode{
+		{Type: "select", ActionID: "choose"},
+		{Type: "slider", ActionID: "volume"},
+		{Type: "toggle", ActionID: "enabled"},
+		{Type: "button", ActionID: "refresh"},
+	}}
+	for _, tc := range []struct {
+		id    string
+		event any
+		valid bool
+	}{
+		{"choose", "speaker-1", true}, {"choose", map[string]any{"id": "speaker-1"}, false},
+		{"volume", float64(50), true}, {"volume", float64(101), false},
+		{"enabled", true, true}, {"enabled", "true", false},
+		{"refresh", nil, true}, {"refresh", "forged", false},
+		{"missing", nil, false},
+	} {
+		if got := actionEventAllowed(root, tc.id, tc.event); got != tc.valid {
+			t.Errorf("%s %v: got %v, want %v", tc.id, tc.event, got, tc.valid)
+		}
+	}
+}
+
+func TestAudioVolumeSafetyParsing(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int
+		fail bool
+	}{
+		{"Volume: front-left: 65536 / 100% / 0 dB, front-right: 9830 / 15% / -48 dB", 100, false},
+		{"Volume: mono: 6553 / 10% / -60 dB", 10, false},
+		{"no volume", 0, true},
+		{"Volume: mono: 999999 / 999%", 0, true},
+	} {
+		got, err := maxAudioVolume(tc.raw)
+		if got != tc.want || (err != nil) != tc.fail {
+			t.Errorf("%q: got %d, %v", tc.raw, got, err)
+		}
+	}
+}
+
+func TestWidgetSourceRejectsMalformedAndOversizedOutput(t *testing.T) {
+	source := plugins.WidgetSource{Decoder: "json", OutputSchema: map[string]any{"type": "object", "required": []any{"items"}}}
+	for _, tc := range []struct {
+		result mcp.CallToolResult
+		valid  bool
+	}{
+		{mcp.CallToolResult{Content: []map[string]any{{"type": "text", "text": `{"items":[]}`}}}, true},
+		{mcp.CallToolResult{Content: []map[string]any{{"type": "text", "text": `{broken`}}}, false},
+		{mcp.CallToolResult{StructuredContent: map[string]any{"other": 1}}, false},
+		{mcp.CallToolResult{Content: []map[string]any{{"type": "text", "text": strings.Repeat("x", 33<<10)}}}, false},
+	} {
+		_, err := decodeWidgetSourceResult(tc.result, source)
+		if (err == nil) != tc.valid {
+			t.Errorf("source result valid=%v, err=%v", tc.valid, err)
+		}
+	}
+}
+
+func TestAudioGuardPreservesLowerVolumeAndAbortsOnFailedReduction(t *testing.T) {
+	lowered := 0
+	if err := ensureSafeAudioVolume(func() (int, error) { return 10, nil }, func() error { lowered++; return nil }); err != nil || lowered != 0 {
+		t.Fatalf("lower volume should be preserved: lowered=%d err=%v", lowered, err)
+	}
+	current := 80
+	if err := ensureSafeAudioVolume(func() (int, error) { return current, nil }, func() error { lowered++; current = 15; return nil }); err != nil || lowered != 1 {
+		t.Fatalf("high volume should be reduced and verified: lowered=%d err=%v", lowered, err)
+	}
+	current = 80
+	if err := ensureSafeAudioVolume(func() (int, error) { return current, nil }, func() error { lowered++; return nil }); err == nil {
+		t.Fatal("routing must abort when volume remains high")
+	}
+}
+
+func TestWidgetRequestRejectsUnknownAndTrailingData(t *testing.T) {
+	for _, body := range []string{`{"revision":1,"tool":"delete"}`, `{"revision":1}{"revision":2}`} {
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		if _, ok := decodeWidgetRequest(w, r); ok || w.Code != http.StatusBadRequest {
+			t.Fatalf("accepted invalid request %q: %d", body, w.Code)
+		}
+	}
+}
+
+func TestWidgetPollStopsAfterCancellationAndBoundsHistory(t *testing.T) {
+	s := &widgetRuntime{provider: widgetSnapshotFunc(func(context.Context, *widgetSubscription) widgetEnvelope {
+		return widgetEnvelope{Status: "ready", Timestamp: time.Now(), Data: map[string]any{"sample": 1}}
+	})}
+	s.mu.Lock()
+	s.initPoll()
+	ctx, cancel := context.WithCancel(context.Background())
+	s.groups["same-user:same-source"] = &widgetPollGroup{
+		members: map[string]struct{}{"a": {}, "b": {}}, interval: time.Millisecond, historyLimit: 1, cancel: cancel,
+	}
+	s.subs["a"] = &widgetSubscription{id: "a", key: "same-user:same-source", lastSeen: time.Now()}
+	s.subs["b"] = &widgetSubscription{id: "b", key: "same-user:same-source", lastSeen: time.Now()}
+	s.mu.Unlock()
+	// A malformed local request returns promptly. The poller records one bounded
+	// error envelope and then waits; cancelling the shared group stops it.
+	done := make(chan struct{})
+	go func() { s.pollWidget(ctx, "same-user:same-source"); close(done) }()
+	deadline := time.After(time.Second)
+	for {
+		s.mu.Lock()
+		count := s.groups["same-user:same-source"].dropped
+		s.mu.Unlock()
+		if count > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("poll did not bound history")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	s.mu.Lock()
+	delete(s.groups["same-user:same-source"].members, "a")
+	if len(s.groups["same-user:same-source"].members) != 1 {
+		t.Fatal("one subscriber should keep the group alive")
+	}
+	if len(s.groups["same-user:same-source"].history) != 1 {
+		t.Fatal("history limit was not enforced")
+	}
+	delete(s.groups["same-user:same-source"].members, "b")
+	cancel()
+	delete(s.groups, "same-user:same-source")
+	s.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("poll did not stop")
+	}
+}
+
+func TestWidgetPollStaleRecoveryAndRevocation(t *testing.T) {
+	var calls atomic.Int32
+	thirdStarted := make(chan struct{})
+	resumeThird := make(chan struct{})
+	fourthStarted := make(chan struct{})
+	resumeFourth := make(chan struct{})
+	s := &widgetRuntime{provider: widgetSnapshotFunc(func(context.Context, *widgetSubscription) widgetEnvelope {
+		switch calls.Add(1) {
+		case 1:
+			return widgetEnvelope{Status: "ready", Data: "first"}
+		case 2:
+			return widgetEnvelope{Status: "error", Error: "timeout"}
+		case 3:
+			close(thirdStarted)
+			<-resumeThird
+			return widgetEnvelope{Status: "ready", Data: "reconnected"}
+		default:
+			close(fourthStarted)
+			<-resumeFourth
+			return widgetEnvelope{Status: "denied", Error: "permission revoked"}
+		}
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.mu.Lock()
+	s.initPoll()
+	s.groups["scope"] = &widgetPollGroup{members: map[string]struct{}{"one": {}}, interval: time.Millisecond, historyLimit: 8, cancel: cancel}
+	s.subs["one"] = &widgetSubscription{id: "one", key: "scope", lastSeen: time.Now()}
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { s.pollWidget(ctx, "scope"); close(done) }()
+	select {
+	case <-thirdStarted:
+	case <-time.After(time.Second):
+		t.Fatal("poll did not retry after timeout")
+	}
+	s.mu.Lock()
+	stale := s.groups["scope"].latest
+	s.mu.Unlock()
+	if stale.Status != "stale" || stale.Data != "first" {
+		t.Fatalf("want retained stale data, got %+v", stale)
+	}
+	close(resumeThird)
+	select {
+	case <-fourthStarted:
+	case <-time.After(time.Second):
+		t.Fatal("poll did not recover")
+	}
+	s.mu.Lock()
+	recovered := s.groups["scope"].latest
+	s.mu.Unlock()
+	if recovered.Status != "ready" || recovered.Data != "reconnected" {
+		t.Fatalf("want fresh data after recovery, got %+v", recovered)
+	}
+	close(resumeFourth)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("revoked subscription did not stop")
+	}
+	s.mu.Lock()
+	_, groupExists := s.groups["scope"]
+	_, subExists := s.subs["one"]
+	s.mu.Unlock()
+	if groupExists || subExists || calls.Load() != 4 {
+		t.Fatalf("revocation did not clear subscription: group=%v sub=%v calls=%d", groupExists, subExists, calls.Load())
+	}
+}

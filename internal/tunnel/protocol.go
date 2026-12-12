@@ -151,10 +151,22 @@ type RemoteUpdateResponse struct {
 }
 
 type InstalledPluginSummary struct {
-	ID      string `json:"id"`
-	Name    string `json:"name,omitempty"`
-	Kind    string `json:"kind"`
-	Enabled bool   `json:"enabled"`
+	ID          string                       `json:"id"`
+	Name        string                       `json:"name,omitempty"`
+	Description string                       `json:"description,omitempty"`
+	Kind        string                       `json:"kind"`
+	Enabled     bool                         `json:"enabled"`
+	Tools       []InstalledPluginToolSummary `json:"tools,omitempty"`
+	WidgetCount int                          `json:"widget_count,omitempty"`
+}
+
+// InstalledPluginToolSummary describes manifest-declared calls. Runtime policy
+// and grants still determine whether a call can actually execute.
+type InstalledPluginToolSummary struct {
+	Name                string `json:"name"`
+	Description         string `json:"description,omitempty"`
+	ReadOnly            bool   `json:"read_only,omitempty"`
+	RequireConfirmation bool   `json:"require_confirmation,omitempty"`
 }
 
 type LocalSkillSummary struct {
@@ -170,7 +182,15 @@ type PluginsCapability struct {
 	AllowRemoteEdit       bool                     `json:"allow_remote_edit"`
 	AllowRemoteConfigEdit bool                     `json:"allow_remote_config_edit"`
 	Installed             []InstalledPluginSummary `json:"installed,omitempty"`
+	Widgets               []WidgetManifestSummary  `json:"widgets,omitempty"`
 	Skills                []LocalSkillSummary      `json:"skills,omitempty"`
+}
+
+// WidgetManifestSummary carries validated declarative UI only; tool calls still
+// pass through the MCP policy, grant, approval and audit path.
+type WidgetManifestSummary struct {
+	PluginID   string          `json:"plugin_id"`
+	Definition json.RawMessage `json:"definition"`
 }
 
 // DataCapability advertises a user-owned local private data connector without

@@ -19,7 +19,7 @@ func (g workApprovalGate) CheckOrRequest(ctx context.Context, run workflow.Run, 
 	if err != nil {
 		return "", "", err
 	}
-	binding := security.ApprovalBinding{PrincipalID: run.Scope.PrincipalID, ProjectID: run.Scope.ProjectID, RunID: run.ID, TaskID: task.ID, CapabilityID: capID, CapabilityVersion: capVersion, NormalizedArgsHash: argsHash, Target: run.Scope.StorageConnectorID, PolicyRevision: plan.Revision}
+	binding := security.ApprovalBinding{PrincipalID: run.Scope.PrincipalID, ProjectID: run.Scope.ProjectID, RunID: run.ID, TaskID: task.ID, CapabilityID: capID, CapabilityVersion: capVersion, NormalizedArgsHash: argsHash, Target: security.ApprovalTarget(capID, run.Scope), PolicyRevision: plan.Revision}
 	rec, exists, err := g.approvals.FindForTask(ctx, run.Scope.ProjectID, run.ID, task.ID)
 	if err != nil {
 		return "", "", err

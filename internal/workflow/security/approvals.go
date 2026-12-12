@@ -146,6 +146,32 @@ func (s *ApprovalStore) ListPending(projectID, runID, principalID string) []Appr
 	return out
 }
 
+// ListPendingContext returns pending approvals and reports storage failures.
+func (s *ApprovalStore) ListPendingContext(ctx context.Context, projectID, runID, principalID string) ([]ApprovalRecord, error) {
+	if s.db != nil {
+		return s.listPendingSQL(ctx, projectID, runID, principalID)
+	}
+	return s.ListPending(projectID, runID, principalID), nil
+}
+
+// ListForRun includes decided and expired approvals for the authenticated
+// principal without exposing approvals from other projects or runs.
+func (s *ApprovalStore) ListForRun(ctx context.Context, projectID, runID, principalID string) ([]ApprovalRecord, error) {
+	if s.db != nil {
+		return s.listForRunSQL(ctx, projectID, runID, principalID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]ApprovalRecord, 0)
+	for _, rec := range s.records {
+		if rec.Binding.ProjectID == projectID && rec.Binding.RunID == runID && rec.Binding.PrincipalID == principalID {
+			out = append(out, rec)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
 // FindForTask returns the approval bound to a task, including decided states.
 func (s *ApprovalStore) FindForTask(ctx context.Context, projectID, runID, taskID string) (ApprovalRecord, bool, error) {
 	if s.db != nil {
@@ -159,6 +185,21 @@ func (s *ApprovalStore) FindForTask(ctx context.Context, projectID, runID, taskI
 		}
 	}
 	return ApprovalRecord{}, false, nil
+}
+
+// FindForRun returns an approval only within the caller's project, run and
+// principal scope, including records that have already been decided.
+func (s *ApprovalStore) FindForRun(ctx context.Context, projectID, runID, principalID, approvalID string) (ApprovalRecord, bool, error) {
+	if s.db != nil {
+		return s.approvalForRunSQL(ctx, projectID, runID, principalID, approvalID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[approvalID]
+	if !ok || rec.Binding.ProjectID != projectID || rec.Binding.RunID != runID || rec.Binding.PrincipalID != principalID {
+		return ApprovalRecord{}, false, nil
+	}
+	return rec, true, nil
 }
 
 // Decide records an explicit human/authorized principal approval or denial.

@@ -1,0 +1,56 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DarlingGoose/lma/internal/datastore"
+	"github.com/DarlingGoose/lma/internal/plugins"
+)
+
+func TestWidgetToolsSearchShowAndSnapshot(t *testing.T) {
+	candidates := []widgetCandidate{
+		{ConnectorID: "device-a", PluginID: "gpu", DeviceName: "Desktop", Definition: plugins.WidgetDefinition{ID: "metrics", Name: "GPU metrics", Revision: 2, Parameters: map[string]plugins.ParamSpec{"index": {Type: "integer", Default: "0"}}, Sources: []plugins.WidgetSource{{ID: "load"}}}},
+		{ConnectorID: "device-b", PluginID: "gpu", DeviceName: "Laptop", Definition: plugins.WidgetDefinition{ID: "metrics", Name: "GPU metrics", Revision: 2}},
+	}
+	svc := &Service{WidgetSnapshot: func(_ context.Context, _ *http.Request, block datastore.WidgetBlock, source string) (any, time.Time, error) {
+		return map[string]any{"percent": 42}, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), nil
+	}}
+	request := httptest.NewRequest("POST", "/", nil)
+	out, block, err := svc.runWidgetToolWithCandidates(context.Background(), request, candidates, "search_widgets", map[string]any{"query": "gpu", "limit": float64(1)})
+	if err != nil || block != nil {
+		t.Fatalf("search: %v, %v", err, block)
+	}
+	var results struct {
+		Items []map[string]any `json:"items"`
+		Total int              `json:"total"`
+	}
+	if json.Unmarshal([]byte(out), &results) != nil || len(results.Items) != 1 || results.Total != 2 {
+		t.Fatalf("unexpected search: %s", out)
+	}
+	if _, _, err := svc.runWidgetToolWithCandidates(context.Background(), request, candidates, "show_widget", map[string]any{"widget_ref": "gpu/metrics"}); err == nil {
+		t.Fatal("ambiguous widget accepted")
+	}
+	if _, _, err := svc.runWidgetToolWithCandidates(context.Background(), request, candidates, "show_widget", map[string]any{"widget_ref": candidates[0].ref(), "parameters": map[string]any{"evil": "x"}}); err == nil {
+		t.Fatal("unknown parameter accepted")
+	}
+	out, block, err = svc.runWidgetToolWithCandidates(context.Background(), request, candidates, "show_widget", map[string]any{"widget_ref": candidates[0].ref(), "mode": "snapshot"})
+	if err != nil || block == nil || block.Snapshot["load"].Data == nil || !strings.Contains(out, "percent") {
+		t.Fatalf("snapshot: out=%s block=%+v err=%v", out, block, err)
+	}
+	if block.Parameters["index"] != int64(0) {
+		t.Fatalf("default parameter missing: %+v", block.Parameters)
+	}
+	svc.WidgetSnapshot = func(context.Context, *http.Request, datastore.WidgetBlock, string) (any, time.Time, error) {
+		return nil, time.Time{}, errors.New("revoked")
+	}
+	if _, _, err := svc.runWidgetToolWithCandidates(context.Background(), request, candidates, "show_widget", map[string]any{"widget_ref": candidates[0].ref(), "mode": "snapshot"}); err == nil {
+		t.Fatal("revoked source accepted")
+	}
+}

@@ -17,11 +17,15 @@ import (
 	"github.com/DarlingGoose/lma/internal/workflow/wscheduler"
 )
 
-type workTestModel struct{ calls int }
+type workTestModel struct {
+	calls        int
+	inputTokens  int64
+	outputTokens int64
+}
 
 func (m *workTestModel) RunModel(_ context.Context, _ reliability.AuthContext, _ workflow.ModelCallRequest) (workflow.ModelCallResult, error) {
 	m.calls++
-	return workflow.ModelCallResult{MediaType: "text/plain", Payload: []byte("ok")}, nil
+	return workflow.ModelCallResult{MediaType: "text/plain", Payload: []byte("ok"), Audit: workflow.RouteAudit{InputTokens: m.inputTokens, OutputTokens: m.outputTokens}}, nil
 }
 
 type pinModel struct {
@@ -83,6 +87,20 @@ func TestPlanningBudgetRunnerEnforcesRunLimit(t *testing.T) {
 	}
 }
 
+func TestPlanningBudgetRunnerChargesObservedTokens(t *testing.T) {
+	ledger := security.NewDurableBudgetLedger(nil)
+	ledger.BindRun("run-observed", workflow.DefaultBudget(), time.Now())
+	model := &workTestModel{inputTokens: 130, outputTokens: 25}
+	runner := planningBudgetRunner{router: model, budgets: ledger}
+	if _, err := runner.RunModel(context.Background(), nil, workflow.ModelCallRequest{RunID: "run-observed", TaskID: "plan"}); err != nil {
+		t.Fatal(err)
+	}
+	usage := ledger.Usage("run-observed")
+	if usage.Tokens != 155 || usage.ModelCalls != 1 {
+		t.Fatalf("expected observed usage 155 tokens and one call, got %+v", usage)
+	}
+}
+
 func TestGuardedCapabilitiesBlocksUnsafeArguments(t *testing.T) {
 	reg := capability.NewRegistry(capability.RegistryOptions{})
 	desc := capability.NewPureDescriptor("pure.echo", "1", "Echo", "Echoes a value", json.RawMessage(`{"type":"object","additionalProperties":true}`), nil)
@@ -108,17 +126,6 @@ func TestGuardedCapabilitiesBlocksUnsafeArguments(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("safe capability called %d times", calls)
-	}
-}
-
-func TestPlanExecutionSupportedRequiresApprovalRuntime(t *testing.T) {
-	plan := workflow.PlanRevision{Tasks: []workflow.TaskSpec{{ID: "gate", Kind: workflow.TaskKindApproval}}}
-	if code := workflow.CodeOf(planExecutionSupported(plan)); code != workflow.ErrCodeApprovalRequired {
-		t.Fatalf("approval task code = %s", code)
-	}
-	plan.Tasks = []workflow.TaskSpec{{ID: "publish", Kind: workflow.TaskKindTool, Capability: &workflow.CapabilityRequirement{CapabilityID: "mcp.publish", EffectClass: workflow.EffectExternalMutation}}}
-	if code := workflow.CodeOf(planExecutionSupported(plan)); code != workflow.ErrCodeApprovalRequired {
-		t.Fatalf("mutation task code = %s", code)
 	}
 }
 
@@ -300,7 +307,13 @@ func TestSQLApprovalAndMutationAreSingleUseAcrossWorkers(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT op_id FROM lma_workflow_mutations WHERE run_id=? AND task_id=?`, "run", "publish").Scan(&opID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := security.NewSQLMutationLedger(db, nil).RecordOutcome(opID, security.MutationUnknownEffect, "", ""); err != nil {
+	if count, err := security.NewSQLMutationLedger(db, nil).MarkRunDispatchedUnknown(ctx, "run", time.Now().UTC().Add(time.Second)); err != nil || count != 1 {
+		t.Fatalf("crashed dispatch was not marked unknown: count=%d err=%v", count, err)
+	}
+	if op, found := security.NewSQLMutationLedger(db, nil).Get(opID); !found || op.Status != security.MutationUnknownEffect {
+		t.Fatalf("unknown effect not durable: op=%+v found=%v", op, found)
+	}
+	if _, err := security.NewSQLMutationLedger(db, nil).ResolveUnknownEffect(opID, true, "provider receipt checked"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.ConsumeAndBeginMutation(ctx, rec.ID, binding, mutA, "attempt-2"); err == nil {
@@ -329,14 +342,14 @@ func TestSchedulerParksThenExecutesOneApprovedMutation(t *testing.T) {
 	policy, _ := reliability.PresetPolicy(reliability.ModeOff)
 	deliverable := workflow.DeliverableSpec{Name: "result.json", Required: true, MediaType: "application/json", SourceTaskID: "publish", OutputName: "result"}
 	run := workflow.Run{SchemaVersion: workflow.SchemaVersion, ID: "run-approval", Status: workflow.RunStatusCreated, ValidationStatus: workflow.ValidationStatusNotRun, SourceCoverage: workflow.SourceCoverageUnknown, Scope: workflow.Scope{ProjectID: "project", PrincipalID: "alice", PrincipalKind: workflow.PrincipalBrowser, StorageMode: workflow.StorageModeHosted}, Snapshot: workflow.RunSnapshot{Objective: "Publish", Budget: workflow.DefaultBudget(), ReliabilityPolicy: policy, Deliverables: []workflow.DeliverableSpec{deliverable}, CreatedAt: now}, Version: 1, CreatedAt: now, UpdatedAt: now}
-	task := workflow.TaskSpec{ID: "publish", Name: "Publish", Kind: workflow.TaskKindTool, Capability: &workflow.CapabilityRequirement{CapabilityID: "test.publish", Version: "1", EffectClass: workflow.EffectExternalMutation, Required: true}, Arguments: json.RawMessage(`{"value":"hello"}`), ExpectedOutput: workflow.OutputBounds{OutputName: "result", MediaType: "application/json"}, Approval: workflow.ApprovalRequirement{Required: true, Reason: "Publish externally"}, RetryClass: workflow.RetryNone}
+	task := workflow.TaskSpec{ID: "publish", Name: "Publish", Kind: workflow.TaskKindTool, Capability: &workflow.CapabilityRequirement{CapabilityID: "mcp.conn-1.fixture.publish", Version: "1", EffectClass: workflow.EffectExternalMutation, Required: true}, Arguments: json.RawMessage(`{"value":"hello"}`), ExpectedOutput: workflow.OutputBounds{OutputName: "result", MediaType: "application/json"}, Approval: workflow.ApprovalRequirement{Required: true, Reason: "Publish externally"}, RetryClass: workflow.RetryNone}
 	plan := workflow.PlanRevision{SchemaVersion: workflow.SchemaVersion, ID: "plan-approval", RunID: run.ID, Revision: 1, Tasks: []workflow.TaskSpec{task}, Deliverables: []workflow.DeliverableSpec{deliverable}, CreatedAt: now}
 	if _, _, err := st.CreateRun(ctx, run, &plan); err != nil {
 		t.Fatal(err)
 	}
 	reg := capability.NewRegistry(capability.RegistryOptions{AllowExternalMutations: true})
 	calls := 0
-	desc := capability.Descriptor{ID: "test.publish", Version: "1", Name: "Publish", Description: "Publish result", EffectClass: workflow.EffectExternalMutation, Locality: capability.LocalityConnector, IdempotencySupport: capability.IdempotencyNone, InputSchema: json.RawMessage(`{"type":"object","additionalProperties":true}`)}
+	desc := capability.Descriptor{ID: "mcp.conn-1.fixture.publish", Version: "1", Name: "Publish", Description: "Publish result", EffectClass: workflow.EffectExternalMutation, Locality: capability.LocalityConnector, IdempotencySupport: capability.IdempotencyNone, InputSchema: json.RawMessage(`{"type":"object","additionalProperties":true}`)}
 	if err := reg.Register(desc, capability.HandlerFunc(func(_ context.Context, _ reliability.AuthContext, _ capability.Descriptor, _ workflow.CapabilityCallRequest, _ map[string]any) (string, []byte, error) {
 		calls++
 		return "application/json", []byte(`{"ok":true}`), nil
@@ -355,6 +368,9 @@ func TestSchedulerParksThenExecutesOneApprovedMutation(t *testing.T) {
 	apr, found, err := approvals.FindForTask(ctx, "project", run.ID, task.ID)
 	if err != nil || !found {
 		t.Fatalf("approval missing: %v", err)
+	}
+	if apr.Binding.Target != "conn-1" {
+		t.Fatalf("approval target = %q, want connector ID", apr.Binding.Target)
 	}
 	if _, err := approvals.Decide(apr.ID, "alice", true); err != nil {
 		t.Fatal(err)

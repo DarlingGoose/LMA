@@ -24,6 +24,15 @@ type CreateSecretPayload struct {
 	ExpiresAt         *time.Time           `json:"expires_at,omitempty"`
 }
 
+// UpdateSecretPayload never returns the optional replacement token.
+type UpdateSecretPayload struct {
+	ExpectedVersion   int      `json:"expected_version"`
+	AllowedOrigins    []string `json:"allowed_origins"`
+	AllowedTargets    []string `json:"allowed_targets"`
+	AllowedOperations []string `json:"allowed_operations"`
+	SecretValue       string   `json:"secret_value,omitempty"`
+}
+
 // UpsertSubscriptionPayload configures an opt-in (disabled by default) event trigger.
 type UpsertSubscriptionPayload struct {
 	ID               string   `json:"id,omitempty"`
@@ -109,6 +118,50 @@ func (s *Service) HandleCreateSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"secret": meta})
+}
+
+// HandleUpdateSecret serves PUT /v1/projects/{projectId}/secrets/{secretId}.
+func (s *Service) HandleUpdateSecret(w http.ResponseWriter, r *http.Request) {
+	if !s.requireEnabled(w) {
+		return
+	}
+	vars := mux.Vars(r)
+	projectID, secretID := vars["projectId"], vars["secretId"]
+	principal, ok := s.authenticate(w, r, projectID, "secrets:update")
+	if !ok {
+		return
+	}
+	if s.cfg.Vault == nil {
+		writeWorkflowError(w, workflow.NewError(workflow.ErrCodeInternal, "secret vault not configured"))
+		return
+	}
+	var req UpdateSecretPayload
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeWorkflowError(w, err)
+		return
+	}
+	newToken := []byte(req.SecretValue)
+	req.SecretValue = ""
+	defer func() {
+		for i := range newToken {
+			newToken[i] = 0
+		}
+	}()
+	meta, err := s.cfg.Vault.Update(broker.UpdateSecretRequest{
+		ProjectID:         projectID,
+		OwnerPrincipalID:  principal.PrincipalID,
+		SecretID:          secretID,
+		ExpectedVersion:   req.ExpectedVersion,
+		AllowedOrigins:    req.AllowedOrigins,
+		AllowedTargets:    req.AllowedTargets,
+		AllowedOperations: req.AllowedOperations,
+		NewSecretBytes:    newToken,
+	})
+	if err != nil {
+		writeWorkflowError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"secret": meta})
 }
 
 // HandleRevokeSecret serves DELETE /v1/projects/{projectId}/secrets/{secretId}.

@@ -102,7 +102,7 @@ async function navigateAfterAuth() {
   }
 
   let onboardingEligible = false
-  let startPage: 'chat' | 'overview' | 'last_visited' = 'chat'
+  let startPage: 'chat' | 'overview' | 'last_visited' = 'overview'
   try {
     const [onbRes, prefRes] = await Promise.allSettled([
       fetchOnboardingState(true),
