@@ -3,6 +3,9 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -242,5 +245,101 @@ func TestValidateWidgetParameters(t *testing.T) {
 		if _, err := ValidateWidgetParameters(def, invalid); err == nil {
 			t.Fatalf("accepted invalid parameters: %+v", invalid)
 		}
+	}
+}
+
+func TestHTTPWidgetSearchUsesToolConstraintsAndProjection(t *testing.T) {
+	var gotQuery, gotNestedPath string
+	var gotLimit any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query().Get("q")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotNestedPath, _ = body["path"].(string)
+		gotLimit = body["limit"]
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"name":"First","large":"discard"},{"name":"Second"},{"name":"Third"}]}`))
+	}))
+	defer server.Close()
+	p, err := ParseYAML(fmt.Sprintf(`version: 1
+id: search-widget
+kind: http
+enabled: true
+base_url: %s
+tools:
+  - name: search
+    method: POST
+    path: /search
+    read_only: true
+    trusted_read_only_post: true
+    query: {q: "{{query}}"}
+    body:
+      path: "/catalog/search?q={{query|urlquery}}"
+      limit: "{{limit}}"
+    response:
+      path: results
+      fields: {title: name}
+      limit: 2
+    parameters:
+      query: {type: string, required: true}
+      limit: {type: integer, required: true, minimum: 1, maximum: 2}
+widgets:
+  - id: finder
+    name: Finder
+    revision: 1
+    parameters:
+      limit: {type: integer, default: "2", minimum: 1, maximum: 2}
+      initial_query: {type: string, default: jazz}
+    sources:
+      - id: initial
+        tool: search
+        arguments: {query: "$params.initial_query", limit: "$params.limit"}
+        decoder: json
+        refresh: manual
+    actions:
+      - id: search
+        tool: search
+        arguments: {query: "$state.query", limit: "$params.limit"}
+        result_source: results
+    root:
+      type: column
+      children:
+        - {type: input, id: query, label: Search, action_id: search}
+        - {type: list, items: "$sources.results.items"}
+`, server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateWidgetParameters(p.Widgets[0], map[string]any{"limit": 3}); err == nil {
+		t.Fatal("widget maximum bypassed")
+	}
+	params, err := ValidateWidgetParameters(p.Widgets[0], nil)
+	if err != nil || params["limit"] != int64(2) {
+		t.Fatalf("normalized params = %#v, %v", params, err)
+	}
+	resp, err := callHTTPPlugin(context.Background(), p, p.Tools[0], map[string]any{"query": "A&B /", "limit": params["limit"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotQuery != "A&B /" || gotNestedPath != "/catalog/search?q=A%26B+%2F" || gotLimit != float64(2) {
+		t.Fatalf("request q=%q path=%q limit=%#v", gotQuery, gotNestedPath, gotLimit)
+	}
+	items, ok := resp.Result.StructuredContent["items"].([]any)
+	if !ok || len(items) != 2 || items[0].(map[string]any)["title"] != "First" {
+		t.Fatalf("projected result = %#v", resp.Result.StructuredContent)
+	}
+}
+
+func TestHTTPResponseProjectionMissingOptionalList(t *testing.T) {
+	result, err := projectHTTPResponse([]byte(`{"results":{}}`), HTTPResponseSpec{Path: "results.songs.data", EmptyIfMissing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, ok := result["items"].([]any)
+	if !ok || len(items) != 0 {
+		t.Fatalf("empty projection = %#v", result)
+	}
+	if _, err := projectHTTPResponse([]byte(`{"results":{}}`), HTTPResponseSpec{Path: "results.songs.data"}); err == nil {
+		t.Fatal("missing required path was accepted")
 	}
 }

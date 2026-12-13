@@ -1,0 +1,159 @@
+<script setup lang="ts">
+import type { DashboardWidget } from '~/composables/useWidgetDashboard'
+import type { NamedDashboard } from '~/composables/useNamedWidgetDashboards'
+import type { WidgetBlock, WidgetDefinition } from '~/types/widgets'
+
+const route = useRoute()
+const { activeProjectId, activeProject } = useWorkspaceContext()
+const { connectors } = useConnectors()
+const { items, list, get, save, pin } = useNamedWidgetDashboards()
+const { pin: pinOverview } = useWidgetDashboard()
+const dashboard = ref<NamedDashboard | null>(null)
+const loading = ref(false)
+const busy = ref(false)
+const error = ref('')
+const nameDraft = ref('')
+const selectedWidget = ref('')
+const draftParams = reactive<Record<string, string>>({})
+const destinations = reactive<Record<string, string>>({})
+const refreshCounters = reactive<Record<string, number>>({})
+const catalog = computed(() => connectors.value.flatMap(connector => {
+  if (connector.shared || !connector.connected || !connector.healthy) return []
+  return (connector.capabilities?.plugins?.widgets ?? []).filter(item => connector.capabilities?.plugins?.installed?.some(plugin => plugin.id === item.plugin_id && plugin.enabled)).map(item => ({
+    key: `${connector.id}/${item.plugin_id}/${item.definition.id}@${item.definition.revision}`,
+    connectorId: connector.id, pluginId: item.plugin_id,
+    connectorName: connector.device_name || connector.id, definition: item.definition,
+  }))
+}))
+const chosen = computed(() => catalog.value.find(item => item.key === selectedWidget.value))
+watch(chosen, item => {
+  for (const key of Object.keys(draftParams)) delete draftParams[key]
+  for (const [key, spec] of Object.entries(item?.definition.parameters ?? {})) draftParams[key] = spec.default ?? ''
+})
+function normalizeParameter(key: string, spec: NonNullable<WidgetDefinition['parameters']>[string], raw: string): unknown {
+  if (spec.type === 'boolean') {
+    if (raw !== 'true' && raw !== 'false') throw new Error(key + ' must be true or false.')
+    return raw === 'true'
+  }
+  if (spec.type !== 'integer' && spec.type !== 'number') return raw
+  if (raw.trim() === '') throw new Error(key + ' is required.')
+  const value = Number(raw)
+  if (!Number.isFinite(value) || (spec.type === 'integer' && !Number.isInteger(value)) || (spec.minimum !== undefined && value < spec.minimum) || (spec.maximum !== undefined && value > spec.maximum)) throw new Error(key + ' must be within the declared numeric range.')
+  return value
+}
+async function loadDashboard(projectId: string, id: string) {
+  dashboard.value = null
+  loading.value = true
+  error.value = ''
+  try {
+    const [result] = await Promise.all([get(projectId, id), list(projectId)])
+    if (activeProjectId.value === projectId && String(route.params.id) === id) { dashboard.value = result; nameDraft.value = result.name }
+  } catch (reason) { error.value = extractApiError(reason).message }
+  finally { loading.value = false }
+}
+watch([activeProjectId, () => String(route.params.id)], ([projectId, id]) => {
+  if (projectId && id) void loadDashboard(projectId, id)
+  else dashboard.value = null
+}, { immediate: true })
+async function persist(widgets: DashboardWidget[], name = dashboard.value?.name) {
+  if (!dashboard.value || !name || busy.value) return false
+  const current = dashboard.value
+  busy.value = true
+  error.value = ''
+  try {
+    const result = await save({ ...current, name, widgets })
+    if (activeProjectId.value === current.project_id && String(route.params.id) === current.id) { dashboard.value = result; nameDraft.value = result.name }
+    return true
+  }
+  catch (reason) { error.value = extractApiError(reason).message; return false }
+  finally { busy.value = false }
+}
+function parameterSpec(item: DashboardWidget, key: string) {
+  return catalog.value.find(entry => entry.connectorId === item.block.connector_id && entry.pluginId === item.block.plugin_id && entry.definition.id === item.block.widget_id && entry.definition.revision === item.block.revision)?.definition.parameters?.[key]
+}
+async function addWidget() {
+  if (!dashboard.value || !chosen.value) return
+  try {
+    const parameters = Object.fromEntries(Object.entries(chosen.value.definition.parameters ?? {}).filter(([key]) => draftParams[key] !== '').map(([key, spec]) => [key, normalizeParameter(key, spec, draftParams[key] || '')]))
+    const item = chosen.value
+    const block: WidgetBlock = { instance_id: crypto.randomUUID(), connector_id: item.connectorId, plugin_id: item.pluginId, widget_id: item.definition.id, revision: item.definition.revision, parameters, mode: 'live', label: item.definition.name }
+    await persist([...dashboard.value.widgets, { block, size: 'normal' }])
+  } catch (reason) { error.value = extractApiError(reason).message }
+}
+async function editWidget(index: number, update: Partial<DashboardWidget>) {
+  if (!dashboard.value) return
+  await persist(dashboard.value.widgets.map((item, position) => position === index ? { ...item, ...update } : item))
+}
+async function moveWidget(index: number, direction: number) {
+  if (!dashboard.value) return
+  const widgets = [...dashboard.value.widgets]
+  const target = index + direction
+  if (target < 0 || target >= widgets.length) return
+  ;[widgets[index], widgets[target]] = [widgets[target]!, widgets[index]!]
+  await persist(widgets)
+}
+async function removeWidget(index: number) { if (dashboard.value) await persist(dashboard.value.widgets.filter((_, position) => position !== index)) }
+async function replaceWidget(index: number, key: string) {
+  const item = catalog.value.find(entry => entry.key === key)
+  const original = dashboard.value?.widgets[index]
+  if (!item || !original) return
+  const block: WidgetBlock = { instance_id: original.block.instance_id, connector_id: item.connectorId, plugin_id: item.pluginId, widget_id: item.definition.id, revision: item.definition.revision, parameters: {}, mode: 'live', label: item.definition.name }
+  await editWidget(index, { block })
+}
+async function changeParameter(index: number, key: string, raw: string) {
+  const item = dashboard.value?.widgets[index]
+  const spec = item ? parameterSpec(item, key) : undefined
+  if (!item || !spec) return
+  try {
+    const value = normalizeParameter(key, spec, raw)
+    await editWidget(index, { block: { ...item.block, parameters: { ...item.block.parameters, [key]: value }, snapshot: undefined } })
+  } catch (reason) { error.value = extractApiError(reason).message }
+}
+async function transfer(index: number, move: boolean) {
+  const source = dashboard.value
+  const item = source?.widgets[index]
+  if (!source || !item || busy.value) return
+  const destination = destinations[item.block.instance_id]
+  if (!destination) { error.value = 'Choose a dashboard destination.'; return }
+  if (destination === source.id) return
+  busy.value = true
+  error.value = ''
+  try {
+    if (destination === 'overview') await pinOverview(item.block, source.project_id)
+    else await pin(item.block, source.project_id, destination)
+    if (move) {
+      const result = await save({ ...source, widgets: source.widgets.filter((_, position) => position !== index) })
+      if (activeProjectId.value === source.project_id && String(route.params.id) === source.id) dashboard.value = result
+    }
+  } catch (reason) { error.value = extractApiError(reason).message }
+  finally { busy.value = false }
+}
+</script>
+
+<template>
+  <main class="mx-auto max-w-6xl space-y-5 p-4 sm:p-6">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div><h1 class="text-2xl font-semibold">{{ dashboard?.name || 'Widget dashboard' }}</h1><p class="text-sm text-muted">{{ activeProject?.name || 'Project' }} · {{ dashboard?.widgets.length || 0 }}/24 widgets</p></div>
+      <div class="flex flex-wrap gap-2"><UButton to="/dashboards" color="neutral" variant="outline" icon="i-lucide-layout-grid" label="Dashboards" /><UButton to="/overview" color="neutral" variant="outline" label="Overview" /></div>
+    </div>
+    <p v-if="loading" role="status" class="text-sm text-muted">Loading dashboard…</p>
+    <p v-if="error" role="alert" class="text-sm text-error">{{ error }}</p>
+    <template v-if="dashboard">
+      <section class="lma-panel flex flex-wrap items-end gap-2 p-4" aria-label="Rename dashboard"><label class="min-w-48 flex-1 text-sm">Dashboard name<input v-model="nameDraft" maxlength="80" class="mt-1 w-full rounded border border-default bg-default p-2" @keyup.enter="persist(dashboard.widgets, nameDraft.trim())"></label><UButton label="Rename" :disabled="busy || !nameDraft.trim() || nameDraft.trim() === dashboard.name" @click="persist(dashboard.widgets, nameDraft.trim())" /></section>
+      <section class="lma-panel space-y-3 p-4" aria-label="Add widget">
+        <label class="block text-sm">Add an installed widget<select v-model="selectedWidget" class="mt-1 w-full rounded border border-default bg-default p-2"><option value="">Choose a widget</option><option v-for="item in catalog" :key="item.key" :value="item.key">{{ item.definition.name }} · {{ item.connectorName }}</option></select></label>
+        <div v-if="chosen" class="grid gap-2 sm:grid-cols-2"><label v-for="(spec, key) in chosen.definition.parameters" :key="key" class="text-sm">{{ key }}<select v-if="spec.type === 'boolean' || spec.enum?.length" v-model="draftParams[key]" class="mt-1 w-full rounded border border-default bg-default p-2"><option v-for="value in spec.enum?.length ? spec.enum : ['true', 'false']" :key="value" :value="value">{{ value }}</option></select><input v-else v-model="draftParams[key]" :type="spec.type === 'integer' || spec.type === 'number' ? 'number' : 'text'" :min="spec.minimum" :max="spec.maximum" :step="spec.type === 'integer' ? 1 : 'any'" :maxlength="spec.max_length || 512" class="mt-1 w-full rounded border border-default bg-default p-2"></label></div>
+        <UButton icon="i-lucide-plus" label="Add widget" :disabled="busy || !chosen || dashboard.widgets.length >= 24" @click="addWidget" />
+      </section>
+      <p v-if="!dashboard.widgets.length" class="text-sm text-muted">This dashboard is empty. Choose an installed widget above, or add one from chat or the plugin store.</p>
+      <div class="grid gap-4 lg:grid-cols-2">
+        <section v-for="(item, index) in dashboard.widgets" :key="item.block.instance_id" class="min-w-0 space-y-2" :class="item.size === 'wide' ? 'lg:col-span-2' : ''" :aria-label="item.block.label">
+          <div class="flex flex-wrap items-center gap-1"><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated disabled:opacity-40" :disabled="busy || index === 0" :aria-label="`Move ${item.block.label} earlier`" @click="moveWidget(index, -1)">↑</button><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated disabled:opacity-40" :disabled="busy || index === dashboard.widgets.length - 1" :aria-label="`Move ${item.block.label} later`" @click="moveWidget(index, 1)">↓</button><select :value="item.size" :disabled="busy" :aria-label="`Size of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(index, { size: ($event.target as HTMLSelectElement).value as DashboardWidget['size'] })"><option value="compact">Compact</option><option value="normal">Normal</option><option value="wide">Wide</option></select><select :value="item.block.mode" :disabled="busy" :aria-label="`Mode of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(index, { block: { ...item.block, mode: ($event.target as HTMLSelectElement).value as WidgetBlock['mode'], snapshot: undefined } })"><option value="live">Live</option><option value="snapshot">Snapshot</option></select><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated" :aria-label="`Refresh ${item.block.label}`" @click="refreshCounters[item.block.instance_id] = (refreshCounters[item.block.instance_id] || 0) + 1">Refresh</button><button type="button" class="ml-auto rounded px-2 py-1 text-xs text-error hover:bg-elevated" :disabled="busy" :aria-label="`Remove ${item.block.label}`" @click="removeWidget(index)">Remove</button></div>
+          <details class="text-xs text-muted"><summary class="cursor-pointer">Device and parameters</summary><select :value="`${item.block.connector_id}/${item.block.plugin_id}/${item.block.widget_id}@${item.block.revision}`" :disabled="busy" class="mt-2 w-full rounded border border-default bg-default p-1" @change="replaceWidget(index, ($event.target as HTMLSelectElement).value)"><option value="" disabled>Choose a replacement</option><option v-for="entry in catalog" :key="entry.key" :value="entry.key">{{ entry.definition.name }} · {{ entry.connectorName }}</option></select><div v-for="(value, key) in item.block.parameters" :key="key" class="mt-2"><label>{{ key }}<input :value="String(value)" :type="parameterSpec(item, String(key))?.type === 'integer' || parameterSpec(item, String(key))?.type === 'number' ? 'number' : 'text'" :min="parameterSpec(item, String(key))?.minimum" :max="parameterSpec(item, String(key))?.maximum" :step="parameterSpec(item, String(key))?.type === 'integer' ? 1 : 'any'" :disabled="busy" class="mt-1 w-full rounded border border-default bg-default p-1" @change="changeParameter(index, String(key), ($event.target as HTMLInputElement).value)"></label></div></details>
+          <div class="flex flex-wrap items-center gap-2 text-xs"><label>Destination <select v-model="destinations[item.block.instance_id]" class="rounded border border-default bg-default p-1"><option value="">Choose a dashboard</option><option value="overview">Overview</option><option v-for="target in items.filter(entry => entry.id !== dashboard?.id)" :key="target.id" :value="target.id">{{ target.name }}</option></select></label><UButton size="xs" color="neutral" variant="outline" label="Copy" :disabled="busy || !destinations[item.block.instance_id]" @click="transfer(index, false)" /><UButton size="xs" color="neutral" variant="outline" label="Move" :disabled="busy || !destinations[item.block.instance_id]" @click="transfer(index, true)" /></div>
+          <WidgetsWidgetInstance :key="`${item.block.instance_id}-${refreshCounters[item.block.instance_id] || 0}`" :block="item.block" :size="item.size" />
+        </section>
+      </div>
+    </template>
+  </main>
+</template>

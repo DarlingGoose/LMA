@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	MaxToolOutputBytes = 32 << 10
+	MaxToolOutputBytes = 1 << 20
 )
 
 type AuditCallback func(ctx context.Context, actorUserID, operation, scopeKind, scopeID, targetID, decision string, statusCode int)
@@ -361,6 +361,11 @@ func (s *Service) HandleGetToolOutput(w http.ResponseWriter, r *http.Request) {
 		writeErrForStore(w, err)
 		return
 	}
+	conversation, err := backend.GetConversation(r.Context(), projID, convID)
+	if err != nil || (conversation.OwnerUserID != "" && conversation.OwnerUserID != userID) {
+		writeErrForStore(w, datastore.ErrNotFound)
+		return
+	}
 	store, ok := backend.(datastore.ToolOutputArtifacts)
 	if !ok {
 		writeErr(w, http.StatusNotImplemented, "artifact_unsupported", "tool output artifacts are unavailable for this data store")
@@ -369,6 +374,10 @@ func (s *Service) HandleGetToolOutput(w http.ResponseWriter, r *http.Request) {
 	output, err := store.GetToolOutput(r.Context(), projID, convID, artifactID)
 	if err != nil {
 		writeErrForStore(w, err)
+		return
+	}
+	if err := s.authorizeToolResultArtifact(r.Context(), userID, output); err != nil {
+		writeErrForStore(w, artifactAccessError(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, output)
@@ -2009,11 +2018,17 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			break
 		}
 
-		if toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget) <= 0 {
+		availableBeforeCalls := toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget)
+		if availableBeforeCalls < 96 {
 			toolLedger.Exhausted = true
 			toolLimitReached = true
 			continue
 		}
+		if maxCallsByContext := max(1, availableBeforeCalls/96); len(roundToolCalls) > maxCallsByContext {
+			toolLimitReached = true
+			roundToolCalls = roundToolCalls[:maxCallsByContext]
+		}
+		perCallInlineBudget := max(96, availableBeforeCalls/len(roundToolCalls))
 		allowedCalls := toolLedger.reserveBatch(len(roundToolCalls))
 		if allowedCalls == 0 {
 			toolLimitReached = true
@@ -2683,14 +2698,14 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				})
 				failureOutput := "error: " + toolErr.Error()
 				if toolOut != "" && !unsaved && backend != nil {
-					stored, artifactID, artifactErr := compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, "failed", toolErr.Error(), toolOut, modelCtxTokens)
+					stored, artifactID, artifactErr := compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, "failed", toolErr.Error(), toolOut, modelCtxTokens, toolResultOriginForCall(spec, tc.Function.Arguments))
 					if artifactErr != nil {
 						failureOutput += "; output storage error: " + artifactErr.Error()
 					} else if artifactID != "" {
 						failureOutput += "\n" + stored
 					}
 				}
-				inlineAllowance := toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget)
+				inlineAllowance := min(perCallInlineBudget, toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget))
 				failureOutput = fitToolText(failureOutput, max(0, inlineAllowance-32), activeModel)
 				visibleFailure := ""
 				if inlineAllowance > 32 {
@@ -2705,15 +2720,22 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				toolAvailability.RecordToolOutcome(true)
 				boundedToolOut := toolOut
 				artifactID := ""
+				inlineAllowance := min(perCallInlineBudget, toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget))
 				if !unsaved && backend != nil {
 					var artifactErr error
-					boundedToolOut, artifactID, artifactErr = compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, "finished", "", toolOut, modelCtxTokens)
+					compactWindow := min(max(128, modelCtxTokens), max(128, 4*max(1, inlineAllowance-32)))
+					boundedToolOut, artifactID, artifactErr = compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, "finished", "", toolOut, compactWindow, toolResultOriginForCall(spec, tc.Function.Arguments))
 					if artifactErr != nil {
 						boundedToolOut = "Tool execution finished, but its large output could not be stored: " + artifactErr.Error()
 					}
+				} else {
+					boundedToolOut = modelOnlyToolResult(toolOut)
 				}
-				inlineAllowance := toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget)
-				boundedToolOut = fitToolText(boundedToolOut, max(0, inlineAllowance-32), activeModel)
+				if artifactID != "" {
+					boundedToolOut = fitArtifactReceipt(boundedToolOut, artifactID, max(0, inlineAllowance-32), activeModel)
+				} else {
+					boundedToolOut = fitToolText(boundedToolOut, max(0, inlineAllowance-32), activeModel)
+				}
 				visibleToolOut := ""
 				if inlineAllowance > 32 {
 					visibleToolOut = FormatUntrustedToolResult(spec.ServerID, spec.ToolName, boundedToolOut)

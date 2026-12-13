@@ -28,6 +28,9 @@ type CallResponse struct {
 	CatalogRevision int64          `json:"catalog_revision"`
 	SchemaHash      string         `json:"schema_hash,omitempty"`
 	Result          CallToolResult `json:"result"`
+	// RawResponse is present only for projected HTTP plugin results. Chat stores
+	// it with the tool artifact; widgets continue to consume Result.
+	RawResponse string `json:"raw_response,omitempty"`
 }
 
 // PromptGetRequest is the wire payload sent on StreamMCPCall (method "prompts/get") from API to CLI.

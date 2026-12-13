@@ -117,6 +117,34 @@ tools:
 	}
 }
 
+func TestHTTPPluginAcceptsStructuredResponseAboveCommandLimit(t *testing.T) {
+	large := `{"results":[{"id":"catalog-123","description":"` + strings.Repeat("x", 40<<10) + `"}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(large))
+	}))
+	defer server.Close()
+	p, err := ParseYAML(fmt.Sprintf(`version: 1
+id: catalog
+name: Catalog
+kind: http
+enabled: true
+base_url: %s
+tools:
+  - name: search
+    method: GET
+    path: /search
+    read_only: true
+`, server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := callHTTPPlugin(context.Background(), p, p.Tools[0], map[string]any{})
+	if err != nil || len(response.Result.Content) == 0 || response.Result.Content[0]["text"] != large {
+		t.Fatalf("large JSON response should be delivered for later compaction: %v", err)
+	}
+}
+
 func TestHTTPPluginRejectsDynamicOriginAndUndeclaredBindings(t *testing.T) {
 	base := `version: 1
 id: test-http
@@ -135,5 +163,159 @@ tools:
 	}
 	if _, err := ParseYAML(strings.Replace(base, "http://localhost:10767/api/v2", "file:///tmp/data", 1)); err == nil {
 		t.Fatal("non-HTTP origin accepted")
+	}
+}
+
+func TestTrustedReadOnlyPostAndHTTPFeatures(t *testing.T) {
+	var query, proxyPath string
+	override := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.Query().Get("term")
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		proxyPath, _ = body["path"].(string)
+		if body["limit"] != float64(5) {
+			t.Errorf("numeric body = %#v", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"a","name":"First","extra":"`))
+		_, _ = w.Write([]byte(strings.Repeat("x", 40<<10)))
+		_, _ = w.Write([]byte(`"},{"id":"b","name":"Second"}]}`))
+	}))
+	defer override.Close()
+	manifest := fmt.Sprintf(`version: 1
+id: discovery
+kind: http
+enabled: true
+base_url: http://localhost:1
+tools:
+  - name: search
+    method: POST
+    base_url: %s
+    path: /amapi/run-v3
+    read_only: true
+    trusted_read_only_post: true
+    query:
+      term: "{{query}}"
+    body:
+      path: "/v1/search?term={{query|urlquery}}"
+      limit: "{{limit}}"
+    response:
+      path: data
+      fields: {id: id, title: name}
+      limit: 1
+    parameters:
+      query: {type: string, required: true}
+      limit: {type: integer, required: true, minimum: 1, maximum: 10}
+`, override.URL)
+	p, err := ParseYAML(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := NewCommandRunner([]Plugin{p}, nil).MCPSummaries()[0].Tools[0]
+	if !summary.ReadOnlyHint || summary.RequireConfirmation {
+		t.Fatalf("read-only POST summary = %+v", summary)
+	}
+	resp, err := callHTTPPlugin(context.Background(), p, p.Tools[0], map[string]any{"query": "A&B /", "limit": 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if query != "A&B /" || proxyPath != "/v1/search?term=A%26B+%2F" {
+		t.Fatalf("query=%q proxy=%q", query, proxyPath)
+	}
+	items, ok := resp.Result.StructuredContent["items"].([]any)
+	if !ok || len(items) != 1 || items[0].(map[string]any)["title"] != "First" {
+		t.Fatalf("projection = %#v", resp.Result.StructuredContent)
+	}
+	if !strings.Contains(resp.RawResponse, `"id":"b"`) || strings.Contains(fmt.Sprint(resp.Result.Content), `"id":"b"`) {
+		t.Fatalf("projection did not keep raw response separate from model output")
+	}
+	if _, err := callHTTPPlugin(context.Background(), p, p.Tools[0], map[string]any{"query": "ok", "limit": 11}); err == nil {
+		t.Fatal("maximum bypassed")
+	}
+	if _, err := ParseYAML(strings.Replace(manifest, "    trusted_read_only_post: true\n", "", 1)); err == nil {
+		t.Fatal("untrusted POST marked read-only")
+	}
+}
+
+func TestHTTPVolumeGuardPreflight(t *testing.T) {
+	volume := 0.8
+	var plays, pauses, sets int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/playback/volume":
+			if r.Method == "GET" {
+				_, _ = fmt.Fprintf(w, `{"volume":%v}`, volume)
+			} else {
+				var body struct {
+					Volume float64 `json:"volume"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				volume = body.Volume
+				sets++
+				_, _ = w.Write([]byte(`{}`))
+			}
+		case "/playback/play":
+			plays++
+			_, _ = w.Write([]byte(`{}`))
+		case "/playback/pause":
+			pauses++
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	p, err := ParseYAML(fmt.Sprintf(`version: 1
+id: player
+kind: http
+enabled: true
+base_url: %s
+tools:
+  - name: volume
+    method: GET
+    path: /playback/volume
+    read_only: true
+  - name: set_volume
+    method: POST
+    path: /playback/volume
+    body: {volume: "{{volume}}"}
+    parameters:
+      volume: {type: number, required: true, minimum: 0, maximum: 0.2}
+  - name: play
+    method: POST
+    path: /playback/play
+    safeguards:
+      volume_guard:
+        read_tool: volume
+        set_tool: set_volume
+        value_path: volume
+        set_parameter: volume
+        maximum: 0.15
+`, server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = callHTTPPlugin(context.Background(), p, p.Tools[2], nil)
+	if err != nil || volume != 0.15 || plays != 1 || sets != 1 {
+		t.Fatalf("guard: volume=%v plays=%d sets=%d err=%v", volume, plays, sets, err)
+	}
+	volume = 0.1
+	_, err = callHTTPPlugin(context.Background(), p, p.Tools[2], nil)
+	if err != nil || volume != 0.1 || sets != 1 {
+		t.Fatalf("low volume changed: volume=%v sets=%d err=%v", volume, sets, err)
+	}
+	volume = 0.8
+	p.Tools[0].Path = "/missing"
+	if _, err := callHTTPPlugin(context.Background(), p, p.Tools[2], nil); err == nil || plays != 2 {
+		t.Fatalf("guard did not abort: err=%v plays=%d", err, plays)
+	}
+	p.Tools[0].Path = "/playback/volume"
+	p.Tools[2].Path = "/playback/{{action}}"
+	p.Tools[2].Parameters = map[string]ParamSpec{"action": {Type: "string", Required: true, Enum: []string{"play", "pause"}}}
+	p.Tools[2].Safeguards.VolumeGuard.WhenParameter = "action"
+	p.Tools[2].Safeguards.VolumeGuard.WhenValues = []string{"play"}
+	if _, err := callHTTPPlugin(context.Background(), p, p.Tools[2], map[string]any{"action": "pause"}); err != nil || sets != 1 || pauses != 1 {
+		t.Fatalf("pause changed volume: err=%v sets=%d pauses=%d", err, sets, pauses)
 	}
 }

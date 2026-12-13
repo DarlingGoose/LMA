@@ -32,6 +32,15 @@ tools:
     path: /playback/{{action}}
     timeout_seconds: 15
     read_only: false
+    safeguards:
+      volume_guard:
+        read_tool: get_volume
+        set_tool: set_volume
+        value_path: volume
+        set_parameter: volume
+        maximum: 0.15
+        when_parameter: action
+        when_values: [play, next, previous]
     parameters:
       action:
         type: string
@@ -49,6 +58,13 @@ tools:
     path: /playback/play-item
     timeout_seconds: 15
     read_only: false
+    safeguards:
+      volume_guard:
+        read_tool: get_volume
+        set_tool: set_volume
+        value_path: volume
+        set_parameter: volume
+        maximum: 0.15
     body:
       type: songs
       id: "{{id}}"
@@ -70,6 +86,25 @@ tools:
         type: number
         required: true
         minimum: 0
+
+  - name: get_volume
+    description: Read current playback volume
+    method: GET
+    path: /playback/volume
+    read_only: true
+
+  - name: set_volume
+    description: Set playback volume from 0 to 20 percent
+    method: POST
+    path: /playback/volume
+    body:
+      volume: "{{volume}}"
+    parameters:
+      volume:
+        type: number
+        required: true
+        minimum: 0
+        maximum: 0.2
 
 widgets:
   - id: player

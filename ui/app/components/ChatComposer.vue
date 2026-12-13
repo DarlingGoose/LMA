@@ -66,6 +66,7 @@ const api = useApi()
 const draft = ref(props.prefillPrompt || '')
 const editingId = ref<string | null>(null)
 const editingText = ref('')
+const queueExpanded = ref(false)
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
 
 function autoResizeTextarea() {
@@ -416,15 +417,16 @@ defineExpose({
     <!-- Pending follow-up queue (editable in order while streaming) -->
     <div
       v-if="pendingFollowUps.length > 0"
-      class="rounded-lg border border-muted bg-muted/40 p-2.5 space-y-2"
+      class="rounded-lg border border-muted bg-muted/40 px-2.5 py-1.5 space-y-1.5"
       aria-label="Pending follow-up messages"
     >
       <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span class="font-medium text-highlighted flex items-center gap-1.5">
-          <UIcon name="i-lucide-list-ordered" class="size-3.5 text-primary" />
-          Pending follow-ups ({{ pendingFollowUps.length }})
+        <button type="button" class="min-w-0 font-medium text-highlighted flex items-center gap-1.5 text-left" :aria-expanded="queueExpanded" @click="queueExpanded = !queueExpanded">
+          <UIcon :name="queueExpanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" class="size-3.5 text-primary shrink-0" />
+          <span class="shrink-0">Queued ({{ pendingFollowUps.length }})</span>
           <UBadge v-if="queuePaused" color="warning" variant="soft" size="xs">Paused</UBadge>
-        </span>
+          <span v-if="!queueExpanded" class="truncate text-muted font-normal">{{ pendingFollowUps[0]?.content }}</span>
+        </button>
         <div class="flex items-center gap-1.5">
           <UButton
             v-if="queuePaused"
@@ -452,7 +454,7 @@ defineExpose({
         </div>
       </div>
 
-      <ol class="space-y-1.5">
+      <ol v-if="queueExpanded" class="space-y-1.5 max-h-48 overflow-y-auto">
         <li
           v-for="(item, idx) in pendingFollowUps"
           :key="item.id"

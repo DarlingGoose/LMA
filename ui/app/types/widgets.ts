@@ -46,7 +46,7 @@ export interface WidgetDefinition {
   name: string
   description?: string
   revision: number
-  parameters?: Record<string, { type: string; default?: string; required?: boolean; description?: string; enum?: string[]; minimum?: number; max_length?: number }>
+  parameters?: Record<string, { type: string; default?: string; required?: boolean; description?: string; enum?: string[]; minimum?: number; maximum?: number; max_length?: number }>
   sources?: WidgetSource[]
   actions?: WidgetAction[]
   root: WidgetNode

@@ -95,6 +95,25 @@ func TestResolveToolCallWebAliasPreservesAuthorizationAndApproval(t *testing.T) 
 	}
 }
 
+func TestReadFileAliasRequiresGrantedReadTool(t *testing.T) {
+	if _, _, _, ok := resolveToolCall("lma_files__read_file", nil, nil); ok {
+		t.Fatal("read_file alias must not grant file access")
+	}
+	allowed := map[string]allowedToolSpec{"lma_files__read": {ServerID: "lma_files", ToolName: "read"}}
+	alias, spec, _, ok := resolveToolCall("lma_files__read_file", allowed, nil)
+	if !ok || alias != "lma_files__read" || spec.ToolName != "read" {
+		t.Fatalf("expected authorized read alias, got %q %+v %v", alias, spec, ok)
+	}
+}
+
+func TestArtifactReaderAlwaysExposedInToolCatalog(t *testing.T) {
+	defs, specs := registerBuiltInMemoryAndHistoryTools(nil, nil, true, false)
+	selected, selectedSpecs, _ := PrepareToolCatalog(defs, specs, nil, nil, "hello", 4096)
+	if selectedSpecs[ToolReadToolResult].ToolName != "read_tool_result" || findToolDefinition(selected, ToolReadToolResult) == nil {
+		t.Fatal("tool result reader must be available before an artifact is emitted")
+	}
+}
+
 func TestLazyToolCatalogSearchAndActivate(t *testing.T) {
 	var defs []map[string]any
 	tmap := map[string]allowedToolSpec{}
@@ -223,7 +242,11 @@ func TestValidateToolArgumentsPreDispatchHook(t *testing.T) {
 	if err := ValidateToolArguments(def, map[string]any{}); err == nil || !strings.Contains(err.Error(), "missing required field") {
 		t.Fatalf("expected missing required field error, got %v", err)
 	}
-	if err := ValidateToolArguments(def, map[string]any{"file": "notes.txt", "max_bytes": "512"}); err == nil || !strings.Contains(err.Error(), "expected type") {
+	quoted := map[string]any{"file": "notes.txt", "max_bytes": "512"}
+	if err := ValidateToolArguments(def, quoted); err != nil || quoted["max_bytes"] != float64(512) {
+		t.Fatalf("quoted integer should normalize, got args=%v err=%v", quoted, err)
+	}
+	if err := ValidateToolArguments(def, map[string]any{"file": "notes.txt", "max_bytes": "512.5"}); err == nil || !strings.Contains(err.Error(), "expected type") {
 		t.Fatalf("expected type mismatch error, got %v", err)
 	}
 	if err := ValidateToolArguments(def, map[string]any{"file": "notes.txt", "unexpected": true}); err == nil || !strings.Contains(err.Error(), "additional property") {

@@ -33,20 +33,24 @@ var (
 )
 
 type StorePlugin struct {
-	ID             string    `json:"id"`
-	Slug           string    `json:"slug"`
-	Name           string    `json:"name"`
-	Description    string    `json:"description"`
-	Kind           string    `json:"kind"` // mcp | command
-	Tags           []string  `json:"tags"`
-	YAMLManifest   string    `json:"yaml_manifest,omitempty"`
-	ManifestSHA256 string    `json:"manifest_sha256"`
-	AuthorUserID   string    `json:"author_user_id"`
-	AuthorUsername string    `json:"author_username"`
-	TrustTier      string    `json:"trust_tier"` // official | verified | community
-	InstallCount   int       `json:"install_count"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID             string               `json:"id"`
+	Slug           string               `json:"slug"`
+	PluginID       string               `json:"plugin_id,omitempty"`
+	Name           string               `json:"name"`
+	Description    string               `json:"description"`
+	Summary        string               `json:"summary,omitempty"`
+	PreviewURL     string               `json:"preview_url,omitempty"`
+	Widgets        []StoreWidgetPreview `json:"widgets,omitempty"`
+	Kind           string               `json:"kind"` // mcp | command
+	Tags           []string             `json:"tags"`
+	YAMLManifest   string               `json:"yaml_manifest,omitempty"`
+	ManifestSHA256 string               `json:"manifest_sha256"`
+	AuthorUserID   string               `json:"author_user_id"`
+	AuthorUsername string               `json:"author_username"`
+	TrustTier      string               `json:"trust_tier"` // official | verified | community
+	InstallCount   int                  `json:"install_count"`
+	CreatedAt      time.Time            `json:"created_at"`
+	UpdatedAt      time.Time            `json:"updated_at"`
 }
 
 type StoreListFilter struct {
@@ -94,6 +98,13 @@ func MigrateStore(ctx context.Context, db *sql.DB) error {
 			user_id CHAR(36) NOT NULL,
 			installed_at DATETIME(6) NOT NULL,
 			PRIMARY KEY (plugin_id, user_id)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_plugin_store_previews (
+			plugin_id CHAR(36) PRIMARY KEY,
+			summary VARCHAR(240) NOT NULL DEFAULT '',
+			image_mime VARCHAR(32) NOT NULL DEFAULT '',
+			image_data MEDIUMBLOB,
+			widget_fixtures_json TEXT NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range stmts {
@@ -325,6 +336,9 @@ func (s Store) GetBySlug(ctx context.Context, slug string) (StorePlugin, error) 
 	if out.Tags == nil {
 		out.Tags = []string{}
 	}
+	if err := s.attachPreview(ctx, &out); err != nil {
+		return StorePlugin{}, err
+	}
 	return out, nil
 }
 
@@ -451,6 +465,7 @@ func (s Store) Delete(ctx context.Context, slug, actorUserID string, isAdmin boo
 		return errors.New("only the plugin author or an admin can delete this plugin")
 	}
 	_, _ = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_installs WHERE plugin_id = ?`, p.ID)
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_store_previews WHERE plugin_id = ?`, p.ID)
 	_, err = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_store WHERE id = ?`, p.ID)
 	return err
 }

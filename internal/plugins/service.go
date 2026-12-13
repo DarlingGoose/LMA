@@ -77,6 +77,33 @@ func (s StoreService) HandleList(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
+	if view := q.Get("view"); view != "" {
+		if view != "all" && view != "plugins" && view != "widgets" {
+			writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid browse view"})
+			return
+		}
+		offset, err := strconv.Atoi(q.Get("offset"))
+		if q.Get("offset") == "" {
+			offset = 0
+			err = nil
+		}
+		if err != nil || offset < 0 || offset > 10000 {
+			writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid browse offset"})
+			return
+		}
+		entries, more, err := s.Store.Browse(r.Context(), StoreBrowseFilter{StoreListFilter: StoreListFilter{Query: q.Get("q"), Tag: q.Get("tag"), Kind: q.Get("kind"), Trust: q.Get("trust"), Sort: q.Get("sort"), Limit: limit}, View: view, Offset: offset})
+		if err != nil {
+			writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		_, tags, err := s.Store.List(r.Context(), StoreListFilter{Limit: 100})
+		if err != nil {
+			writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writePluginJSON(w, http.StatusOK, map[string]any{"entries": entries, "has_more": more, "offset": offset, "tags": tags})
+		return
+	}
 	items, tags, err := s.Store.List(r.Context(), StoreListFilter{
 		Query: q.Get("q"),
 		Tag:   q.Get("tag"),
@@ -99,6 +126,27 @@ func (s StoreService) HandleList(w http.ResponseWriter, r *http.Request) {
 		"plugins": items,
 		"tags":    tags,
 	})
+}
+
+// HandlePreview serves only validated, stored raster bytes. Publisher URLs are never loaded.
+func (s StoreService) HandlePreview(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.resolveActor(r); !ok {
+		writePluginJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	mime, data, err := s.Store.PreviewImage(r.Context(), mux.Vars(r)["slug"])
+	if errors.Is(err, ErrStoreNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": "preview unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	_, _ = w.Write(data)
 }
 
 // HandleGet serves GET /v1/plugins/store/{slug} (includes full yaml_manifest for pre-install review).
@@ -128,15 +176,27 @@ func (s StoreService) HandleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Slug         string `json:"slug"`
-		Description  string `json:"description"`
-		YAMLManifest string `json:"yaml_manifest"`
+		Slug           string                    `json:"slug"`
+		Description    string                    `json:"description"`
+		YAMLManifest   string                    `json:"yaml_manifest"`
+		Summary        string                    `json:"summary"`
+		PreviewImage   string                    `json:"preview_image"`
+		WidgetPreviews map[string]map[string]any `json:"widget_previews"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 768<<10)).Decode(&req); err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
 	report := VerifyManifest(req.Slug, req.Description, req.YAMLManifest)
+	if parsed, err := ParseYAML(req.YAMLManifest); err == nil {
+		_, _, err = ValidateStorePreview(parsed, req.Summary, req.PreviewImage, req.WidgetPreviews)
+		check := VerifyCheck{Name: "Store previews", Passed: err == nil, Message: "Preview metadata is valid"}
+		if err != nil {
+			check.Message = err.Error()
+			report.OK = false
+		}
+		report.Checks = append(report.Checks, check)
+	}
 	writePluginJSON(w, http.StatusOK, report)
 }
 
@@ -148,15 +208,18 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Slug           string   `json:"slug"`
-		Name           string   `json:"name"`
-		Description    string   `json:"description"`
-		Tags           []string `json:"tags"`
-		YAMLManifest   string   `json:"yaml_manifest"`
-		TrustTier      string   `json:"trust_tier"`
-		VerifiedSHA256 string   `json:"verified_sha256"`
+		Slug           string                    `json:"slug"`
+		Name           string                    `json:"name"`
+		Description    string                    `json:"description"`
+		Tags           []string                  `json:"tags"`
+		YAMLManifest   string                    `json:"yaml_manifest"`
+		TrustTier      string                    `json:"trust_tier"`
+		VerifiedSHA256 string                    `json:"verified_sha256"`
+		Summary        string                    `json:"summary"`
+		PreviewImage   string                    `json:"preview_image"`
+		WidgetPreviews map[string]map[string]any `json:"widget_previews"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 768<<10)).Decode(&req); err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
@@ -180,6 +243,16 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	parsed, err := ParseYAML(req.YAMLManifest)
+	if err != nil {
+		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	mime, imageData, err := ValidateStorePreview(parsed, req.Summary, req.PreviewImage, req.WidgetPreviews)
+	if err != nil {
+		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	trust := TrustCommunity
 	if s.IsAdmin != nil && s.IsAdmin(r.Context(), userID) {
 		if req.TrustTier == TrustOfficial || req.TrustTier == TrustVerified {
@@ -189,6 +262,15 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 	published, err := s.Store.Publish(r.Context(), req.Slug, req.Name, req.Description, req.Tags, req.YAMLManifest, userID, username, trust)
 	if err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.Store.SavePreview(r.Context(), published.ID, req.Summary, mime, imageData, req.WidgetPreviews); err != nil {
+		writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save preview"})
+		return
+	}
+	published, err = s.Store.GetBySlug(r.Context(), published.Slug)
+	if err != nil {
+		writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not read published plugin"})
 		return
 	}
 	writePluginJSON(w, http.StatusCreated, published)

@@ -38,6 +38,14 @@ func migrateWidgetDashboards(ctx context.Context, db *sql.DB) error {
   user_id VARCHAR(36) NOT NULL, project_id CHAR(36) NOT NULL, layout_json MEDIUMTEXT NOT NULL,
   updated_at DATETIME(6) NOT NULL, PRIMARY KEY(user_id, project_id)
  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS lma_named_widget_dashboards (
+  id CHAR(36) NOT NULL PRIMARY KEY, user_id VARCHAR(36) NOT NULL, project_id CHAR(36) NOT NULL,
+  name VARCHAR(80) NOT NULL, layout_json MEDIUMTEXT NOT NULL, updated_at DATETIME(6) NOT NULL,
+  INDEX idx_named_widget_dashboards_owner (user_id, project_id, updated_at)
+ ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
 	return err
 }
 func (s widgetDashboardService) actor(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -95,81 +103,8 @@ func (s widgetDashboardService) Handle(w http.ResponseWriter, r *http.Request) {
 			widgetError(w, http.StatusInternalServerError, "dashboard unavailable")
 			return
 		}
-		old := make(map[string]dashboardWidget)
-		for _, item := range previous.Widgets {
-			old[item.Block.InstanceID] = item
-		}
-		seen := make(map[string]bool)
-		for i := range payload.Widgets {
-			item := &payload.Widgets[i]
-			if item.Size != "compact" && item.Size != "normal" && item.Size != "wide" {
-				widgetError(w, http.StatusBadRequest, "invalid widget size")
-				return
-			}
-			if _, err := uuid.Parse(item.Block.InstanceID); err != nil || seen[item.Block.InstanceID] {
-				widgetError(w, http.StatusBadRequest, "invalid widget instance")
-				return
-			}
-			seen[item.Block.InstanceID] = true
-			if item.Block.Mode != "live" && item.Block.Mode != "snapshot" {
-				widgetError(w, http.StatusBadRequest, "invalid widget mode")
-				return
-			}
-			if item.Block.Mode == "live" && len(item.Block.Snapshot) > 0 {
-				widgetError(w, http.StatusBadRequest, "live widget cannot carry snapshot data")
-				return
-			}
-			if prior, exists := old[item.Block.InstanceID]; exists && sameWidgetBlock(prior.Block, item.Block) {
-				continue
-			}
-			conn, err := s.Connectors.GetConnector(r.Context(), item.Block.ConnectorID)
-			if err != nil || conn.OwnerUserID != userID || !conn.IsRoutable(time.Now()) || conn.Capabilities.Plugins == nil {
-				widgetError(w, http.StatusForbidden, "widget unavailable")
-				return
-			}
-			var definition *plugins.WidgetDefinition
-			for _, advertised := range conn.Capabilities.Plugins.Widgets {
-				if advertised.PluginID != item.Block.PluginID {
-					continue
-				}
-				var candidate plugins.WidgetDefinition
-				if json.Unmarshal(advertised.Definition, &candidate) == nil && candidate.ID == item.Block.WidgetID && candidate.Revision == item.Block.Revision {
-					definition = &candidate
-					break
-				}
-			}
-			if definition == nil {
-				widgetError(w, http.StatusForbidden, "widget unavailable")
-				return
-			}
-			params, err := plugins.ValidateWidgetParameters(*definition, item.Block.Parameters)
-			if err != nil {
-				widgetError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			item.Block.Parameters = params
-			item.Block.Label = definition.Name
-			item.Block.Snapshot = nil // Browser-supplied samples are never trusted.
-			if item.Block.Mode == "snapshot" {
-				if s.Runtime == nil {
-					widgetError(w, http.StatusServiceUnavailable, "snapshot unavailable")
-					return
-				}
-				item.Block.Snapshot = make(map[string]datastore.WidgetSourceSnapshot)
-				for _, source := range definition.Sources {
-					data, timestamp, err := s.Runtime.snapshotForChat(r.Context(), r, item.Block, source.ID)
-					if err != nil {
-						widgetError(w, http.StatusBadGateway, "snapshot source unavailable")
-						return
-					}
-					item.Block.Snapshot[source.ID] = datastore.WidgetSourceSnapshot{Data: data, Timestamp: timestamp}
-				}
-				snapshotBytes, _ := json.Marshal(item.Block.Snapshot)
-				if len(snapshotBytes) > 32<<10 {
-					widgetError(w, http.StatusBadRequest, "snapshot exceeds limit")
-					return
-				}
-			}
+		if !s.validateLayout(w, r, userID, &payload, previous) {
+			return
 		}
 		encoded, err := json.Marshal(payload)
 		if err != nil || len(encoded) > 64<<10 {
@@ -201,6 +136,86 @@ func (s widgetDashboardService) Handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
 }
+func (s widgetDashboardService) validateLayout(w http.ResponseWriter, r *http.Request, userID string, payload *dashboardPayload, previous dashboardPayload) bool {
+	old := make(map[string]dashboardWidget)
+	for _, item := range previous.Widgets {
+		old[item.Block.InstanceID] = item
+	}
+	seen := make(map[string]bool)
+	for i := range payload.Widgets {
+		item := &payload.Widgets[i]
+		if item.Size != "compact" && item.Size != "normal" && item.Size != "wide" {
+			widgetError(w, http.StatusBadRequest, "invalid widget size")
+			return false
+		}
+		if _, err := uuid.Parse(item.Block.InstanceID); err != nil || seen[item.Block.InstanceID] {
+			widgetError(w, http.StatusBadRequest, "invalid widget instance")
+			return false
+		}
+		seen[item.Block.InstanceID] = true
+		if item.Block.Mode != "live" && item.Block.Mode != "snapshot" {
+			widgetError(w, http.StatusBadRequest, "invalid widget mode")
+			return false
+		}
+		if item.Block.Mode == "live" && len(item.Block.Snapshot) > 0 {
+			widgetError(w, http.StatusBadRequest, "live widget cannot carry snapshot data")
+			return false
+		}
+		if prior, exists := old[item.Block.InstanceID]; exists && sameWidgetBlock(prior.Block, item.Block) {
+			continue
+		}
+		conn, err := s.Connectors.GetConnector(r.Context(), item.Block.ConnectorID)
+		if err != nil || conn.OwnerUserID != userID || !conn.IsRoutable(time.Now()) || conn.Capabilities.Plugins == nil {
+			widgetError(w, http.StatusForbidden, "widget unavailable")
+			return false
+		}
+		var definition *plugins.WidgetDefinition
+		for _, advertised := range conn.Capabilities.Plugins.Widgets {
+			if advertised.PluginID != item.Block.PluginID {
+				continue
+			}
+			var candidate plugins.WidgetDefinition
+			if json.Unmarshal(advertised.Definition, &candidate) == nil && candidate.ID == item.Block.WidgetID && candidate.Revision == item.Block.Revision {
+				definition = &candidate
+				break
+			}
+		}
+		if definition == nil {
+			widgetError(w, http.StatusForbidden, "widget unavailable")
+			return false
+		}
+		params, err := plugins.ValidateWidgetParameters(*definition, item.Block.Parameters)
+		if err != nil {
+			widgetError(w, http.StatusBadRequest, err.Error())
+			return false
+		}
+		item.Block.Parameters = params
+		item.Block.Label = definition.Name
+		item.Block.Snapshot = nil // Browser-supplied samples are never trusted.
+		if item.Block.Mode == "snapshot" {
+			if s.Runtime == nil {
+				widgetError(w, http.StatusServiceUnavailable, "snapshot unavailable")
+				return false
+			}
+			item.Block.Snapshot = make(map[string]datastore.WidgetSourceSnapshot)
+			for _, source := range definition.Sources {
+				data, timestamp, err := s.Runtime.snapshotForChat(r.Context(), r, item.Block, source.ID)
+				if err != nil {
+					widgetError(w, http.StatusBadGateway, "snapshot source unavailable")
+					return false
+				}
+				item.Block.Snapshot[source.ID] = datastore.WidgetSourceSnapshot{Data: data, Timestamp: timestamp}
+			}
+			snapshotBytes, _ := json.Marshal(item.Block.Snapshot)
+			if len(snapshotBytes) > 32<<10 {
+				widgetError(w, http.StatusBadRequest, "snapshot exceeds limit")
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func sameWidgetBlock(a, b datastore.WidgetBlock) bool {
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)

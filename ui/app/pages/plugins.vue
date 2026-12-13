@@ -2,8 +2,12 @@
 interface StorePluginItem {
   id: string
   slug: string
+  plugin_id?: string
   name: string
   description: string
+  summary?: string
+  preview_url?: string
+  widgets?: StoreWidgetPreview[]
   kind: 'mcp' | 'command' | 'skill'
   tags: string[]
   yaml_manifest?: string
@@ -14,6 +18,22 @@ interface StorePluginItem {
   install_count: number
   created_at: string
   updated_at: string
+}
+
+interface StoreWidgetPreview {
+  id: string
+  name: string
+  description: string
+  revision: number
+  capabilities: string[]
+  definition: import('~/types/widgets').WidgetDefinition
+  sample?: Record<string, unknown>
+}
+
+interface StoreBrowseEntry extends StorePluginItem {
+  entry_type: 'plugin' | 'widget'
+  parent_slug?: string
+  widget?: StoreWidgetPreview
 }
 
 interface UserSkillItem {
@@ -37,6 +57,11 @@ const api = useApi()
 const toast = useToast()
 const { user } = useAuth()
 const { connectors, refresh: refreshConnectors } = useConnectors()
+const { activeProjectId } = useWorkspaceContext()
+const { pin: pinOverviewWidget } = useWidgetDashboard()
+const { items: widgetDashboards, list: listWidgetDashboards, pin: pinNamedWidget } = useNamedWidgetDashboards()
+const widgetDestination = ref('overview')
+watch(activeProjectId, id => { widgetDestination.value = 'overview'; void listWidgetDashboards(id).catch(() => {}) }, { immediate: true })
 
 const ownedOnlineConnectors = computed(() =>
   connectors.value.filter(c => !c.shared && c.connected && c.healthy),
@@ -76,14 +101,14 @@ function getCardInstallState(p: StorePluginItem): { status: 'installed' | 'disab
       ? { status: 'installed', label: 'Installed' }
       : { status: 'disabled', label: 'Disabled' }
   }
-  const onTarget = getInstalledOnTarget(p.slug)
+  const onTarget = getInstalledOnTarget(p.plugin_id || p.slug)
   if (onTarget) {
     return onTarget.enabled
       ? { status: 'installed', label: 'Installed' }
       : { status: 'disabled', label: 'Disabled' }
   }
   for (const c of ownedOnlineConnectors.value) {
-    const hit = (c.capabilities?.plugins?.installed ?? []).find(i => i.id.toLowerCase() === p.slug.toLowerCase())
+    const hit = (c.capabilities?.plugins?.installed ?? []).find(i => i.id.toLowerCase() === (p.plugin_id || p.slug).toLowerCase())
     if (hit) {
       return hit.enabled
         ? { status: 'installed', label: 'Installed' }
@@ -104,7 +129,7 @@ async function manageOnConnector(action: 'install' | 'enable' | 'disable' | 'uni
         body: {
           action,
           slug,
-          plugin_id: slug,
+          plugin_id: action === 'install' ? slug : (inspectedPlugin.value?.plugin_id || slug),
         },
       },
     )
@@ -130,7 +155,10 @@ async function manageOnConnector(action: 'install' | 'enable' | 'disable' | 'uni
 }
 
 const loading = ref(false)
-const plugins = ref<StorePluginItem[]>([])
+const plugins = ref<StoreBrowseEntry[]>([])
+const browseView = ref<'all' | 'plugins' | 'widgets'>('all')
+const browseOffset = ref(0)
+const hasMore = ref(false)
 const availableTags = ref<TagCountItem[]>([])
 const searchQuery = ref('')
 const selectedTag = ref('')
@@ -265,6 +293,34 @@ async function saveEditPluginYAML() {
 const inspectOpen = ref(false)
 const inspectLoading = ref(false)
 const inspectedPlugin = ref<StorePluginItem | null>(null)
+const inspectedWidgetId = ref('')
+const selectedWidget = computed(() => inspectedPlugin.value?.widgets?.find(widget => widget.id === inspectedWidgetId.value) ?? null)
+const previewContext = computed(() => ({ sources: selectedWidget.value?.sample ?? {}, params: {}, state: {} }))
+
+function installedWidgetOnTarget(widget: StoreWidgetPreview | null) {
+  if (!widget || !inspectedPlugin.value) return null
+  const pluginId = (inspectedPlugin.value.plugin_id || inspectedPlugin.value.slug).toLowerCase()
+  const candidates = [...ownedOnlineConnectors.value].sort((a, b) => Number(b.id === targetConnectorId.value) - Number(a.id === targetConnectorId.value))
+  for (const connector of candidates) {
+    const parent = (connector.capabilities?.plugins?.installed ?? []).find(item => item.id.toLowerCase() === pluginId && item.enabled)
+    if (!parent) continue
+    const found = (connector.capabilities?.plugins?.widgets ?? []).find(item => item.plugin_id === parent.id && item.definition.id === widget.id && item.definition.revision === widget.revision)
+    if (found) return { connectorId: connector.id, definition: found.definition }
+  }
+  return null
+}
+
+async function addSelectedWidgetToDashboard() {
+  const widget = selectedWidget.value
+  const installed = installedWidgetOnTarget(widget)
+  if (!widget || !installed || !activeProjectId.value || !inspectedPlugin.value) return
+  try {
+    const block = { instance_id: crypto.randomUUID(), connector_id: installed.connectorId, plugin_id: inspectedPlugin.value.plugin_id || inspectedPlugin.value.slug, widget_id: widget.id, revision: widget.revision, mode: 'live' as const, label: widget.name }
+    if (widgetDestination.value === 'overview') await pinOverviewWidget(block, activeProjectId.value)
+    else await pinNamedWidget(block, activeProjectId.value, widgetDestination.value)
+    toast.add({ title: 'Widget added to dashboard', color: 'success' })
+  } catch (error) { toast.add({ title: 'Could not add widget', description: extractApiError(error).message, color: 'error' }) }
+}
 const reviewedConfirmed = ref(false)
 
 interface VerifyCheck {
@@ -289,6 +345,9 @@ const verifyReport = ref<VerifyReport | null>(null)
 const pubSlug = ref('')
 const pubName = ref('')
 const pubDescription = ref('')
+const pubSummary = ref('')
+const pubPreviewImage = ref('')
+const pubWidgetPreviews = ref('{}')
 const pubTagsText = ref('')
 const pubYAML = ref(`version: 1
 id: my-tool
@@ -309,11 +368,24 @@ tools:
         default: "world"
 `)
 
-watch([pubSlug, pubDescription, pubYAML], () => {
+watch([pubSlug, pubDescription, pubSummary, pubPreviewImage, pubWidgetPreviews, pubYAML], () => {
   if (verifyReport.value) {
     verifyReport.value = null
   }
 })
+
+async function onPreviewImageSelected(event: Event) {
+  const file = (event.target as HTMLInputElement).files?.[0]
+  if (!file) { pubPreviewImage.value = ''; return }
+  if (file.size > 256 * 1024) { toast.add({ title: 'Preview image exceeds 256 KiB', color: 'warning' }); return }
+  pubPreviewImage.value = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result ?? '')); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file) })
+}
+
+function parsedWidgetPreviews(): Record<string, Record<string, unknown>> {
+  const value: unknown = JSON.parse(pubWidgetPreviews.value || '{}')
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Widget samples must be a JSON object keyed by widget ID')
+  return value as Record<string, Record<string, unknown>>
+}
 
 function applyPublishTemplate(kind: 'command' | 'mcp' | 'skill') {
   verifyReport.value = null
@@ -387,6 +459,9 @@ async function verifyPublishManifest() {
       body: {
         slug: pubSlug.value.trim(),
         description: pubDescription.value.trim(),
+        summary: pubSummary.value.trim(),
+        preview_image: pubPreviewImage.value,
+        widget_previews: parsedWidgetPreviews(),
         yaml_manifest: pubYAML.value,
       },
     })
@@ -402,19 +477,25 @@ async function verifyPublishManifest() {
   }
 }
 
-async function loadStore() {
+async function loadStore(more = false) {
   loading.value = true
   try {
-    const res = await api.request<{ plugins?: StorePluginItem[]; tags?: TagCountItem[] }>('/v1/plugins/store', {
+    const offset = more ? browseOffset.value : 0
+    const res = await api.request<{ entries?: StoreBrowseEntry[]; has_more?: boolean; tags?: TagCountItem[] }>('/v1/plugins/store', {
       query: {
         q: searchQuery.value.trim() || undefined,
         tag: selectedTag.value || undefined,
         kind: selectedKind.value || undefined,
         trust: selectedTrust.value || undefined,
         sort: sortBy.value,
+        view: browseView.value,
+        offset,
+        limit: 24,
       },
     })
-    plugins.value = res.plugins ?? []
+    plugins.value = more ? [...plugins.value, ...(res.entries ?? [])] : (res.entries ?? [])
+    browseOffset.value = offset + (res.entries?.length ?? 0)
+    hasMore.value = !!res.has_more
     availableTags.value = res.tags ?? []
   } catch (e) {
     toast.add({ title: 'Could not load Plugin Store', description: String(e), color: 'error' })
@@ -423,13 +504,15 @@ async function loadStore() {
   }
 }
 
-async function openInspect(slug: string) {
+async function openInspect(slug: string, widgetId = '') {
   inspectOpen.value = true
   inspectLoading.value = true
   reviewedConfirmed.value = false
   inspectedPlugin.value = null
+  inspectedWidgetId.value = widgetId
   try {
     inspectedPlugin.value = await api.request<StorePluginItem>(`/v1/plugins/store/${encodeURIComponent(slug)}`)
+    if (!inspectedWidgetId.value && inspectedPlugin.value.widgets?.length) inspectedWidgetId.value = inspectedPlugin.value.widgets[0]!.id
   } catch (e) {
     toast.add({ title: 'Could not load plugin manifest', description: String(e), color: 'error' })
     inspectOpen.value = false
@@ -512,6 +595,9 @@ async function publishPlugin() {
         slug: pubSlug.value.trim(),
         name: pubName.value.trim(),
         description: pubDescription.value.trim(),
+        summary: pubSummary.value.trim(),
+        preview_image: pubPreviewImage.value,
+        widget_previews: parsedWidgetPreviews(),
         tags,
         yaml_manifest: pubYAML.value,
         verified_sha256: verifyReport.value?.manifest_sha256 || undefined,
@@ -523,6 +609,9 @@ async function publishPlugin() {
     pubSlug.value = ''
     pubName.value = ''
     pubDescription.value = ''
+    pubSummary.value = ''
+    pubPreviewImage.value = ''
+    pubWidgetPreviews.value = '{}'
     pubTagsText.value = ''
     await loadStore()
   } catch (e) {
@@ -686,7 +775,7 @@ function tryPromptInChat(slug: string, prompt: string) {
   navigateTo({ path: '/', query })
 }
 
-watch([sortBy, selectedTag, selectedKind, selectedTrust], () => {
+watch([browseView, sortBy, selectedTag, selectedKind, selectedTrust], () => {
   loadStore()
 })
 
@@ -826,7 +915,7 @@ onMounted(() => {
           variant="outline"
           label="Refresh"
           :loading="loading"
-          @click="loadStore"
+          @click="loadStore()"
         />
       </div>
     </div>
@@ -899,16 +988,20 @@ onMounted(() => {
     <!-- Search, Sort & Filters -->
     <div class="lma-panel p-4 space-y-3">
       <div class="flex flex-wrap items-center gap-2">
-        <form class="flex flex-1 min-w-56 gap-2" @submit.prevent="loadStore">
+        <form class="flex flex-1 min-w-56 gap-2" @submit.prevent="loadStore()">
           <UInput
             v-model="searchQuery"
             icon="i-lucide-search"
-            placeholder="Search plugins by name, tag, or author…"
+            placeholder="Search plugins and widgets…"
             class="flex-1"
-            aria-label="Search plugins"
+            aria-label="Search plugins and widgets"
           />
           <UButton type="submit" color="neutral" variant="outline" label="Search" />
         </form>
+
+        <div class="flex items-center gap-1 rounded-lg border border-muted bg-default p-0.5" aria-label="Browse entries">
+          <UButton v-for="option in (['all', 'plugins', 'widgets'] as const)" :key="option" size="xs" :color="browseView === option ? 'primary' : 'neutral'" :variant="browseView === option ? 'soft' : 'ghost'" :aria-pressed="browseView === option" @click="browseView = option">{{ option === 'all' ? 'All' : option === 'plugins' ? 'Plugins' : 'Widgets' }}</UButton>
+        </div>
 
         <div class="flex items-center gap-1 rounded-lg border border-muted bg-default p-0.5">
           <UButton
@@ -996,7 +1089,7 @@ onMounted(() => {
     </div>
 
     <div v-else-if="plugins.length === 0" class="lma-panel p-8 text-center space-y-2">
-      <p class="text-sm font-medium text-highlighted">No plugins matched your filters</p>
+      <p class="text-sm font-medium text-highlighted">No store entries matched your filters</p>
       <p class="text-xs text-muted">Try clearing the search query or tag filter, or publish your own plugin.</p>
     </div>
 
@@ -1006,14 +1099,18 @@ onMounted(() => {
         :key="p.id"
         class="lma-panel flex flex-col justify-between cursor-pointer hover:border-primary/50 transition-all"
         :class="getCardInstallState(p).status === 'installed' ? 'ring-1 ring-success/50 border-success/50 bg-success/[0.03]' : ''"
-        @click="openInspect(p.slug)"
+        @click="openInspect(p.slug, p.widget?.id)"
       >
         <div class="space-y-3">
+          <div class="h-32 overflow-hidden rounded-lg border border-muted bg-elevated flex items-center justify-center">
+            <img v-if="p.preview_url" :src="api.resolveUrl(p.preview_url)" :alt="`${p.name} preview`" loading="lazy" class="h-full w-full object-cover" referrerpolicy="no-referrer">
+            <div v-else class="flex flex-col items-center gap-1 text-muted"><UIcon :name="p.entry_type === 'widget' ? 'i-lucide-panels-top-left' : 'i-lucide-package'" class="size-8" /><span class="text-[11px]">{{ p.entry_type === 'widget' ? 'Widget layout preview' : 'Plugin preview' }}</span></div>
+          </div>
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0">
               <h2 class="text-sm font-semibold text-highlighted truncate">{{ p.name }}</h2>
               <p class="text-[11px] text-muted truncate">
-                by @{{ p.author_username }} · <span class="font-mono">{{ p.slug }}</span>
+                {{ p.entry_type === 'widget' ? `Widget in ${p.parent_slug}` : `by @${p.author_username} · ${p.slug}` }}
               </p>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
@@ -1044,10 +1141,11 @@ onMounted(() => {
           </div>
 
           <p class="text-xs text-default line-clamp-3">
-            {{ p.description }}
+            {{ p.summary || p.description }}
           </p>
 
           <div class="flex flex-wrap gap-1">
+            <UBadge v-if="p.entry_type === 'widget'" color="primary" variant="soft" size="xs">Widget</UBadge>
             <UBadge color="neutral" variant="subtle" size="xs">
               {{ p.kind === 'mcp' ? 'MCP' : p.kind === 'skill' ? 'Skill' : 'Command' }}
             </UBadge>
@@ -1076,6 +1174,7 @@ onMounted(() => {
             >
               #{{ tag }}
             </UBadge>
+            <UBadge v-for="capability in (p.widget?.capabilities ?? [])" :key="capability" color="info" variant="outline" size="xs">{{ capability }}</UBadge>
           </div>
         </div>
 
@@ -1100,6 +1199,7 @@ onMounted(() => {
         </template>
       </UCard>
     </div>
+    <div v-if="hasMore" class="flex justify-center"><UButton color="neutral" variant="outline" label="Load more" :loading="loading" @click="loadStore(true)" /></div>
 
     <!-- Review & Install Modal -->
     <UModal v-model:open="inspectOpen" title="Review Plugin Before Installing" :ui="{ content: 'max-w-2xl' }">
@@ -1123,6 +1223,26 @@ onMounted(() => {
           </div>
 
           <p class="text-default">{{ inspectedPlugin.description }}</p>
+
+          <div v-if="inspectedPlugin.preview_url || inspectedPlugin.widgets?.length" class="space-y-3 rounded-lg border border-muted bg-default p-3">
+            <img v-if="inspectedPlugin.preview_url" :src="api.resolveUrl(inspectedPlugin.preview_url)" :alt="`${inspectedPlugin.name} preview`" class="max-h-72 w-full rounded-md object-contain" referrerpolicy="no-referrer">
+            <div v-if="inspectedPlugin.widgets?.length" class="space-y-2">
+              <p class="font-semibold text-highlighted">Included widgets</p>
+              <div class="flex flex-wrap gap-1"><UButton v-for="widget in inspectedPlugin.widgets" :key="widget.id" size="xs" :color="inspectedWidgetId === widget.id ? 'primary' : 'neutral'" :variant="inspectedWidgetId === widget.id ? 'soft' : 'outline'" @click="inspectedWidgetId = widget.id">{{ widget.name }}</UButton></div>
+              <template v-if="selectedWidget">
+                <p class="text-muted">{{ selectedWidget.description || 'Declarative widget' }} · Revision {{ selectedWidget.revision }}</p>
+                <div class="flex flex-wrap gap-1"><UBadge v-for="capability in selectedWidget.capabilities" :key="capability" color="info" variant="soft" size="xs">{{ capability }}</UBadge></div>
+                <div class="rounded-lg border border-muted bg-elevated p-3 space-y-2">
+                  <p class="text-[11px] font-semibold uppercase tracking-wide text-muted">Sample preview · publisher supplied data · controls disabled</p>
+                  <WidgetsWidgetNode :node="selectedWidget.definition.root" :context="previewContext" :busy="true" />
+                </div>
+                <div v-if="installedWidgetOnTarget(selectedWidget) && activeProjectId" class="flex flex-wrap items-center gap-2"><label class="text-xs">Add to <select v-model="widgetDestination" class="rounded border border-default bg-default p-1"><option value="overview">Overview</option><option v-for="target in widgetDashboards" :key="target.id" :value="target.id">{{ target.name }}</option></select></label><UButton size="xs" color="primary" icon="i-lucide-pin" label="Add widget" @click="addSelectedWidgetToDashboard" /></div>
+                <p v-else-if="installedWidgetOnTarget(selectedWidget)" class="text-[11px] text-muted">Choose a project to add this widget to Overview.</p>
+                <p v-else-if="getInstalledOnTarget(inspectedPlugin.plugin_id || inspectedPlugin.slug)?.enabled" class="text-[11px] text-muted">This widget is not advertised by the selected connector. Check its permissions and live tool catalog.</p>
+                <p v-else class="text-[11px] text-muted">Install this package on a connector to add its widgets to Overview.</p>
+              </template>
+            </div>
+          </div>
 
           <UAlert
             v-if="inspectedPlugin.trust_tier === 'community'"
@@ -1251,7 +1371,7 @@ onMounted(() => {
               </div>
 
               <div class="flex flex-wrap items-center gap-2">
-                <template v-if="getInstalledOnTarget(inspectedPlugin.slug)">
+                <template v-if="getInstalledOnTarget(inspectedPlugin.plugin_id || inspectedPlugin.slug)">
                   <UButton
                     v-if="findEditableConnectorForPlugin(inspectedPlugin.slug)"
                     size="xs"
@@ -1262,7 +1382,7 @@ onMounted(() => {
                     @click="openEditPluginYAML(inspectedPlugin.slug)"
                   />
                   <UButton
-                    v-if="getInstalledOnTarget(inspectedPlugin.slug)?.enabled"
+                    v-if="getInstalledOnTarget(inspectedPlugin.plugin_id || inspectedPlugin.slug)?.enabled"
                     size="xs"
                     color="warning"
                     variant="soft"
@@ -1379,12 +1499,24 @@ onMounted(() => {
             <UInput v-model="pubDescription" placeholder="What does this plugin or skill do?" size="sm" class="w-full" required />
           </UFormField>
 
+          <UFormField label="Card summary" hint="Optional, up to 240 characters. Falls back to the description.">
+            <UInput v-model="pubSummary" placeholder="A short store listing summary" maxlength="240" size="sm" class="w-full" />
+          </UFormField>
+
+          <UFormField label="Preview image" hint="Optional PNG, JPEG or GIF; up to 256 KiB and 1600 × 1600 pixels.">
+            <input type="file" accept="image/png,image/jpeg,image/gif" class="block w-full text-xs" @change="onPreviewImageSelected">
+          </UFormField>
+
           <UFormField label="Tags (comma-separated)" hint="e.g. dev, docker, monitoring, skill, readonly">
             <UInput v-model="pubTagsText" placeholder="system, monitoring, readonly" size="sm" class="w-full" />
           </UFormField>
 
           <UFormField label="Plugin / Skill YAML Manifest" hint="Never include real API tokens — use placeholders like REPLACE_WITH_YOUR_TOKEN.">
             <UTextarea v-model="pubYAML" :rows="11" class="w-full font-mono text-[11px]" required />
+          </UFormField>
+
+          <UFormField label="Widget sample data (JSON)" hint='Optional: {"widget-id":{"source-id":{"value":42}}}. Public sample data, never live connector data.'>
+            <UTextarea v-model="pubWidgetPreviews" :rows="3" class="w-full font-mono text-[11px]" />
           </UFormField>
 
           <!-- Pre-publish verification panel -->

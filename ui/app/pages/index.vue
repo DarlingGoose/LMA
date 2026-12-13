@@ -63,11 +63,15 @@ const {
 } = useConnectors()
 const { workspaces, projects, activeProject, activeProjectId, isLocalOffline, selectProject, refreshAll: refreshWorkspaces } = useWorkspaceContext()
 const { pin: pinOverviewWidget } = useWidgetDashboard()
+const { items: widgetDashboards, list: listWidgetDashboards, pin: pinNamedWidget } = useNamedWidgetDashboards()
+const widgetDestination = ref('overview')
+watch(activeProjectId, id => { widgetDestination.value = 'overview'; void listWidgetDashboards(id).catch(() => {}) }, { immediate: true })
 async function pinChatWidget(block: WidgetBlock) {
   if (!activeProjectId.value) { toast.add({ title: 'Choose a project first', color: 'warning' }); return }
   try {
-    await pinOverviewWidget(block, activeProjectId.value)
-    toast.add({ title: 'Widget pinned to Overview', color: 'success' })
+    if (widgetDestination.value === 'overview') await pinOverviewWidget(block, activeProjectId.value)
+    else await pinNamedWidget(block, activeProjectId.value, widgetDestination.value)
+    toast.add({ title: 'Widget pinned to dashboard', color: 'success' })
   } catch (error) { toast.add({ title: 'Could not pin widget', description: extractApiError(error).message, color: 'error' }) }
 }
 const {
@@ -662,6 +666,7 @@ const presenceDropdownOpen = ref(false)
 const lastUserActivityAt = ref(Date.now())
 const IDLE_THRESHOLD_MS = 2 * 60 * 1000
 let presenceTimer: ReturnType<typeof setInterval> | null = null
+let followUpRefreshTimer: ReturnType<typeof setInterval> | null = null
 
 function markUserActive() {
   lastUserActivityAt.value = Date.now()
@@ -792,12 +797,19 @@ async function watchSharedConversation(conversationId: string, skipOpen = false)
 // Smart auto-scroll for the message list
 const messagesContainerRef = ref<HTMLElement | null>(null)
 const userScrolledUp = ref(false)
+const hasMessagesBelow = ref(false)
 let lastScrollTop = 0
 let lastTouchY: number | null = null
 let programmaticScroll = false
 
+function updateMessagesBelow() {
+  const el = messagesContainerRef.value
+  hasMessagesBelow.value = Boolean(el && el.scrollHeight - el.scrollTop - el.clientHeight > 64)
+}
+
 function handleMessagesWheel(e: WheelEvent) {
-  if (e.deltaY < 0) {
+  const el = messagesContainerRef.value
+  if (e.deltaY < 0 && el && el.scrollTop > 2) {
     userScrolledUp.value = true
   }
 }
@@ -809,7 +821,7 @@ function handleMessagesTouchStart(e: TouchEvent) {
 function handleMessagesTouchMove(e: TouchEvent) {
   const y = e.touches[0]?.clientY
   if (y == null) return
-  if (lastTouchY != null && y > lastTouchY + 2) {
+  if (lastTouchY != null && y > lastTouchY + 2 && (messagesContainerRef.value?.scrollTop ?? 0) > 2) {
     // Finger dragging downward scrolls the viewport upward toward earlier messages.
     userScrolledUp.value = true
   }
@@ -821,6 +833,7 @@ function handleMessagesScroll() {
   if (!el) return
   const currentTop = el.scrollTop
   const distFromBottom = el.scrollHeight - currentTop - el.clientHeight
+  hasMessagesBelow.value = distFromBottom > 64
   if (programmaticScroll) {
     lastScrollTop = currentTop
     return
@@ -839,6 +852,7 @@ function scrollToBottom(force = false) {
   if (force) {
     userScrolledUp.value = false
   } else if (userScrolledUp.value) {
+    nextTick(updateMessagesBelow)
     return
   }
   nextTick(() => {
@@ -848,6 +862,7 @@ function scrollToBottom(force = false) {
     programmaticScroll = true
     el.scrollTop = el.scrollHeight
     lastScrollTop = el.scrollTop
+    updateMessagesBelow()
     if (import.meta.client) {
       requestAnimationFrame(() => {
         programmaticScroll = false
@@ -1072,6 +1087,8 @@ const effectiveContextUsage = computed(() => {
 
 // Pending follow-ups & draft attachments
 const pendingFollowUps = ref<PendingFollowUp[]>([])
+const followUpSending = ref(false)
+const followUpPostsInFlight = ref(0)
 const queuePaused = ref(false)
 const draftAttachments = ref<AttachmentRef[]>([])
 
@@ -2042,6 +2059,7 @@ async function loadMoreConversations() {
 async function loadPersistedQueue(conversationId: string) {
   if (!conversationId || isLocalOffline.value) {
     pendingFollowUps.value = []
+    followUpSending.value = false
     queuePaused.value = false
     return
   }
@@ -2049,12 +2067,18 @@ async function loadPersistedQueue(conversationId: string) {
     const res = await api.request<{ items?: PendingFollowUp[]; paused?: boolean }>(
       `/v1/chat/conversations/${encodeURIComponent(conversationId)}/queue`,
     )
-    if (activeConversationId.value !== conversationId) return
-    pendingFollowUps.value = res.items ?? []
+    if (activeConversationId.value !== conversationId || followUpPostsInFlight.value > 0) return
+    const wasSending = followUpSending.value
+    followUpSending.value = (res.items ?? []).some(item => item.status === 'sending')
+    pendingFollowUps.value = (res.items ?? []).filter(item => item.status !== 'sending')
     queuePaused.value = Boolean(res.paused)
+    if (wasSending && !followUpSending.value && !streaming.value) {
+      void openConversation(conversationId)
+    }
   } catch {
     if (activeConversationId.value === conversationId) {
       pendingFollowUps.value = []
+      followUpSending.value = false
       queuePaused.value = false
     }
   }
@@ -2067,6 +2091,7 @@ async function openConversation(conversationId: string) {
   unsavedSession.value = false
   userScrolledUp.value = false
   pendingFollowUps.value = []
+  followUpSending.value = false
   queuePaused.value = false
   serverContextUsage.value = null
 
@@ -2142,6 +2167,7 @@ function startNewChat() {
   checkpoints.value = []
   activityEvents.value = []
   pendingFollowUps.value = []
+  followUpSending.value = false
   queuePaused.value = false
   serverContextUsage.value = null
   streaming.value = false
@@ -3067,8 +3093,18 @@ async function queueFollowUp(content: string) {
     toast.add({ title: 'Follow-up queue unavailable', description: 'Save this conversation when storage is online to queue messages.', color: 'warning' })
     return
   }
+  const optimisticId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+  pendingFollowUps.value = [...pendingFollowUps.value, {
+    id: optimisticId,
+    content,
+    attachments: [...draftAttachments.value],
+    status: 'waiting',
+    position: pendingFollowUps.value.length + 1,
+    createdAt: new Date().toISOString(),
+  }]
+  followUpPostsInFlight.value++
   try {
-    await api.request<PendingFollowUp>(`/v1/chat/conversations/${encodeURIComponent(convId)}/queue`, {
+    const queued = await api.request<PendingFollowUp>(`/v1/chat/conversations/${encodeURIComponent(convId)}/queue`, {
       method: 'POST',
       body: {
         project_id: activeProjectId.value || undefined,
@@ -3079,10 +3115,16 @@ async function queueFollowUp(content: string) {
       },
     })
     draftAttachments.value = []
-    await loadPersistedQueue(convId)
+    if (activeConversationId.value === convId) {
+      pendingFollowUps.value = pendingFollowUps.value.map(item => item.id === optimisticId ? queued : item)
+      window.setTimeout(() => { void loadPersistedQueue(convId) }, 350)
+    }
   } catch (e) {
+    pendingFollowUps.value = pendingFollowUps.value.filter(item => item.id !== optimisticId)
     chatComposerRef.value?.restoreDraft(content)
     toast.add({ title: 'Could not queue follow-up', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  } finally {
+    followUpPostsInFlight.value--
   }
 }
 
@@ -3372,6 +3414,7 @@ function handleTabReturn() {
 
 onBeforeUnmount(() => {
   if (presenceTimer) clearInterval(presenceTimer)
+  if (followUpRefreshTimer) clearInterval(followUpRefreshTimer)
   if (import.meta.client) {
     document.removeEventListener('visibilitychange', handleTabReturn)
     window.removeEventListener('focus', handleTabReturn)
@@ -3413,6 +3456,11 @@ onMounted(async () => {
         refreshConversationsQuietly()
       }
     }, 15000)
+    followUpRefreshTimer = setInterval(() => {
+      if (document.visibilityState === 'visible' && activeConversationId.value && (pendingFollowUps.value.length > 0 || followUpSending.value)) {
+        void loadPersistedQueue(activeConversationId.value)
+      }
+    }, 2000)
   }
 
   if (preferredConnectorId.value && onlineConnectors.value.some(c => c.id === preferredConnectorId.value)) {
@@ -4605,7 +4653,7 @@ onMounted(async () => {
             />
             <div v-for="block in (msg.widget_blocks || [])" :key="block.instance_id" class="space-y-1">
               <WidgetsWidgetInstance :block="block" size="normal" />
-              <UButton size="xs" variant="ghost" icon="i-lucide-pin" @click="pinChatWidget(block)">Pin to Overview</UButton>
+              <div class="flex flex-wrap items-center gap-2 text-xs"><label>Pin to <select v-model="widgetDestination" class="rounded border border-default bg-default p-1"><option value="overview">Overview</option><option v-for="target in widgetDashboards" :key="target.id" :value="target.id">{{ target.name }}</option></select></label><UButton size="xs" variant="ghost" icon="i-lucide-pin" @click="pinChatWidget(block)">Pin widget</UButton></div>
             </div>
             <ReliabilityReportCard
               v-if="msg.role === 'assistant' && msg.reliability"
@@ -4859,7 +4907,7 @@ onMounted(async () => {
 
         <!-- Floating Jump to Latest button when user scrolls up -->
         <div
-          v-if="userScrolledUp && messages.length > 0"
+          v-if="userScrolledUp && hasMessagesBelow && messages.length > 0"
           class="sticky bottom-2 flex justify-center pointer-events-none z-10"
         >
           <UButton

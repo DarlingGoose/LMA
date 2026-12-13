@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/DarlingGoose/lma/internal/reliability"
@@ -48,6 +49,9 @@ func resolveToolCall(name string, specs map[string]allowedToolSpec, catalog *Laz
 	}
 	if alias := builtinWebAlias(name); alias != "" {
 		return lookup(alias)
+	}
+	if name == "lma_files__read_file" {
+		return lookup("lma_files__read")
 	}
 	return "", allowedToolSpec{}, nil, false
 }
@@ -114,6 +118,24 @@ func ValidateToolArguments(def map[string]any, args map[string]any) error {
 	if len(params) == 0 {
 		return nil
 	}
+	// Small local models sometimes quote integer arguments. Normalize only
+	// declared integer fields with an exact, safely representable value.
+	if properties, ok := params["properties"].(map[string]any); ok {
+		for name, rawSpec := range properties {
+			fieldSpec, _ := rawSpec.(map[string]any)
+			if fieldSpec["type"] != "integer" {
+				continue
+			}
+			quoted, ok := args[name].(string)
+			if !ok || strings.TrimSpace(quoted) != quoted {
+				continue
+			}
+			value, err := strconv.ParseInt(quoted, 10, 64)
+			if err == nil && value >= -(1<<53) && value <= 1<<53 {
+				args[name] = float64(value)
+			}
+		}
+	}
 	issues := reliability.ValidateMapAgainstSchema(params, args, reliability.SchemaOptions{})
 	if len(issues) == 0 {
 		return nil
@@ -143,7 +165,7 @@ func findToolDefinition(defs []map[string]any, alias string) map[string]any {
 // that are safe to execute concurrently within a single tool round.
 func IsReadOnlyBuiltInTool(spec allowedToolSpec) bool {
 	switch spec.ServerID + "__" + spec.ToolName {
-	case ToolSearchHistory, ToolReadConversation, ToolMemorySearch, "lma_files__read":
+	case ToolSearchHistory, ToolReadConversation, ToolReadToolResult, ToolMemorySearch, "lma_files__read":
 		return true
 	default:
 		return false
@@ -312,6 +334,14 @@ func PrepareToolCatalog(directDefs []map[string]any, directSpecs map[string]allo
 		contextTokens = 4096
 	}
 	selected, selectedSpecs := SelectInitialTools(allDefs, allSpecs, prompt, contextTokens)
+	// Tool outputs can be offloaded at any point in a turn. Keep their scoped
+	// reader callable even when the initial prompt did not mention artifacts.
+	if spec, ok := allSpecs[ToolReadToolResult]; ok && selectedSpecs[ToolReadToolResult].ToolName == "" {
+		if def := findToolDefinition(allDefs, ToolReadToolResult); def != nil {
+			selected = append(selected, def)
+			selectedSpecs[ToolReadToolResult] = spec
+		}
+	}
 	for alias := range selectedSpecs {
 		catalog.MarkLoaded(alias)
 	}

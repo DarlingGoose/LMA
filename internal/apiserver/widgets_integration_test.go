@@ -136,6 +136,75 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	if status != http.StatusForbidden {
 		t.Fatalf("other user dashboard status = %d", status)
 	}
+	var first, second struct {
+		ID string `json:"id"`
+	}
+	for i, name := range []string{"Music", "Metrics"} {
+		status, body = request(http.MethodPost, "/v1/widgets/dashboards", cookies, map[string]any{"project_id": projectID, "name": name})
+		if status != http.StatusCreated {
+			t.Fatalf("create named dashboard %q: %d %s", name, status, body)
+		}
+		if i == 0 {
+			_ = json.Unmarshal(body, &first)
+		} else {
+			_ = json.Unmarshal(body, &second)
+		}
+	}
+	if first.ID == "" || second.ID == "" || first.ID == second.ID {
+		t.Fatal("named dashboard IDs were not distinct")
+	}
+	namedPath := "/v1/widgets/dashboards/" + first.ID + "?project_id=" + projectID
+	status, body = request(http.MethodPut, namedPath, cookies, map[string]any{"project_id": projectID, "name": "Music renamed", "widgets": []dashboardWidget{{Block: block, Size: "normal"}}})
+	if status != http.StatusOK {
+		t.Fatalf("save named dashboard: %d %s", status, body)
+	}
+	status, body = request(http.MethodGet, namedPath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(block.InstanceID)) || !bytes.Contains(body, []byte("Music renamed")) {
+		t.Fatalf("reload named dashboard: %d %s", status, body)
+	}
+	status, _ = request(http.MethodGet, namedPath, otherCookies, nil)
+	if status != http.StatusForbidden {
+		t.Fatalf("other user named dashboard status = %d", status)
+	}
+	status, _ = request(http.MethodPut, namedPath, otherCookies, map[string]any{"project_id": projectID, "name": "stolen", "widgets": []dashboardWidget{}})
+	if status != http.StatusForbidden {
+		t.Fatalf("other user named dashboard update status = %d", status)
+	}
+	copyBlock := block
+	copyBlock.InstanceID = uuid.NewString()
+	secondPath := "/v1/widgets/dashboards/" + second.ID + "?project_id=" + projectID
+	status, body = request(http.MethodPut, secondPath, cookies, map[string]any{"project_id": projectID, "name": "Metrics", "widgets": []dashboardWidget{{Block: copyBlock, Size: "wide"}}})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(copyBlock.InstanceID)) {
+		t.Fatalf("copy widget to second dashboard: %d %s", status, body)
+	}
+	status, body = request(http.MethodGet, namedPath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(block.InstanceID)) {
+		t.Fatalf("source dashboard changed after copy: %d %s", status, body)
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/dashboards?project_id="+projectID, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(first.ID)) || !bytes.Contains(body, []byte(second.ID)) {
+		t.Fatalf("list named dashboards: %d %s", status, body)
+	}
+	status, _ = request(http.MethodDelete, namedPath, cookies, map[string]any{"project_id": projectID, "confirm_name": "wrong"})
+	if status != http.StatusBadRequest {
+		t.Fatalf("delete without matching name status = %d", status)
+	}
+	status, _ = request(http.MethodDelete, namedPath, cookies, map[string]any{"project_id": projectID, "confirm_name": "Music renamed"})
+	if status != http.StatusNoContent {
+		t.Fatalf("delete named dashboard status = %d", status)
+	}
+	status, _ = request(http.MethodGet, namedPath, cookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("deleted dashboard status = %d", status)
+	}
+	status, body = request(http.MethodGet, secondPath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(copyBlock.InstanceID)) {
+		t.Fatalf("second dashboard changed by deletion: %d %s", status, body)
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/dashboard?project_id="+projectID, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(block.InstanceID)) {
+		t.Fatalf("overview changed by named dashboard deletion: %d %s", status, body)
+	}
 	snapshotBlock := block
 	snapshotBlock.InstanceID = uuid.NewString()
 	snapshotBlock.Mode = "snapshot"

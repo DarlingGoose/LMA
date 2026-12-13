@@ -363,8 +363,8 @@ func (s *widgetRuntime) forward(w http.ResponseWriter, r *http.Request, handler 
 	handler(result, forwarded)
 	response := result.Result()
 	defer response.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, (256<<10)+1))
-	if err != nil || len(responseBody) > 256<<10 {
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, mcp.HardMaxOutputBytes+1))
+	if err != nil || len(responseBody) > mcp.HardMaxOutputBytes {
 		widgetError(w, http.StatusBadGateway, "widget tool response exceeds limit")
 		return
 	}

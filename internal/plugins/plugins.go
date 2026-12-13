@@ -52,6 +52,29 @@ type ParamSpec struct {
 	Enum        []string `yaml:"enum,omitempty" json:"enum,omitempty"`
 	MaxLength   int      `yaml:"max_length,omitempty" json:"max_length,omitempty"`
 	Minimum     *float64 `yaml:"minimum,omitempty" json:"minimum,omitempty"`
+	Maximum     *float64 `yaml:"maximum,omitempty" json:"maximum,omitempty"`
+}
+
+type HTTPResponseSpec struct {
+	Path           string            `yaml:"path,omitempty" json:"path,omitempty"`
+	Fields         map[string]string `yaml:"fields,omitempty" json:"fields,omitempty"`
+	Limit          int               `yaml:"limit,omitempty" json:"limit,omitempty"`
+	EmptyIfMissing bool              `yaml:"empty_if_missing,omitempty" json:"empty_if_missing,omitempty"`
+}
+
+type HTTPVolumeGuard struct {
+	ReadTool      string   `yaml:"read_tool" json:"read_tool"`
+	SetTool       string   `yaml:"set_tool" json:"set_tool"`
+	ValuePath     string   `yaml:"value_path" json:"value_path"`
+	SetParameter  string   `yaml:"set_parameter" json:"set_parameter"`
+	Maximum       float64  `yaml:"maximum" json:"maximum"`
+	WhenParameter string   `yaml:"when_parameter,omitempty" json:"when_parameter,omitempty"`
+	WhenValue     string   `yaml:"when_value,omitempty" json:"when_value,omitempty"`
+	WhenValues    []string `yaml:"when_values,omitempty" json:"when_values,omitempty"`
+}
+
+type HTTPSafeguards struct {
+	VolumeGuard *HTTPVolumeGuard `yaml:"volume_guard,omitempty" json:"volume_guard,omitempty"`
 }
 
 type CommandToolSpec struct {
@@ -63,6 +86,7 @@ type CommandToolSpec struct {
 	Env                 map[string]string    `yaml:"env,omitempty" json:"env,omitempty"`
 	TimeoutSeconds      int                  `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
 	ReadOnly            bool                 `yaml:"read_only,omitempty" json:"read_only,omitempty"`
+	TrustedReadOnlyPost bool                 `yaml:"trusted_read_only_post,omitempty" json:"trusted_read_only_post,omitempty"`
 	RequireConfirmation bool                 `yaml:"require_confirmation,omitempty" json:"require_confirmation,omitempty"`
 	Dangerous           bool                 `yaml:"dangerous,omitempty" json:"dangerous,omitempty"`
 	ExecutionTarget     string               `yaml:"execution_target,omitempty" json:"execution_target,omitempty"` // "host" (default) | "sandbox"
@@ -73,8 +97,12 @@ type CommandToolSpec struct {
 	DenyPatterns        []string             `yaml:"deny_patterns,omitempty" json:"deny_patterns,omitempty"`
 	Parameters          map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
 	Method              string               `yaml:"method,omitempty" json:"method,omitempty"`
+	BaseURL             string               `yaml:"base_url,omitempty" json:"base_url,omitempty"`
 	Path                string               `yaml:"path,omitempty" json:"path,omitempty"`
+	Query               map[string]string    `yaml:"query,omitempty" json:"query,omitempty"`
 	Body                map[string]any       `yaml:"body,omitempty" json:"body,omitempty"`
+	Response            *HTTPResponseSpec    `yaml:"response,omitempty" json:"response,omitempty"`
+	Safeguards          *HTTPSafeguards      `yaml:"safeguards,omitempty" json:"safeguards,omitempty"`
 }
 
 type DependencySpec struct {
@@ -263,12 +291,8 @@ func (p Plugin) Validate() error {
 				return fmt.Errorf("tool %q timeout_seconds must be between 1 and %d", tn, MaxTimeoutSeconds)
 			}
 			for pname, pspec := range t.Parameters {
-				pt := strings.ToLower(strings.TrimSpace(pspec.Type))
-				if pt == "" {
-					pt = "string"
-				}
-				if pt != "string" && pt != "integer" && pt != "number" && pt != "boolean" {
-					return fmt.Errorf("tool %q parameter %q has invalid type %q", tn, pname, pspec.Type)
+				if err := validateParamSpec(pspec); err != nil {
+					return fmt.Errorf("tool %q parameter %q: %w", tn, pname, err)
 				}
 			}
 		}
@@ -719,6 +743,9 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 				if pspec.Minimum != nil && (pt == "integer" || pt == "number") {
 					prop["minimum"] = *pspec.Minimum
 				}
+				if pspec.Maximum != nil && (pt == "integer" || pt == "number") {
+					prop["maximum"] = *pspec.Maximum
+				}
 				props[pname] = prop
 				if pspec.Required && pspec.Default == "" {
 					req = append(req, pname)
@@ -973,6 +1000,31 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 	}, nil
 }
 
+func validateParamSpec(spec ParamSpec) error {
+	pt := strings.ToLower(strings.TrimSpace(spec.Type))
+	if pt == "" {
+		pt = "string"
+	}
+	if pt != "string" && pt != "integer" && pt != "number" && pt != "boolean" {
+		return fmt.Errorf("invalid type %q", spec.Type)
+	}
+	if spec.Minimum != nil || spec.Maximum != nil {
+		if pt != "integer" && pt != "number" {
+			return errors.New("minimum and maximum require a numeric type")
+		}
+		if spec.Minimum != nil && (math.IsNaN(*spec.Minimum) || math.IsInf(*spec.Minimum, 0)) {
+			return errors.New("minimum must be finite")
+		}
+		if spec.Maximum != nil && (math.IsNaN(*spec.Maximum) || math.IsInf(*spec.Maximum, 0)) {
+			return errors.New("maximum must be finite")
+		}
+		if spec.Minimum != nil && spec.Maximum != nil && *spec.Minimum > *spec.Maximum {
+			return errors.New("minimum exceeds maximum")
+		}
+	}
+	return nil
+}
+
 func validateParamValue(name string, spec ParamSpec, raw any) (string, error) {
 	pt := strings.ToLower(strings.TrimSpace(spec.Type))
 	if pt == "" {
@@ -1064,6 +1116,12 @@ func validateParamValue(name string, spec ParamSpec, raw any) (string, error) {
 		n, err := strconv.ParseFloat(strVal, 64)
 		if err != nil || n < *spec.Minimum {
 			return "", fmt.Errorf("parameter %q must be at least %g", name, *spec.Minimum)
+		}
+	}
+	if spec.Maximum != nil && (pt == "number" || pt == "integer") {
+		n, err := strconv.ParseFloat(strVal, 64)
+		if err != nil || n > *spec.Maximum {
+			return "", fmt.Errorf("parameter %q must be at most %g", name, *spec.Maximum)
 		}
 	}
 	if len(spec.Enum) > 0 {

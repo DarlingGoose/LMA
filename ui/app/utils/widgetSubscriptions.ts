@@ -15,6 +15,9 @@ interface Entry {
   interval: number
 }
 const entries = new Map<string, Entry>()
+const maxConcurrentRequests = 6
+let activeRequests = 0
+const pending = new Set<Entry>()
 function statusCode(error: unknown): number | undefined {
   const e = error as { statusCode?: number; status?: number; response?: { status?: number } } | null
   return e?.statusCode ?? e?.status ?? e?.response?.status
@@ -30,6 +33,9 @@ function schedule(entry: Entry, delay: number) {
 }
 async function tick(entry: Entry) {
   if (entry.closed || entry.running) return
+  if (activeRequests >= maxConcurrentRequests) { pending.add(entry); return }
+  pending.delete(entry)
+  activeRequests++
   entry.running = true
   try {
     if (!entry.id) {
@@ -58,6 +64,9 @@ async function tick(entry: Entry) {
     publish(entry, { status: entry.value.data === undefined ? 'offline' : 'stale', error: error instanceof Error ? error.message : 'Connection lost' })
   } finally {
     entry.running = false
+    activeRequests--
+    const next = pending.values().next().value
+    if (next) { pending.delete(next); void tick(next) }
     if (!entry.closed && entry.value.status !== 'permission_denied') schedule(entry, Math.min(30000, entry.interval * 1000 * 2 ** Math.min(entry.failures, 4)))
   }
 }
@@ -74,6 +83,7 @@ export function acquireWidgetSubscription(key: string, request: WidgetRequest, p
     entry!.listeners.delete(listener)
     if (entry!.listeners.size) return
     entry!.closed = true
+    pending.delete(entry!)
     if (entry!.timer) clearTimeout(entry!.timer)
     entries.delete(key)
     if (entry!.id) void entry!.request(`/v1/widgets/subscriptions/${encodeURIComponent(entry!.id)}`, { method: 'DELETE' }).catch(() => {})
