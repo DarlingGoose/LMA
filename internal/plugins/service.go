@@ -182,13 +182,21 @@ func (s StoreService) HandleVerify(w http.ResponseWriter, r *http.Request) {
 		Summary        string                    `json:"summary"`
 		PreviewImage   string                    `json:"preview_image"`
 		WidgetPreviews map[string]map[string]any `json:"widget_previews"`
+		WidgetPackages map[string]string         `json:"widget_packages"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 768<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
 	report := VerifyManifest(req.Slug, req.Description, req.YAMLManifest)
 	if parsed, err := ParseYAML(req.YAMLManifest); err == nil {
+		_, packageErr := ValidateWidgetPackageAssets(parsed, req.WidgetPackages)
+		packageCheck := VerifyCheck{Name: "Widget package", Passed: packageErr == nil, Message: "Pinned widget package assets are valid"}
+		if packageErr != nil {
+			packageCheck.Message = packageErr.Error()
+			report.OK = false
+		}
+		report.Checks = append(report.Checks, packageCheck)
 		_, _, err = ValidateStorePreview(parsed, req.Summary, req.PreviewImage, req.WidgetPreviews)
 		check := VerifyCheck{Name: "Store previews", Passed: err == nil, Message: "Preview metadata is valid"}
 		if err != nil {
@@ -218,8 +226,9 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 		Summary        string                    `json:"summary"`
 		PreviewImage   string                    `json:"preview_image"`
 		WidgetPreviews map[string]map[string]any `json:"widget_previews"`
+		WidgetPackages map[string]string         `json:"widget_packages"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 768<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
@@ -248,6 +257,11 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	packageAssets, err := ValidateWidgetPackageAssets(parsed, req.WidgetPackages)
+	if err != nil {
+		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	mime, imageData, err := ValidateStorePreview(parsed, req.Summary, req.PreviewImage, req.WidgetPreviews)
 	if err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -262,6 +276,10 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 	published, err := s.Store.Publish(r.Context(), req.Slug, req.Name, req.Description, req.Tags, req.YAMLManifest, userID, username, trust)
 	if err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.Store.SaveWidgetPackages(r.Context(), published.ID, packageAssets); err != nil {
+		writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save widget package"})
 		return
 	}
 	if err := s.Store.SavePreview(r.Context(), published.ID, req.Summary, mime, imageData, req.WidgetPreviews); err != nil {
@@ -454,6 +472,7 @@ func (s StoreService) HandleRemoteManage(w http.ResponseWriter, r *http.Request)
 		wireReq.ID = sp.Slug
 		wireReq.YAMLManifest = sp.YAMLManifest
 		wireReq.ExpectedSHA256 = sp.ManifestSHA256
+		wireReq.WidgetPackages = sp.WidgetPackages
 	}
 
 	wireBody, err := json.Marshal(wireReq)

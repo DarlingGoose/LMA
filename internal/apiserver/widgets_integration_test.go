@@ -1,6 +1,7 @@
 package apiserver
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -293,6 +294,49 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, _ = request(http.MethodGet, "/v1/widgets/subscriptions/"+subscription.ID, otherCookies, nil)
 	if status != http.StatusNotFound {
 		t.Fatalf("other user subscription status = %d", status)
+	}
+	status, _ = request(http.MethodGet, "/v1/widgets/subscriptions/"+subscription.ID+"/events", otherCookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("other user subscription stream status = %d", status)
+	}
+	streamReq, _ := http.NewRequest(http.MethodGet, url+"/v1/widgets/subscriptions/"+subscription.ID+"/events", nil)
+	for _, cookie := range cookies {
+		streamReq.AddCookie(cookie)
+	}
+	streamResp, err := client.Do(streamReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if streamResp.StatusCode != http.StatusOK || streamResp.Header.Get("Content-Type") != "text/event-stream" {
+		streamResp.Body.Close()
+		t.Fatalf("stream response: %d %s", streamResp.StatusCode, streamResp.Header.Get("Content-Type"))
+	}
+	scanner := bufio.NewScanner(streamResp.Body)
+	var firstSequence uint64
+	samples := 0
+	for samples < 2 && scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var envelope widgetEnvelope
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &envelope) != nil || envelope.Status != "ready" || envelope.Sequence == 0 {
+			streamResp.Body.Close()
+			t.Fatalf("invalid stream envelope: %q", line)
+		}
+		if samples > 0 && envelope.Sequence <= firstSequence {
+			streamResp.Body.Close()
+			t.Fatalf("stream sequence did not advance: %d <= %d", envelope.Sequence, firstSequence)
+		}
+		firstSequence = envelope.Sequence
+		samples++
+	}
+	streamResp.Body.Close()
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if samples != 2 {
+		t.Fatalf("stream returned %d snapshots, want 2", samples)
 	}
 	status, _ = request(http.MethodDelete, "/v1/widgets/subscriptions/"+subscription.ID, cookies, nil)
 	if status != http.StatusNoContent {

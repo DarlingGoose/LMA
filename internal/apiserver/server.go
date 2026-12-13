@@ -932,6 +932,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/widgets/dashboards/{dashboardId}", Methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.HandleNamedItem},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/subscriptions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscribe},
 		&mserve.Endpoint{Path: "/v1/widgets/subscriptions/{subscriptionId}", Methods: []string{http.MethodGet, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscription},
+		&mserve.Endpoint{Path: "/v1/widgets/subscriptions/{subscriptionId}/events", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscriptionEvents},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/actions/{actionId}/approve", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleApprove},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/actions/{actionId}/invoke", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleAction},
 		&mserve.Endpoint{Path: "/v1/mcp/servers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServers},

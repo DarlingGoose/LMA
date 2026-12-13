@@ -63,6 +63,7 @@ type ActiveTurnStream struct {
 	ProjectID   string
 	UserID      string
 	Running     bool
+	NextSeq     int
 	Events      []ReplayEvent
 	Subscribers map[chan ReplayEvent]struct{}
 	Cancel      context.CancelFunc
@@ -71,7 +72,8 @@ type ActiveTurnStream struct {
 func (a *ActiveTurnStream) Publish(event string, payload any) {
 	b, _ := json.Marshal(payload)
 	a.mu.Lock()
-	ev := ReplayEvent{Seq: len(a.Events) + 1, Event: event, Payload: b}
+	a.NextSeq++
+	ev := ReplayEvent{Seq: a.NextSeq, Event: event, Payload: b}
 	a.Events = append(a.Events, ev)
 	for ch := range a.Subscribers {
 		select {

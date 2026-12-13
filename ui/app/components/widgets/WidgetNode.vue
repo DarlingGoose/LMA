@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, nextTick, onMounted, ref } from 'vue'
 import type { WidgetContext, WidgetNode as Node } from '~/types/widgets'
 import { chartBars, clockTime, formatWidgetValue, playbackPosition, resolveWidgetPath, safeWidgetImageUrl, widgetColumns, widgetRows, widgetText } from '~/types/widgets'
 import { renderSafeMarkdown } from '~/utils/markdown'
@@ -15,7 +16,9 @@ const items = computed(() => widgetRows(resolveWidgetPath(props.node.items, prop
 const options = computed(() => widgetRows(resolveWidgetPath(props.node.options, props.context)))
 const columns = computed(() => widgetColumns(items.value))
 const bars = computed(() => chartBars(items.value.length ? items.value : widgetRows(value.value)))
-const imageUrl = computed(() => import.meta.client ? safeWidgetImageUrl(value.value, window.location.origin) : null)
+const mounted = ref(false)
+onMounted(() => { mounted.value = true })
+const imageUrl = computed(() => mounted.value ? safeWidgetImageUrl(value.value, window.location.origin) : null)
 const markdown = computed(() => renderSafeMarkdown(display.value.slice(0, 2000)))
 const numeric = computed(() => Number(value.value))
 const min = computed(() => Number.isFinite(props.node.min) ? Number(props.node.min) : 0)

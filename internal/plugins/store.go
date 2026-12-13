@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -44,6 +45,7 @@ type StorePlugin struct {
 	Kind           string               `json:"kind"` // mcp | command
 	Tags           []string             `json:"tags"`
 	YAMLManifest   string               `json:"yaml_manifest,omitempty"`
+	WidgetPackages map[string]string    `json:"widget_packages,omitempty"`
 	ManifestSHA256 string               `json:"manifest_sha256"`
 	AuthorUserID   string               `json:"author_user_id"`
 	AuthorUsername string               `json:"author_username"`
@@ -105,6 +107,12 @@ func MigrateStore(ctx context.Context, db *sql.DB) error {
 			image_mime VARCHAR(32) NOT NULL DEFAULT '',
 			image_data MEDIUMBLOB,
 			widget_fixtures_json TEXT NOT NULL
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_plugin_store_packages (
+			plugin_id CHAR(36) NOT NULL,
+			asset_key VARCHAR(255) NOT NULL,
+			content MEDIUMBLOB NOT NULL,
+			PRIMARY KEY (plugin_id, asset_key)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range stmts {
@@ -339,7 +347,47 @@ func (s Store) GetBySlug(ctx context.Context, slug string) (StorePlugin, error) 
 	if err := s.attachPreview(ctx, &out); err != nil {
 		return StorePlugin{}, err
 	}
+	if err := s.attachWidgetPackages(ctx, &out); err != nil {
+		return StorePlugin{}, err
+	}
 	return out, nil
+}
+
+func (s Store) attachWidgetPackages(ctx context.Context, out *StorePlugin) error {
+	rows, err := s.DB.QueryContext(ctx, `SELECT asset_key, content FROM lma_plugin_store_packages WHERE plugin_id = ?`, out.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var content []byte
+		if err := rows.Scan(&key, &content); err != nil {
+			return err
+		}
+		if out.WidgetPackages == nil {
+			out.WidgetPackages = make(map[string]string)
+		}
+		out.WidgetPackages[key] = base64.StdEncoding.EncodeToString(content)
+	}
+	return rows.Err()
+}
+
+func (s Store) SaveWidgetPackages(ctx context.Context, pluginID string, assets map[string][]byte) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM lma_plugin_store_packages WHERE plugin_id = ?`, pluginID); err != nil {
+		return err
+	}
+	for key, data := range assets {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO lma_plugin_store_packages (plugin_id, asset_key, content) VALUES (?, ?, ?)`, pluginID, key, data); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s Store) List(ctx context.Context, f StoreListFilter) ([]StorePlugin, []TagCount, error) {
@@ -466,6 +514,7 @@ func (s Store) Delete(ctx context.Context, slug, actorUserID string, isAdmin boo
 	}
 	_, _ = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_installs WHERE plugin_id = ?`, p.ID)
 	_, _ = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_store_previews WHERE plugin_id = ?`, p.ID)
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_store_packages WHERE plugin_id = ?`, p.ID)
 	_, err = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_store WHERE id = ?`, p.ID)
 	return err
 }

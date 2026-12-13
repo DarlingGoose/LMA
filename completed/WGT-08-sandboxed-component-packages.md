@@ -18,5 +18,7 @@ A packaged player can use custom Vue/CSS, album artwork, and SDK calls without e
 ## Dependency
 WGT-01 through WGT-04. Coordinate package signing and discovery with WGT-06.
 
-## Status (2026-12-13)
-In progress. The connector serves a hash-pinned local HTML entry through an authenticated asset endpoint; the UI runs it in an opaque-origin sandbox with a bounded SDK bridge and declarative fallback. The sample Cider player demonstrates the path. The Plugin Store still installs YAML only, so the package file must be copied to the connector separately. A complete install/enable flow and rendered-browser keyboard and screen-reader checks remain open. See `docs/WIDGET_MANIFESTS.md`.
+## Completion (2026-12-13)
+The connector serves a hash-pinned local HTML entry through an authenticated asset endpoint. The UI runs it in an opaque-origin sandbox with a bounded SDK bridge and declarative fallback. The Plugin Store verifies and stores self-contained HTML package bytes alongside YAML, and remote and CLI installs place those immutable bytes on the connector before enabling the manifest. The Store review shows publisher, package identity, version, and SDK capabilities. A user explicitly enables each custom view per package digest and can return to the standard view.
+
+Verification: `go test ./internal/plugins ./cmd ./internal/connector -count=1`; `go test ./internal/apiserver -run '^TestStoreWidgetInstallDiscoveryAndOverviewPin$' -count=1`; `node --test app/utils/widgetPackageProtocol.test.mjs` in `ui`; `npm run typecheck`; `npm run test:widget-browser`. The browser fixture checks the sandboxed Cider player in Chrome, its accessibility tree, and Enter activation on a focused control. Package tests cover missing, extra, altered, oversized, and escaping assets. The Store integration test checks owner-only package retrieval after remote install. A human screen-reader smoke check on a deployed build remains advisable; it is not an automated release gate.

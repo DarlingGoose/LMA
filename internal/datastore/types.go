@@ -43,6 +43,22 @@ type ToolCallRecord struct {
 	Error       string `json:"error,omitempty"`
 }
 
+// ActivityEvent is the bounded, metadata-only lifecycle record for a chat turn.
+// ActivitySeq orders events within the turn; SSE seq remains the transport cursor.
+type ActivityEvent struct {
+	Version     int            `json:"version"`
+	EventID     string         `json:"event_id"`
+	TurnID      string         `json:"turn_id"`
+	ActivitySeq int            `json:"activity_seq"`
+	Timestamp   time.Time      `json:"timestamp"`
+	OperationID string         `json:"operation_id"`
+	ParentID    string         `json:"parent_id,omitempty"`
+	Source      string         `json:"source"`
+	Kind        string         `json:"kind"`
+	State       string         `json:"state"`
+	Payload     map[string]any `json:"payload,omitempty"`
+}
+
 // ReliabilityPersistencePolicy controls how much reliability/evidence detail
 // is persisted with a saved assistant message. By default (StoreContent=false),
 // only minimal metadata is persisted; bounded content is stored only under an
@@ -194,6 +210,7 @@ type Message struct {
 	ConnectorID           string              `json:"connector_id,omitempty"`
 	InstructionRevisionID string              `json:"instruction_revision_id,omitempty"`
 	ToolCalls             []ToolCallRecord    `json:"tool_calls,omitempty"`
+	ActivityEvents        []ActivityEvent     `json:"activity_events,omitempty"`
 	ToolExecution         *ToolExecutionStats `json:"tool_execution,omitempty"`
 	Usage                 *TurnUsage          `json:"usage,omitempty"`
 	Reliability           *ReliabilityRecord  `json:"reliability,omitempty"`

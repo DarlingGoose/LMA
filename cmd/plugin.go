@@ -3,6 +3,7 @@ package cmd
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -215,16 +216,33 @@ func newPluginPublishCommand() *cobra.Command {
 				slug = strings.ToLower(p.ID)
 			}
 			tags, _ := cmd.Flags().GetStringSlice("tag")
+			packages := map[string]string{}
+			for _, widget := range p.Widgets {
+				if widget.View == nil {
+					continue
+				}
+				view := widget.View
+				key := view.PackageID + "/" + view.Version + "/" + view.Entry
+				asset, err := os.ReadFile(filepath.Join(filepath.Dir(absFile), "packages", filepath.FromSlash(key)))
+				if err != nil {
+					return fmt.Errorf("read widget package %s: %w", key, err)
+				}
+				packages[key] = base64.StdEncoding.EncodeToString(asset)
+			}
+			if _, err := plugins.ValidateWidgetPackageAssets(p, packages); err != nil {
+				return err
+			}
 			serverURL, token, err := resolvePluginStoreAuth(cmd)
 			if err != nil {
 				return err
 			}
 			body, _ := json.Marshal(map[string]any{
-				"slug":          slug,
-				"name":          p.DisplayName(),
-				"description":   p.Description,
-				"tags":          tags,
-				"yaml_manifest": string(rawBytes),
+				"slug":            slug,
+				"name":            p.DisplayName(),
+				"description":     p.Description,
+				"tags":            tags,
+				"yaml_manifest":   string(rawBytes),
+				"widget_packages": packages,
 			})
 			req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, serverURL+"/v1/plugins/store", bytes.NewReader(body))
 			if err != nil {
@@ -348,6 +366,9 @@ func newPluginInstallCommand() *cobra.Command {
 				}
 
 				destPath := filepath.Join(dir, p.ID+".yaml")
+				if err := plugins.InstallWidgetPackageAssets(dir, p, sp.WidgetPackages); err != nil {
+					return err
+				}
 				if err := plugins.SaveFile(destPath, p); err != nil {
 					return err
 				}

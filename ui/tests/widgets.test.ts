@@ -2,7 +2,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { chartBars, clockTime, formatWidgetValue, playbackPosition, resolveWidgetPath, safeWidgetImageUrl, widgetColumns, widgetRows } from '../app/types/widgets.ts'
 import { renderSafeMarkdown } from '../app/utils/markdown.ts'
-import { acquireWidgetSubscription, widgetSubscriptionCount } from '../app/utils/widgetSubscriptions.ts'
+import { acquireWidgetSubscription, widgetRetryDelay, widgetSubscriptionCount } from '../app/utils/widgetSubscriptions.ts'
 
 describe('generic widget content', () => {
   it('resolves scoped bindings, formats values, and bounds collections', () => {
@@ -37,6 +37,11 @@ describe('generic widget content', () => {
 })
 
 describe('shared widget subscriptions', () => {
+  it('backs off for gateway and opaque network failures', () => {
+    assert.equal(widgetRetryDelay(2, 1, 502), 60000)
+    assert.equal(widgetRetryDelay(2, 1, undefined), 60000)
+    assert.equal(widgetRetryDelay(2, 1, 404), 4000)
+  })
   it('shares and releases a subscription, including a late server response', async () => {
     let posts = 0
     let deletes = 0

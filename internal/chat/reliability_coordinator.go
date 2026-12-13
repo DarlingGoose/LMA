@@ -607,6 +607,13 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 	}
 	if corrOut.FinalReport.Retrieval != nil {
 		finishedPayload["retrieval"] = corrOut.FinalReport.Retrieval
+		ret := corrOut.FinalReport.Retrieval
+		emit("retrieval_finished", map[string]any{
+			"policy": string(ret.Policy), "eligible": ret.Eligible,
+			"rounds": ret.Rounds, "attempts": ret.Attempts,
+			"tool_calls": ret.ToolCalls, "results": ret.Results,
+			"failures": ret.Failures, "bytes_acquired": ret.BytesAcquired,
+		})
 	}
 	if corrOut.FinalReport.ToolAvailability != nil {
 		finishedPayload["tool_availability"] = corrOut.FinalReport.ToolAvailability

@@ -19,7 +19,8 @@ const state = reactive<Record<string, unknown>>({})
 const sourceStatus = reactive<Record<string, string>>({})
 const sourceErrors = reactive<Record<string, string>>({})
 const lastUpdated = reactive<Record<string, string>>({})
-const now = ref(Date.now())
+// Keep SSR and the first client render identical; start the live clock on mount.
+const now = ref(0)
 const busy = ref(false)
 const actionError = ref('')
 const actionNotice = ref('')
@@ -30,10 +31,11 @@ function widgetErrorMessage(error: unknown): string {
   if (status === 401) return 'Session expired. Sign in again.'
   if (status === 403) return 'Access to this widget was denied.'
   if (status === 404) return 'Widget route or revision was not found. Refresh the connector.'
-  if (status === 503) return 'The connector is offline. Check the device running this plugin.'
+  if (status === 502 || status === 504) return 'The widget API gateway is temporarily unavailable. Retry after the service recovers.'
+  if (status === 503) return 'The connector or widget API is temporarily unavailable.'
   // A failed HTTP request can include "[POST]" in its message. Keep the
   // server's response visible so upstream plugin failures are diagnosable.
-  if (!status && /NetworkError|Failed to fetch|<no response>/i.test(extractApiError(error).message)) return 'Cannot reach the widget API. Check your connection and retry.'
+  if (!status && /NetworkError|Failed to fetch|<no response>/i.test(extractApiError(error).message)) return 'Cannot reach the widget API. It may be temporarily unavailable.'
   return extractApiError(error).message
 }
 const params = computed(() => {
@@ -124,6 +126,7 @@ async function invoke(actionId: string, eventValue?: unknown) {
   finally { busy.value = false }
 }
 onMounted(() => {
+  now.value = Date.now()
   clock = setInterval(() => { now.value = Date.now() }, 1000)
   if (props.snapshot) for (const [id, value] of Object.entries(props.snapshot)) {
     data[id] = value.data

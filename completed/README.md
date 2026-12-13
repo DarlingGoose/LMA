@@ -2,15 +2,23 @@
 
 Move a task file here only after its acceptance criteria pass. Add a `Completion` section to that file with the implementation references and verification results. Keep the same task ID and filename so dependencies remain traceable.
 
+## Chat activity
+
+- [ACT-01 — Structured execution events and lifecycle states](ACT-01-execution-events.md)
+- [ACT-02 — Compact activity panel and grouped tool calls](ACT-02-activity-panel.md)
+
 ## Widgets
 
 - [WGT-01 — contracts and registry](WGT-01-contracts-registry.md)
 - [WGT-02 — data and action runtime](WGT-02-data-runtime.md)
 - [WGT-03 — generic renderer](WGT-03-frontend-renderer.md)
 - [WGT-04 — chat and dashboard lifecycle](WGT-04-chat-dashboard.md)
+- [WGT-05 — reference plugins and validation](WGT-05-reference-plugins-tests.md)
+- [WGT-06 — Plugin Store discovery](WGT-06-plugin-store-discovery.md)
 - [WGT-07 — user dashboards](WGT-07-user-dashboards.md)
+- [WGT-08 — sandboxed component packages](WGT-08-sandboxed-component-packages.md)
 
-WGT-05, WGT-06 and WGT-08 remain in the [active widget board](../tasks/lma-widget-tasks/README.md).
+WGT-09–11 remain in the [active widget board](../tasks/lma-widget-tasks/README.md).
 
 ## Foundation and core features
 

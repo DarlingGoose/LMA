@@ -1119,6 +1119,10 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		}
 		targetID = p.ID
 		destPath := filepath.Join(dir, p.ID+".yaml")
+		if err := plugins.InstallWidgetPackageAssets(dir, p, req.WidgetPackages); err != nil {
+			opErr = err
+			break
+		}
 		opErr = plugins.SaveFile(destPath, p)
 		reloadPlugins = opErr == nil
 

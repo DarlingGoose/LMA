@@ -852,6 +852,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	}
 
 	turnID := strings.TrimSpace(req.TurnID)
+	if len(turnID) > 64 {
+		writeErr(w, http.StatusBadRequest, "invalid_turn_id", "turn_id exceeds 64 bytes")
+		return
+	}
 	if turnID == "" {
 		turnID = uuid.NewString()
 	}
@@ -1619,6 +1623,9 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 	origSendEvent := sendEvent
 	var activityMu sync.Mutex
+	var activityLog []activityEventV1
+	var activitySeq int
+	var terminalActivity *activityEventV1
 	sendEvent = func(event string, payload map[string]any) {
 		activityMu.Lock()
 		defer activityMu.Unlock()
@@ -1626,19 +1633,18 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		if activeStream != nil {
 			activeStream.Publish(event, payload)
 		}
-		if activity, ok := makeActivityEvent(turnID, event, payload, seq+1, time.Now()); ok {
-			activityPayload := map[string]any{
-				"version": activity.Version, "event_id": activity.EventID,
-				"turn_id": activity.TurnID, "timestamp": activity.Timestamp,
-				"operation_id": activity.OperationID, "source": activity.Source,
-				"kind": activity.Kind, "state": activity.State,
+		activity, ok := activityEventV1{}, false
+		if event == "final" && terminalActivity != nil {
+			activity, ok = *terminalActivity, true
+		} else if terminalActivity == nil {
+			activity, ok = makeActivityEvent(turnID, event, payload, activitySeq+1, time.Now())
+			if ok {
+				activitySeq++
+				activityLog = append(activityLog, activity)
 			}
-			if activity.ParentID != "" {
-				activityPayload["parent_id"] = activity.ParentID
-			}
-			if activity.Payload != nil {
-				activityPayload["payload"] = activity.Payload
-			}
+		}
+		if ok {
+			activityPayload := activityEventPayload(activity)
 			origSendEvent("activity_event", activityPayload)
 			if activeStream != nil {
 				activeStream.Publish("activity_event", activityPayload)
@@ -1658,6 +1664,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		interruptWhy         string
 		emittedOutput        bool
 		toolLimitReached     bool
+		contextBudgetReached bool
 		sideEffectGuard      = routing.NewSideEffectGuard()
 		toolBudget           = NewToolCallBudget(0)
 		turnApprovedTools    = make(map[string]bool)
@@ -2057,10 +2064,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		if availableBeforeCalls < minResultTokens {
 			toolLedger.Exhausted = true
 			toolLimitReached = true
+			contextBudgetReached = true
 			continue
 		}
 		if maxCallsByContext := max(1, availableBeforeCalls/minResultTokens); len(roundToolCalls) > maxCallsByContext {
 			toolLimitReached = true
+			contextBudgetReached = true
 			roundToolCalls = roundToolCalls[:maxCallsByContext]
 		}
 		perCallInlineBudget := max(minResultTokens, availableBeforeCalls/len(roundToolCalls))
@@ -2706,6 +2715,14 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			}
 			durMS := executionDuration.Milliseconds()
 			if toolErr != nil {
+				transportStatus := "unknown"
+				var appErr *toolApplicationError
+				var routeErr *toolTransportError
+				if errors.As(toolErr, &appErr) {
+					transportStatus = "succeeded"
+				} else if errors.As(toolErr, &routeErr) {
+					transportStatus = "failed"
+				}
 				toolAvailability.RecordToolOutcome(false)
 				evidenceLedger.RecordFailedCall(reliability.FailedToolCall{
 					CallID:      callID,
@@ -2724,24 +2741,28 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					Error:       toolErr.Error(),
 				}
 				toolRecords = append(toolRecords, rec)
-				sendEvent("tool_failed", map[string]any{
-					"call_id":      callID,
-					"server_id":    spec.ServerID,
-					"tool_name":    spec.ToolName,
-					"connector_id": spec.ConnectorID,
-					"duration_ms":  durMS,
-					"error":        toolErr.Error(),
-					"rejected":     approvalDenied,
-				})
 				failureOutput := "error: " + toolErr.Error()
+				failureArtifactID := ""
 				if toolOut != "" && !unsaved && backend != nil {
 					stored, artifactID, artifactErr := compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, "failed", toolErr.Error(), toolOut, modelCtxTokens, toolResultOriginForCall(spec, tc.Function.Arguments))
 					if artifactErr != nil {
 						failureOutput += "; output storage error: " + artifactErr.Error()
 					} else if artifactID != "" {
+						failureArtifactID = artifactID
 						failureOutput += "\n" + stored
 					}
 				}
+				sendEvent("tool_failed", map[string]any{
+					"call_id":          callID,
+					"server_id":        spec.ServerID,
+					"tool_name":        spec.ToolName,
+					"connector_id":     spec.ConnectorID,
+					"duration_ms":      durMS,
+					"error":            toolErr.Error(),
+					"rejected":         approvalDenied,
+					"transport_status": transportStatus,
+					"artifact_id":      failureArtifactID,
+				})
 				inlineAllowance := min(perCallInlineBudget, toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget))
 				visibleFailure := fitVisibleToolResult(spec.ServerID, spec.ToolName, failureOutput, "", inlineAllowance, activeModel)
 				toolLedger.recordResult(toolOut, visibleFailure, true, executionDuration, activeModel)
@@ -2796,6 +2817,13 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					"connector_id": spec.ConnectorID,
 					"duration_ms":  durMS,
 					"summary":      summaryPreview,
+					"artifact_id":  artifactID,
+					"application_status": func() string {
+						if code := reportedExitCode(toolOut); code != nil && *code != 0 {
+							return "failed"
+						}
+						return "succeeded"
+					}(),
 				})
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
@@ -2879,6 +2907,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	finalUsage = fin.FinalUsage
 	toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, nil, lastCompactionBudget)
 	toolStats := toolLedger.ToolExecutionStats
+	toolLimitReached = toolLimitReached || toolLedger.Exhausted
+	budgetReason := ""
+	if toolLimitReached {
+		budgetReason = activityBudgetReason(toolStats, contextBudgetReached)
+	}
 
 	finalContent := fin.FinalContent
 	for _, block := range widgetBlocks {
@@ -2906,6 +2939,15 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		InterruptReason:       interruptWhy,
 		CreatedAt:             time.Now().UTC(),
 	}
+	activityMu.Lock()
+	plannedTerminal, _ := makeActivityEvent(turnID, "final", map[string]any{
+		"interrupted": interrupted, "tool_limit_reached": toolLimitReached, "budget_reason": budgetReason,
+	}, activitySeq+1, time.Now())
+	terminalActivity = &plannedTerminal
+	activitySeq++
+	activityLog = append(activityLog, plannedTerminal)
+	assistantMsg.ActivityEvents = normalizeActivityEvents(activityLog)
+	activityMu.Unlock()
 
 	savedMemoryCount := 0
 	savedMemoryStatus := "candidate"
@@ -2957,7 +2999,6 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		speedStats = s.Speed.Record(req.ConnectorID, req.Model, finalUsage, interrupted)
 	}
 
-	toolLimitReached = toolLimitReached || toolLedger.Exhausted
 	finalPayload := map[string]any{
 		"conversation_id":      conv.ID,
 		"persisted":            assistantPersisted,
@@ -2967,6 +3008,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		"message":              assistantMsg,
 		"interrupted":          interrupted,
 		"tool_limit_reached":   toolLimitReached,
+		"budget_reason":        budgetReason,
 		"rolling_sample_count": speedStats.RollingSampleCount,
 		"actual_route": map[string]any{
 			"connector_id": activeConnectorID,
@@ -3667,6 +3709,9 @@ func (s *Service) resolveDiscoverableMCPTools(
 	return defs, byName
 }
 
+type toolApplicationError struct{ error }
+type toolTransportError struct{ error }
+
 func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec allowedToolSpec, args map[string]any) (string, error) {
 	targetConnID := spec.ConnectorID
 	targetDeviceLabel := ""
@@ -3762,7 +3807,7 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", &toolTransportError{err}
 	}
 	var callResponse mcp.CallResponse
 	if json.Unmarshal(out.Bytes(), &callResponse) == nil && callResponse.Result.IsError {
@@ -3775,7 +3820,7 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 				break
 			}
 		}
-		return out.String(), errors.New(detail)
+		return out.String(), &toolApplicationError{errors.New(detail)}
 	}
 	if targetDeviceLabel != "" {
 		return fmt.Sprintf("[device: %s]\n%s", targetDeviceLabel, out.String()), nil

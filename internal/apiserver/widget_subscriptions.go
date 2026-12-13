@@ -60,6 +60,7 @@ type widgetPollGroup struct {
 	latest       widgetEnvelope
 	cancel       context.CancelFunc
 	dropped      uint64
+	watchers     map[chan widgetEnvelope]struct{}
 }
 
 func widgetSubscriptionID() (string, error) {
@@ -253,6 +254,18 @@ func (s *widgetRuntime) pollWidget(ctx context.Context, key string) {
 				envelope.Status = "stale"
 			}
 			current.latest = envelope
+			for watcher := range current.watchers {
+				select {
+				case watcher <- envelope:
+				default:
+					// A slow browser receives the newest sample, not an unbounded queue.
+					select {
+					case <-watcher:
+					default:
+					}
+					watcher <- envelope
+				}
+			}
 			current.history = append(current.history, envelope)
 			encoded, _ := json.Marshal(envelope)
 			current.historyBytes += len(encoded)
@@ -284,6 +297,84 @@ func (s *widgetRuntime) pollWidget(ctx context.Context, key string) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		}
+	}
+}
+
+// HandleSubscriptionEvents streams the already-authorized polling group. It
+// does not start a second connector read loop or grant access to another user.
+func (s *widgetRuntime) HandleSubscriptionEvents(w http.ResponseWriter, r *http.Request) {
+	sub, _, ok := s.subscriptionAccess(w, r)
+	if !ok {
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		widgetError(w, http.StatusInternalServerError, "streaming unavailable")
+		return
+	}
+	updates := make(chan widgetEnvelope, 1)
+	s.mu.Lock()
+	group := s.groups[sub.key]
+	if group == nil {
+		s.mu.Unlock()
+		widgetError(w, http.StatusNotFound, "subscription not found")
+		return
+	}
+	if group.watchers == nil {
+		group.watchers = make(map[chan widgetEnvelope]struct{})
+	}
+	group.watchers[updates] = struct{}{}
+	initial := group.latest
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if group := s.groups[sub.key]; group != nil {
+			delete(group.watchers, updates)
+		}
+		s.mu.Unlock()
+	}()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	write := func(envelope widgetEnvelope) bool {
+		payload, err := json.Marshal(envelope)
+		if err != nil || len(payload) > 32<<10 {
+			return false
+		}
+		if _, err = fmt.Fprintf(w, "id: %d\nevent: snapshot\ndata: %s\n\n", envelope.Sequence, payload); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+	if !write(initial) {
+		return
+	}
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case envelope := <-updates:
+			if !write(envelope) {
+				return
+			}
+		case <-heartbeat.C:
+			check := httptest.NewRecorder()
+			if _, _, ok := s.subscriptionAccess(check, r); !ok {
+				return
+			}
+			s.mu.Lock()
+			if current := s.subs[sub.id]; current != nil {
+				current.lastSeen = time.Now()
+			}
+			s.mu.Unlock()
+			if _, err := io.WriteString(w, ": heartbeat\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
 		}
 	}
 }

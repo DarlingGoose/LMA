@@ -11,6 +11,7 @@ interface StorePluginItem {
   kind: 'mcp' | 'command' | 'skill'
   tags: string[]
   yaml_manifest?: string
+  widget_packages?: Record<string, string>
   manifest_sha256: string
   author_user_id: string
   author_username: string
@@ -348,6 +349,8 @@ const pubDescription = ref('')
 const pubSummary = ref('')
 const pubPreviewImage = ref('')
 const pubWidgetPreviews = ref('{}')
+const pubWidgetPackageKey = ref('')
+const pubWidgetPackageData = ref('')
 const pubTagsText = ref('')
 const pubYAML = ref(`version: 1
 id: my-tool
@@ -368,7 +371,7 @@ tools:
         default: "world"
 `)
 
-watch([pubSlug, pubDescription, pubSummary, pubPreviewImage, pubWidgetPreviews, pubYAML], () => {
+watch([pubSlug, pubDescription, pubSummary, pubPreviewImage, pubWidgetPreviews, pubWidgetPackageKey, pubWidgetPackageData, pubYAML], () => {
   if (verifyReport.value) {
     verifyReport.value = null
   }
@@ -379,6 +382,25 @@ async function onPreviewImageSelected(event: Event) {
   if (!file) { pubPreviewImage.value = ''; return }
   if (file.size > 256 * 1024) { toast.add({ title: 'Preview image exceeds 256 KiB', color: 'warning' }); return }
   pubPreviewImage.value = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result ?? '')); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file) })
+}
+
+async function onWidgetPackageSelected(event: Event) {
+  const file = (event.target as HTMLInputElement).files?.[0]
+  if (!file) { pubWidgetPackageData.value = ''; return }
+  if (file.size > 256 * 1024) { toast.add({ title: 'Widget package exceeds 256 KiB', color: 'warning' }); return }
+  pubWidgetPackageData.value = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? '').split(',')[1] || '')
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+}
+
+function widgetPackageUpload(): Record<string, string> {
+  if (!pubWidgetPackageData.value) return {}
+  const key = pubWidgetPackageKey.value.trim()
+  if (!/^[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.html$/.test(key)) throw new Error('Enter package ID/version/entry.html matching the manifest view')
+  return { [key]: pubWidgetPackageData.value }
 }
 
 function parsedWidgetPreviews(): Record<string, Record<string, unknown>> {
@@ -462,6 +484,7 @@ async function verifyPublishManifest() {
         summary: pubSummary.value.trim(),
         preview_image: pubPreviewImage.value,
         widget_previews: parsedWidgetPreviews(),
+        widget_packages: widgetPackageUpload(),
         yaml_manifest: pubYAML.value,
       },
     })
@@ -598,6 +621,7 @@ async function publishPlugin() {
         summary: pubSummary.value.trim(),
         preview_image: pubPreviewImage.value,
         widget_previews: parsedWidgetPreviews(),
+        widget_packages: widgetPackageUpload(),
         tags,
         yaml_manifest: pubYAML.value,
         verified_sha256: verifyReport.value?.manifest_sha256 || undefined,
@@ -612,6 +636,8 @@ async function publishPlugin() {
     pubSummary.value = ''
     pubPreviewImage.value = ''
     pubWidgetPreviews.value = '{}'
+    pubWidgetPackageKey.value = ''
+    pubWidgetPackageData.value = ''
     pubTagsText.value = ''
     await loadStore()
   } catch (e) {
@@ -1329,8 +1355,8 @@ onMounted(() => {
 
           <div v-if="inspectedPlugin.widgets?.some(widget => widget.definition.view)" class="rounded-lg border border-warning bg-warning/5 p-3 text-xs">
             <p class="font-semibold">Custom widget packages requested by this plugin</p>
-            <p v-for="widget in inspectedPlugin.widgets.filter(item => item.definition.view)" :key="widget.id">{{ widget.name }}: {{ widget.definition.view?.package_id }} {{ widget.definition.view?.version }} from the selected connector · {{ widget.definition.view?.capabilities?.join(', ') || 'parameters only' }}</p>
-            <p class="mt-1">Package assets run in a sandboxed frame when installed on the connector. You can switch each widget to its standard view.</p>
+            <p v-for="widget in inspectedPlugin.widgets.filter(item => item.definition.view)" :key="widget.id">{{ widget.name }}: {{ widget.definition.view?.package_id }} {{ widget.definition.view?.version }} · {{ widget.definition.view?.capabilities?.join(', ') || 'parameters only' }}</p>
+            <p class="mt-1">{{ Object.keys(inspectedPlugin.widget_packages ?? {}).length }} verified package file(s) from @{{ inspectedPlugin.author_username }} will be installed on the selected connector. Custom views start disabled; enable one from its widget header after install.</p>
           </div>
           <label class="flex items-start gap-2 rounded-lg border border-muted bg-muted/30 p-3 cursor-pointer">
             <input v-model="reviewedConfirmed" type="checkbox" class="mt-0.5 rounded border-default">
@@ -1530,6 +1556,10 @@ onMounted(() => {
 
           <UFormField label="Widget sample data (JSON)" hint='Optional: {"widget-id":{"source-id":{"value":42}}}. Public sample data, never live connector data.'>
             <UTextarea v-model="pubWidgetPreviews" :rows="3" class="w-full font-mono text-[11px]" />
+          </UFormField>
+
+          <UFormField label="Custom widget package" hint="For a view entry, enter package_id/version/entry.html and upload the matching self-contained HTML file (256 KiB max).">
+            <div class="space-y-2"><UInput v-model="pubWidgetPackageKey" placeholder="cider/1.0.0/player.html" size="sm" class="w-full" /><input type="file" accept=".html,text/html" class="block w-full text-xs" @change="onWidgetPackageSelected"></div>
           </UFormField>
 
           <!-- Pre-publish verification panel -->
