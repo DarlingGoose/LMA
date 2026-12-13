@@ -113,6 +113,11 @@ func validatePluginWidgets(p Plugin) error {
 		if len(w.Sources) > 8 || len(w.Actions) > 16 || len(w.Parameters) > 16 {
 			return fmt.Errorf("widget %q exceeds source, action, or parameter limit", w.ID)
 		}
+		for name, spec := range w.Parameters {
+			if err := validateParamSpec(spec); err != nil {
+				return fmt.Errorf("widget %q parameter %q: %w", w.ID, name, err)
+			}
+		}
 		sources := map[string]bool{}
 		for _, s := range w.Sources {
 			if !reToolName.MatchString(s.ID) || sources[s.ID] {
@@ -498,70 +503,36 @@ func ValidateWidgetParameters(def WidgetDefinition, provided map[string]any) (ma
 	}
 	out := make(map[string]any, len(def.Parameters))
 	for key, spec := range def.Parameters {
-		value, ok := provided[key]
-		if !ok || value == nil {
-			if spec.Default == "" {
-				if spec.Required {
-					return nil, fmt.Errorf("widget parameter %q is required", key)
-				}
-				continue
-			}
-			value = spec.Default
+		raw := provided[key]
+		if raw == nil && !spec.Required && spec.Default == "" {
+			continue
 		}
-		switch spec.Type {
-		case "string":
-			text, valid := value.(string)
-			if !valid || len(text) > 512 || (spec.MaxLength > 0 && len(text) > spec.MaxLength) {
-				return nil, fmt.Errorf("invalid widget parameter %q", key)
+		if (spec.Type == "" || strings.EqualFold(spec.Type, "string")) && raw != nil {
+			if _, ok := raw.(string); !ok {
+				return nil, fmt.Errorf("invalid widget parameter %q: expected string", key)
 			}
-			if len(spec.Enum) > 0 {
-				found := false
-				for _, allowed := range spec.Enum {
-					if text == allowed {
-						found = true
-						break
-					}
-				}
-				if !found {
-					return nil, fmt.Errorf("invalid widget parameter %q", key)
-				}
-			}
-			out[key] = text
+		}
+		value, err := validateParamValue(key, spec, raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid widget parameter %q: %w", key, err)
+		}
+		switch strings.ToLower(strings.TrimSpace(spec.Type)) {
 		case "integer":
-			var number float64
-			switch v := value.(type) {
-			case float64:
-				number = v
-			case int:
-				number = float64(v)
-			case string:
-				parsed, err := strconv.ParseFloat(v, 64)
-				if err != nil {
-					return nil, fmt.Errorf("invalid widget parameter %q", key)
-				}
-				number = parsed
-			default:
-				return nil, fmt.Errorf("invalid widget parameter %q", key)
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid widget parameter %q: %w", key, err)
 			}
-			if math.IsNaN(number) || math.IsInf(number, 0) || math.Trunc(number) != number || (spec.Minimum != nil && number < *spec.Minimum) {
-				return nil, fmt.Errorf("invalid widget parameter %q", key)
+			out[key] = n
+		case "number":
+			n, err := strconv.ParseFloat(value, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid widget parameter %q: %w", key, err)
 			}
-			out[key] = int64(number)
+			out[key] = n
 		case "boolean":
-			if text, ok := value.(string); ok {
-				parsed, err := strconv.ParseBool(text)
-				if err != nil {
-					return nil, fmt.Errorf("invalid widget parameter %q", key)
-				}
-				value = parsed
-			}
-			boolean, valid := value.(bool)
-			if !valid {
-				return nil, fmt.Errorf("invalid widget parameter %q", key)
-			}
-			out[key] = boolean
+			out[key] = value == "true"
 		default:
-			return nil, fmt.Errorf("invalid widget parameter type %q", spec.Type)
+			out[key] = value
 		}
 	}
 	return out, nil

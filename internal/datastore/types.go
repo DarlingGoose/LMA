@@ -261,6 +261,9 @@ type ToolOutputArtifact struct {
 	ProjectID      string    `json:"project_id"`
 	ConversationID string    `json:"conversation_id"`
 	CallID         string    `json:"call_id"`
+	ConnectorID    string    `json:"connector_id,omitempty"`
+	ServerID       string    `json:"server_id,omitempty"`
+	ToolName       string    `json:"tool_name,omitempty"`
 	Content        string    `json:"content"`
 	Status         string    `json:"status"`
 	ExitCode       *int      `json:"exit_code,omitempty"`

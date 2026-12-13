@@ -31,7 +31,9 @@ function widgetErrorMessage(error: unknown): string {
   if (status === 403) return 'Access to this widget was denied.'
   if (status === 404) return 'Widget route or revision was not found. Refresh the connector.'
   if (status === 503) return 'The connector is offline. Check the device running this plugin.'
-  if (!status && /NetworkError|Failed to fetch|<no response>|\[(?:GET|POST|DELETE)\]/i.test(extractApiError(error).message)) return 'Cannot reach the widget API. Check your connection and retry.'
+  // A failed HTTP request can include "[POST]" in its message. Keep the
+  // server's response visible so upstream plugin failures are diagnosable.
+  if (!status && /NetworkError|Failed to fetch|<no response>/i.test(extractApiError(error).message)) return 'Cannot reach the widget API. Check your connection and retry.'
   return extractApiError(error).message
 }
 const params = computed(() => {

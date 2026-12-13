@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/datastore"
@@ -44,6 +45,7 @@ func parseMemoryExtractorSetting(raw string) (preferLoaded bool, fallbackModel s
 const (
 	ToolSearchHistory    = "lma_chat__search_history"
 	ToolReadConversation = "lma_chat__read_conversation"
+	ToolReadToolResult   = "lma_chat__read_tool_result"
 	ToolMemorySearch     = "lma_memory__search"
 	ToolMemorySave       = "lma_memory__remember"
 	ToolMemoryForget     = "lma_memory__forget"
@@ -61,6 +63,24 @@ func registerBuiltInMemoryAndHistoryTools(
 		toolMap = make(map[string]allowedToolSpec)
 	}
 	if allowHistory {
+		toolMap[ToolReadToolResult] = allowedToolSpec{ServerID: "lma_chat", ToolName: "read_tool_result"}
+		ollamaTools = append(ollamaTools, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        ToolReadToolResult,
+				"description": "Read a bounded chunk of an original tool result artifact from this conversation. Use the artifact ID in a tool receipt; offset and limit are byte counts.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"artifact_id": map[string]any{"type": "string", "description": "Artifact ID from a tool result receipt"},
+						"path":        map[string]any{"type": "string", "description": "Optional JSON path, e.g. $.result.content[0].text or $.results.songs.data"},
+						"offset":      map[string]any{"type": "integer", "description": "Byte offset for text, record offset for a JSON array; default 0"},
+						"limit":       map[string]any{"type": "integer", "description": "Maximum bytes for text (1-8192), records for JSON arrays (1-100); default 4096 or 10"},
+					},
+					"required": []string{"artifact_id"},
+				},
+			},
+		})
 		toolMap[ToolSearchHistory] = allowedToolSpec{ServerID: "lma_chat", ToolName: "search_history"}
 		ollamaTools = append(ollamaTools, map[string]any{
 			"type": "function",
@@ -160,6 +180,57 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 	}
 
 	switch spec.ServerID + "__" + spec.ToolName {
+	case ToolReadToolResult:
+		artifactID, _ := args["artifact_id"].(string)
+		artifactID = strings.TrimSpace(strings.TrimPrefix(artifactID, "tool-output-artifact:"))
+		if artifactID == "" {
+			return "", true, errors.New("artifact_id is required")
+		}
+		conversation, err := backend.GetConversation(ctx, projID, convID)
+		if err != nil || (conversation.OwnerUserID != "" && conversation.OwnerUserID != userID) {
+			return "", true, datastore.ErrNotFound
+		}
+		store, ok := backend.(datastore.ToolOutputArtifacts)
+		if !ok {
+			return "", true, errors.New("tool result artifacts are unavailable for this conversation")
+		}
+		artifact, err := store.GetToolOutput(ctx, projID, convID, artifactID)
+		if err != nil {
+			return "", true, fmt.Errorf("tool result artifact is unavailable in this conversation: %w", err)
+		}
+		if err := s.authorizeToolResultArtifact(ctx, userID, artifact); err != nil {
+			return "", true, artifactAccessError(err)
+		}
+		if path, _ := args["path"].(string); path != "" {
+			result, err := selectToolResultJSON(artifact, path, args)
+			return result, true, err
+		}
+		offset, limit := 0, 4096
+		if raw, ok := args["offset"].(float64); ok {
+			offset = int(raw)
+		}
+		if raw, ok := args["limit"].(float64); ok {
+			limit = int(raw)
+		}
+		if offset < 0 || offset > len(artifact.Content) || limit < 1 || limit > 8192 {
+			return "", true, errors.New("offset or limit is outside the tool result bounds")
+		}
+		if offset < len(artifact.Content) && !utf8.RuneStart(artifact.Content[offset]) {
+			return "", true, errors.New("offset must start at a UTF-8 character boundary")
+		}
+		end := min(len(artifact.Content), offset+limit)
+		for end < len(artifact.Content) && end > offset && !utf8.RuneStart(artifact.Content[end]) {
+			end--
+		}
+		if end == offset && offset < len(artifact.Content) {
+			return "", true, errors.New("limit is too small for the next UTF-8 character")
+		}
+		body, _ := json.Marshal(map[string]any{
+			"artifact_id": artifact.ID, "status": artifact.Status,
+			"offset": offset, "next_offset": end, "total_bytes": len(artifact.Content),
+			"has_more": end < len(artifact.Content), "content": artifact.Content[offset:end],
+		})
+		return string(body), true, nil
 	case ToolSearchHistory:
 		query, _ := args["query"].(string)
 		query = strings.TrimSpace(query)

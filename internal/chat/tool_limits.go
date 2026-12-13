@@ -199,3 +199,27 @@ func fitToolText(raw string, tokens int, model string) string {
 	}
 	return strings.TrimSpace(string(runes[:lo])) + marker
 }
+
+// Keep a usable artifact ID whenever a preview must be dropped to fit the
+// remaining context. A partial UUID is worse than no preview.
+func fitArtifactReceipt(receipt, artifactID string, tokens int, model string) string {
+	counter := compaction.DefaultCounters.ForModel(model)
+	if counter.Count(receipt) <= tokens {
+		return receipt
+	}
+	base := "Tool output stored as artifact " + artifactID + ". Read with lma_chat__read_tool_result using artifact_id=" + artifactID + "."
+	minimal := "Artifact " + artifactID + "; use lma_chat__read_tool_result."
+	if counter.Count(base) > tokens {
+		if counter.Count(minimal) <= tokens {
+			return minimal
+		}
+		return ""
+	}
+	if idx := strings.Index(receipt, " Preview: "); idx >= 0 {
+		withoutPreview := receipt[:idx]
+		if counter.Count(withoutPreview) <= tokens {
+			return withoutPreview
+		}
+	}
+	return base
+}

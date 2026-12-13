@@ -13,26 +13,29 @@ export function useWidgetDashboard() {
     error.value = ''
     dashboard.value = { project_id: projectId, widgets: [] }
     try {
-      dashboard.value = await api.request<DashboardPayload>('/v1/widgets/dashboard', { query: { project_id: projectId } })
-    } catch (reason) { error.value = extractApiError(reason).message }
-    finally { loading.value = false }
+      const result = await api.request<DashboardPayload>('/v1/widgets/dashboard', { query: { project_id: projectId } })
+      if (dashboard.value.project_id === projectId) dashboard.value = result
+    } catch (reason) { if (dashboard.value.project_id === projectId) error.value = extractApiError(reason).message }
+    finally { if (dashboard.value.project_id === projectId) loading.value = false }
   }
   async function save(widgets: DashboardWidget[]) {
     if (!dashboard.value.project_id) throw new Error('Choose a project first')
+    const projectId = dashboard.value.project_id
     const previous = dashboard.value.widgets
     dashboard.value = { ...dashboard.value, widgets }
     error.value = ''
     try {
-      dashboard.value = await api.request<DashboardPayload>('/v1/widgets/dashboard', { method: 'PUT', body: { project_id: dashboard.value.project_id, widgets: dashboard.value.widgets } })
+      const result = await api.request<DashboardPayload>('/v1/widgets/dashboard', { method: 'PUT', body: { project_id: projectId, widgets } })
+      if (dashboard.value.project_id === projectId) dashboard.value = result
     } catch (reason) {
-      dashboard.value = { ...dashboard.value, widgets: previous }
-      error.value = extractApiError(reason).message
+      if (dashboard.value.project_id === projectId) { dashboard.value = { ...dashboard.value, widgets: previous }; error.value = extractApiError(reason).message }
       throw reason
     }
   }
   async function pin(block: WidgetBlock, projectId: string) {
     await load(projectId)
     if (error.value) throw new Error(error.value)
+    if (dashboard.value.project_id !== projectId) throw new Error('The active project changed. Choose a dashboard again.')
     const instance: WidgetBlock = { ...block, instance_id: crypto.randomUUID(), snapshot: undefined }
     await save([...dashboard.value.widgets, { block: instance, size: 'normal' }])
   }

@@ -16,12 +16,12 @@ func TestExtractHeuristicMemoryCandidates(t *testing.T) {
 
 func TestRegisterBuiltInMemoryAndHistoryTools(t *testing.T) {
 	tools, toolMap := registerBuiltInMemoryAndHistoryTools(nil, nil, true, false)
-	if len(tools) != 2 || toolMap[ToolSearchHistory].ToolName != "search_history" || toolMap[ToolReadConversation].ToolName != "read_conversation" {
-		t.Fatalf("expected 2 history tools when memory_opt_in=false, got %d tools", len(tools))
+	if len(tools) != 3 || toolMap[ToolSearchHistory].ToolName != "search_history" || toolMap[ToolReadConversation].ToolName != "read_conversation" || toolMap[ToolReadToolResult].ToolName != "read_tool_result" {
+		t.Fatalf("expected 3 history/result tools when memory_opt_in=false, got %d tools", len(tools))
 	}
 	tools2, toolMap2 := registerBuiltInMemoryAndHistoryTools(nil, nil, true, true)
-	if len(tools2) != 5 || toolMap2[ToolMemorySave].ToolName != "remember" || toolMap2[ToolMemorySearch].ToolName != "search" || toolMap2[ToolMemoryForget].ToolName != "forget" {
-		t.Fatalf("expected 5 tools when memory_opt_in=true, got %d", len(tools2))
+	if len(tools2) != 6 || toolMap2[ToolMemorySave].ToolName != "remember" || toolMap2[ToolMemorySearch].ToolName != "search" || toolMap2[ToolMemoryForget].ToolName != "forget" {
+		t.Fatalf("expected 6 tools when memory_opt_in=true, got %d", len(tools2))
 	}
 }
 

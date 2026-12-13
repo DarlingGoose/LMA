@@ -131,6 +131,9 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			project_id CHAR(36) NOT NULL,
 			conversation_id CHAR(36) NOT NULL,
 			call_id VARCHAR(128) NOT NULL,
+			connector_id VARCHAR(128) NOT NULL DEFAULT '',
+			server_id VARCHAR(128) NOT NULL DEFAULT '',
+			tool_name VARCHAR(128) NOT NULL DEFAULT '',
 			content LONGTEXT NOT NULL,
 			status VARCHAR(32) NOT NULL,
 			exit_code INT NULL,
@@ -186,6 +189,9 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE lma_chat_conversations ADD COLUMN IF NOT EXISTS compaction_policy_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_conversations ADD COLUMN IF NOT EXISTS tool_budget_policy_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_checkpoints ADD COLUMN IF NOT EXISTS metadata_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_tool_outputs ADD COLUMN IF NOT EXISTS connector_id VARCHAR(128) NOT NULL DEFAULT ''`,
+		`ALTER TABLE lma_chat_tool_outputs ADD COLUMN IF NOT EXISTS server_id VARCHAR(128) NOT NULL DEFAULT ''`,
+		`ALTER TABLE lma_chat_tool_outputs ADD COLUMN IF NOT EXISTS tool_name VARCHAR(128) NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS lma_chat_checkpoint_heads (
 			conversation_id CHAR(36) PRIMARY KEY,
 			project_id CHAR(36) NOT NULL,
@@ -707,7 +713,7 @@ func (s HostedStore) SaveToolOutput(ctx context.Context, output ToolOutputArtifa
 	if output.ExitCode != nil {
 		exit = *output.ExitCode
 	}
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO lma_chat_tool_outputs (id, project_id, conversation_id, call_id, content, status, exit_code, error_text, created_at) VALUES (?,?,?,?,?,?,?,?,?)`, output.ID, output.ProjectID, output.ConversationID, output.CallID, output.Content, output.Status, exit, output.Error, output.CreatedAt)
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO lma_chat_tool_outputs (id, project_id, conversation_id, call_id, connector_id, server_id, tool_name, content, status, exit_code, error_text, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, output.ID, output.ProjectID, output.ConversationID, output.CallID, output.ConnectorID, output.ServerID, output.ToolName, output.Content, output.Status, exit, output.Error, output.CreatedAt)
 	if err != nil {
 		return ToolOutputArtifact{}, err
 	}
@@ -717,7 +723,7 @@ func (s HostedStore) SaveToolOutput(ctx context.Context, output ToolOutputArtifa
 func (s HostedStore) GetToolOutput(ctx context.Context, projectID, convID, artifactID string) (ToolOutputArtifact, error) {
 	var out ToolOutputArtifact
 	var exit sql.NullInt64
-	err := s.DB.QueryRowContext(ctx, `SELECT id, project_id, conversation_id, call_id, content, status, exit_code, error_text, created_at FROM lma_chat_tool_outputs WHERE id=? AND project_id=? AND conversation_id=?`, artifactID, projectID, convID).Scan(&out.ID, &out.ProjectID, &out.ConversationID, &out.CallID, &out.Content, &out.Status, &exit, &out.Error, &out.CreatedAt)
+	err := s.DB.QueryRowContext(ctx, `SELECT id, project_id, conversation_id, call_id, connector_id, server_id, tool_name, content, status, exit_code, error_text, created_at FROM lma_chat_tool_outputs WHERE id=? AND project_id=? AND conversation_id=?`, artifactID, projectID, convID).Scan(&out.ID, &out.ProjectID, &out.ConversationID, &out.CallID, &out.ConnectorID, &out.ServerID, &out.ToolName, &out.Content, &out.Status, &exit, &out.Error, &out.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ToolOutputArtifact{}, ErrNotFound
 	}
