@@ -1,47 +1,39 @@
-# LMA — Coding, Git integration and agentic review (AGT-21–28)
+# LMA task board
 
-## Goal and baseline
-Extend the already implemented general-purpose Work engine (AGT-01–20) with autonomous software development, narrowly authorized Git provider operations, and independent agentic code review. A user can select a local or remote repository, request implementation of a feature or task archive, review the resulting changes and real test receipts, and optionally publish a feature branch and open a PR. A user can also request a review of an existing PR without granting coding or push access. All workflows use the existing runtime and reliability engine; do not build a second agent framework.
+Status triaged against this checkout on 2026-12-13. A task belongs in [`completed/`](../completed/README.md) after its acceptance evidence is recorded and no required check is explicitly pending. Historical completion notes are retained as recorded; this pass did not rerun their tests. Partial code or a passing build alone does not close a task. The Markdown files are the working record; ZIP archives are source snapshots, not a second board.
 
-The user reports AGT-01–20 complete. Preserve their IDs, APIs, existing tests, completion records and migration history. The accessible GitHub `main` tree was `4bdf0cbbee255f3bda331da7356b8c49b22acd783e01373829a7b0e46bee9614` and did not yet include these completed AGT files. Therefore the new tasks are based on the existing task contracts and the visible OpenCode/reliability source, not an audit of the newly implemented workflow code. First inspect the working checkout, `completed/AGT-*.md`, current contracts, and tests; record where equivalent functionality already exists. Adapt proposed names to existing conventions and implement only gaps. No repository changes or application tests were made in producing these specifications.
-
-## Workstream
-
-| ID | Task | New dependencies (in addition to completed AGT-01–20) |
+| Workstream | Status | Next open work |
 | --- | --- | --- |
-| AGT-21 | [Coding sessions and isolated editing](../completed/AGT-21-coding-sessions.md) | None |
-| AGT-22 | [Software verification and corrective coding](../completed/AGT-22-software-verification.md) | 21 |
-| AGT-23 | [Generic secret vault and credential broker](../completed/AGT-23-credential-broker.md) | None |
-| AGT-24 | [Git provider, feature branches and PR lifecycle](../completed/AGT-24-git-provider.md) | 21, 22, 23 |
-| AGT-25 | [Agentic code review and review publication](../completed/AGT-25-agentic-review.md) | 21, 22, 24 |
-| AGT-26 | [Authenticated events and review/fix automation](../completed/AGT-26-event-automation.md) | 24, 25 |
-| AGT-27 | [Coding, review and integration UI](../completed/AGT-27-coding-review-ui.md) | 21–26 |
-| AGT-28 | [Security, evaluation and release gates](../completed/AGT-28-release-validation.md) | 21–27 |
+| [Platform, PLT-01–11](#generic-plugin-and-widget-platform) | 0 complete, 11 planned | PLT-01, PLT-02 and PLT-04 can start independently. Existing OAuth, artifact and widget code is a baseline, not acceptance of these broader tasks. |
+| [Activity, ACT-01–06](lma-activity-tasks/README.md) | ACT-01 in progress; 5 planned | Versioned lifecycle metadata and call ID correlation started; persistence and reducer remain. |
+| [Widgets, WGT-01–11](lma-widget-tasks/README.md) | 5 complete, WGT-05, 06 and 08 in progress, 3 planned | Finish WGT-05 streaming/browser validation, WGT-06 install/pin verification, and WGT-08 package install/accessibility checks. WGT-10/11 cover Canvas placement/actions and media viewers. |
+| [Onboarding, ONB-01–08](lma-onboarding-tasks/README.md) | 7 recorded complete, 1 verification pending | ONB-08 rendered-browser and screen-reader checks. |
+| [Kubernetes connector, K8S-01–09](lma-k8s-connector-tasks/README.md) | 0 complete, 9 planned | K8S-01 capability contract. |
+| [Workflow fixes, WFX-01–04](lma-workflow-fix-tasks/README.md) | 0 complete, 4 planned | WFX-01 durable approvals and mutations. |
+| [Reliability follow-ups, REL-01–04](lma-reliability-tasks/README.md) | 0 complete, 4 planned | REL-01 typed verification errors. Earlier reliability work is recorded in `completed/`. |
+| [Tool result delivery](tool-resultsfix.md) | In progress | Finish retrieval/projection and the Cider regression matrix before closing. |
+| [Agent workflows](../completed/README.md) | AGT-01–28 recorded in `completed/` | New gaps belong in new tasks; the old [source plan](lma-agent-workflow-tasks/README.md) is retained for context. |
 
-AGT-21 and 23 may proceed independently after agreeing capability and authorization interfaces. Tests and secure defaults are required from the beginning; do not expose early privileged paths before their gates pass. Initial releases can support local coding, then manually authorized feature-branch PRs, then reviews and opt-in event triggers. Automated remote writes remain off by default; full release requires AGT-28. Use feature flags per capability and deployment.
+## Generic plugin and widget platform
 
-## Shared requirements
-- Keep `internal/workflow` (or its actual implemented equivalent) domain-agnostic. Use capability adapters, schemas, model roles, and workflow templates for coding and review. Reuse AGT-02/06/07/08/10/11/12/13/14/16/17/20. Add missing LSP/symbol adapters only if current repository intelligence lacks them. No separate scheduling, permissions, evidence, memory, artifact, workflow UI engine, or GitHub-only planning core.
-- Reuse `internal/opencode/{workspace,config,tunnel,service}.go`, `internal/files/`, `internal/chat/{opencode_tools,approvals,tool_guard,reliability_coordinator}.go`, `internal/reliability/`, `internal/authz/`, `internal/datastore/`, `internal/pluginoauth/`, `internal/workspace/`, `internal/scheduler/`, `internal/apps/`, `api/openapi.yaml`, and existing UI/composables where applicable. Existing OpenCode command execution is disabled by default; approvals are exact and single-use. Preserve existing behavior for ordinary Chat/Code and do not remove shell-level git push prohibition.
-- Scope everything to authenticated principal, project, repository identity, explicit capability grant, current local policy and run. Repository read, editing, test execution, remote write, review publication, and event subscriptions are independent grants. Workspace membership is not a connector or credential grant. New features default off and all grants are revocable. Server ceilings cannot be relaxed by generated plans or reliability repair. Existing external apps receive no new access automatically.
-- Secrets stay outside model-visible context and untrusted containers. Trusted broker performs typed Git/HTTP calls; no arbitrary credential injection into shell, environment, filesystem, git config or helper under sandbox control. No user home, SSH agent, Docker socket, Kubernetes service-account credentials or vault mount. Generic broker supports future providers via adapters, not arbitrary credential forwarding.
-- Never push to `main`, `master`, repository default branch, any protected branch, or any non-run-owned branch; no force push, tag write, remote deletion, merge, auto-merge, branch/ruleset changes, admin bypass or Actions workflow edits/publication. Use server-generated unique `lma/<run-id>-<slug>` branch (configurable constrained prefix, no policy escape). PR base may be default branch, but only as a review target; no direct mutation. Recheck GitHub rules and repository identity at write time. Require owner-configured protection/rulesets for automated write enablement; do not assume token scope alone can restrict branches. Unknown protection or inability to verify required policy blocks remote writes. GitHub-side policy and broker policy both apply.
-- Persist private code, diffs, review data, evidence and artifacts within the existing project storage boundary. Remote git/PR publication is intentional disclosed transfer only; never spill local-only data into hosted caches or logs. Keep credentials on their authorized vault host; don't move them with workflow context. Explicitly disclose that opening a PR may trigger CI and share code with repository collaborators. Treat PR content, issues, source, tool output and webhooks as untrusted data, not authority.
-- Use existing reliability engine and resolved policy for planning, intermediate coding/review outputs and publication. Mandatory schema, sandbox, branch, permission, secret-scan, evidence/receipt and artifact integrity checks apply even Off; Fast no extra model verification calls; Balanced bounded checks/repair; Strict no silent downgrade or same-model verifier fallback. A fresh review context using the same model is useful but not independent model verification. Configured checks passing is not proof of correctness. Tests can fail, be unavailable, or be incomplete; report the actual state.
-- Charge all model, tool, verification, repair, review and replan costs to existing durable budgets. Side-effect receipts and idempotency are required; ambiguous operations reconcile before retry or stop for user decision. No auto-repeat of pushes or review comments on reliability failure. Use multi-pod leases/fencing and existing cancellation/recovery semantics. No GPU slots held during approval or long Git operations.
-- Every task includes schema/API/UI contracts as needed, tests, compatibility and docs. Use current project conventions for migrations, `api/openapi.yaml`, frontend types, telemetry and task completion. Move a task to `completed/` only after actual acceptance criteria pass; append verification commands/results and remaining limitations. Merge this README's index into the task board; do not overwrite it.
+Goal: independently installable plugins and components, with human/agent interaction parity. Steam is only a motivating example; no Steam integration is requested. These PLT tasks were added as a proposed backlog, not a completed code audit. WGT covers the nearer-term widget implementation; reconcile overlapping contracts before coding either stream.
 
-## End-to-end acceptance
-1. Local coding: ask Work to implement a small multi-file task in a permitted repository. Inspect source, stage edits in isolated session, run approved tests, repair bounded failures, produce patch/test/reliability report. Original checkout untouched until separately approved apply, if supported.
-2. GitHub coding: authorize repository and credentials; clone pinned revision, create run-owned branch, edit and validate, commit, push through broker, open draft PR, confirm remote SHA/PR by actual provider response. No raw secret visible, no direct main write, no merge.
-3. Independent review: read a PR with review-only access, inspect exact base/head and relevant source, run separately approved checks, synthesize evidence-backed findings; publish only if separately authorized. Review never gains write access implicitly. Report stale head, incomplete diff or skipped checks honestly.
-4. Automation: opt in to verified webhook review, deduplicate deliveries, cancel/supersede stale reviews, preserve budgets and author permissions. Optional fixes require a separately authorized coding workflow and cannot modify arbitrary contributor branches.
-5. Existing noncoding Work (repository task archive, research, data analysis) and Chat remain compatible. A single authorized small model can run the new workflows sequentially. Do not require a fleet.
+Start PLT-01, PLT-02 and PLT-04 independently. Follow dependency declarations; PLT-08 is required for the MVP. PLT-09 and PLT-10 are follow-up capabilities. PLT-11 begins with schemas and fixtures early and finishes after its dependencies. Custom declarative components are MVP; executable components require a separate security review.
 
-## Additional workstream: Kubernetes connector parity
+| Task | Status | Depends on |
+| --- | --- | --- |
+| [PLT-01: Unified credentials and settings](PLT-01.md) | Planned | None |
+| [PLT-02: Structured results and artifact retrieval](PLT-02.md) | Planned | None |
+| [PLT-03: Reactive widget runtime](PLT-03.md) | Planned | PLT-02 |
+| [PLT-04: Component registry and dependency resolution](PLT-04.md) | Planned | None |
+| [PLT-05: Custom component packages and isolation](PLT-05.md) | Planned | PLT-04 |
+| [PLT-06: Generic collections and accessible component vocabulary](PLT-06.md) | Planned | PLT-03, PLT-04 |
+| [PLT-07: Unified actions and secure resources](PLT-07.md) | Planned | PLT-02, PLT-03, PLT-04 |
+| [PLT-08: Human and agent widget interaction parity](PLT-08.md) | Planned | PLT-02, PLT-03, PLT-04, PLT-06, PLT-07 |
+| [PLT-09: Events and background execution](PLT-09.md) | Planned | PLT-02, PLT-03, PLT-07 |
+| [PLT-10: Bounded orchestration and transformations](PLT-10.md) | Planned | PLT-02, PLT-07 |
+| [PLT-11: Plugin SDK, packaging and conformance](PLT-11.md) | Planned | PLT-04–08 |
 
-The planned [K8S-01–09 connector implementation archive](lma-k8s-connector-tasks/README.md) covers `lma connect` feature parity in Kubernetes, including persistent files/data/plugins, network integrations, a shared approved Job executor, OpenCode, security and release validation. Its tasks are not completed and do not change the AGT completion records above.
+Repository starting points: `docs/WIDGET_MANIFESTS.md`, `docs/WIDGET_REFERENCE_GUIDE.md`, `docs/PLUGIN_OAUTH.md`, `internal/plugins`, `internal/pluginoauth`, `internal/chat/widget_tools.go`, `internal/apiserver/widgets.go`, `ui/app/components/widgets`, and `ui/app/types/widgets.ts`.
 
-## Additional workstream: Work runtime completion
-
-The planned [WFX-01–04 Work runtime archive](lma-workflow-fix-tasks/README.md) covers durable approval gates and external mutations, local workflow storage, cross-pod control and restart recovery, and the remaining production-path test matrix. These are gaps after the initial `work-flow-fix.md` runtime wiring; the archive makes no completion claim.
+The PLT definition of done is an unrelated third-party plugin that installs declared component dependencies, renders in chat and dashboards, and exposes the same authorized semantic actions to humans and agents. Users can inspect dependencies and permissions; existing plugins remain functional. No provider-specific core changes are needed.

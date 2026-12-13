@@ -37,3 +37,20 @@ The dashboard list is available at /dashboards; each dashboard editor is at /das
 ## HTTP tools in widgets
 
 Widget sources and actions call the same registered HTTP tools as chat. A trusted read-only POST can back a source or a search action without mutation confirmation. Define `query` on the tool for encoded HTTP query values; use `{{name|urlquery}}` in a nested URL inside a JSON body. An exact body binding retains the declared numeric or boolean type. Tool and widget instance parameters both enforce `minimum` and `maximum`; the server checks them before forwarding the call. A tool `response` projection becomes the widget source data or an action `result_source` value. For array projections, bind list or select options to `$sources.<id>.items`. See the [Cider discovery widget](../configs/plugins/cider-discovery.example.yaml) and [HTTP plugin syntax](HTTP_PLUGINS.md).
+
+## Sandboxed custom views
+
+A widget may add an optional `view` while keeping its declarative `root` as a fallback:
+
+```yaml
+view:
+  package_id: cider
+  entry: player.html
+  version: 1.0.0
+  digest: <lowercase SHA-256 of player.html>
+  capabilities: [snapshot, subscribe, invoke, resize]
+```
+
+Place the self-contained HTML fragment at `<plugins_dir>/packages/<plugin_id>/<version>/<entry>` on the connector. Compile Vue and CSS into that single entry; remote script URLs and arbitrary paths cannot be used as executable entries. `package_id` must equal the plugin ID. The [Cider v1 manifest](../configs/plugins/cider-v1-widget.example.yaml) and [sample player entry](../configs/plugins/packages/cider/1.0.0/player.html) show a complete package reference and accessible player controls. Copy the YAML as `cider.yaml` and the package entry to the matching connector plugin directory. The connector checks the current enabled manifest, exact widget revision, regular file, package boundary, 256 KiB limit, and SHA-256 on every asset request. The browser fetches it through the owner-only `/v1/widgets/{connectorId}/{pluginId}/{widgetId}/assets/{digest}?revision=N` endpoint. The endpoint returns text with `no-store` and `nosniff`, not a runnable same-origin page. The Plugin Store currently installs the YAML manifest only; copy the matching package file to the connector separately. A missing or changed file shows the standard widget.
+
+The host places the HTML in an iframe with `sandbox="allow-scripts"`, an opaque origin, and a CSP that blocks network requests, external scripts, forms, and child frames. Inline CSS and bundled JavaScript run inside the frame. The bridge exposes `window.LMAWidget` with `version`, `getSnapshot(sourceId)`, `subscribe(sourceId, listener)` (returns an unsubscribe function), `invoke(actionId, event)`, `getParameters()`, `setPreferredSize(height)`, and `emitNavigation(target)`. The frame and host use versioned messages bound to the widget instance and a random token. Only declared capabilities, source IDs, and action IDs are accepted. The host limits message size and rate, pending calls, subscription count, and frame height. Confirmed actions show an inline host confirmation before the existing approval/invoke path. Users can switch to the standard view per package in the widget header. Source subscriptions stop when the frame is hidden or unmounted through the existing shared subscription manager.

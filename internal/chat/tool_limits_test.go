@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/compaction"
 	"github.com/DarlingGoose/lma/internal/datastore"
 )
 
@@ -119,6 +120,30 @@ func TestMessageCompactionTextKeepsReceipts(t *testing.T) {
 	for _, want := range []string{"partial finding", "call-1", "failed", "timeout", "tool-output-artifact:abc"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %q", want, got)
+		}
+	}
+}
+
+func TestMultipleResultReceiptsFitSmallContexts(t *testing.T) {
+	const artifactID = "00000000-0000-0000-0000-000000000001"
+	for _, window := range []int{4096, 8192, 16384} {
+		ledger := newToolExecutionLedger(ToolLimitsForContext(window))
+		messages := []map[string]any{{"role": "system", "content": strings.Repeat("instruction ", 80)}}
+		for i := 0; i < 3; i++ {
+			available := ledger.availableInline(window, "", messages, nil, nil)
+			visible := fitVisibleToolResult("cider", "search_songs", strings.Repeat("long result ", 1000), artifactID, min(available, 96), "")
+			if visible == "" || !strings.Contains(visible, artifactID) {
+				t.Fatalf("%d token context lost receipt %d: %q", window, i, visible)
+			}
+			ledger.recordResult("", visible, false, 0, "")
+			messages = append(messages, map[string]any{"role": "tool", "content": visible})
+		}
+		used := 0
+		for _, message := range messages {
+			used += compaction.DefaultCounters.ForModel("").Count(promptItemText(message)) + 4
+		}
+		if used >= window {
+			t.Fatalf("%d token context overcommitted: %d", window, used)
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/tunnel"
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 )
 
@@ -330,6 +332,14 @@ func writeStreamErr(w http.ResponseWriter, resp FileStreamResponse, err error) {
 			writeHTTPJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 			return
 		}
+		if tunnel.IsCode(err, tunnel.ErrCodeNotFound) {
+			writeHTTPJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if tunnel.IsCode(err, "quota_exceeded") {
+			writeHTTPJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": err.Error()})
+			return
+		}
 		writeHTTPJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
@@ -580,6 +590,82 @@ func (s Service) ExecuteForTool(ctx context.Context, actor authz.Principal, conn
 	return *resp.Exec, nil
 }
 
+// ExecuteForToolEvents forwards connector output as bounded execution events.
+func (s Service) ExecuteForToolEvents(ctx context.Context, actor authz.Principal, connID string, req ExecuteRequest, onEvent func(ExecuteEvent)) (ExecuteResult, error) {
+	req.Stream = true
+	bodyBytes, _ := json.Marshal(req)
+	var result ExecuteResult
+	var executionErr error
+	var stdout, stderr strings.Builder
+	var legacy bool
+	var legacyPayload bytes.Buffer
+	err := s.Hub.RouteStream(ctx, tunnel.RouteRequest{ConnectorID: connID, StreamType: tunnel.StreamExecute, Actor: actor, Action: authz.FilesExecute, Body: bodyBytes},
+		func(env tunnel.StreamEnvelope) error {
+			legacy = env.ContentType != "application/x-lma-execute-events"
+			return nil
+		},
+		func(chunk []byte) error {
+			if legacy {
+				if legacyPayload.Len()+len(chunk) > 1<<20 {
+					return errors.New("legacy sandbox response exceeds limit")
+				}
+				_, _ = legacyPayload.Write(chunk)
+				return nil
+			}
+			var event ExecuteEvent
+			if err := json.Unmarshal(chunk, &event); err != nil {
+				return err
+			}
+			if stdout.Len()+stderr.Len()+len(event.Data) > 256<<10 {
+				return errors.New("sandbox output exceeds stream limit")
+			}
+			switch event.Type {
+			case "result":
+				if event.Result == nil {
+					return errors.New("sandbox result missing")
+				}
+				result = *event.Result
+			case "error":
+				executionErr = errors.New(event.Data)
+			case "stdout":
+				stdout.WriteString(event.Data)
+			case "stderr":
+				stderr.WriteString(event.Data)
+			case "started":
+			default:
+				return errors.New("unknown sandbox event")
+			}
+			if onEvent != nil {
+				onEvent(event)
+			}
+			return nil
+		})
+	if err != nil {
+		return ExecuteResult{}, err
+	}
+	if legacy {
+		var resp FileStreamResponse
+		if _, err := DecodeFramedPayload(legacyPayload.Bytes(), &resp); err != nil {
+			return ExecuteResult{}, err
+		}
+		if !resp.OK || resp.Exec == nil {
+			return ExecuteResult{}, errors.New(resp.Error)
+		}
+		if onEvent != nil {
+			onEvent(ExecuteEvent{Type: "result", JobID: resp.Exec.JobID, Result: resp.Exec})
+		}
+		return *resp.Exec, nil
+	}
+	if executionErr != nil {
+		return ExecuteResult{}, executionErr
+	}
+	if result.JobID == "" {
+		return ExecuteResult{}, errors.New("sandbox result missing")
+	}
+	result.Stdout, result.Stderr = stdout.String(), stderr.String()
+	return result, nil
+}
+
 // HandleExecute serves POST /v1/connectors/{connectorId}/files/execute.
 func (s Service) HandleExecute(w http.ResponseWriter, r *http.Request) {
 	actor, connID, ok := s.requireActor(w, r, authz.FilesExecute)
@@ -619,4 +705,74 @@ func (s Service) HandleExecute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeHTTPJSON(w, http.StatusOK, resp.Exec)
+}
+
+// HandleExecuteEvents runs the exact editor buffer after an explicit browser
+// confirmation and streams sandbox output without a model round trip.
+func (s Service) HandleExecuteEvents(w http.ResponseWriter, r *http.Request) {
+	actor, connID, ok := s.requireActor(w, r, authz.FilesExecute)
+	if !ok {
+		return
+	}
+	var body struct {
+		ExecuteRequest
+		Confirm bool `json:"confirm"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, MaxInlineSandboxCodeBytes+16<<10)).Decode(&body); err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid execute request"})
+		return
+	}
+	req := body.ExecuteRequest
+	if err := validateDirectRun(req, body.Confirm); err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// A direct run is the user's action; never accept a client-supplied approval token.
+	req.ApprovalToken = "browser-confirmed-" + uuid.NewString()
+	req.Actor = ActorContext{UserID: actor.UserID, ConnectorID: connID, ToolName: "canvas_run"}
+	req.Image = ""
+	req.Packages, req.InputFiles, req.AllowNetwork = nil, nil, false
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeHTTPJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	emit := func(event ExecuteEvent) {
+		payload, err := json.Marshal(event)
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "event: sandbox_run\ndata: %s\n\n", payload)
+		flusher.Flush()
+	}
+	if _, err := s.ExecuteForToolEvents(r.Context(), actor, connID, req, emit); err != nil {
+		emit(ExecuteEvent{Type: "error", Data: err.Error()})
+	}
+}
+
+func validateDirectRun(req ExecuteRequest, confirmed bool) error {
+	if !confirmed || strings.TrimSpace(req.Code) == "" || len(req.Code) > MaxInlineSandboxCodeBytes {
+		return errors.New("confirm one nonempty source file before running")
+	}
+	if req.Runtime != "go" && req.Runtime != "python_uv" {
+		return errors.New("direct runs support Go and Python only")
+	}
+	defaultCommand := []string{"go", "run", "main.go"}
+	if req.Runtime == "python_uv" {
+		defaultCommand = []string{"python", "script.py"}
+	}
+	if len(req.Command) != len(defaultCommand) {
+		return errors.New("direct run command must match the selected language")
+	}
+	for i, arg := range req.Command {
+		if arg != defaultCommand[i] {
+			return errors.New("direct run command must match the selected language")
+		}
+	}
+	return nil
 }

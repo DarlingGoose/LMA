@@ -198,6 +198,33 @@ func TestToolResultOriginFollowsSelectedDeviceAndPersists(t *testing.T) {
 	}
 }
 
+func TestLegacyToolResultChecksSavedCallProvenance(t *testing.T) {
+	store, err := datastore.OpenLocalStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	conv, err := store.CreateConversation(ctx, datastore.Conversation{ProjectID: "project", OwnerUserID: "owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.AppendMessage(ctx, datastore.Message{ProjectID: "project", ConversationID: conv.ID, Role: "assistant",
+		ToolCalls: []datastore.ToolCallRecord{{CallID: "old-call", ConnectorID: "remote", ServerID: "cider", ToolName: "search"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{}
+	legacy := datastore.ToolOutputArtifact{ProjectID: "project", ConversationID: conv.ID, CallID: "old-call"}
+	if err := service.authorizeStoredToolResultArtifact(ctx, store, "owner", legacy); err == nil {
+		t.Fatal("legacy remote result bypassed current permissions")
+	}
+	legacy.CallID = "unknown"
+	if err := service.authorizeStoredToolResultArtifact(ctx, store, "owner", legacy); err != nil {
+		t.Fatalf("unattributed owner-only legacy result denied: %v", err)
+	}
+}
+
 func TestCiderSearchResultIDSurvivesOffloadAndPlayback(t *testing.T) {
 	const id = "00012345678901234567890"
 	played := ""

@@ -122,6 +122,8 @@ func (s *Service) invokeSandboxExecTool(
 	args map[string]any,
 	autoInputFiles []string,
 	defaultOutputDir string,
+	callID string,
+	emit func(string, map[string]any),
 ) (string, bool, error) {
 	if spec.ServerID != "lma_sandbox" {
 		return "", false, nil
@@ -159,14 +161,40 @@ func (s *Service) invokeSandboxExecTool(
 		},
 	}
 
-	res, err := s.Files.ExecuteForTool(ctx, actor, spec.ConnectorID, req)
+	if emit != nil {
+		emit("sandbox_run", map[string]any{"call_id": callID, "state": "preparing", "runtime": runtimeName, "code": code, "command": req.Command, "connector_id": spec.ConnectorID})
+	}
+	res, err := s.Files.ExecuteForToolEvents(ctx, actor, spec.ConnectorID, req, func(event files.ExecuteEvent) {
+		if emit == nil {
+			return
+		}
+		payload := map[string]any{"call_id": callID, "state": event.Type, "job_id": event.JobID}
+		if event.Data != "" {
+			payload["data"] = event.Data
+		}
+		if event.SourceFile != "" {
+			payload["source_file"] = event.SourceFile
+		}
+		if event.Result != nil {
+			payload["exit_code"] = event.Result.ExitCode
+			payload["saved_files"] = event.Result.SavedFiles
+			payload["source_file"] = event.Result.SourceFile
+		}
+		emit("sandbox_run", payload)
+	})
 	if err != nil {
+		if emit != nil {
+			emit("sandbox_run", map[string]any{"call_id": callID, "state": "error", "data": err.Error()})
+		}
 		return "", true, err
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Ephemeral %s sandbox (job=%s, exit_code=%d, duration=%dms):\n", runtimeName, res.JobID[:8], res.ExitCode, res.DurationMs)
 	if len(stagedFiles) > 0 {
 		sb.WriteString("Staged files (/inputs & /scratch): " + strings.Join(stagedFiles, ", ") + "\n")
+	}
+	if res.SourceFile != "" {
+		sb.WriteString("Saved source file: " + res.SourceFile + "\n")
 	}
 	if len(res.SavedFiles) > 0 {
 		sb.WriteString("Saved output files (exported to sandboxed files; embed images in Markdown as ![description](path)): " + strings.Join(res.SavedFiles, ", ") + "\n")

@@ -96,6 +96,20 @@ func TestWidgetSourceRejectsMalformedAndOversizedOutput(t *testing.T) {
 	}
 }
 
+func TestWidgetSourceUsesOriginalResponseAfterProjection(t *testing.T) {
+	projected := mcp.CallToolResult{StructuredContent: map[string]any{"items": []any{map[string]any{"id": "song-1"}}}}
+	raw := `{"player":{"track":{"id":"song-1"}}}`
+	source := plugins.WidgetSource{Decoder: "json", OutputSchema: map[string]any{"type": "object", "required": []any{"player"}}}
+	data, err := decodeWidgetSourceResult(widgetSourceResult(projected, raw, source), source)
+	if err != nil || data.(map[string]any)["player"] == nil {
+		t.Fatalf("raw widget binding failed: %v, %#v", err, data)
+	}
+	source.ResponseView = "projected"
+	if _, err := decodeWidgetSourceResult(widgetSourceResult(projected, raw, source), source); err == nil {
+		t.Fatal("projected view unexpectedly satisfied raw response schema")
+	}
+}
+
 func TestAudioGuardPreservesLowerVolumeAndAbortsOnFailedReduction(t *testing.T) {
 	lowered := 0
 	if err := ensureSafeAudioVolume(func() (int, error) { return 10, nil }, func() error { lowered++; return nil }); err != nil || lowered != 0 {

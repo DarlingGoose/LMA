@@ -222,7 +222,7 @@ watch(() => activeProjectId.value, (id, prevId) => {
       <p v-if="widgetsLoading" role="status" class="text-sm text-muted">Loading widgets…</p>
       <div class="lma-panel space-y-3 p-4">
         <label class="block text-sm">Add a widget
-          <select v-model="selectedWidget" class="mt-1 w-full rounded-md border border-default bg-default p-2"><option value="">Choose an installed widget</option><option v-for="item in catalog" :key="item.key" :value="item.key">{{ item.definition.name }} · {{ item.connectorName }}</option></select>
+          <select v-model="selectedWidget" class="mt-1 w-full rounded-md border border-default bg-default p-2"><option value="">Choose an installed widget</option><option v-for="item in catalog" :key="item.key" :value="item.key">{{ item.definition.name }} · {{ item.connectorName }}{{ item.definition.view ? ' · package ' + item.definition.view.package_id + ' ' + item.definition.view.version : '' }}</option></select>
         </label>
         <div v-if="chosen" class="grid gap-2 sm:grid-cols-2">
           <label v-for="(spec, key) in chosen.definition.parameters" :key="key" class="text-sm">{{ key }}<select v-if="spec.type === 'boolean' || spec.enum?.length" v-model="draftParams[key]" class="mt-1 w-full rounded-md border border-default bg-default p-2"><option v-for="value in spec.enum?.length ? spec.enum : ['true', 'false']" :key="value" :value="value">{{ value }}</option></select><input v-else v-model="draftParams[key]" :type="spec.type === 'integer' || spec.type === 'number' ? 'number' : 'text'" :min="spec.minimum" :max="spec.maximum" :step="spec.type === 'integer' ? 1 : 'any'" :maxlength="spec.max_length || 512" class="mt-1 w-full rounded border border-default bg-default p-2"></label>

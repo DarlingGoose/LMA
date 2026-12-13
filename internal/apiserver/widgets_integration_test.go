@@ -3,6 +3,8 @@ package apiserver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -41,6 +43,21 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 			Root:    plugins.WidgetNode{Type: "select", ActionID: "choose", Options: "$sources.choices.items", OptionLabel: "name", OptionValue: "id"},
 		}},
 	}
+	packageAsset := []byte("<div>Packaged player</div><script>window.LMAWidget.getParameters()</script>")
+	packageHash := sha256.Sum256(packageAsset)
+	packageDigest := hex.EncodeToString(packageHash[:])
+	fixture.Widgets[0].View = &plugins.WidgetView{PackageID: fixture.ID, Entry: "index.html", Version: "1.0.0", Digest: packageDigest, Capabilities: []string{"snapshot", "subscribe", "invoke", "resize"}}
+	pluginDir := t.TempDir()
+	packageDir := filepath.Join(pluginDir, "packages", fixture.ID, "1.0.0")
+	if err := os.MkdirAll(packageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packageDir, "index.html"), packageAsset, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := plugins.SaveFile(filepath.Join(pluginDir, fixture.ID+".yaml"), fixture); err != nil {
+		t.Fatal(err)
+	}
 	routeMarker := filepath.Join(t.TempDir(), "routed")
 	audioFixture := plugins.Plugin{
 		Version: 1, ID: "audio", Name: "Audio safety fixture", Kind: "command", Enabled: true,
@@ -60,7 +77,7 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	connected := make(chan int64, 1)
 	agent, err := connector.NewAgent(connector.AgentConfig{
 		ServerURL: url, ConnectorID: connectorID, Token: token, DeviceName: "widget-fixture-device",
-		PluginRunner: plugins.NewCommandRunner([]plugins.Plugin{fixture, audioFixture}, nil), PluginsDir: t.TempDir(),
+		PluginRunner: plugins.NewCommandRunner([]plugins.Plugin{fixture, audioFixture}, nil), PluginsDir: pluginDir,
 		HeartbeatInterval: 200 * time.Millisecond, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		OnConnected: func(g int64) { connected <- g },
 	})
@@ -107,6 +124,26 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, body := request(http.MethodPost, base+"/sources/choices/snapshot", cookies, widgetReq)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(`"id":"one"`)) {
 		t.Fatalf("snapshot: %d %s", status, body)
+	}
+	assetPath := base + "/assets/" + packageDigest + "?revision=1"
+	status, body = request(http.MethodGet, assetPath, cookies, nil)
+	if status != http.StatusOK || !bytes.Equal(body, packageAsset) {
+		t.Fatalf("packaged widget asset: %d %s", status, body)
+	}
+	status, _ = request(http.MethodGet, assetPath, otherCookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("other user widget asset status = %d", status)
+	}
+	status, _ = request(http.MethodGet, base+"/assets/"+strings.Repeat("a", 64)+"?revision=1", cookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("stale widget asset digest status = %d", status)
+	}
+	if err := os.WriteFile(filepath.Join(packageDir, "index.html"), []byte("mutated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = request(http.MethodGet, assetPath, cookies, nil)
+	if status != http.StatusBadGateway {
+		t.Fatalf("changed widget asset status = %d", status)
 	}
 	status, _ = request(http.MethodPost, base+"/sources/choices/snapshot", otherCookies, widgetReq)
 	if status != http.StatusNotFound {

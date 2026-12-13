@@ -24,6 +24,7 @@ const (
 	StreamData         byte = 0x07
 	StreamPluginManage byte = 0x09
 	StreamSelfUpdate   byte = 0x0A
+	StreamWidgetAsset  byte = 0x0B
 
 	MaxEnvelopeBytes uint32 = 1 << 20 // 1 MiB
 	MaxChunkBytes    uint32 = 4 << 20 // 4 MiB

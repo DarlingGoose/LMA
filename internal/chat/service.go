@@ -376,7 +376,7 @@ func (s *Service) HandleGetToolOutput(w http.ResponseWriter, r *http.Request) {
 		writeErrForStore(w, err)
 		return
 	}
-	if err := s.authorizeToolResultArtifact(r.Context(), userID, output); err != nil {
+	if err := s.authorizeStoredToolResultArtifact(r.Context(), backend, userID, output); err != nil {
 		writeErrForStore(w, artifactAccessError(err))
 		return
 	}
@@ -1618,11 +1618,32 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	}
 
 	origSendEvent := sendEvent
+	var activityMu sync.Mutex
 	sendEvent = func(event string, payload map[string]any) {
+		activityMu.Lock()
+		defer activityMu.Unlock()
+		origSendEvent(event, payload)
 		if activeStream != nil {
 			activeStream.Publish(event, payload)
 		}
-		origSendEvent(event, payload)
+		if activity, ok := makeActivityEvent(turnID, event, payload, seq+1, time.Now()); ok {
+			activityPayload := map[string]any{
+				"version": activity.Version, "event_id": activity.EventID,
+				"turn_id": activity.TurnID, "timestamp": activity.Timestamp,
+				"operation_id": activity.OperationID, "source": activity.Source,
+				"kind": activity.Kind, "state": activity.State,
+			}
+			if activity.ParentID != "" {
+				activityPayload["parent_id"] = activity.ParentID
+			}
+			if activity.Payload != nil {
+				activityPayload["payload"] = activity.Payload
+			}
+			origSendEvent("activity_event", activityPayload)
+			if activeStream != nil {
+				activeStream.Publish("activity_event", activityPayload)
+			}
+		}
 	}
 
 	var (
@@ -2018,17 +2039,31 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			break
 		}
 
-		availableBeforeCalls := toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget)
-		if availableBeforeCalls < 96 {
+		// Account for the assistant's tool-call message before reserving space
+		// for results; providers include those arguments in the next request.
+		budgetMessages := append(append([]map[string]any(nil), ollamaMessages...), map[string]any{
+			"role": "assistant", "content": roundText, "tool_calls": roundToolCalls,
+		})
+		availableBeforeCalls := toolLedger.availableInline(modelCtxTokens, activeModel, budgetMessages, ollamaTools, lastCompactionBudget)
+		counter := compaction.DefaultCounters.ForModel(activeModel)
+		minResultTokens := 96
+		for _, tc := range roundToolCalls {
+			if spec, ok := toolMap[tc.Function.Name]; ok {
+				required := counter.Count(FormatUntrustedToolResult(spec.ServerID, spec.ToolName,
+					"Artifact 00000000-0000-0000-0000-000000000000; use lma_chat__read_tool_result.")) + 4
+				minResultTokens = max(minResultTokens, required)
+			}
+		}
+		if availableBeforeCalls < minResultTokens {
 			toolLedger.Exhausted = true
 			toolLimitReached = true
 			continue
 		}
-		if maxCallsByContext := max(1, availableBeforeCalls/96); len(roundToolCalls) > maxCallsByContext {
+		if maxCallsByContext := max(1, availableBeforeCalls/minResultTokens); len(roundToolCalls) > maxCallsByContext {
 			toolLimitReached = true
 			roundToolCalls = roundToolCalls[:maxCallsByContext]
 		}
-		perCallInlineBudget := max(96, availableBeforeCalls/len(roundToolCalls))
+		perCallInlineBudget := max(minResultTokens, availableBeforeCalls/len(roundToolCalls))
 		allowedCalls := toolLedger.reserveBatch(len(roundToolCalls))
 		if allowedCalls == 0 {
 			toolLimitReached = true
@@ -2280,6 +2315,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				"tool_name":    spec.ToolName,
 				"connector_id": spec.ConnectorID,
 			})
+			sendEvent("tool_execution_stats", map[string]any{"stats": toolLedger.ToolExecutionStats})
 			start := time.Now()
 			var (
 				toolOut string
@@ -2657,7 +2693,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				toolOut, toolErr = s.invokeOpenCodeTool(turnCtx, actor, req.OpenCodeSession, spec, tc.Function.Arguments)
 			} else if prefetched[tcIdx].ok {
 				toolOut, toolErr = prefetched[tcIdx].out, prefetched[tcIdx].err
-			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments, sandboxAttachedFiles, userFilePrefs.DefaultSaveDir); handled {
+			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments, sandboxAttachedFiles, userFilePrefs.DefaultSaveDir, callID, sendEvent); handled {
 				toolOut, toolErr = out, serr
 			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments); handled {
 				toolOut, toolErr = out, berr
@@ -2695,6 +2731,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					"connector_id": spec.ConnectorID,
 					"duration_ms":  durMS,
 					"error":        toolErr.Error(),
+					"rejected":     approvalDenied,
 				})
 				failureOutput := "error: " + toolErr.Error()
 				if toolOut != "" && !unsaved && backend != nil {
@@ -2706,11 +2743,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					}
 				}
 				inlineAllowance := min(perCallInlineBudget, toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget))
-				failureOutput = fitToolText(failureOutput, max(0, inlineAllowance-32), activeModel)
-				visibleFailure := ""
-				if inlineAllowance > 32 {
-					visibleFailure = FormatUntrustedToolResult(spec.ServerID, spec.ToolName, failureOutput)
-				}
+				visibleFailure := fitVisibleToolResult(spec.ServerID, spec.ToolName, failureOutput, "", inlineAllowance, activeModel)
 				toolLedger.recordResult(toolOut, visibleFailure, true, executionDuration, activeModel)
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
@@ -2731,14 +2764,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				} else {
 					boundedToolOut = modelOnlyToolResult(toolOut)
 				}
-				if artifactID != "" {
-					boundedToolOut = fitArtifactReceipt(boundedToolOut, artifactID, max(0, inlineAllowance-32), activeModel)
-				} else {
-					boundedToolOut = fitToolText(boundedToolOut, max(0, inlineAllowance-32), activeModel)
-				}
-				visibleToolOut := ""
-				if inlineAllowance > 32 {
-					visibleToolOut = FormatUntrustedToolResult(spec.ServerID, spec.ToolName, boundedToolOut)
+				visibleToolOut := fitVisibleToolResult(spec.ServerID, spec.ToolName, boundedToolOut, artifactID, inlineAllowance, activeModel)
+				if visibleToolOut == "" {
+					toolLedger.Exhausted = true
+					toolLimitReached = true
 				}
 				toolLedger.recordResult(toolOut, visibleToolOut, false, executionDuration, activeModel)
 				sourceRefs = append(sourceRefs, sourceRefsFromTool(spec.ServerID, spec.ToolName, tc.Function.Arguments, toolOut)...)
@@ -2773,6 +2802,8 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					"content": visibleToolOut,
 				})
 			}
+			toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget)
+			sendEvent("tool_execution_stats", map[string]any{"stats": toolLedger.ToolExecutionStats})
 		}
 		sendEvent("tool_execution_stats", map[string]any{"stats": toolLedger.ToolExecutionStats})
 	}
@@ -3732,6 +3763,19 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 	})
 	if err != nil {
 		return "", err
+	}
+	var callResponse mcp.CallResponse
+	if json.Unmarshal(out.Bytes(), &callResponse) == nil && callResponse.Result.IsError {
+		detail := "tool returned an error"
+		for _, part := range callResponse.Result.Content {
+			if part["type"] == "text" {
+				if value, ok := part["text"].(string); ok && value != "" {
+					detail = value
+				}
+				break
+			}
+		}
+		return out.String(), errors.New(detail)
 	}
 	if targetDeviceLabel != "" {
 		return fmt.Sprintf("[device: %s]\n%s", targetDeviceLabel, out.String()), nil

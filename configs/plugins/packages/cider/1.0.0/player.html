@@ -1,0 +1,83 @@
+<style>
+  :root { color-scheme: dark; font: 14px/1.4 system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; color: #f7f8fb; background: linear-gradient(145deg,#1e273b,#111827 70%); }
+  .player { display: grid; grid-template-columns: minmax(92px, 128px) 1fr; gap: 16px; max-width: 660px; margin: auto; }
+  .art { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 14px; background: #343d51; }
+  .title { margin: 0 0 3px; font-size: 20px; font-weight: 700; overflow-wrap: anywhere; }
+  .artist, .album, .status { color: #bac5d8; margin: 0 0 3px; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  button { min-width: 42px; min-height: 38px; border: 1px solid #67758d; border-radius: 10px; background: #303e56; color: white; cursor: pointer; }
+  button:hover, button:focus-visible { background: #425571; outline-offset: 2px; }
+  button:disabled { opacity: .5; cursor: wait; }
+  .time { display: flex; justify-content: space-between; color: #bac5d8; font-variant-numeric: tabular-nums; font-size: 12px; }
+  progress { display: block; width: 100%; height: 7px; margin: 8px 0 4px; accent-color: #ffb7d5; }
+  @media (max-width: 390px) { .player { grid-template-columns: 76px 1fr; gap: 10px; } .title { font-size: 17px; } }
+</style>
+<div class="player" aria-label="Cider music player">
+  <img id="art" class="art" alt="Album artwork" />
+  <div>
+    <h1 id="title" class="title">No song playing</h1>
+    <p id="artist" class="artist"></p>
+    <p id="album" class="album"></p>
+    <progress id="progress" max="100" value="0" aria-label="Song progress"></progress>
+    <div class="time"><span id="elapsed">0:00</span><span id="duration">0:00</span></div>
+    <div class="controls" aria-label="Playback controls">
+      <button type="button" data-action="previous" aria-label="Previous song">⏮</button>
+      <button type="button" data-action="play" aria-label="Play">▶</button>
+      <button type="button" data-action="pause" aria-label="Pause">⏸</button>
+      <button type="button" data-action="next" aria-label="Next song">⏭</button>
+      <button type="button" id="refresh" aria-label="Refresh player">↻</button>
+    </div>
+    <p id="status" class="status" role="status">Connecting to Cider…</p>
+  </div>
+</div>
+<script>
+(() => {
+  const sdk = window.LMAWidget;
+  const byId = id => document.getElementById(id);
+  let current = null;
+  let state = null;
+  let sampleTime = Date.now();
+  const fmt = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+  function render() {
+    const song = current?.info || {};
+    byId('title').textContent = song.name || 'No song playing';
+    byId('artist').textContent = song.artistName || '';
+    byId('album').textContent = song.albumName || '';
+    let artwork = song.artwork?.url || '';
+    artwork = artwork.replace('{w}', '300').replace('{h}', '300');
+    byId('art').src = /^https:\/\/is\d+(?:-ssl)?\.mzstatic\.com\/image\/thumb\//.test(artwork) ? artwork : '';
+    const duration = Math.max(0, Number(song.durationInMillis || 0) / 1000);
+    const base = Math.max(0, Number(song.currentPlaybackTime || 0));
+    const playing = state?.is_playing === true || state?.is_playing === 'playing';
+    const elapsed = Math.min(duration, base + (playing ? Math.min(30, (Date.now() - sampleTime) / 1000) : 0));
+    byId('progress').value = duration ? elapsed / duration * 100 : 0;
+    byId('elapsed').textContent = fmt(elapsed);
+    byId('duration').textContent = fmt(duration);
+  }
+  function update(source, envelope) {
+    if (envelope.status === 'ready' || envelope.status === 'empty') {
+      if (source === 'current') { current = envelope.data; sampleTime = Date.now(); }
+      else state = envelope.data;
+      byId('status').textContent = '';
+      render();
+    } else byId('status').textContent = source + ': ' + (envelope.error || envelope.status);
+  }
+  sdk.subscribe('current', value => update('current', value));
+  sdk.subscribe('state', value => update('state', value));
+  for (const button of document.querySelectorAll('[data-action]')) button.addEventListener('click', async () => {
+    button.disabled = true;
+    byId('status').textContent = 'Working…';
+    try { await sdk.invoke(button.dataset.action); byId('status').textContent = 'Done'; }
+    catch (error) { byId('status').textContent = String(error.message || error); }
+    finally { button.disabled = false; }
+  });
+  byId('refresh').addEventListener('click', async () => {
+    try { current = await sdk.getSnapshot('current'); sampleTime = Date.now(); render(); }
+    catch (error) { byId('status').textContent = String(error.message || error); }
+  });
+  setInterval(render, 1000);
+  sdk.setPreferredSize(250).catch(() => {});
+})();
+</script>

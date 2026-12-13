@@ -438,19 +438,29 @@ func (s *widgetRuntime) HandleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var call struct {
-		Result mcp.CallToolResult `json:"result"`
+		Result      mcp.CallToolResult `json:"result"`
+		RawResponse string             `json:"raw_response"`
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&call) != nil {
+	// A projected HTTP call can include a 256 KiB original alongside its
+	// model-facing result. Read the bounded envelope before selecting a view.
+	if json.NewDecoder(io.LimitReader(response.Body, 320<<10)).Decode(&call) != nil {
 		widgetError(w, http.StatusBadGateway, "source returned an error")
 		return
 	}
-	data, err := decodeWidgetSourceResult(call.Result, *source)
+	data, err := decodeWidgetSourceResult(widgetSourceResult(call.Result, call.RawResponse, *source), *source)
 	if err != nil {
 		widgetError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"sequence": s.sequence.Add(1), "timestamp": time.Now().UTC(), "status": "ready", "data": data})
+}
+
+func widgetSourceResult(result mcp.CallToolResult, rawResponse string, source plugins.WidgetSource) mcp.CallToolResult {
+	if rawResponse != "" && source.ResponseView != "projected" && !result.IsError {
+		return mcp.CallToolResult{Content: []map[string]any{{"type": "text", "text": rawResponse}}}
+	}
+	return result
 }
 
 func decodeWidgetSourceResult(result mcp.CallToolResult, source plugins.WidgetSource) (any, error) {

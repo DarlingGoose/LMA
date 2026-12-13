@@ -338,7 +338,17 @@ func callHTTPPluginInternal(ctx context.Context, p Plugin, tool CommandToolSpec,
 		rawResponse = text
 		projected, err := projectHTTPResponse([]byte(text), *tool.Response)
 		if err != nil {
-			return mcp.CallResponse{}, err
+			// Keep the redacted original available to the chat artifact store and
+			// widget sources. A projection error is a failed call, not an empty hit.
+			diagnostic := "HTTP response projection failed: " + err.Error()
+			preview := []rune(text)
+			if len(preview) > 2048 {
+				preview = preview[:2048]
+			}
+			fallback, _ := json.Marshal(map[string]any{"status": "projection_failed", "error": diagnostic, "raw_preview": string(preview), "raw_truncated": len(preview) < len([]rune(text))})
+			return mcp.CallResponse{ServerID: p.ID, ToolName: tool.Name, CatalogRevision: 1,
+				Result:      mcp.CallToolResult{IsError: true, Content: []map[string]any{{"type": "text", "text": string(fallback)}}},
+				RawResponse: rawResponse}, nil
 		}
 		data, err := json.Marshal(projected)
 		if err != nil {

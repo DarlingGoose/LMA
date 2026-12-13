@@ -24,14 +24,48 @@ type WidgetDefinition struct {
 	Sources     []WidgetSource       `yaml:"sources,omitempty" json:"sources,omitempty"`
 	Actions     []WidgetAction       `yaml:"actions,omitempty" json:"actions,omitempty"`
 	Root        WidgetNode           `yaml:"root" json:"root"`
+	View        *WidgetView          `yaml:"view,omitempty" json:"view,omitempty"`
+}
+
+// WidgetView refers to one immutable, self-contained HTML entry stored under
+// the connector's plugin package directory. It runs only inside a sandbox.
+type WidgetView struct {
+	PackageID    string   `yaml:"package_id" json:"package_id"`
+	Entry        string   `yaml:"entry" json:"entry"`
+	Version      string   `yaml:"version" json:"version"`
+	Digest       string   `yaml:"digest" json:"digest"`
+	Capabilities []string `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
+}
+
+var widgetViewEntry = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}[.]html$")
+var widgetViewVersion = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+var widgetViewDigest = regexp.MustCompile("^[a-f0-9]{64}$")
+var widgetViewCapabilities = map[string]bool{"snapshot": true, "subscribe": true, "invoke": true, "resize": true, "navigate": true}
+
+func validateWidgetView(view *WidgetView) error {
+	if view == nil {
+		return nil
+	}
+	if !rePluginID.MatchString(view.PackageID) || !widgetViewEntry.MatchString(view.Entry) || !widgetViewVersion.MatchString(view.Version) || !widgetViewDigest.MatchString(view.Digest) {
+		return fmt.Errorf("invalid widget view package reference")
+	}
+	seen := map[string]bool{}
+	for _, capability := range view.Capabilities {
+		if !widgetViewCapabilities[capability] || seen[capability] {
+			return fmt.Errorf("invalid or duplicate widget view capability %q", capability)
+		}
+		seen[capability] = true
+	}
+	return nil
 }
 
 type WidgetSource struct {
 	ID              string         `yaml:"id" json:"id"`
 	Tool            string         `yaml:"tool" json:"tool"`
 	Arguments       map[string]any `yaml:"arguments,omitempty" json:"arguments,omitempty"`
-	Decoder         string         `yaml:"decoder,omitempty" json:"decoder,omitempty"` // json | text
-	Refresh         string         `yaml:"refresh,omitempty" json:"refresh,omitempty"` // manual | polling | event | stream
+	Decoder         string         `yaml:"decoder,omitempty" json:"decoder,omitempty"`             // json | text
+	ResponseView    string         `yaml:"response_view,omitempty" json:"response_view,omitempty"` // raw | projected
+	Refresh         string         `yaml:"refresh,omitempty" json:"refresh,omitempty"`             // manual | polling | event | stream
 	IntervalSeconds int            `yaml:"interval_seconds,omitempty" json:"interval_seconds,omitempty"`
 	TimeoutSeconds  int            `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
 	HistoryLimit    int            `yaml:"history_limit,omitempty" json:"history_limit,omitempty"`
@@ -109,6 +143,12 @@ func validatePluginWidgets(p Plugin) error {
 		if !reToolName.MatchString(w.ID) || seen[w.ID] || w.Revision < 1 || strings.TrimSpace(w.Name) == "" {
 			return fmt.Errorf("invalid or duplicate widget %q", w.ID)
 		}
+		if err := validateWidgetView(w.View); err != nil {
+			return fmt.Errorf("widget %q: %w", w.ID, err)
+		}
+		if w.View != nil && w.View.PackageID != p.ID {
+			return fmt.Errorf("widget %q package_id must match plugin id", w.ID)
+		}
 		seen[w.ID] = true
 		if len(w.Sources) > 8 || len(w.Actions) > 16 || len(w.Parameters) > 16 {
 			return fmt.Errorf("widget %q exceeds source, action, or parameter limit", w.ID)
@@ -134,6 +174,11 @@ func validatePluginWidgets(p Plugin) error {
 			case "", "json", "text":
 			default:
 				return fmt.Errorf("widget %q source %q has unsupported decoder %q", w.ID, s.ID, s.Decoder)
+			}
+			switch s.ResponseView {
+			case "", "raw", "projected":
+			default:
+				return fmt.Errorf("widget %q source %q has unsupported response_view %q", w.ID, s.ID, s.ResponseView)
 			}
 			switch s.Refresh {
 			case "", "manual":

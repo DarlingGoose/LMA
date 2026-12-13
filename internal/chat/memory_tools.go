@@ -198,7 +198,7 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if err != nil {
 			return "", true, fmt.Errorf("tool result artifact is unavailable in this conversation: %w", err)
 		}
-		if err := s.authorizeToolResultArtifact(ctx, userID, artifact); err != nil {
+		if err := s.authorizeStoredToolResultArtifact(ctx, backend, userID, artifact); err != nil {
 			return "", true, artifactAccessError(err)
 		}
 		if path, _ := args["path"].(string); path != "" {
