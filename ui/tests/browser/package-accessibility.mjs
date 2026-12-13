@@ -8,7 +8,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 export async function checkPackageAccessibility(chrome, url) {
   const profile = await mkdtemp(join(tmpdir(), 'lma-widget-chrome-'))
-  const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--remote-debugging-port=0', `--user-data-dir=${profile}`, url], { stdio: 'ignore' })
+  const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-site-isolation-trials', '--remote-debugging-port=0', `--user-data-dir=${profile}`, url], { stdio: 'ignore' })
   let socket
   try {
     let port
@@ -45,17 +45,35 @@ export async function checkPackageAccessibility(chrome, url) {
     await send('Accessibility.enable')
     await send('Page.enable')
     let names = []
+    let childFrameID
     for (let attempt = 0; attempt < 50; attempt++) {
       const frames = await send('Page.getFrameTree')
-      const childFrameID = frames.frameTree.childFrames?.[0]?.frame.id
+      childFrameID = frames.frameTree.childFrames?.[0]?.frame.id
       const tree = await send('Accessibility.getFullAXTree', childFrameID ? { frameId: childFrameID } : {})
       names = tree.nodes.map(node => node.name?.value).filter(Boolean)
       if (names.includes('Previous song')) break
       await pause(100)
     }
-    for (const expected of ['Cider player custom view', 'Previous song', 'Play', 'Pause', 'Next song', 'Song progress']) {
+    for (const expected of ['Cider music player', 'Previous song', 'Play', 'Pause', 'Next song', 'Song progress']) {
       assert.ok(names.includes(expected), `accessibility tree is missing ${expected}; saw ${names.join(', ')}`)
     }
+    assert.ok(childFrameID, 'sandboxed widget frame not found')
+    await send('Page.bringToFront')
+    await send('Runtime.evaluate', { expression: `document.querySelector('iframe').focus()` })
+    const world = await send('Page.createIsolatedWorld', { frameId: childFrameID, worldName: 'lma-widget-test' })
+    await send('Runtime.evaluate', { contextId: world.executionContextId, expression: `document.querySelector('[data-action="play"]').focus()` })
+    const focus = await send('Runtime.evaluate', { contextId: world.executionContextId, expression: 'document.activeElement?.outerHTML', returnByValue: true })
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+    await send('Input.dispatchKeyEvent', { type: 'char', key: 'Enter', code: 'Enter', text: '\r', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    let action
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const value = await send('Runtime.evaluate', { contextId: world.executionContextId, expression: 'document.body.dataset.lastAction', returnByValue: true })
+      action = value.result.value
+      if (action === 'play') break
+      await pause(50)
+    }
+    assert.equal(action, 'play', `Enter did not activate the focused playback button; focused ${focus.result.value}`)
   } finally {
     socket?.close()
     const closed = new Promise(resolve => child.once('close', resolve))

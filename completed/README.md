@@ -16,8 +16,9 @@ Move a task file here only after its acceptance criteria pass. Add a `Completion
 - [WGT-05 — reference plugins and validation](WGT-05-reference-plugins-tests.md)
 - [WGT-06 — Plugin Store discovery](WGT-06-plugin-store-discovery.md)
 - [WGT-07 — user dashboards](WGT-07-user-dashboards.md)
+- [WGT-08 — sandboxed component packages](WGT-08-sandboxed-component-packages.md)
 
-WGT-08 remains in the [active widget board](../tasks/lma-widget-tasks/README.md).
+WGT-09–11 remain in the [active widget board](../tasks/lma-widget-tasks/README.md).
 
 ## Foundation and core features
 

@@ -1,6 +1,6 @@
 # LMA generic plugin widgets
 
-**Status (2026-12-13):** WGT-01–07 are recorded in [`completed/`](../../completed/README.md). WGT-08 has an implemented slice but remains open against its acceptance criteria; WGT-09–11 are planned. The [initial assessment](ASSESSMENT.md) is retained as historical context.
+**Status (2026-12-13):** WGT-01–08 are recorded in [`completed/`](../../completed/README.md). WGT-09–11 are planned. The [initial assessment](ASSESSMENT.md) is retained as historical context.
 
 | Task | Scope | Status |
 | --- | --- | --- |
@@ -11,12 +11,12 @@
 | [WGT-05](../../completed/WGT-05-reference-plugins-tests.md) | Reference plugins and validation | Complete |
 | [WGT-06](../../completed/WGT-06-plugin-store-discovery.md) | Plugin Store discovery | Complete |
 | [WGT-07](../../completed/WGT-07-user-dashboards.md) | User dashboards | Complete |
-| [WGT-08](WGT-08-sandboxed-component-packages.md) | Isolated components | In progress |
+| [WGT-08](../../completed/WGT-08-sandboxed-component-packages.md) | Isolated components | Complete |
 | [WGT-09](WGT-09-event-stream-sources.md) | Event streams | Planned |
 | [WGT-10](WGT-10-canvas-placement-actions.md) | Canvas placement and actions | Planned |
 | [WGT-11](WGT-11-media-viewers-discovery.md) | Video, PDF and discovery | Planned |
 
-Finish WGT-08's package installation and accessibility checks. WGT-09 adds connector-native event streams. Inspect the actual code before choosing package paths, endpoint names or migrations.
+WGT-09 adds connector-native event streams. Inspect the actual code before choosing package paths, endpoint names or migrations.
 
 WGT-10 extends widget placement and contextual actions into Live Canvas and the right side panel. WGT-11 adds trusted video and PDF viewers plus provider-backed media discovery. A plugin declares widget data and actions; the host controls placement, permissions and confirmation. Core actions such as Canvas sandbox execution can use the same host surfaces without becoming a third-party plugin.
 

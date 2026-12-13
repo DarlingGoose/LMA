@@ -6,7 +6,7 @@ Status triaged against this checkout on 2026-12-13. A task belongs in [`complete
 | --- | --- | --- |
 | [Platform, PLT-01–11](#generic-plugin-and-widget-platform) | 0 complete, 11 planned | PLT-01, PLT-02 and PLT-04 can start independently. Existing OAuth, artifact and widget code is a baseline, not acceptance of these broader tasks. |
 | [Activity, ACT-01–06](lma-activity-tasks/README.md) | 2 complete, 4 planned | ACT-01 durable activity events and ACT-02 compact panel complete; progress terminal and inspector remain. |
-| [Widgets, WGT-01–11](lma-widget-tasks/README.md) | 7 complete, WGT-08 in progress, 3 planned | Finish WGT-08 package install/accessibility checks. WGT-09 covers connector-native events; WGT-10/11 cover Canvas placement/actions and media viewers. |
+| [Widgets, WGT-01–11](lma-widget-tasks/README.md) | 8 complete, 3 planned | WGT-09 covers connector-native events; WGT-10/11 cover Canvas placement/actions and media viewers. |
 | [Onboarding, ONB-01–08](lma-onboarding-tasks/README.md) | 7 recorded complete, 1 verification pending | ONB-08 rendered-browser and screen-reader checks. |
 | [Kubernetes connector, K8S-01–09](lma-k8s-connector-tasks/README.md) | 0 complete, 9 planned | K8S-01 capability contract. |
 | [Workflow fixes, WFX-01–04](lma-workflow-fix-tasks/README.md) | 0 complete, 4 planned | WFX-01 durable approvals and mutations. |

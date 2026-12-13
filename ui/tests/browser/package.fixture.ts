@@ -13,7 +13,7 @@ window.LMAWidget = {
   version: 1,
   subscribe: (id, listener) => { listener({status:'ready',data:id==='current'?{info:{name:'Fixture song',artistName:'Fixture artist',durationInMillis:180000,currentPlaybackTime:20}}:{is_playing:true}}); return ()=>{}; },
   getSnapshot: async () => ({info:{name:'Fixture song'}}),
-  invoke: async id => { window.lastAction=id; },
+  invoke: async id => { window.lastAction=id; document.body.dataset.lastAction=id; },
   setPreferredSize: async () => 250
 };
 <\/script>`
