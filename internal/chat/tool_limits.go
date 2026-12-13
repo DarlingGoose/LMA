@@ -223,3 +223,30 @@ func fitArtifactReceipt(receipt, artifactID string, tokens int, model string) st
 	}
 	return base
 }
+
+// fitVisibleToolResult accounts for the full provider-visible wrapper. An
+// artifact receipt is never shortened through its ID or retrieval tool name.
+func fitVisibleToolResult(serverID, toolName, result, artifactID string, tokens int, model string) string {
+	if tokens <= 0 {
+		return ""
+	}
+	counter := compaction.DefaultCounters.ForModel(model)
+	wrap := func(body string) string { return FormatUntrustedToolResult(serverID, toolName, body) }
+	if counter.Count(wrap(result)) <= tokens {
+		return wrap(result)
+	}
+	overhead := counter.Count(wrap(""))
+	if artifactID != "" {
+		if receipt := fitArtifactReceipt(result, artifactID, max(0, tokens-overhead), model); receipt != "" && counter.Count(wrap(receipt)) <= tokens {
+			return wrap(receipt)
+		}
+		return ""
+	}
+	// Without a stored artifact, a cut JSON object would look like a valid
+	// success while losing its identifiers. State the delivery failure instead.
+	fallback := "Tool result could not fit the context budget; full output is unavailable."
+	if counter.Count(wrap(fallback)) <= tokens {
+		return wrap(fallback)
+	}
+	return ""
+}

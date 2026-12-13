@@ -50,6 +50,13 @@ export interface WidgetDefinition {
   sources?: WidgetSource[]
   actions?: WidgetAction[]
   root: WidgetNode
+  view?: {
+    package_id: string
+    entry: string
+    version: string
+    digest: string
+    capabilities?: Array<'snapshot' | 'subscribe' | 'invoke' | 'resize' | 'navigate'>
+  }
 }
 
 export interface WidgetBlock {

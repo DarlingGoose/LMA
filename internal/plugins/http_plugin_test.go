@@ -117,6 +117,38 @@ tools:
 	}
 }
 
+func TestHTTPProjectionFailureKeepsBoundedDiagnosticAndOriginal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"00123"}]}`))
+	}))
+	defer server.Close()
+	p, err := ParseYAML(fmt.Sprintf(`version: 1
+id: projection_failure
+kind: http
+enabled: true
+base_url: %s
+tools:
+  - name: search
+    method: GET
+    path: /search
+    read_only: true
+    response:
+      path: missing
+      fields: {id: id}
+`, server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	call, err := callHTTPPlugin(context.Background(), p, p.Tools[0], nil)
+	if err != nil || !call.Result.IsError {
+		t.Fatalf("projection failure should be a failed result: %+v, %v", call, err)
+	}
+	if !strings.Contains(call.RawResponse, `"00123"`) || !strings.Contains(fmt.Sprint(call.Result.Content), "projection_failed") {
+		t.Fatalf("diagnostic or original response lost: %+v", call)
+	}
+}
+
 func TestHTTPPluginAcceptsStructuredResponseAboveCommandLimit(t *testing.T) {
 	large := `{"results":[{"id":"catalog-123","description":"` + strings.Repeat("x", 40<<10) + `"}]}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

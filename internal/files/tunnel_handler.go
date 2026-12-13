@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"sync"
 
 	"github.com/DarlingGoose/lma/internal/tunnel"
 )
@@ -94,6 +96,8 @@ func errCodeFor(err error) string {
 		return tunnel.ErrCodeForbidden
 	case errors.Is(err, ErrQuotaExceeded):
 		return "quota_exceeded"
+	case errors.Is(err, os.ErrNotExist):
+		return tunnel.ErrCodeNotFound
 	default:
 		return tunnel.ErrCodeUpstreamError
 	}
@@ -107,6 +111,8 @@ func writeTunnelFileResponse(w io.Writer, streamType byte, reqID string, gen int
 			status = 403
 		} else if resp.ErrorCode == "quota_exceeded" {
 			status = 413
+		} else if resp.ErrorCode == tunnel.ErrCodeNotFound {
+			status = 404
 		}
 	}
 	_ = tunnel.WriteStreamHeader(w, streamType, tunnel.StreamEnvelope{
@@ -235,6 +241,30 @@ func (s *Sandbox) HandleExecuteStream(ctx context.Context, stream io.Writer, req
 	var req ExecuteRequest
 	if err := json.Unmarshal(rawReq, &req); err != nil {
 		writeTunnelFileResponse(stream, tunnel.StreamExecute, reqEnv.RequestID, gen, FileStreamResponse{OK: false, ErrorCode: tunnel.ErrCodeUpstreamError, Error: "invalid execute request"}, nil)
+		return
+	}
+	if req.Stream {
+		_ = tunnel.WriteStreamHeader(stream, tunnel.StreamExecute, tunnel.StreamEnvelope{RequestID: reqEnv.RequestID, ConnectorGeneration: gen, Service: "files", StatusCode: 200, ContentType: "application/x-lma-execute-events"})
+		var writeMu sync.Mutex
+		emit := func(event ExecuteEvent) {
+			payload, err := json.Marshal(event)
+			if err != nil {
+				return
+			}
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			_ = tunnel.WriteChunk(stream, payload)
+		}
+		res, err := s.ExecuteWithEvents(ctx, req, emit)
+		if err != nil {
+			emit(ExecuteEvent{Type: "error", Data: err.Error()})
+		} else {
+			res.Stdout, res.Stderr = "", "" // already sent as bounded output events
+			emit(ExecuteEvent{Type: "result", JobID: res.JobID, Result: &res})
+		}
+		writeMu.Lock()
+		_ = tunnel.WriteEOF(stream)
+		writeMu.Unlock()
 		return
 	}
 	res, err := s.Execute(ctx, req)

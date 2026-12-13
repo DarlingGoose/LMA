@@ -1232,6 +1232,13 @@ onMounted(() => {
               <template v-if="selectedWidget">
                 <p class="text-muted">{{ selectedWidget.description || 'Declarative widget' }} · Revision {{ selectedWidget.revision }}</p>
                 <div class="flex flex-wrap gap-1"><UBadge v-for="capability in selectedWidget.capabilities" :key="capability" color="info" variant="soft" size="xs">{{ capability }}</UBadge></div>
+                <div v-if="selectedWidget.definition.view" class="rounded-lg border border-warning bg-warning/5 p-3 text-xs">
+                  <p class="font-semibold">Optional custom widget code</p>
+                  <p>Package {{ selectedWidget.definition.view.package_id }} · {{ selectedWidget.definition.view.version }} · {{ selectedWidget.definition.view.entry }}</p>
+                  <p>SHA-256 {{ selectedWidget.definition.view.digest }}</p>
+                  <p>SDK capabilities: {{ selectedWidget.definition.view.capabilities?.join(', ') || 'parameters only' }}</p>
+                  <p class="mt-1">The connector must have the matching package file. This store entry installs the manifest; the standard widget appears if the package is missing or disabled.</p>
+                </div>
                 <div class="rounded-lg border border-muted bg-elevated p-3 space-y-2">
                   <p class="text-[11px] font-semibold uppercase tracking-wide text-muted">Sample preview · publisher supplied data · controls disabled</p>
                   <WidgetsWidgetNode :node="selectedWidget.definition.root" :context="previewContext" :busy="true" />
@@ -1320,10 +1327,15 @@ onMounted(() => {
             </div>
           </div>
 
+          <div v-if="inspectedPlugin.widgets?.some(widget => widget.definition.view)" class="rounded-lg border border-warning bg-warning/5 p-3 text-xs">
+            <p class="font-semibold">Custom widget packages requested by this plugin</p>
+            <p v-for="widget in inspectedPlugin.widgets.filter(item => item.definition.view)" :key="widget.id">{{ widget.name }}: {{ widget.definition.view?.package_id }} {{ widget.definition.view?.version }} from the selected connector · {{ widget.definition.view?.capabilities?.join(', ') || 'parameters only' }}</p>
+            <p class="mt-1">Package assets run in a sandboxed frame when installed on the connector. You can switch each widget to its standard view.</p>
+          </div>
           <label class="flex items-start gap-2 rounded-lg border border-muted bg-muted/30 p-3 cursor-pointer">
             <input v-model="reviewedConfirmed" type="checkbox" class="mt-0.5 rounded border-default">
             <span class="text-default">
-              I have read the YAML manifest above and understand what commands or MCP servers this plugin will run on my machine.
+              I have read the YAML manifest above and understand its commands, MCP servers, and any optional custom widget code and SDK capabilities.
             </span>
           </label>
 
@@ -1392,13 +1404,14 @@ onMounted(() => {
                     @click="manageOnConnector('disable', inspectedPlugin.slug)"
                   />
                   <UButton
-                    v-else
-                    size="xs"
-                    color="primary"
-                    variant="soft"
-                    icon="i-lucide-play"
-                    label="Enable"
-                    :loading="managingRemote"
+                  v-else
+                  size="xs"
+                  color="primary"
+                  variant="soft"
+                  icon="i-lucide-play"
+                  label="Enable"
+                  :disabled="Boolean(inspectedPlugin.widgets?.some(widget => widget.definition.view)) && !reviewedConfirmed"
+                  :loading="managingRemote"
                     @click="manageOnConnector('enable', inspectedPlugin.slug)"
                   />
                   <UButton

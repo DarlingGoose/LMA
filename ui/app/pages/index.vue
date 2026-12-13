@@ -116,7 +116,7 @@ function extractMessageSavedFiles(msg: ChatMessage): MessageSavedFileChip[] {
     seen.add(p)
     const lower = p.toLowerCase()
     const isImage = /\.(png|jpe?g|webp|gif|svg|avif|bmp)$/.test(lower)
-    const isCanvasable = /\.(md|markdown|html?|svg)$/.test(lower)
+    const isCanvasable = /\.(md|markdown|html?|svg|go|py|js|ts|tsx|jsx|sh|yaml|yml|json|sql|css|vue)$/.test(lower)
     out.push({
       path: p,
       name: p.split('/').pop() || p,
@@ -138,6 +138,12 @@ function extractMessageSavedFiles(msg: ChatMessage): MessageSavedFileChip[] {
         add(part, connId)
       }
     }
+    const mSource = tc.summary.match(/Saved source file:\s*([^\s]+)/)
+    if (mSource?.[1]) add(mSource[1], connId)
+  }
+  for (const run of msg.sandbox_runs || []) {
+    if (run.source_file) add(run.source_file, run.connector_id)
+    for (const path of run.saved_files) add(path, run.connector_id)
   }
   return out
 }
@@ -249,13 +255,90 @@ const canRunCanvasInSandbox = computed(() => {
   return lang === 'go' || lang === 'golang' || lang === 'python' || lang === 'py'
 })
 
+interface CanvasSandboxRun {
+  artifactId: string
+  connectorId: string
+  runtime: 'go' | 'python_uv'
+  command: string[]
+  code: string
+  state: 'running' | 'finished' | 'failed' | 'cancelled'
+  jobId: string
+  sourceFile: string
+  stdout: string
+  stderr: string
+  exitCode?: number
+  error?: string
+}
+
+const canvasRunConfirmOpen = ref(false)
+const canvasRunDraft = ref<{ artifactId: string; connectorId: string; runtime: 'go' | 'python_uv'; code: string; title: string } | null>(null)
+const canvasRun = ref<CanvasSandboxRun | null>(null)
+const canvasRunAbort = ref<AbortController | null>(null)
+const canvasRunCommand = computed(() => canvasRunDraft.value?.runtime === 'go'
+  ? ['go', 'run', 'main.go']
+  : ['python', 'script.py'])
+
 function runCanvasInSandbox() {
   const art = activeArtifact.value
-  if (!art || !canRunCanvasInSandbox.value || streaming.value) return
+  if (!art || !canRunCanvasInSandbox.value || canvasRunAbort.value) return
   const lang = (art.language || '').toLowerCase()
   const isGo = lang === 'go' || lang === 'golang'
-  const tool = isGo ? 'lma_sandbox__run_go' : 'lma_sandbox__run_python'
-  void sendMessage(`Run the current ${isGo ? 'Go' : 'Python'} script from Live Canvas using ${tool} and show the exact stdout/stderr output.`)
+  const target = sandboxExecConnectors.value.find(c => c.id === art.connectorId)
+    || sandboxExecConnectors.value.find(c => c.id === defaultFileSaveConnectorId.value)
+    || sandboxExecConnectors.value[0]
+  if (!target || !art.content.trim()) {
+    toast.add({ title: 'Add code and connect an execution-enabled file connector first', color: 'warning' })
+    return
+  }
+  canvasRunDraft.value = { artifactId: art.id, connectorId: target.id, runtime: isGo ? 'go' : 'python_uv', code: art.content, title: art.title }
+  canvasRunConfirmOpen.value = true
+}
+
+async function confirmCanvasRun() {
+  const draft = canvasRunDraft.value
+  if (!draft || canvasRunAbort.value) return
+  const command = [...canvasRunCommand.value]
+  canvasRunConfirmOpen.value = false
+  const controller = new AbortController()
+  canvasRunAbort.value = controller
+  const run = reactive<CanvasSandboxRun>({ artifactId: draft.artifactId, connectorId: draft.connectorId, runtime: draft.runtime, command, code: draft.code, state: 'running', jobId: '', sourceFile: '', stdout: '', stderr: '' })
+  canvasRun.value = run
+  try {
+    await api.streamSSE(`/v1/connectors/${encodeURIComponent(draft.connectorId)}/files/execute/events`, {
+      runtime: draft.runtime,
+      code: draft.code,
+      command,
+      output_dir: defaultFileSaveDir.value || undefined,
+      confirm: true,
+    }, (ev) => {
+      if (ev.event !== 'sandbox_run') return
+      const event = JSON.parse(ev.data) as { type: string; job_id?: string; data?: string; source_file?: string; result?: { exit_code: number; source_file?: string; stdout?: string; stderr?: string } }
+      if (event.job_id) run.jobId = event.job_id
+      if (event.source_file) run.sourceFile = event.source_file
+      if (event.type === 'stdout') run.stdout += event.data || ''
+      if (event.type === 'stderr') run.stderr += event.data || ''
+      if (event.type === 'result') {
+        run.state = 'finished'
+        run.exitCode = event.result?.exit_code ?? 0
+        if (event.result?.source_file) run.sourceFile = event.result.source_file
+        if (!run.stdout && event.result?.stdout) run.stdout = event.result.stdout
+        if (!run.stderr && event.result?.stderr) run.stderr = event.result.stderr
+      }
+      if (event.type === 'error') { run.state = 'failed'; run.error = event.data || 'Execution failed' }
+    }, controller.signal)
+    if (run.state === 'running') { run.state = 'failed'; run.error = 'Execution stream ended without a result' }
+  } catch (error) {
+    if (controller.signal.aborted) run.state = 'cancelled'
+    else { run.state = 'failed'; run.error = error instanceof Error ? error.message : String(error) }
+  } finally {
+    if (canvasRunAbort.value === controller) canvasRunAbort.value = null
+  }
+}
+
+function openCanvasRunSource() {
+  const run = canvasRun.value
+  if (!run?.sourceFile) return
+  openSavedFileChip({ path: run.sourceFile, name: run.sourceFile.split('/').pop() || run.sourceFile, connectorId: run.connectorId, isImage: false, isCanvasable: true })
 }
 
 watch(
@@ -333,7 +416,7 @@ function isCanvasEditableEntry(entry: ConnectorFileEntry): boolean {
 }
 
 async function openFileInCanvas(entry: ConnectorFileEntry) {
-  const cid = attachConnectorId.value || onlineConnectors.value.find(c => c.capabilities?.files?.enabled)?.id
+  const cid = entry.connector_id || attachConnectorId.value || onlineConnectors.value.find(c => c.capabilities?.files?.enabled)?.id
   if (!cid) return
   try {
     const url = api.resolveUrl(
@@ -2787,36 +2870,101 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             created_at: new Date().toISOString(),
           }, isViewingRun())
           pushRunActivity('status', `Waiting for approval: ${payload.tool_name}`, undefined, 'running')
+        } else if (ev.event === 'sandbox_run') {
+          const callId = String(payload.call_id || '')
+          if (callId) {
+            assistantMsg.sandbox_runs ||= []
+            let run = assistantMsg.sandbox_runs.find(item => item.call_id === callId)
+            if (!run) {
+              run = { call_id: callId, runtime: String(payload.runtime || ''), connector_id: String(payload.connector_id || ''), command: Array.isArray(payload.command) ? payload.command.map(String) : [], code: String(payload.code || ''), stdout: '', stderr: '', saved_files: [], state: 'preparing' }
+              assistantMsg.sandbox_runs.push(run)
+            }
+            run.state = String(payload.state || run.state)
+            if (payload.job_id) run.job_id = String(payload.job_id)
+            if (payload.source_file) run.source_file = String(payload.source_file)
+            if (payload.state === 'stdout') run.stdout += String(payload.data || '')
+            if (payload.state === 'stderr') run.stderr += String(payload.data || '')
+            if (payload.state === 'error') run.stderr += String(payload.data || '')
+            if (Array.isArray(payload.saved_files)) run.saved_files = payload.saved_files.map(String)
+            if (typeof payload.exit_code === 'number') run.exit_code = payload.exit_code
+          }
         } else if (ev.event === 'tool_execution_stats') {
-          if (payload.stats) assistantMsg.tool_execution = payload.stats
+          if (payload.stats) {
+            assistantMsg.tool_execution = payload.stats
+            const used = Number(payload.stats.context_used_tokens || 0)
+            const limit = Number(payload.stats.context_limit_tokens || 0)
+            if (isViewingRun() && limit > 0) {
+              serverContextUsage.value = {
+                ...serverContextUsage.value,
+                used_tokens: used,
+                limit_tokens: limit,
+                percent: Math.min(100, Math.round(used * 100 / limit)),
+                available_tokens: Math.max(0, limit - used),
+                source: 'estimated',
+              }
+            }
+          }
         } else if (ev.event === 'tool_started') {
           clearPendingApproval(String(payload.call_id || ''))
           if (pendingToolApproval.value?.call_id === payload.call_id) {
             pendingToolApproval.value = null
           }
-          assistantMsg.tool_calls?.push({
-            server_id: payload.server_id || '',
-            tool_name: payload.tool_name || '',
-            connector_id: payload.connector_id,
-            status: 'started',
-          })
-          pushRunActivity('tool', `Calling tool ${payload.server_id}/${payload.tool_name}`, undefined, 'running')
+          const callId = String(payload.call_id || '')
+          if (!assistantMsg.tool_calls?.some(tc => tc.call_id === callId)) {
+            assistantMsg.tool_calls?.push({
+              call_id: callId,
+              server_id: payload.server_id || '',
+              tool_name: payload.tool_name || '',
+              connector_id: payload.connector_id,
+              status: 'started',
+            })
+          }
+          if (!run.activityEvents.some(item => item.operation_id === callId && item.kind === 'tool')) {
+            run.activityEvents.push({
+              id: callId || `${Date.now()}-tool`,
+              operation_id: callId,
+              kind: 'tool',
+              label: `Calling tool ${payload.server_id}/${payload.tool_name}`,
+              status: 'running',
+              timestamp: new Date().toISOString(),
+            })
+          }
         } else if (ev.event === 'tool_finished' || ev.event === 'tool_failed') {
           const failed = ev.event === 'tool_failed'
           if (payload.server_id === 'lma_opencode') codingRefreshKey.value++
           const existing = assistantMsg.tool_calls?.find(
-            tc => tc.server_id === payload.server_id && tc.tool_name === payload.tool_name && tc.status === 'started',
+            tc => tc.call_id === payload.call_id,
           )
-          if (existing) {
+          if (existing?.status === 'started') {
             existing.status = failed ? 'failed' : 'finished'
             existing.summary = payload.error || payload.summary
+          } else if (!existing) {
+            assistantMsg.tool_calls?.push({
+              call_id: String(payload.call_id || ''),
+              server_id: payload.server_id || '',
+              tool_name: payload.tool_name || '',
+              connector_id: payload.connector_id,
+              status: failed ? 'failed' : 'finished',
+              summary: payload.error || payload.summary,
+            })
           }
-          pushRunActivity(
-            'tool',
-            failed ? `Tool failed: ${payload.tool_name}` : `Tool finished: ${payload.tool_name}`,
-            payload.error,
-            failed ? 'failed' : 'completed',
-          )
+          const callId = String(payload.call_id || '')
+          const activity = run.activityEvents.find(item => item.operation_id === callId && item.kind === 'tool')
+          if (activity?.status === 'running') {
+            activity.label = failed ? `Tool failed: ${payload.tool_name}` : `Tool finished: ${payload.tool_name}`
+            activity.detail = payload.error
+            activity.status = failed ? 'failed' : 'completed'
+          } else if (!activity) {
+            run.activityEvents.push({
+              id: callId || `${Date.now()}-tool`,
+              operation_id: callId,
+              kind: 'tool',
+              label: failed ? `Tool failed: ${payload.tool_name}` : `Tool finished: ${payload.tool_name}`,
+              detail: payload.error,
+              status: failed ? 'failed' : 'completed',
+              timestamp: new Date().toISOString(),
+            })
+          }
         } else if (ev.event === 'widget_block') {
           const block = payload.block as WidgetBlock | undefined
           if (block?.instance_id && block.connector_id && block.plugin_id && block.widget_id) {
@@ -4651,6 +4799,21 @@ onMounted(async () => {
               :content="msg.content"
               :streaming="streaming && msgIdx === messages.length - 1"
             />
+            <div v-for="run in (msg.sandbox_runs || [])" :key="run.call_id" class="mt-2 overflow-hidden rounded-lg border border-default bg-elevated text-xs">
+              <div class="flex flex-wrap items-center gap-2 border-b border-default px-3 py-2">
+                <UIcon name="i-lucide-terminal" class="size-4" />
+                <span class="font-medium">{{ run.runtime === 'python_uv' ? 'Python' : 'Go' }} sandbox</span>
+                <span class="text-muted">{{ run.state === 'result' ? `Exited ${run.exit_code ?? 0}` : run.state === 'error' ? 'Failed' : 'Running…' }}</span>
+                <span v-if="run.job_id" class="font-mono text-muted">{{ run.job_id.slice(0, 8) }}</span>
+              </div>
+              <div class="space-y-2 p-3">
+                <p v-if="run.command.length" class="font-mono text-muted">$ {{ run.command.join(' ') }}</p>
+                <details v-if="run.code"><summary class="cursor-pointer">Source code</summary><pre class="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-default p-2 font-mono">{{ run.code }}</pre></details>
+                <UButton v-if="run.source_file" size="xs" variant="soft" icon="i-lucide-file-code" :label="`Saved source · ${run.source_file}`" @click="openSavedFileChip({ path: run.source_file, name: run.source_file.split('/').pop() || run.source_file, connectorId: run.connector_id, isImage: false, isCanvasable: true })" />
+                <pre class="max-h-72 min-h-16 overflow-auto whitespace-pre-wrap break-all rounded bg-black p-3 font-mono text-green-200">{{ run.stdout }}<span v-if="run.stderr" class="text-red-300">{{ run.stderr }}</span><span v-if="!run.stdout && !run.stderr" class="text-gray-400">Waiting for output…</span></pre>
+                <p v-if="run.state === 'error'" class="text-error">{{ run.stderr || 'Sandbox run failed.' }}</p>
+              </div>
+            </div>
             <div v-for="block in (msg.widget_blocks || [])" :key="block.instance_id" class="space-y-1">
               <WidgetsWidgetInstance :block="block" size="normal" />
               <div class="flex flex-wrap items-center gap-2 text-xs"><label>Pin to <select v-model="widgetDestination" class="rounded border border-default bg-default p-1"><option value="overview">Overview</option><option v-for="target in widgetDashboards" :key="target.id" :value="target.id">{{ target.name }}</option></select></label><UButton size="xs" variant="ghost" icon="i-lucide-pin" @click="pinChatWidget(block)">Pin widget</UButton></div>
@@ -5171,7 +5334,7 @@ onMounted(async () => {
           color="success"
           variant="soft"
           icon="i-lucide-play"
-          :disabled="streaming"
+          :disabled="!!canvasRunAbort"
           label="Run in Sandbox"
           @click="runCanvasInSandbox"
         />
@@ -5231,6 +5394,7 @@ onMounted(async () => {
             Some websites block embedded frames via <code class="font-mono">X-Frame-Options</code>. Use the external link icon above to open directly.
           </p>
         </div>
+        <CanvasSandboxOutput v-if="canvasRun && canvasRun.artifactId === activeArtifact.id" :run="canvasRun" @open-source="openCanvasRunSource" />
       </div>
     </aside>
 
@@ -5265,7 +5429,7 @@ onMounted(async () => {
               color="success"
               variant="soft"
               icon="i-lucide-play"
-              :disabled="streaming"
+              :disabled="!!canvasRunAbort"
               label="Run in Sandbox"
               @click="runCanvasInSandbox"
             />
@@ -5318,9 +5482,25 @@ onMounted(async () => {
             :title="activeArtifact.title"
             class="w-full flex-1 min-h-[65vh] rounded-lg border border-muted bg-white"
           />
+          <CanvasSandboxOutput v-if="canvasRun && canvasRun.artifactId === activeArtifact.id" :run="canvasRun" @open-source="openCanvasRunSource" />
         </div>
       </template>
     </USlideover>
+
+    <UModal v-model:open="canvasRunConfirmOpen" title="Run code in sandbox?" :ui="{ footer: 'justify-end' }">
+      <template #body>
+        <div v-if="canvasRunDraft" class="space-y-3 text-sm">
+          <p>Run the exact {{ canvasRunDraft.runtime === 'go' ? 'Go' : 'Python' }} code shown below on {{ sandboxExecConnectors.find(c => c.id === canvasRunDraft?.connectorId)?.device_name || canvasRunDraft.connectorId }}.</p>
+          <p class="font-mono text-xs">$ {{ canvasRunCommand.join(' ') }}{{ canvasRunDraft.runtime === 'python_uv' ? ' (via uv)' : '' }}</p>
+          <pre class="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded bg-elevated p-3 font-mono text-xs">{{ canvasRunDraft.code }}</pre>
+          <p class="text-xs text-muted">This is one approved run. Network access and package installation are disabled.</p>
+        </div>
+      </template>
+      <template #footer="{ close }">
+        <UButton label="Cancel" color="neutral" variant="outline" @click="close" />
+        <UButton label="Run once" color="success" icon="i-lucide-play" @click="confirmCanvasRun" />
+      </template>
+    </UModal>
 
     <!-- Move Conversation to Another Project / Workspace Modal -->
     <UModal v-model:open="moveModalOpen" title="Move Chat to Another Project">

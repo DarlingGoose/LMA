@@ -289,7 +289,7 @@ func TestChatEngineTwoPodStreamingToolsCompactionMemoryRetentionAndOfflineUnsave
 		t.Fatalf("chat stream status=%d body=%s", resp.StatusCode, string(sseRaw))
 	}
 	sseStr := string(sseRaw)
-	for _, want := range []string{"event: connection_selected", "event: tool_started", "event: tool_finished", "event: text_delta", "event: final", `"tokens_per_second":20`, `"rolling_sample_count":1`} {
+	for _, want := range []string{"event: connection_selected", "event: tool_started", "event: tool_finished", "event: activity_event", `"version":1`, `"operation_id":`, "event: text_delta", "event: final", `"tokens_per_second":20`, `"rolling_sample_count":1`} {
 		if !strings.Contains(sseStr, want) {
 			t.Fatalf("SSE output missing %q:\n%s", want, sseStr)
 		}

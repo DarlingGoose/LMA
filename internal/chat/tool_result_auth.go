@@ -16,6 +16,29 @@ type toolResultAuthorizationStore interface {
 	FindActiveGrant(context.Context, string, string, string, ...string) (*mcp.ToolGrant, error)
 }
 
+// Legacy artifacts predate source columns. Recover provenance from the saved
+// tool receipt when possible so revocation also applies to those responses.
+func (s *Service) authorizeStoredToolResultArtifact(ctx context.Context, backend datastore.Backend, userID string, artifact datastore.ToolOutputArtifact) error {
+	if artifact.ConnectorID == "" && artifact.CallID != "" {
+		messages, err := backend.ListMessages(ctx, artifact.ProjectID, artifact.ConversationID)
+		if err != nil {
+			return err
+		}
+		for _, message := range messages {
+			for _, call := range message.ToolCalls {
+				if call.CallID != artifact.CallID || call.ConnectorID == "" {
+					continue
+				}
+				if artifact.ConnectorID != "" && (artifact.ConnectorID != call.ConnectorID || artifact.ServerID != call.ServerID || artifact.ToolName != call.ToolName) {
+					return authz.ErrForbidden
+				}
+				artifact.ConnectorID, artifact.ServerID, artifact.ToolName = call.ConnectorID, call.ServerID, call.ToolName
+			}
+		}
+	}
+	return s.authorizeToolResultArtifact(ctx, userID, artifact)
+}
+
 // authorizeToolResultArtifact repeats the source connector and tool checks
 // before exposing a stored response. Older artifacts without source metadata
 // remain limited to their conversation owner by the caller.

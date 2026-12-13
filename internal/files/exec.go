@@ -16,14 +16,14 @@ import (
 )
 
 var (
-	ErrExecutionDisabled    = errors.New("execution is disabled by file connector policy (execute_mode=none)")
-	ErrApprovalRequired     = errors.New("explicit per-run approval token is required before execution")
-	ErrRuntimeUnavailable   = errors.New("configured execution runtime is unavailable or cannot enforce limits")
+	ErrExecutionDisabled  = errors.New("execution is disabled by file connector policy (execute_mode=none)")
+	ErrApprovalRequired   = errors.New("explicit per-run approval token is required before execution")
+	ErrRuntimeUnavailable = errors.New("configured execution runtime is unavailable or cannot enforce limits")
 )
 
 type ExecuteRequest struct {
 	ApprovalToken string       `json:"approval_token"`
-	Runtime       string       `json:"runtime,omitempty"`       // "" | "go" | "python_uv"
+	Runtime       string       `json:"runtime,omitempty"` // "" | "go" | "python_uv"
 	Image         string       `json:"image,omitempty"`
 	Command       []string     `json:"command,omitempty"`
 	Code          string       `json:"code,omitempty"`          // optional inline script/main.go staged in /scratch
@@ -32,6 +32,7 @@ type ExecuteRequest struct {
 	InputFiles    []string     `json:"input_files,omitempty"`
 	OutputDir     string       `json:"output_dir,omitempty"` // optional default save folder prefix for exported artifacts
 	Actor         ActorContext `json:"actor"`
+	Stream        bool         `json:"stream,omitempty"`
 }
 
 type ExecuteResult struct {
@@ -41,8 +42,18 @@ type ExecuteResult struct {
 	Stdout     string   `json:"stdout"`
 	Stderr     string   `json:"stderr"`
 	SavedFiles []string `json:"saved_files,omitempty"`
+	SourceFile string   `json:"source_file,omitempty"`
 	TimedOut   bool     `json:"timed_out,omitempty"`
 	DurationMs int64    `json:"duration_ms"`
+}
+
+// ExecuteEvent carries bounded output while a sandbox job is running.
+type ExecuteEvent struct {
+	Type       string         `json:"type"`
+	JobID      string         `json:"job_id,omitempty"`
+	Data       string         `json:"data,omitempty"`
+	SourceFile string         `json:"source_file,omitempty"`
+	Result     *ExecuteResult `json:"result,omitempty"`
 }
 
 // BuildDockerArgs builds a hardened, fail-closed Docker invocation with no host
@@ -177,6 +188,11 @@ func BuildKubernetesJobSpec(cfg Config, jobID, image string, command []string) m
 
 // Execute runs an individually approved workload on a copied subset of sandboxed inputs.
 func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResult, error) {
+	return s.ExecuteWithEvents(ctx, req, nil)
+}
+
+// ExecuteWithEvents sends output as it arrives, while retaining the final result.
+func (s *Sandbox) ExecuteWithEvents(ctx context.Context, req ExecuteRequest, emit func(ExecuteEvent)) (ExecuteResult, error) {
 	mode := strings.ToLower(strings.TrimSpace(s.cfg.ExecuteMode))
 	if mode == "" || mode == "none" {
 		_ = s.audit.Record(AuditEntry{ActorUserID: req.Actor.UserID, ConnectorID: req.Actor.ConnectorID, Operation: "execute", Outcome: "deny", Error: ErrExecutionDisabled.Error()})
@@ -193,6 +209,22 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 	}
 
 	jobID := uuid.NewString()
+	sourceFile := ""
+	if req.Code != "" && s.cfg.AllowWrite {
+		name := "script.py"
+		if strings.EqualFold(req.Runtime, "go") {
+			name = "main.go"
+		}
+		path := s.outputPrefix(req.OutputDir, jobID, "sandbox-runs") + "/" + name
+		entry, saveErr := s.Upload(req.Actor, path, int64(len(req.Code)), strings.NewReader(req.Code))
+		if saveErr != nil {
+			return ExecuteResult{}, fmt.Errorf("save sandbox source: %w", saveErr)
+		}
+		sourceFile = entry.Path
+	}
+	if emit != nil {
+		emit(ExecuteEvent{Type: "started", JobID: jobID, SourceFile: sourceFile})
+	}
 
 	// Stage ONLY a read-only copy of explicitly approved input files; never mount RootDir!
 	stageBase, err := os.MkdirTemp("", "lma-stage-*")
@@ -325,8 +357,16 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 		args := BuildDockerArgsWithOptions(s.cfg, jobID, inputDir, scratchDir, spec, effectiveNetwork)
 		cmd := exec.CommandContext(runCtx, "docker", args...)
 		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &limitedWriter{w: &stdout, max: maxOut}
-		cmd.Stderr = &limitedWriter{w: &stderr, max: maxOut}
+		cmd.Stdout = &limitedWriter{w: &stdout, max: maxOut, emit: func(s string) {
+			if emit != nil {
+				emit(ExecuteEvent{Type: "stdout", JobID: jobID, Data: s})
+			}
+		}}
+		cmd.Stderr = &limitedWriter{w: &stderr, max: maxOut, emit: func(s string) {
+			if emit != nil {
+				emit(ExecuteEvent{Type: "stderr", JobID: jobID, Data: s})
+			}
+		}}
 		err := cmd.Run()
 		exitCode := 0
 		if err != nil {
@@ -348,6 +388,7 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 			Stdout:     stdout.String(),
 			Stderr:     stderr.String(),
 			SavedFiles: savedFiles,
+			SourceFile: sourceFile,
 			TimedOut:   errors.Is(runCtx.Err(), context.DeadlineExceeded),
 			DurationMs: time.Since(start).Milliseconds(),
 		}, nil
@@ -380,8 +421,9 @@ func (s *Sandbox) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResul
 }
 
 type limitedWriter struct {
-	w   *bytes.Buffer
-	max int64
+	w    *bytes.Buffer
+	max  int64
+	emit func(string)
 }
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
@@ -391,9 +433,54 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 	}
 	if int64(len(p)) > rem {
 		_, _ = l.w.Write(p[:rem])
+		l.emitChunks(p[:rem])
 		return len(p), nil
 	}
-	return l.w.Write(p)
+	n, err := l.w.Write(p)
+	l.emitChunks(p[:n])
+	return n, err
+}
+
+func (l *limitedWriter) emitChunks(data []byte) {
+	if l.emit == nil {
+		return
+	}
+	const maxEventBytes = 8 << 10
+	for len(data) > 0 {
+		n := len(data)
+		if n > maxEventBytes {
+			n = maxEventBytes
+		}
+		l.emit(string(data[:n]))
+		data = data[n:]
+	}
+}
+
+func (s *Sandbox) outputPrefix(outputDir, jobID, fallback string) string {
+	base := strings.Trim(strings.TrimSpace(outputDir), "/")
+	if base != "" {
+		if clean, err := SanitizeRelPath(base); err == nil {
+			base = clean
+		} else {
+			base = ""
+		}
+	}
+	if base == "" {
+		base = fallback
+	}
+	if s.multiMount && len(s.mounts) > 0 {
+		hasLabel := false
+		for _, mount := range s.mounts {
+			if base == mount.label || strings.HasPrefix(base, mount.label+"/") {
+				hasLabel = true
+				break
+			}
+		}
+		if !hasLabel {
+			base = s.mounts[0].label + "/" + base
+		}
+	}
+	return base + "/" + jobID[:8]
 }
 
 func snapshotScratchFiles(scratchDir string) map[string]bool {

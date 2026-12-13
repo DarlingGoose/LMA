@@ -364,6 +364,7 @@ export interface AttachmentRef {
 
 export interface ToolCallRecord {
   id?: string
+  call_id?: string
   server_id: string
   tool_name: string
   connector_id?: string
@@ -600,6 +601,20 @@ export interface ChatMessage {
   widget_blocks?: import('./widgets').WidgetBlock[]
   attachments?: AttachmentRef[]
   tool_calls?: ToolCallRecord[]
+  sandbox_runs?: Array<{
+    call_id: string
+    runtime: string
+    connector_id: string
+    command: string[]
+    code: string
+    job_id?: string
+    source_file?: string
+    stdout: string
+    stderr: string
+    saved_files: string[]
+    state: string
+    exit_code?: number
+  }>
   tool_execution?: {
     limits: { max_rounds: number; max_calls: number; max_parallel_calls: number; max_inline_tokens: number; max_transport_bytes: number }
     rounds: number
@@ -790,6 +805,8 @@ export interface PendingFollowUp {
 
 export interface ActivityEventItem {
   id: string
+  operation_id?: string
+  seq?: number
   kind: 'connection' | 'status' | 'tool' | 'compaction' | 'verification' | 'repair' | 'error' | 'cancelled'
   label: string
   detail?: string

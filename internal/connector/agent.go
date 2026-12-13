@@ -765,6 +765,8 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 		sb.HandleExecuteStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamPluginManage:
 		a.handlePluginManageStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+	case tunnel.StreamWidgetAsset:
+		a.handleWidgetAssetStream(stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamSelfUpdate:
 		a.handleSelfUpdateStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	default:

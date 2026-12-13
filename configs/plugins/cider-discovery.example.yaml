@@ -1,0 +1,267 @@
+version: 1
+id: cider-discovery
+name: Cider Discovery
+description: Read-only Apple Music catalog discovery through Cider
+kind: http
+enabled: true
+
+base_url: http://localhost:10767/api/v1
+
+headers:
+  apptoken: "${CIDER_TOKEN}"
+  Content-Type: application/json
+
+tools:
+  - name: search_songs
+    description: >
+      Search Apple Music for songs by title, artist,
+      genre or keywords. Use returned catalog IDs for
+      playback. Never invent IDs.
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/search?term={{query|urlquery}}&types=songs&limit={{limit}}"
+    response:
+      path: results.songs.data
+      empty_if_missing: true
+      fields:
+        id: id
+        title: attributes.name
+        artist: attributes.artistName
+      limit: 20
+    parameters:
+      query:
+        type: string
+        required: true
+        description: Song title, artist or search keywords
+      limit:
+        type: integer
+        default: "8"
+        minimum: 1
+        maximum: 20
+
+  - name: search_artists
+    description: Find artists and their Apple Music catalog IDs
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/search?term={{query|urlquery}}&types=artists&limit=5"
+    parameters:
+      query:
+        type: string
+        required: true
+        description: Artist name
+
+  - name: search_albums
+    description: Find albums by title or artist
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/search?term={{query|urlquery}}&types=albums&limit=5"
+    parameters:
+      query:
+        type: string
+        required: true
+        description: Album title or artist
+
+  - name: search_playlists
+    description: >
+      Find curated Apple Music playlists by mood,
+      activity, genre or theme.
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/search?term={{query|urlquery}}&types=playlists&limit=5"
+    parameters:
+      query:
+        type: string
+        required: true
+        description: Playlist name, mood, genre or activity
+
+  - name: search_library
+    description: >
+      Search the user's personal Apple Music library.
+      Use when the user asks for their own saved music.
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/me/library/search?term={{query|urlquery}}&types=library-songs,library-albums,library-playlists&limit=5"
+    parameters:
+      query:
+        type: string
+        required: true
+        description: Search term for saved music
+  - name: get_song
+    description: >
+      Retrieve and verify song metadata using a
+      known Apple Music catalog ID.
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 15
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/songs/{{id}}"
+    parameters:
+      id:
+        type: string
+        required: true
+        description: Catalog song ID from search results
+
+  - name: get_album
+    description: Retrieve album details and its tracks
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/albums/{{id}}?include=tracks"
+    parameters:
+      id:
+        type: string
+        required: true
+
+  - name: get_artist
+    description: Retrieve artist information and associated albums
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/artists/{{id}}?include=albums"
+    parameters:
+      id:
+        type: string
+        required: true
+
+  - name: get_artist_top_songs
+    description: Find the most popular songs by a known artist
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/artists/{{id}}/view/top-songs?limit=10"
+    parameters:
+      id:
+        type: string
+        required: true
+        description: Artist catalog ID
+  - name: get_similar_artists
+    description: Discover artists similar to a known artist
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/artists/{{id}}/view/similar-artists?limit=8"
+    parameters:
+      id:
+        type: string
+        required: true
+
+  - name: get_playlist
+    description: Retrieve playlist details and tracks
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/playlists/{{id}}?include=tracks"
+    parameters:
+      id:
+        type: string
+        required: true
+
+  - name: get_recommendations
+    description: >
+      Retrieve personalized Apple Music recommendations
+      based on the user's listening preferences.
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/me/recommendations?limit=5"
+
+  - name: get_recently_played
+    description: Retrieve the user's recently played tracks
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/me/recent/played/tracks?limit=10"
+
+  - name: get_top_charts
+    description: Discover currently popular songs and albums
+    method: POST
+    path: /amapi/run-v3
+    timeout_seconds: 20
+    read_only: true
+    trusted_read_only_post: true
+    body:
+      path: "/v1/catalog/jp/charts?types=songs,albums&limit=10"
+
+widgets:
+  - id: song-search
+    name: Find music
+    description: Search Apple Music songs through Cider
+    revision: 1
+    parameters:
+      limit:
+        type: integer
+        default: "8"
+        minimum: 1
+        maximum: 20
+    actions:
+      - id: search
+        tool: search_songs
+        arguments:
+          query: $state.query
+          limit: $params.limit
+        result_source: results
+    root:
+      type: column
+      children:
+        - type: input
+          id: query
+          label: Song or artist
+          placeholder: Search Apple Music
+          action_id: search
+        - type: button
+          label: Search
+          action_id: search
+        - type: list
+          label: Songs
+          items: $sources.results.items
+          children:
+            - type: column
+              children:
+                - type: text
+                  value: $item.title
+                - type: text
+                  value: $item.artist
+                  variant: muted
