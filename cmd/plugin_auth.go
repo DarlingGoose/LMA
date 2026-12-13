@@ -61,6 +61,9 @@ func lookupLocalAuthConfig(id, pluginsDir, mcpCfgPath string) (provider, credent
 				resourceURL = p.Auth.ResourceURL
 				if resourceURL == "" {
 					resourceURL = p.URL
+					if p.Kind == "http" {
+						resourceURL = p.BaseURL
+					}
 				}
 				clientID = p.Auth.ClientID
 				clientSecret = p.Auth.ClientSecret

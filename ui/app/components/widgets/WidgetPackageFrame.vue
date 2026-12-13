@@ -56,6 +56,8 @@ const bridge = String.raw`(function(){
   const sdk={
     version:1,
     getSnapshot(sourceId){return request('getSnapshot',{sourceId});},
+    getSnapshotEnvelope(sourceId){return request('getSnapshotEnvelope',{sourceId});},
+    readArtifactPage(sourceId,artifactId,offset=0){return request('readArtifactPage',{sourceId,artifactId,offset});},
     subscribe(sourceId,listener){
       if(typeof listener!=='function')throw new Error('subscribe requires a listener');
       const subscription='s'+(++seq);
@@ -87,7 +89,8 @@ async function executeAction(id: string, actionId: string, event: unknown) {
       const approval = await api.request<{ approval_id: string }>(`${path.value}/actions/${encodeURIComponent(actionId)}/approve`, { method: 'POST', body: { ...requestBody.value, event } })
       approvalId = approval.approval_id
     }
-    const result = await api.request<unknown>(`${path.value}/actions/${encodeURIComponent(actionId)}/invoke`, { method: 'POST', body: { ...requestBody.value, event, approval_id: approvalId } })
+    const result = await api.request<{ result?: { isError?: boolean; is_error?: boolean; content?: Array<{ text?: string }> } }>(`${path.value}/actions/${encodeURIComponent(actionId)}/invoke`, { method: 'POST', body: { ...requestBody.value, event, approval_id: approvalId } })
+    if (result?.result?.isError || result?.result?.is_error) throw new Error(result.result.content?.find(part => part.text)?.text || 'Action failed')
     reply(id, result)
   } catch (reason) { reply(id, undefined, widgetError(reason)) }
 }
@@ -136,12 +139,22 @@ async function onMessage(message: MessageEvent) {
     return
   }
   const sourceId = args.sourceId
-  if ((method === 'getSnapshot' || method === 'subscribe') && typeof sourceId === 'string' && props.definition.sources?.some(source => source.id === sourceId) && allowed(method === 'getSnapshot' ? 'snapshot' : 'subscribe')) {
-    if (method === 'getSnapshot') {
-      if (props.block.mode === 'snapshot') { reply(id, props.block.snapshot?.[sourceId]?.data); return }
+  if ((method === 'getSnapshot' || method === 'getSnapshotEnvelope' || method === 'subscribe' || method === 'readArtifactPage') && typeof sourceId === 'string' && props.definition.sources?.some(source => source.id === sourceId) && allowed(method === 'subscribe' ? 'subscribe' : 'snapshot')) {
+    if (method === 'readArtifactPage') {
+      const artifactId = args.artifactId
+      const offset = args.offset
+      if (typeof artifactId !== 'string' || !/^[a-f0-9-]{36}$/i.test(artifactId) || typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > 256 * 1024) { reply(id, undefined, 'Invalid artifact page'); return }
       try {
-        const result = await api.request<{ data: unknown }>(`${path.value}/sources/${encodeURIComponent(sourceId)}/snapshot`, { method: 'POST', body: requestBody.value })
-        reply(id, result.data)
+        const page = await api.request(`${path.value}/sources/${encodeURIComponent(sourceId)}/artifacts/${encodeURIComponent(artifactId)}`, { query: { revision: props.definition.revision, view: 'page', offset, limit: 4096 } })
+        reply(id, page)
+      } catch (reason) { reply(id, undefined, widgetError(reason)) }
+      return
+    }
+    if (method === 'getSnapshot' || method === 'getSnapshotEnvelope') {
+      if (props.block.mode === 'snapshot') { reply(id, method === 'getSnapshot' ? props.block.snapshot?.[sourceId]?.data : { data: props.block.snapshot?.[sourceId]?.data, status: 'snapshot' }); return }
+      try {
+        const result = await api.request<{ data: unknown; artifact?: unknown; status?: string }>(`${path.value}/sources/${encodeURIComponent(sourceId)}/snapshot`, { method: 'POST', body: requestBody.value })
+        reply(id, method === 'getSnapshot' ? result.data : { data: result.data, artifact: result.artifact, status: result.status })
       } catch (reason) { reply(id, undefined, widgetError(reason)) }
       return
     }
@@ -149,7 +162,7 @@ async function onMessage(message: MessageEvent) {
     const subscription = args.subscription
     if (typeof subscription !== 'string' || !/^s\d{1,12}$/.test(subscription) || releases.size >= 8 || releases.has(subscription)) { reply(id, undefined, 'Subscription limit reached'); return }
     const subPath = `${path.value}/sources/${encodeURIComponent(sourceId)}/subscriptions`
-    const release = acquireWidgetSubscription(JSON.stringify([subPath, requestBody.value]), api.request, subPath, requestBody.value, props.definition.sources.find(source => source.id === sourceId)?.interval_seconds || 2, value => post({ kind: 'event', subscription, value }))
+    const release = acquireWidgetSubscription(JSON.stringify([subPath, requestBody.value]), api.request, api.resolveUrl(subPath), requestBody.value, props.definition.sources.find(source => source.id === sourceId)?.interval_seconds || 2, value => post({ kind: 'event', subscription, value }))
     releases.set(subscription, release)
     reply(id, true)
     return

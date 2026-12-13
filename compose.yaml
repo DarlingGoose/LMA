@@ -71,7 +71,7 @@ services:
   proxy:
     image: caddy:2.9-alpine
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${LMA_HTTP_PORT:-8080}:8080"
     volumes:
       - ./configs/caddy-compose.Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:

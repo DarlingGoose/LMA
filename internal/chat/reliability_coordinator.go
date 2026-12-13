@@ -327,6 +327,17 @@ type FinalizeTurnResult struct {
 	Action               reliability.ResolutionAction
 }
 
+func verifierToolReceipts(records []datastore.ToolCallRecord) []reliability.ToolReceipt {
+	receipts := make([]reliability.ToolReceipt, 0, len(records))
+	for _, tr := range records {
+		receipts = append(receipts, reliability.ToolReceipt{
+			CallID: tr.CallID, ArtifactID: tr.ArtifactID, ServerID: tr.ServerID,
+			ToolName: tr.ToolName, ConnectorID: tr.ConnectorID, Status: tr.Status, Error: tr.Error,
+		})
+	}
+	return receipts
+}
+
 // TurnFinalizationCoordinator orchestrates post-generation reliability checks,
 // delivery mode semantics, usage aggregation, source rendering, memory gating,
 // and follow-up queue pause decisions outside HandleStreamTurn.
@@ -430,17 +441,7 @@ func (c *TurnFinalizationCoordinator) Finalize(ctx context.Context, in FinalizeT
 	)
 	corrector := reliability.NewCorrector(engine, c.Resolver, c.Executor, c.Admission)
 
-	receipts := make([]reliability.ToolReceipt, 0, len(in.ToolRecords))
-	for _, tr := range in.ToolRecords {
-		receipts = append(receipts, reliability.ToolReceipt{
-			CallID:      tr.CallID,
-			ServerID:    tr.ServerID,
-			ToolName:    tr.ToolName,
-			ConnectorID: tr.ConnectorID,
-			Status:      tr.Status,
-			Error:       tr.Error,
-		})
-	}
+	receipts := verifierToolReceipts(in.ToolRecords)
 	if in.Ledger == nil && len(in.CallerReferences) > 0 {
 		in.Ledger = reliability.NewEvidenceLedger(in.ProjectID, reliability.DefaultEvidenceLimits())
 	}

@@ -12,9 +12,10 @@ import (
 )
 
 type toolResultOrigin struct {
-	ConnectorID string
-	ServerID    string
-	ToolName    string
+	ConnectorID  string
+	ServerID     string
+	ToolName     string
+	OutputSchema json.RawMessage
 }
 
 func toolResultOriginForCall(spec allowedToolSpec, args map[string]any) toolResultOrigin {
@@ -28,7 +29,11 @@ func toolResultOriginForCall(spec allowedToolSpec, args map[string]any) toolResu
 			connectorID = resolved
 		}
 	}
-	return toolResultOrigin{ConnectorID: connectorID, ServerID: spec.ServerID, ToolName: spec.ToolName}
+	var outputSchema json.RawMessage
+	if connectorID == spec.ConnectorID {
+		outputSchema = spec.OutputSchema
+	}
+	return toolResultOrigin{ConnectorID: connectorID, ServerID: spec.ServerID, ToolName: spec.ToolName, OutputSchema: outputSchema}
 }
 
 // compactToolOutput stores large, successful tool output before putting a
@@ -66,6 +71,7 @@ func compactToolOutput(ctx context.Context, backend datastore.Backend, projectID
 		artifactRecord.ConnectorID = origins[0].ConnectorID
 		artifactRecord.ServerID = origins[0].ServerID
 		artifactRecord.ToolName = origins[0].ToolName
+		artifactRecord.OutputSchema = origins[0].OutputSchema
 	}
 	artifact, err := store.SaveToolOutput(ctx, artifactRecord)
 	if err != nil {
@@ -87,7 +93,7 @@ func toolResultPreview(raw string) string {
 	var root any
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
-	if dec.Decode(&root) != nil {
+	if !json.Valid([]byte(raw)) || dec.Decode(&root) != nil {
 		line := strings.TrimSpace(raw)
 		if len(line) > 220 {
 			line = string([]rune(line)[:min(220, len([]rune(line)))]) + "…"

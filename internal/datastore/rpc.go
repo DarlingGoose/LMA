@@ -280,6 +280,41 @@ func HandleLocalRPC(ctx context.Context, store *LocalStore, raw []byte) []byte {
 		if err = json.Unmarshal(req.Payload, &in); err == nil {
 			err = store.DeleteOAuthCredential(ctx, in.UserID, in.IntegrationKey)
 		}
+	case "get_plugin_credential":
+		var in struct {
+			UserID      string `json:"user_id"`
+			Key         string `json:"key"`
+			ProjectID   string `json:"project_id"`
+			ConnectorID string `json:"connector_id"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.GetPluginCredential(ctx, in.UserID, in.Key, in.ProjectID, in.ConnectorID)
+		}
+	case "list_plugin_credentials":
+		var in struct {
+			UserID string `json:"user_id"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.ListPluginCredentials(ctx, in.UserID)
+		}
+	case "upsert_plugin_credential":
+		var in struct {
+			Credential      PluginCredential `json:"credential"`
+			ExpectedVersion int64            `json:"expected_version"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			res, err = store.UpsertPluginCredential(ctx, in.Credential, in.ExpectedVersion)
+		}
+	case "delete_plugin_credential":
+		var in struct {
+			UserID      string `json:"user_id"`
+			Key         string `json:"key"`
+			ProjectID   string `json:"project_id"`
+			ConnectorID string `json:"connector_id"`
+		}
+		if err = json.Unmarshal(req.Payload, &in); err == nil {
+			err = store.DeletePluginCredential(ctx, in.UserID, in.Key, in.ProjectID, in.ConnectorID)
+		}
 	case "record_usage_turn":
 		var in UsageTurnEvent
 		if err = json.Unmarshal(req.Payload, &in); err == nil {
@@ -630,6 +665,28 @@ func (r RemoteStore) DeleteOAuthCredential(ctx context.Context, userID, integrat
 		"user_id":         userID,
 		"integration_key": integrationKey,
 	}, nil)
+}
+
+func (r RemoteStore) GetPluginCredential(ctx context.Context, userID, key, projectID, connectorID string) (PluginCredential, error) {
+	var out PluginCredential
+	err := r.call(ctx, "get_plugin_credential", authz.ChatRead, map[string]string{"user_id": userID, "key": key, "project_id": projectID, "connector_id": connectorID}, &out)
+	return out, err
+}
+
+func (r RemoteStore) ListPluginCredentials(ctx context.Context, userID string) ([]PluginCredential, error) {
+	var out []PluginCredential
+	err := r.call(ctx, "list_plugin_credentials", authz.ChatRead, map[string]string{"user_id": userID}, &out)
+	return out, err
+}
+
+func (r RemoteStore) UpsertPluginCredential(ctx context.Context, cred PluginCredential, expectedVersion int64) (PluginCredential, error) {
+	var out PluginCredential
+	err := r.call(ctx, "upsert_plugin_credential", authz.ChatWrite, map[string]any{"credential": cred, "expected_version": expectedVersion}, &out)
+	return out, err
+}
+
+func (r RemoteStore) DeletePluginCredential(ctx context.Context, userID, key, projectID, connectorID string) error {
+	return r.call(ctx, "delete_plugin_credential", authz.ChatWrite, map[string]string{"user_id": userID, "key": key, "project_id": projectID, "connector_id": connectorID}, nil)
 }
 
 func (r RemoteStore) RecordUsageTurn(ctx context.Context, ev UsageTurnEvent) error {

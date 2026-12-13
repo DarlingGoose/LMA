@@ -309,6 +309,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := migrateWidgetArtifacts(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := chat.MigrateReliabilityPreferences(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -926,6 +930,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}/commands/{cmdId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleRespondCommand},
 		&mserve.Endpoint{Path: "/v1/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleInferenceStream},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/snapshot", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSnapshot},
+		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/artifacts/{artifactId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleArtifact},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/assets/{digest}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleAsset},
 		&mserve.Endpoint{Path: "/v1/widgets/dashboard", Methods: []string{http.MethodGet, http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.Handle},
 		&mserve.Endpoint{Path: "/v1/widgets/dashboards", Methods: []string{http.MethodGet, http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.HandleNamedCollection},
@@ -948,6 +953,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/call", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleCallTool},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/prompts/{promptName}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleGetPrompt},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleList},
+		&mserve.Endpoint{Path: "/v1/integrations/credentials", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleListStaticCredentials},
+		&mserve.Endpoint{Path: "/v1/integrations/credentials", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleUpsertStaticCredential},
+		&mserve.Endpoint{Path: "/v1/integrations/credentials/schema", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleCredentialSchema},
+		&mserve.Endpoint{Path: "/v1/integrations/credentials/{key}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleDeleteStaticCredential},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/providers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleListPublicProviders},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/start", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleStart},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/callback", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleCallback},

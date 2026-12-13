@@ -38,7 +38,7 @@ import (
 var ErrRestartRequested = errors.New("connector restart requested after self-update")
 
 // AgentConfig configures a multi-service connector agent that can advertise
-// Ollama, local MCP servers, or both over one outbound WebSocket+yamux tunnel.
+// a local model server, MCP servers, and other services over one outbound tunnel.
 type AgentConfig struct {
 	ServerURL   string
 	ConnectorID string
@@ -56,9 +56,14 @@ type AgentConfig struct {
 	HardwareProbe     func(context.Context) *tunnel.HardwareSummary
 	OnConnected       func(generation int64)
 
-	// Optional Ollama service.
+	// Optional local model service. The shared model capability keeps existing
+	// server routing compatible while Provider identifies the actual backend.
 	EnableOllama               bool
+	ModelProvider              string // ollama (default) or strata
 	OllamaURL                  string
+	StrataURL                  string
+	StrataAPIKey               string
+	AllowRemoteStrata          bool
 	AllowRemoteOllama          bool
 	MaxRAMPercent              int  // 1..100 ceiling; 0 = unlimited
 	MaxVRAMPercent             int  // 1..100 ceiling; 0 = unlimited
@@ -94,7 +99,7 @@ type AgentConfig struct {
 }
 
 // Agent maintains one outbound tunnel to LMA and multiplexes configured local
-// services (Ollama and/or MCP) over yamux streams.
+// services over yamux streams.
 type Agent struct {
 	cfg       AgentConfig
 	ollamaURL *url.URL
@@ -130,7 +135,17 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	var ollamaURL *url.URL
 	if cfg.EnableOllama {
 		var err error
-		ollamaURL, err = ValidateOllamaURL(cfg.OllamaURL, cfg.AllowRemoteOllama)
+		if cfg.ModelProvider == "" {
+			cfg.ModelProvider = "ollama"
+		}
+		switch cfg.ModelProvider {
+		case "ollama":
+			ollamaURL, err = ValidateOllamaURL(cfg.OllamaURL, cfg.AllowRemoteOllama)
+		case "strata":
+			ollamaURL, err = ValidateStrataURL(cfg.StrataURL, cfg.AllowRemoteStrata)
+		default:
+			return nil, fmt.Errorf("unsupported model provider %q", cfg.ModelProvider)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -328,12 +343,19 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	healthy := true
 
 	if a.cfg.EnableOllama {
-		services = append(services, "ollama")
-		oc, err := DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity)
+		services = append(services, a.cfg.ModelProvider)
+		var oc *tunnel.OllamaCapability
+		var err error
+		if a.cfg.ModelProvider == "strata" {
+			oc, err = DiscoverStrata(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.StrataAPIKey, a.cfg.Capacity)
+		} else {
+			oc, err = DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity)
+		}
 		if oc == nil {
 			oc = &tunnel.OllamaCapability{Healthy: false, Capacity: a.cfg.Capacity}
 		}
 		ollamaCap = oc
+		ollamaCap.Provider = a.cfg.ModelProvider
 		if err != nil || !oc.Healthy {
 			healthy = false
 		}
@@ -409,26 +431,28 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	var hw *tunnel.HardwareSummary
 	if a.cfg.EnableOllama {
 		hw = a.cfg.HardwareProbe(ctx)
-		activeReqs := int(a.active.Load())
-		EvaluateExternalGPUPressure(hw, ollamaCap, activeReqs)
-		if hw != nil && hw.ExternalGPUBusy && activeReqs == 0 && ollamaCap != nil && len(ollamaCap.RunningModels) > 0 && !a.cfg.DisableAutoUnloadOnGPUBusy {
-			names := make([]string, 0, len(ollamaCap.RunningModels))
-			for _, rm := range ollamaCap.RunningModels {
-				names = append(names, rm.Name)
-			}
-			if unloaded, uerr := UnloadOllamaModels(ctx, a.probeHTTP, a.ollamaURL.String(), names); unloaded > 0 {
-				a.log.Info("auto-unloaded idle Ollama models due to external GPU pressure",
-					"reason", hw.ExternalGPUBusyReason,
-					"unloaded", unloaded,
-				)
-				// Refresh running models + hardware snapshot so heartbeat reflects freed VRAM.
-				if refreshed, rerr := DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity); rerr == nil && refreshed != nil {
-					ollamaCap = refreshed
+		if a.cfg.ModelProvider != "strata" {
+			activeReqs := int(a.active.Load())
+			EvaluateExternalGPUPressure(hw, ollamaCap, activeReqs)
+			if hw != nil && hw.ExternalGPUBusy && activeReqs == 0 && ollamaCap != nil && len(ollamaCap.RunningModels) > 0 && !a.cfg.DisableAutoUnloadOnGPUBusy {
+				names := make([]string, 0, len(ollamaCap.RunningModels))
+				for _, rm := range ollamaCap.RunningModels {
+					names = append(names, rm.Name)
 				}
-				hw = a.cfg.HardwareProbe(ctx)
-				EvaluateExternalGPUPressure(hw, ollamaCap, 0)
-			} else if uerr != nil {
-				a.log.Warn("failed to auto-unload idle Ollama models on GPU pressure", "err", uerr)
+				if unloaded, uerr := UnloadOllamaModels(ctx, a.probeHTTP, a.ollamaURL.String(), names); unloaded > 0 {
+					a.log.Info("auto-unloaded idle Ollama models due to external GPU pressure",
+						"reason", hw.ExternalGPUBusyReason,
+						"unloaded", unloaded,
+					)
+					// Refresh running models + hardware snapshot so heartbeat reflects freed VRAM.
+					if refreshed, rerr := DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity); rerr == nil && refreshed != nil {
+						ollamaCap = refreshed
+					}
+					hw = a.cfg.HardwareProbe(ctx)
+					EvaluateExternalGPUPressure(hw, ollamaCap, 0)
+				} else if uerr != nil {
+					a.log.Warn("failed to auto-unload idle Ollama models on GPU pressure", "err", uerr)
+				}
 			}
 		}
 	}
@@ -721,7 +745,11 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "ollama service is not enabled on this connector")
 			return
 		}
-		a.handleOllamaStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+		if a.cfg.ModelProvider == "strata" {
+			a.handleStrataStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+		} else {
+			a.handleOllamaStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+		}
 	case tunnel.StreamMCPCall:
 		if a.cfg.MCPManager == nil && a.webMCP() == nil && (a.cfg.PluginRunner == nil || a.cfg.PluginRunner.Count() == 0) {
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "mcp service is not enabled on this connector")

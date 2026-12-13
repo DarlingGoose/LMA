@@ -1,3 +1,5 @@
+import { computed } from 'vue'
+
 export interface SSEParsedEvent {
   event: string
   data: string
@@ -49,6 +51,7 @@ export function useApi() {
       body?: Record<string, unknown> | unknown[]
       query?: Record<string, string | number | boolean | undefined>
       headers?: Record<string, string>
+      signal?: AbortSignal
     },
   ): Promise<T> {
     const ssrHeaders = import.meta.server ? useRequestHeaders(['cookie']) : {}
@@ -57,6 +60,7 @@ export function useApi() {
       body: options?.body,
       query: options?.query,
       credentials: 'include',
+      signal: options?.signal,
       headers: {
         ...ssrHeaders,
         ...(options?.headers ?? {}),

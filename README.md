@@ -18,7 +18,7 @@ LMA connects these pieces without requiring the model itself to be trusted with 
 
 ### Project goals
 
-1. **Own your compute.** Run local models through Ollama and make them available remotely without opening inbound ports on your model machine.
+1. **Own your compute.** Run local models through Ollama or Strata and make them available remotely without opening inbound ports on your model machine.
 2. **Keep control of data.** Choose hosted or user-owned local chat/memory storage, with explicit project and sharing boundaries. Be transparent about traffic that passes through the gateway.
 3. **Make small models more practical.** Use context budgeting, compaction, model-role routing, evidence tracking, deterministic checks, and optional model-assisted verification instead of assuming a single generation is correct.
 4. **Expose capabilities safely.** Integrate MCP servers, plugins, local files, code execution, and external apps with independently enforced permissions, resource limits, and approvals.
@@ -30,7 +30,7 @@ LMA connects these pieces without requiring the model itself to be trusted with 
 
 | Area | Current capabilities | Important qualification |
 | --- | --- | --- |
-| **Model access** | Ollama connector, model catalog, streaming chat, model selection and permitted automatic routing, capacity/queue controls | Performance and model capabilities depend on your own hardware and Ollama configuration. |
+| **Model access** | Ollama and Strata connectors, model catalog, streaming chat, model selection and permitted automatic routing, capacity/queue controls | Performance and model capabilities depend on your own hardware and model server. Strata model installation and unloading remain in Strata. |
 | **Remote access** | Outbound, authenticated connector; replicated Go API, web UI, optional self-hosting | The hosted gateway relays traffic; remote access is not equivalent to strictly offline inference. |
 | **Projects and sharing** | Personal projects/workspaces, connector capability grants, selected chat/memory sharing, application authorization | Sharing is opt-in and scope-bound; project membership does not automatically grant a private connector. |
 | **Tools and integrations** | MCP registration/gateway, configured local command and HTTP plugins, OAuth-backed external applications | Only explicitly authorized capabilities are callable. Plugins can themselves have side effects and must be reviewed. |
@@ -49,7 +49,7 @@ flowchart LR
   Apps[Authorized external apps] --> API
   API <--> DB[(Hosted metadata / optional hosted data)]
   API <-->|Authenticated outbound tunnel| CLI[LMA connector on your device]
-  CLI --> Model[Local Ollama models]
+  CLI --> Model[Local Ollama or Strata models]
   CLI --> MCP[Configured MCP servers / plugins]
   CLI --> Files[Approved local file root]
   CLI --> Store[Optional local data store]
@@ -114,11 +114,14 @@ See [MCP gateway](docs/MCP_GATEWAY.md), [plugin/widget manifests](docs/WIDGET_MA
 
 ## Getting started
 
-Use a tagged release and verify its published checksums for your platform. Set up an LMA account on the hosted service or your own deployment, then sign in and connect Ollama:
+Use a tagged release and verify its published checksums for your platform. Set up an LMA account on the hosted service or your own deployment, then sign in and connect a local model server:
 
 ```bash
 lma auth login
 lma connect --ollama
+
+# Or, after starting a model with `strata launch`:
+lma connect --strata
 ```
 
 For a headless machine or server:

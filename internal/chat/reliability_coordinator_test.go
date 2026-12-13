@@ -50,6 +50,13 @@ func (testRelAuth) ScopeID() string        { return "proj-1" }
 func (testRelAuth) AllowCrossDevice() bool { return false }
 func (testRelAuth) Opaque() any            { return nil }
 
+func TestVerifierReceiptsRetainArtifactReferences(t *testing.T) {
+	receipts := verifierToolReceipts([]datastore.ToolCallRecord{{CallID: "call-1", ArtifactID: "artifact-1", ServerID: "catalog", ToolName: "search", Status: "partial"}})
+	if len(receipts) != 1 || receipts[0].ArtifactID != "artifact-1" || receipts[0].Status != "partial" {
+		t.Fatalf("verifier receipt lost artifact provenance: %+v", receipts)
+	}
+}
+
 func TestResolveTurnReliabilityValidationAndDefaults(t *testing.T) {
 	pol, del, err := ResolveTurnReliability(nil, nil)
 	if err != nil || pol.Mode != reliability.ModeOff || del != DeliveryModeLive {
@@ -111,7 +118,9 @@ func TestSavedBalancedPreferenceRunsSemanticOnFinalizer(t *testing.T) {
 	if result.ReliabilityRecord == nil || result.ReliabilityRecord.CheckedClaims == nil || *result.ReliabilityRecord.CheckedClaims != 1 {
 		t.Fatalf("missing actual claim coverage: %+v", result.ReliabilityRecord)
 	}
-	if result.ReliabilityRecord.ExtractedClaims == nil || *result.ReliabilityRecord.ExtractedClaims != 1 || result.ReliabilityRecord.ModelCalls == nil || *result.ReliabilityRecord.ModelCalls == 0 { t.Fatalf("report lacks extraction/model-call counts: %+v", result.ReliabilityRecord) }
+	if result.ReliabilityRecord.ExtractedClaims == nil || *result.ReliabilityRecord.ExtractedClaims != 1 || result.ReliabilityRecord.ModelCalls == nil || *result.ReliabilityRecord.ModelCalls == 0 {
+		t.Fatalf("report lacks extraction/model-call counts: %+v", result.ReliabilityRecord)
+	}
 }
 
 func TestFastFabricatedActionHasNoExtraModelCalls(t *testing.T) {
@@ -164,8 +173,12 @@ func TestRepairReextractsNewFabricatedAction(t *testing.T) {
 	exec := &fakeRelExecutor{response: "I have conducted a thorough search of mathematical literature.", tokens: 20}
 	coord := NewDefaultFinalizationCoordinator(fakeRelResolver{model: reliability.ModelRef{Model: "llama:8b", ConnectorID: "conn-1"}}, exec, nil)
 	result := coord.Finalize(context.Background(), FinalizeTurnInput{TurnID: "t-new-action", DraftContent: "Invalid [ev-999].", Policy: policy, Delivery: DeliveryModeVerifiedOnly, Auth: testRelAuth{}})
-	if !result.TerminalReject || result.AllowAssistantMemory || strings.Contains(result.FinalContent, "thorough search") { t.Fatalf("newly fabricated repair action accepted: %+v", result) }
-	if exec.calls != 1 { t.Fatalf("repair calls = %d, want 1", exec.calls) }
+	if !result.TerminalReject || result.AllowAssistantMemory || strings.Contains(result.FinalContent, "thorough search") {
+		t.Fatalf("newly fabricated repair action accepted: %+v", result)
+	}
+	if exec.calls != 1 {
+		t.Fatalf("repair calls = %d, want 1", exec.calls)
+	}
 }
 
 func TestFinalizationCoordinatorOffModeCompatibility(t *testing.T) {

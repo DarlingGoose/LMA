@@ -22,6 +22,7 @@ type widgetEnvelope struct {
 	Timestamp time.Time `json:"timestamp"`
 	Status    string    `json:"status"`
 	Data      any       `json:"data,omitempty"`
+	Artifact  any       `json:"artifact,omitempty"`
 	Error     string    `json:"error,omitempty"`
 	Dropped   uint64    `json:"dropped,omitempty"`
 }

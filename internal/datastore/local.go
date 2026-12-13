@@ -44,6 +44,7 @@ type localSnapshot struct {
 	Memories          map[string]MemoryRecord           `json:"memories"`
 	Retention         map[string]RetentionPolicy        `json:"retention"`
 	OAuthCredentials  map[string]OAuthCredential        `json:"oauth_credentials,omitempty"`
+	PluginCredentials map[string]PluginCredential       `json:"plugin_credentials,omitempty"`
 	UsageModelRollups map[string]UsageModelRollup       `json:"usage_model_rollups,omitempty"`
 	UsageToolRollups  map[string]UsageToolRollup        `json:"usage_tool_rollups,omitempty"`
 }
@@ -60,6 +61,7 @@ func newEmptySnapshot() localSnapshot {
 		Memories:          make(map[string]MemoryRecord),
 		Retention:         make(map[string]RetentionPolicy),
 		OAuthCredentials:  make(map[string]OAuthCredential),
+		PluginCredentials: make(map[string]PluginCredential),
 		UsageModelRollups: make(map[string]UsageModelRollup),
 		UsageToolRollups:  make(map[string]UsageToolRollup),
 	}
@@ -206,6 +208,9 @@ func (ls *LocalStore) loadLocked() error {
 	}
 	if snap.OAuthCredentials == nil {
 		snap.OAuthCredentials = make(map[string]OAuthCredential)
+	}
+	if snap.PluginCredentials == nil {
+		snap.PluginCredentials = make(map[string]PluginCredential)
 	}
 	ls.data = snap
 	return nil
@@ -843,6 +848,12 @@ func (ls *LocalStore) SaveToolOutput(_ context.Context, output ToolOutputArtifac
 	if output.CreatedAt.IsZero() {
 		output.CreatedAt = time.Now().UTC()
 	}
+	if output.ExpiresAt != nil && !output.ExpiresAt.After(output.CreatedAt) {
+		return ToolOutputArtifact{}, ErrInvalidInput
+	}
+	if len(output.OutputSchema) > 65536 || (len(output.OutputSchema) > 0 && !json.Valid(output.OutputSchema)) {
+		return ToolOutputArtifact{}, ErrInvalidInput
+	}
 	if ls.data.ToolOutputs == nil {
 		ls.data.ToolOutputs = make(map[string]ToolOutputArtifact)
 	}
@@ -866,6 +877,9 @@ func (ls *LocalStore) GetToolOutput(_ context.Context, projectID, convID, artifa
 	}
 	out, ok := ls.data.ToolOutputs[artifactID]
 	if !ok || out.ProjectID != projectID || out.ConversationID != convID {
+		return ToolOutputArtifact{}, ErrNotFound
+	}
+	if out.ExpiresAt != nil && !time.Now().Before(*out.ExpiresAt) {
 		return ToolOutputArtifact{}, ErrNotFound
 	}
 	return out, nil
@@ -1157,7 +1171,7 @@ func (ls *LocalStore) ExportAll(_ context.Context, userID, projectID string) (Ex
 		}
 	}
 	for _, output := range ls.data.ToolOutputs {
-		if projectID == "" || output.ProjectID == projectID {
+		if (projectID == "" || output.ProjectID == projectID) && (output.ExpiresAt == nil || time.Now().Before(*output.ExpiresAt)) {
 			b.ToolOutputs = append(b.ToolOutputs, output)
 		}
 	}

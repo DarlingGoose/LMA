@@ -57,6 +57,7 @@ export interface WorkspaceInvitationRecord {
 export interface ConnectorCapabilities {
   services?: string[]
   ollama?: {
+    provider?: 'ollama' | 'strata'
     models?: Array<string | OllamaModelInfo>
     running_models?: Array<{ name: string }>
     gpu_info?: string
@@ -246,6 +247,29 @@ export interface OAuthCredentialSummary {
   trusted_connectors?: string[]
   version: number
   updated_at: string
+}
+
+export interface PluginCredentialSummary {
+  key: string
+  kind: 'api_key' | 'bearer' | 'basic'
+  username?: string
+  account_label?: string
+  project_id?: string
+  connector_id?: string
+  allowed_origin?: string
+  trusted_connectors?: string[]
+  version: number
+  updated_at: string
+}
+
+export interface CredentialSetupField {
+  name: string
+  label: string
+  type: 'text' | 'password' | 'url' | 'select'
+  required?: boolean
+  write_only?: boolean
+  when?: string
+  options?: string[]
 }
 
 export interface MCPPromptArgument {

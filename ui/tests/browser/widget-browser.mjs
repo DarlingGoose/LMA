@@ -30,6 +30,16 @@ try {
     child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
   })
   assert.match(output, /data-result="pass"/, 'generic renderer did not update safely in Chrome')
+  const reactiveOutput = await new Promise((resolveOutput, reject) => {
+    const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--virtual-time-budget=3000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/widget-reactive.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
+  })
+  assert.match(reactiveOutput, /data-reactive-result="pass"/, 'reactive widget did not cancel and replace stale browser reads')
   const packageOutput = await new Promise((resolveOutput, reject) => {
     const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--virtual-time-budget=3000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/package.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''

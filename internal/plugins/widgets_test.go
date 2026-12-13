@@ -61,6 +61,54 @@ widgets:
           action_id: pause
 `
 
+func TestReactiveWidgetSourceValidation(t *testing.T) {
+	p, err := ParseYAML(musicWidgetYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &p.Widgets[0]
+	w.Root.Children = append(w.Root.Children, WidgetNode{Type: "input", ID: "query", Label: "Search"})
+	w.State = map[string]ParamSpec{"query": {Type: "string", MaxLength: 80}}
+	w.Sources[0].Refresh = "manual"
+	w.Sources[0].When = "$state.query"
+	w.Sources[0].DebounceMS = 300
+	if err := validatePluginWidgets(p); err != nil {
+		t.Fatalf("valid reactive widget: %v", err)
+	}
+	if _, err := ValidateWidgetState(*w, map[string]any{"query": "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateWidgetState(*w, map[string]any{"query": strings.Repeat("x", 81)}); err == nil {
+		t.Fatal("expected state length error")
+	}
+	if _, err := ValidateWidgetState(*w, map[string]any{"other": "hello"}); err == nil {
+		t.Fatal("expected unknown state error")
+	}
+	w.Sources = append(w.Sources, WidgetSource{ID: "other", Tool: "now_playing", When: "$sources.current.name"})
+	w.Sources[0].When = "$sources.other.name"
+	if err := validatePluginWidgets(p); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("expected dependency cycle, got %v", err)
+	}
+	w.Sources[0].When = "$state.query"
+	if err := validatePluginWidgets(p); err != nil {
+		t.Fatalf("valid source dependency: %v", err)
+	}
+	w.Sources[0].Refresh = "polling"
+	if err := validatePluginWidgets(p); err == nil || !strings.Contains(err.Error(), "reactive bindings") {
+		t.Fatalf("expected polling rejection, got %v", err)
+	}
+}
+
+func TestReactiveSearchExampleManifest(t *testing.T) {
+	data, err := os.ReadFile("../../configs/plugins/reactive-search-widget.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseYAML(string(data)); err != nil {
+		t.Fatalf("reactive example invalid: %v", err)
+	}
+}
+
 func TestWidgetManifestRoundTripAndRegistry(t *testing.T) {
 	p, err := ParseYAML(musicWidgetYAML)
 	if err != nil {

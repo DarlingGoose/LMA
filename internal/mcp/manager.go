@@ -28,6 +28,7 @@ type CallResponse struct {
 	CatalogRevision int64          `json:"catalog_revision"`
 	SchemaHash      string         `json:"schema_hash,omitempty"`
 	Result          CallToolResult `json:"result"`
+	Truncated       bool           `json:"truncated,omitempty"`
 	// RawResponse is present only for projected HTTP plugin results. Chat stores
 	// it with the tool artifact; widgets continue to consume Result.
 	RawResponse string `json:"raw_response,omitempty"`
@@ -66,6 +67,7 @@ type Manager struct {
 	servers          map[string]*managedServer
 	onCatalogUpdated func(*tunnel.MCPCapability)
 	tokenProvider    func(ctx context.Context, serverID, provider string) (CallAuth, error)
+	staticProvider   func(ctx context.Context, serverID, key, kind, origin string) (CallAuth, error)
 }
 
 // SetTokenProvider registers a local OAuth2 token resolver (e.g. backed by the
@@ -90,6 +92,23 @@ func (m *Manager) SetTokenProvider(fn func(ctx context.Context, serverID, provid
 		}
 	}
 	m.mu.Unlock()
+}
+
+func (m *Manager) SetStaticCredentialProvider(fn func(ctx context.Context, serverID, key, kind, origin string) (CallAuth, error)) {
+	m.mu.Lock()
+	m.staticProvider = fn
+	for _, ms := range m.servers {
+		if ms.cfg.Auth == nil || !isStaticAuthType(ms.cfg.Auth.Type) || fn == nil {
+			continue
+		}
+		serverID, key, kind, origin := ms.cfg.ID, ms.cfg.Auth.CredentialKey, ms.cfg.Auth.Type, ms.cfg.URL
+		ms.client.SetTokenProvider(func(ctx context.Context) (CallAuth, error) { return fn(ctx, serverID, key, kind, origin) })
+	}
+	m.mu.Unlock()
+}
+
+func isStaticAuthType(kind string) bool {
+	return kind == "api_key" || kind == "bearer" || kind == "basic"
 }
 
 func NewManager(cfg Config, clientVersion string, logger *slog.Logger) (*Manager, error) {
@@ -127,6 +146,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		})
 		m.mu.RLock()
 		tp := m.tokenProvider
+		sp := m.staticProvider
 		m.mu.RUnlock()
 		if sc.Auth != nil && sc.Auth.Type == "oauth2" && tp != nil {
 			serverID := sc.ID
@@ -140,6 +160,10 @@ func (m *Manager) Start(ctx context.Context) error {
 			client.SetTokenProvider(func(ctx context.Context) (CallAuth, error) {
 				return tp(ctx, serverID, provider)
 			})
+		}
+		if sc.Auth != nil && isStaticAuthType(sc.Auth.Type) && sp != nil {
+			serverID, key, kind, origin := sc.ID, sc.Auth.CredentialKey, sc.Auth.Type, sc.URL
+			client.SetTokenProvider(func(ctx context.Context) (CallAuth, error) { return sp(ctx, serverID, key, kind, origin) })
 		}
 		ms := &managedServer{
 			cfg:    sc,

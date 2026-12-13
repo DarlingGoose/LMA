@@ -380,7 +380,38 @@ func (s *Service) HandleGetToolOutput(w http.ResponseWriter, r *http.Request) {
 		writeErrForStore(w, artifactAccessError(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, output)
+	switch r.URL.Query().Get("view") {
+	case "", "full": // Preserve the v1 full response for existing clients.
+		writeJSON(w, http.StatusOK, output)
+	case "summary", "inspect":
+		writeJSON(w, http.StatusOK, toolResultSummary(output))
+	case "page":
+		offset, limit := 0, 4096
+		if raw := r.URL.Query().Get("offset"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid_request", "invalid offset")
+				return
+			}
+			offset = parsed
+		}
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid_request", "invalid limit")
+				return
+			}
+			limit = parsed
+		}
+		page, err := toolResultPage(output, offset, limit)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, page)
+	default:
+		writeErr(w, http.StatusBadRequest, "invalid_request", "view must be full, summary, inspect or page")
+	}
 }
 
 // HandleUpdateConversation handles PATCH /v1/chat/conversations/{conversationId}.
@@ -653,6 +684,7 @@ type allowedToolSpec struct {
 	ServerID            string            `json:"server_id"`
 	ToolName            string            `json:"tool_name"`
 	ConnectorID         string            `json:"connector_id,omitempty"`
+	OutputSchema        json.RawMessage   `json:"-"`
 	Policy              string            `json:"policy,omitempty"` // "allow" (default) | "ask"
 	ApprovalReason      string            `json:"-"`
 	AlwaysConfirm       bool              `json:"-"`
@@ -2752,6 +2784,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 						failureOutput += "\n" + stored
 					}
 				}
+				toolRecords[len(toolRecords)-1].ArtifactID = failureArtifactID
 				sendEvent("tool_failed", map[string]any{
 					"call_id":          callID,
 					"server_id":        spec.ServerID,
@@ -2772,15 +2805,19 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				})
 			} else {
 				toolAvailability.RecordToolOutcome(true)
+				resultStatus := "finished"
+				if toolResultSourceTruncated(toolOut) {
+					resultStatus = "partial"
+				}
 				boundedToolOut := toolOut
 				artifactID := ""
 				inlineAllowance := min(perCallInlineBudget, toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget))
 				if !unsaved && backend != nil {
 					var artifactErr error
 					compactWindow := min(max(128, modelCtxTokens), max(128, 4*max(1, inlineAllowance-32)))
-					boundedToolOut, artifactID, artifactErr = compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, "finished", "", toolOut, compactWindow, toolResultOriginForCall(spec, tc.Function.Arguments))
+					boundedToolOut, artifactID, artifactErr = compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, resultStatus, "", toolOut, compactWindow, toolResultOriginForCall(spec, tc.Function.Arguments))
 					if artifactErr != nil {
-						boundedToolOut = "Tool execution finished, but its large output could not be stored: " + artifactErr.Error()
+						boundedToolOut = "Tool execution " + resultStatus + ", but its large output could not be stored: " + artifactErr.Error()
 					}
 				} else {
 					boundedToolOut = modelOnlyToolResult(toolOut)
@@ -2802,15 +2839,17 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				}
 				rec := datastore.ToolCallRecord{
 					CallID:      callID,
+					ArtifactID:  artifactID,
 					ServerID:    spec.ServerID,
 					ToolName:    spec.ToolName,
 					ConnectorID: spec.ConnectorID,
-					Status:      "finished",
+					Status:      resultStatus,
 					Summary:     summaryPreview,
 					DurationMS:  durMS,
 				}
 				toolRecords = append(toolRecords, rec)
 				sendEvent("tool_finished", map[string]any{
+					"status":       resultStatus,
 					"call_id":      callID,
 					"server_id":    spec.ServerID,
 					"tool_name":    spec.ToolName,
@@ -3494,6 +3533,7 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 			ServerID:            best.server.ServerID,
 			ToolName:            best.tool.Name,
 			ConnectorID:         best.server.ConnectorID,
+			OutputSchema:        best.tool.OutputSchema,
 			Policy:              effectivePolicy,
 			ApprovalReason:      approvalReason,
 			AlwaysConfirm:       alwaysConfirm,
@@ -3686,6 +3726,7 @@ func (s *Service) resolveDiscoverableMCPTools(
 			ServerID:            best.server.ServerID,
 			ToolName:            best.tool.Name,
 			ConnectorID:         best.server.ConnectorID,
+			OutputSchema:        best.tool.OutputSchema,
 			Policy:              selection.Policy,
 			ApprovalReason:      selection.ApprovalReason,
 			AlwaysConfirm:       selection.AlwaysConfirm,

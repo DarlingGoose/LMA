@@ -21,6 +21,7 @@ type WidgetDefinition struct {
 	Description string               `yaml:"description,omitempty" json:"description,omitempty"`
 	Revision    int                  `yaml:"revision" json:"revision"`
 	Parameters  map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
+	State       map[string]ParamSpec `yaml:"state,omitempty" json:"state,omitempty"`
 	Sources     []WidgetSource       `yaml:"sources,omitempty" json:"sources,omitempty"`
 	Actions     []WidgetAction       `yaml:"actions,omitempty" json:"actions,omitempty"`
 	Root        WidgetNode           `yaml:"root" json:"root"`
@@ -70,6 +71,8 @@ type WidgetSource struct {
 	TimeoutSeconds  int            `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
 	HistoryLimit    int            `yaml:"history_limit,omitempty" json:"history_limit,omitempty"`
 	OutputSchema    map[string]any `yaml:"output_schema,omitempty" json:"output_schema,omitempty"`
+	When            string         `yaml:"when,omitempty" json:"when,omitempty"`
+	DebounceMS      int            `yaml:"debounce_ms,omitempty" json:"debounce_ms,omitempty"`
 }
 
 type WidgetAction struct {
@@ -150,7 +153,7 @@ func validatePluginWidgets(p Plugin) error {
 			return fmt.Errorf("widget %q package_id must match plugin id", w.ID)
 		}
 		seen[w.ID] = true
-		if len(w.Sources) > 8 || len(w.Actions) > 16 || len(w.Parameters) > 16 {
+		if len(w.Sources) > 8 || len(w.Actions) > 16 || len(w.Parameters) > 16 || len(w.State) > 16 {
 			return fmt.Errorf("widget %q exceeds source, action, or parameter limit", w.ID)
 		}
 		for name, spec := range w.Parameters {
@@ -158,12 +161,31 @@ func validatePluginWidgets(p Plugin) error {
 				return fmt.Errorf("widget %q parameter %q: %w", w.ID, name, err)
 			}
 		}
+		state := map[string]bool{}
+		if err := collectWidgetState(w.Root, state); err != nil {
+			return fmt.Errorf("widget %q: %w", w.ID, err)
+		}
+		for name, spec := range w.State {
+			if !state[name] {
+				return fmt.Errorf("widget %q state %q has no input node", w.ID, name)
+			}
+			if err := validateParamSpec(spec); err != nil {
+				return fmt.Errorf("widget %q state %q: %w", w.ID, name, err)
+			}
+			if spec.Required || spec.Default != "" {
+				return fmt.Errorf("widget %q state %q cannot have a required or persisted default value", w.ID, name)
+			}
+		}
 		sources := map[string]bool{}
 		for _, s := range w.Sources {
-			if !reToolName.MatchString(s.ID) || sources[s.ID] {
+			sources[s.ID] = true
+		}
+		graph := map[string][]string{}
+		for _, s := range w.Sources {
+			if !reToolName.MatchString(s.ID) || graph[s.ID] != nil {
 				return fmt.Errorf("widget %q has invalid or duplicate source %q", w.ID, s.ID)
 			}
-			sources[s.ID] = true
+			graph[s.ID] = []string{}
 			if err := validateWidgetTool(p, tools, s.Tool, true); err != nil {
 				return fmt.Errorf("widget %q source %q: %w", w.ID, s.ID, err)
 			}
@@ -194,10 +216,30 @@ func validatePluginWidgets(p Plugin) error {
 			if s.TimeoutSeconds < 0 || s.TimeoutSeconds > MaxTimeoutSeconds || s.HistoryLimit < 0 || s.HistoryLimit > 120 {
 				return fmt.Errorf("widget %q source %q exceeds timeout or history limit", w.ID, s.ID)
 			}
-			// Sources may depend on instance parameters only. This keeps refresh
-			// scheduling acyclic and prevents a source from reading its own output.
-			if err := validateWidgetBindings(s.Arguments, nil, w.Parameters, false); err != nil {
+			if s.DebounceMS < 0 || s.DebounceMS > 2000 {
+				return fmt.Errorf("widget %q source %q debounce must be 0..2000 ms", w.ID, s.ID)
+			}
+			deps := graph[s.ID]
+			if err := validateWidgetSourceBindings(s.Arguments, sources, w.Parameters, w.State, &deps); err != nil {
 				return fmt.Errorf("widget %q source %q: %w", w.ID, s.ID, err)
+			}
+			if s.When != "" {
+				if !strings.HasPrefix(s.When, "$") {
+					return fmt.Errorf("widget %q source %q when must be a binding", w.ID, s.ID)
+				}
+				if err := validateWidgetSourceBindings(s.When, sources, w.Parameters, w.State, &deps); err != nil {
+					return fmt.Errorf("widget %q source %q when: %w", w.ID, s.ID, err)
+				}
+			}
+			graph[s.ID] = deps
+			if widgetHasStateBinding(s.Arguments) && s.When == "" {
+				return fmt.Errorf("widget %q source %q needs when for state-bound arguments", w.ID, s.ID)
+			}
+			if len(deps) > 2 {
+				return fmt.Errorf("widget %q source %q exceeds dependency fan-out", w.ID, s.ID)
+			}
+			if s.Refresh == "polling" && (len(deps) > 0 || widgetHasStateBinding(s.Arguments) || strings.HasPrefix(s.When, "$state.")) {
+				return fmt.Errorf("widget %q source %q reactive bindings require manual refresh", w.ID, s.ID)
 			}
 			if len(s.OutputSchema) > 0 {
 				if kind, ok := s.OutputSchema["type"].(string); !ok || (kind != "object" && kind != "array" && kind != "string" && kind != "number") {
@@ -205,9 +247,29 @@ func validatePluginWidgets(p Plugin) error {
 				}
 			}
 		}
-		state := map[string]bool{}
-		if err := collectWidgetState(w.Root, state); err != nil {
-			return fmt.Errorf("widget %q: %w", w.ID, err)
+		visiting, visited := map[string]bool{}, map[string]bool{}
+		var visit func(string) error
+		visit = func(id string) error {
+			if visiting[id] {
+				return fmt.Errorf("widget %q has a source dependency cycle", w.ID)
+			}
+			if visited[id] {
+				return nil
+			}
+			visiting[id] = true
+			for _, dep := range graph[id] {
+				if err := visit(dep); err != nil {
+					return err
+				}
+			}
+			visiting[id] = false
+			visited[id] = true
+			return nil
+		}
+		for id := range graph {
+			if err := visit(id); err != nil {
+				return err
+			}
 		}
 		actions := map[string]bool{}
 		for _, a := range w.Actions {
@@ -319,6 +381,77 @@ func validateWidgetBindings(value any, sources map[string]bool, params map[strin
 	return nil
 }
 
+func widgetHasStateBinding(value any) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for _, item := range v {
+			if widgetHasStateBinding(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if widgetHasStateBinding(item) {
+				return true
+			}
+		}
+	case string:
+		return strings.HasPrefix(v, "$state.")
+	}
+	return false
+}
+
+func validateWidgetSourceBindings(value any, sources map[string]bool, params, state map[string]ParamSpec, deps *[]string) error {
+	switch v := value.(type) {
+	case map[string]any:
+		for _, item := range v {
+			if err := validateWidgetSourceBindings(item, sources, params, state, deps); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if err := validateWidgetSourceBindings(item, sources, params, state, deps); err != nil {
+				return err
+			}
+		}
+	case string:
+		if !strings.HasPrefix(v, "$") {
+			return validateWidgetBindings(v, nil, params, false)
+		}
+		if !widgetBinding.MatchString(v) {
+			return fmt.Errorf("invalid widget binding %q", v)
+		}
+		parts := strings.Split(v[1:], ".")
+		switch parts[0] {
+		case "params":
+			if _, ok := params[parts[1]]; !ok {
+				return fmt.Errorf("binding references unknown parameter %q", v)
+			}
+		case "state":
+			if len(parts) != 2 {
+				return fmt.Errorf("source state binding must name one input")
+			}
+			if _, ok := state[parts[1]]; !ok {
+				return fmt.Errorf("binding references undeclared state %q", v)
+			}
+		case "sources":
+			if !sources[parts[1]] {
+				return fmt.Errorf("binding references unknown source %q", v)
+			}
+			for _, dep := range *deps {
+				if dep == parts[1] {
+					return nil
+				}
+			}
+			*deps = append(*deps, parts[1])
+		default:
+			return fmt.Errorf("source binding %q is unsupported", v)
+		}
+	}
+	return nil
+}
+
 func validateWidgetActionBindings(value any, sources map[string]bool, params map[string]ParamSpec, state map[string]bool) error {
 	switch v := value.(type) {
 	case map[string]any:
@@ -387,6 +520,64 @@ func collectWidgetState(node WidgetNode, state map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+// ValidateWidgetState accepts only input values from the widget tree. State is
+// request-scoped and never stored with a widget placement or snapshot.
+func ValidateWidgetState(definition WidgetDefinition, values map[string]any) (map[string]any, error) {
+	allowed := map[string]bool{}
+	if err := collectWidgetState(definition.Root, allowed); err != nil {
+		return nil, err
+	}
+	if len(values) > 16 {
+		return nil, fmt.Errorf("widget state exceeds input limit")
+	}
+	out := make(map[string]any, len(values))
+	for name, value := range values {
+		if !allowed[name] {
+			return nil, fmt.Errorf("unknown widget state %q", name)
+		}
+		if spec, ok := definition.State[name]; ok {
+			validated, err := validateParamValue(name, spec, value)
+			if err != nil {
+				return nil, err
+			}
+			if len(validated) > 512 {
+				return nil, fmt.Errorf("widget state %q exceeds 512 bytes", name)
+			}
+			switch strings.ToLower(strings.TrimSpace(spec.Type)) {
+			case "integer":
+				if validated != "" {
+					n, _ := strconv.ParseInt(validated, 10, 64)
+					out[name] = n
+				} else {
+					out[name] = ""
+				}
+			case "number":
+				if validated != "" {
+					n, _ := strconv.ParseFloat(validated, 64)
+					out[name] = n
+				} else {
+					out[name] = ""
+				}
+			case "boolean":
+				if validated != "" {
+					out[name] = validated == "true"
+				} else {
+					out[name] = ""
+				}
+			default:
+				out[name] = validated
+			}
+		} else {
+			str, ok := value.(string)
+			if !ok || len(str) > 512 {
+				return nil, fmt.Errorf("widget state %q must be a short string", name)
+			}
+			out[name] = str
+		}
+	}
+	return out, nil
 }
 
 func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[string]ParamSpec, state map[string]bool, actions map[string]bool, depth int, count *int) error {

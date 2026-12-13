@@ -30,6 +30,8 @@ export interface WidgetSource {
   decoder?: 'json' | 'text'
   refresh?: 'manual' | 'polling'
   interval_seconds?: number
+  when?: string
+  debounce_ms?: number
 }
 
 export interface WidgetAction {
@@ -47,6 +49,7 @@ export interface WidgetDefinition {
   description?: string
   revision: number
   parameters?: Record<string, { type: string; default?: string; required?: boolean; description?: string; enum?: string[]; minimum?: number; maximum?: number; max_length?: number }>
+  state?: Record<string, { type: string; enum?: string[]; minimum?: number; maximum?: number; max_length?: number }>
   sources?: WidgetSource[]
   actions?: WidgetAction[]
   root: WidgetNode

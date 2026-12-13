@@ -1,5 +1,7 @@
 # Per-User OAuth2 for Plugins & MCP Servers
 
+For API keys, bearer tokens, basic auth, connector-local references, and credential override precedence, see [Plugin credentials and settings](PLUGIN_CREDENTIALS.md).
+
 LMA supports OAuth 2.1 + PKCE (S256) authentication for both **MCP servers** (`mcp.yaml` / `kind: mcp` plugins) and **command plugins** (`kind: command`), with two complementary modes and encrypted storage in either **Hosted MySQL** or **local `lma data`** for offline use.
 
 ## Supported Modes

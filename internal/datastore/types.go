@@ -2,6 +2,7 @@ package datastore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -34,6 +35,7 @@ type AttachmentRef struct {
 
 type ToolCallRecord struct {
 	CallID      string `json:"call_id"`
+	ArtifactID  string `json:"artifact_id,omitempty"`
 	ServerID    string `json:"server_id"`
 	ToolName    string `json:"tool_name"`
 	ConnectorID string `json:"connector_id"`
@@ -274,18 +276,20 @@ type CheckpointActivation interface {
 // ToolOutputArtifact preserves the original bytes of a large tool response.
 // The compact prompt contains only this scoped reference and an execution receipt.
 type ToolOutputArtifact struct {
-	ID             string    `json:"id"`
-	ProjectID      string    `json:"project_id"`
-	ConversationID string    `json:"conversation_id"`
-	CallID         string    `json:"call_id"`
-	ConnectorID    string    `json:"connector_id,omitempty"`
-	ServerID       string    `json:"server_id,omitempty"`
-	ToolName       string    `json:"tool_name,omitempty"`
-	Content        string    `json:"content"`
-	Status         string    `json:"status"`
-	ExitCode       *int      `json:"exit_code,omitempty"`
-	Error          string    `json:"error,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID             string          `json:"id"`
+	ProjectID      string          `json:"project_id"`
+	ConversationID string          `json:"conversation_id"`
+	CallID         string          `json:"call_id"`
+	ConnectorID    string          `json:"connector_id,omitempty"`
+	ServerID       string          `json:"server_id,omitempty"`
+	ToolName       string          `json:"tool_name,omitempty"`
+	Content        string          `json:"content"`
+	OutputSchema   json.RawMessage `json:"output_schema,omitempty"`
+	Status         string          `json:"status"`
+	ExitCode       *int            `json:"exit_code,omitempty"`
+	Error          string          `json:"error,omitempty"`
+	CreatedAt      time.Time       `json:"created_at"`
+	ExpiresAt      *time.Time      `json:"expires_at,omitempty"`
 }
 
 type ToolOutputArtifacts interface {
@@ -538,6 +542,44 @@ type OAuthCredential struct {
 	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
+// PluginCredential is a non-OAuth secret. Secret and Username are only returned
+// to the execution broker; browser APIs must use Summary. Scope fields are
+// exact matches, with empty values denoting a user-wide default.
+type PluginCredential struct {
+	UserID            string    `json:"user_id"`
+	Key               string    `json:"key"`
+	Kind              string    `json:"kind"` // api_key | bearer | basic
+	Secret            string    `json:"secret"`
+	Username          string    `json:"username,omitempty"`
+	AccountLabel      string    `json:"account_label,omitempty"`
+	ProjectID         string    `json:"project_id,omitempty"`
+	ConnectorID       string    `json:"connector_id,omitempty"`
+	AllowedOrigin     string    `json:"allowed_origin,omitempty"`
+	TrustedConnectors []string  `json:"trusted_connectors,omitempty"`
+	Version           int64     `json:"version"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+type PluginCredentialSummary struct {
+	Key               string    `json:"key"`
+	Kind              string    `json:"kind"`
+	Username          string    `json:"username,omitempty"`
+	AccountLabel      string    `json:"account_label,omitempty"`
+	ProjectID         string    `json:"project_id,omitempty"`
+	ConnectorID       string    `json:"connector_id,omitempty"`
+	AllowedOrigin     string    `json:"allowed_origin,omitempty"`
+	TrustedConnectors []string  `json:"trusted_connectors,omitempty"`
+	Version           int64     `json:"version"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func (c PluginCredential) Summary() PluginCredentialSummary {
+	return PluginCredentialSummary{Key: c.Key, Kind: c.Kind, Username: c.Username, AccountLabel: c.AccountLabel,
+		ProjectID: c.ProjectID, ConnectorID: c.ConnectorID, AllowedOrigin: c.AllowedOrigin,
+		TrustedConnectors: append([]string(nil), c.TrustedConnectors...), Version: c.Version, UpdatedAt: c.UpdatedAt}
+}
+
 // OAuthCredentialSummary is a safe, redacted view of OAuthCredential that never
 // exposes access_token, refresh_token, or client_secret.
 type OAuthCredentialSummary struct {
@@ -619,6 +661,10 @@ type Backend interface {
 	ListOAuthCredentials(ctx context.Context, userID string) ([]OAuthCredential, error)
 	UpsertOAuthCredential(ctx context.Context, cred OAuthCredential, expectedVersion int64) (OAuthCredential, error)
 	DeleteOAuthCredential(ctx context.Context, userID, integrationKey string) error
+	GetPluginCredential(ctx context.Context, userID, key, projectID, connectorID string) (PluginCredential, error)
+	ListPluginCredentials(ctx context.Context, userID string) ([]PluginCredential, error)
+	UpsertPluginCredential(ctx context.Context, cred PluginCredential, expectedVersion int64) (PluginCredential, error)
+	DeletePluginCredential(ctx context.Context, userID, key, projectID, connectorID string) error
 
 	RecordUsageTurn(ctx context.Context, ev UsageTurnEvent) error
 	GetUsageStats(ctx context.Context, q UsageStatsQuery) (UsageStatsReport, error)

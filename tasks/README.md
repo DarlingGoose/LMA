@@ -4,7 +4,7 @@ Status triaged against this checkout on 2026-12-13. A task belongs in [`complete
 
 | Workstream | Status | Next open work |
 | --- | --- | --- |
-| [Platform, PLT-01–11](#generic-plugin-and-widget-platform) | 0 complete, 11 planned | PLT-01, PLT-02 and PLT-04 can start independently. Existing OAuth, artifact and widget code is a baseline, not acceptance of these broader tasks. |
+| [Platform, PLT-01–11](#generic-plugin-and-widget-platform) | 3 complete, 8 planned | PLT-01 credentials, PLT-02 structured results, and PLT-03 reactive widget runtime complete; PLT-04 component registry is next. |
 | [Activity, ACT-01–06](lma-activity-tasks/README.md) | 2 complete, 4 planned | ACT-01 durable activity events and ACT-02 compact panel complete; progress terminal and inspector remain. |
 | [Widgets, WGT-01–11](lma-widget-tasks/README.md) | 8 complete, 3 planned | WGT-09 covers connector-native events; WGT-10/11 cover Canvas placement/actions and media viewers. |
 | [Onboarding, ONB-01–08](lma-onboarding-tasks/README.md) | 7 recorded complete, 1 verification pending | ONB-08 rendered-browser and screen-reader checks. |
@@ -32,9 +32,9 @@ Implement PLT foundations alongside WGT-09–11 rather than waiting until every 
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [PLT-01: Unified credentials and settings](PLT-01.md) | In progress | None |
-| [PLT-02: Structured results and artifact retrieval](PLT-02.md) | Planned | None |
-| [PLT-03: Reactive widget runtime](PLT-03.md) | Planned | PLT-02 |
+| [PLT-01: Unified credentials and settings](../completed/PLT-01.md) | Complete | None |
+| [PLT-02: Structured results and artifact retrieval](../completed/PLT-02.md) | Complete | None |
+| [PLT-03: Reactive widget runtime](../completed/PLT-03.md) | Complete | PLT-02 |
 | [PLT-04: Component registry and dependency resolution](PLT-04.md) | Planned | None |
 | [PLT-05: Custom component packages and isolation](PLT-05.md) | Planned | PLT-04 |
 | [PLT-06: Generic collections and accessible component vocabulary](PLT-06.md) | Planned | PLT-03, PLT-04 |

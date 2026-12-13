@@ -200,6 +200,20 @@ func TestCommandRunnerSafeArgvAndEnumEnforcement(t *testing.T) {
 	}
 }
 
+func TestCommandRunnerMarksTruncatedOutput(t *testing.T) {
+	runner := NewCommandRunner([]Plugin{{
+		Version: SchemaVersion, ID: "large_output", Name: "Large output", Kind: "command", Enabled: true,
+		Tools: []CommandToolSpec{{Name: "print", Description: "Print text", Command: "head", Args: []string{"-c", "40000", "/dev/zero"}, ReadOnly: true}},
+	}}, nil)
+	response, err := runner.CallMCP(context.Background(), "large_output", "print", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !response.Truncated || !strings.Contains(response.Result.Content[0]["text"].(string), "(output truncated)") {
+		t.Fatalf("missing explicit truncation: %+v", response)
+	}
+}
+
 func TestStoreSecretDetectionAndTagNormalization(t *testing.T) {
 	// Real GitHub token must be rejected from store publish.
 	leaky := Plugin{

@@ -266,7 +266,7 @@ func (s Service) HandleStart(w http.ResponseWriter, r *http.Request) {
 
 	// If connector_id + server_id are supplied, hydrate defaults from advertised MCPAuthMetadata.
 	if req.ConnectorID != "" && req.ServerID != "" && s.LookupAuth != nil {
-		if meta, err := s.LookupAuth(r.Context(), req.ConnectorID, req.ServerID); err == nil && meta != nil {
+		if meta, err := s.LookupAuth(r.Context(), req.ConnectorID, req.ServerID); err == nil && meta != nil && meta.Type == "oauth2" {
 			if req.IntegrationKey == "" {
 				req.IntegrationKey = meta.CredentialKey
 			}
@@ -475,6 +475,9 @@ func (s Service) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	var trusted []string
 	if existing, err := backend.GetOAuthCredential(r.Context(), userID, pending.IntegrationKey); err == nil {
 		trusted = append(trusted, existing.TrustedConnectors...)
+		if pending.AccountLabel == "" {
+			pending.AccountLabel = existing.AccountLabel
+		}
 	}
 	if pending.TrustConnector != "" && !containsString(trusted, pending.TrustConnector) {
 		trusted = append(trusted, pending.TrustConnector)

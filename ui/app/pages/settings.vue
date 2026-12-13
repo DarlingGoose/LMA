@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { MemoryRecord, OAuthCredentialSummary, RegistrationInvite, ReliabilityDelivery, ReliabilityMode, ReliabilityVerifierStrategy, RetentionPolicy, UserInstructions } from '~/types/api'
+import type { CredentialSetupField, MemoryRecord, OAuthCredentialSummary, PluginCredentialSummary, RegistrationInvite, ReliabilityDelivery, ReliabilityMode, ReliabilityVerifierStrategy, RetentionPolicy, UserInstructions } from '~/types/api'
 
 const route = useRoute()
 const router = useRouter()
@@ -1111,6 +1111,75 @@ const oauthOfflineNotice = ref('')
 const oauthLoading = ref(false)
 const oauthStarting = ref(false)
 
+const staticCredentials = ref<PluginCredentialSummary[]>([])
+const staticCredentialFields = ref<CredentialSetupField[]>([])
+const staticCredentialOffline = ref(false)
+const staticCredentialSaving = ref(false)
+const staticCredentialVersion = ref(0)
+const staticCredentialForm = ref<Record<string, string>>({ kind: 'api_key' })
+
+async function loadStaticCredentials() {
+  try {
+    const [schema, records] = await Promise.all([
+      api.request<{ version: number; fields: CredentialSetupField[] }>('/v1/integrations/credentials/schema'),
+      api.request<{ credentials: PluginCredentialSummary[]; connector_offline?: boolean }>('/v1/integrations/credentials'),
+    ])
+    staticCredentialFields.value = schema.version === 1 ? schema.fields : []
+    staticCredentials.value = records.credentials || []
+    staticCredentialOffline.value = Boolean(records.connector_offline)
+  } catch (e) {
+    staticCredentials.value = []
+    toast.add({ title: 'Could not load plugin credentials', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  }
+}
+
+function editStaticCredential(c: PluginCredentialSummary) {
+  staticCredentialVersion.value = c.version
+  staticCredentialForm.value = {
+    key: c.key, kind: c.kind, account_label: c.account_label || '', username: c.username || '', secret: '',
+    allowed_origin: c.allowed_origin || '', project_id: c.project_id || '', connector_id: c.connector_id || '',
+    trusted_connectors: (c.trusted_connectors || []).join(', '),
+  }
+}
+
+async function saveStaticCredential() {
+  const form = staticCredentialForm.value
+  staticCredentialSaving.value = true
+  try {
+    await api.request('/v1/integrations/credentials', {
+      method: 'PUT',
+      body: {
+        key: (form.key || '').trim(), kind: form.kind, account_label: (form.account_label || '').trim(),
+        username: form.kind === 'basic' ? (form.username || '').trim() : '', secret: form.secret || '',
+        allowed_origin: (form.allowed_origin || '').trim(), project_id: (form.project_id || '').trim(),
+        connector_id: (form.connector_id || '').trim(),
+        trusted_connectors: (form.trusted_connectors || '').split(',').map(v => v.trim()).filter(Boolean),
+        expected_version: staticCredentialVersion.value,
+      },
+    })
+    staticCredentialForm.value = { kind: 'api_key' }
+    staticCredentialVersion.value = 0
+    toast.add({ title: 'Credential saved', color: 'success' })
+    await loadStaticCredentials()
+  } catch (e) {
+    toast.add({ title: 'Could not save credential', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  } finally {
+    staticCredentialForm.value.secret = ''
+    staticCredentialSaving.value = false
+  }
+}
+
+async function deleteStaticCredential(c: PluginCredentialSummary) {
+  const query = new URLSearchParams({ project_id: c.project_id || '', connector_id: c.connector_id || '' })
+  try {
+    await api.request(`/v1/integrations/credentials/${encodeURIComponent(c.key)}?${query}`, { method: 'DELETE' })
+    toast.add({ title: 'Credential revoked', color: 'success' })
+    await loadStaticCredentials()
+  } catch (e) {
+    toast.add({ title: 'Could not revoke credential', description: e instanceof Error ? e.message : String(e), color: 'error' })
+  }
+}
+
 const newOAuthKey = ref('')
 const newOAuthProvider = ref('')
 const newOAuthAccountLabel = ref('')
@@ -1373,6 +1442,7 @@ onMounted(async () => {
     loadApps(),
     loadItemShares(),
     loadOAuthIntegrations(),
+    loadStaticCredentials(),
     loadPublicOAuthProviders(),
     loadAdminOAuthProviders(),
     loadAdminInvites(),
@@ -2542,6 +2612,44 @@ onMounted(async () => {
             <UBadge v-else color="neutral" variant="subtle" size="xs">Not set up</UBadge>
           </div>
         </div>
+      </UCard>
+
+      <UCard class="lma-panel">
+        <template #header>
+          <div>
+            <h2 class="text-base font-semibold text-highlighted">Plugin credentials</h2>
+            <p class="text-xs text-muted">API keys, bearer tokens and basic auth for plugins and MCP servers. Secret values are write only.</p>
+          </div>
+        </template>
+        <UAlert v-if="staticCredentialOffline" color="warning" variant="soft" title="Local credential storage is offline" description="Start your lma data connector to manage or use saved credentials." class="mb-4" />
+        <div v-if="staticCredentials.length" class="grid gap-3 sm:grid-cols-2 mb-5">
+          <div v-for="cred in staticCredentials" :key="`${cred.key}:${cred.project_id || ''}:${cred.connector_id || ''}`" class="rounded-lg border border-muted p-3 space-y-2">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <p class="text-sm font-medium text-highlighted">{{ cred.account_label || cred.key }}</p>
+                <p class="text-xs text-muted">{{ cred.key }} · {{ cred.kind }}</p>
+              </div>
+              <UBadge color="success" variant="soft" size="xs">Configured</UBadge>
+            </div>
+            <p v-if="cred.project_id || cred.connector_id" class="text-xs text-muted">{{ cred.project_id ? `Project ${cred.project_id}` : 'All projects' }} · {{ cred.connector_id ? `Connector ${cred.connector_id}` : 'All connectors' }}</p>
+            <p v-if="cred.allowed_origin" class="text-xs text-muted break-all">Allowed origin: {{ cred.allowed_origin }}</p>
+            <p v-if="cred.trusted_connectors?.length" class="text-xs text-muted">Shared connectors: {{ cred.trusted_connectors.join(', ') }}</p>
+            <div class="flex gap-2">
+              <UButton size="xs" variant="soft" color="neutral" label="Edit" @click="editStaticCredential(cred)" />
+              <UButton size="xs" variant="ghost" color="error" label="Revoke" @click="deleteStaticCredential(cred)" />
+            </div>
+          </div>
+        </div>
+        <p v-else-if="!staticCredentialOffline" class="text-xs text-muted mb-4">No plugin credentials saved.</p>
+        <form v-if="staticCredentialFields.length && !staticCredentialOffline" class="space-y-3" @submit.prevent="saveStaticCredential">
+          <h3 class="text-sm font-medium text-highlighted">{{ staticCredentialVersion ? 'Update credential' : 'Add credential' }}</h3>
+          <CredentialFields v-model="staticCredentialForm" :fields="staticCredentialFields" />
+          <p class="text-xs text-muted">For HTTP integrations, set the exact scheme and host in Allowed origin. Project and connector overrides take precedence over the user default.</p>
+          <div class="flex gap-2">
+            <UButton type="submit" color="primary" :loading="staticCredentialSaving" :label="staticCredentialVersion ? 'Update credential' : 'Save credential'" />
+            <UButton v-if="staticCredentialVersion" type="button" variant="ghost" color="neutral" label="Cancel edit" @click="staticCredentialForm = { kind: 'api_key' }; staticCredentialVersion = 0" />
+          </div>
+        </form>
       </UCard>
 
       <div class="grid gap-6 lg:grid-cols-2">

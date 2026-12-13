@@ -1,7 +1,9 @@
 package apiserver
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +35,41 @@ func TestWidgetBindingResolution(t *testing.T) {
 	}
 	if _, err := resolveWidgetValue("$state.missing", req); err == nil {
 		t.Fatal("missing state should fail")
+	}
+}
+
+func TestWidgetReactiveStateNormalizationAndConditions(t *testing.T) {
+	min, max := 1.0, 10.0
+	definition := plugins.WidgetDefinition{
+		Root:  plugins.WidgetNode{Type: "column", Children: []plugins.WidgetNode{{Type: "input", ID: "query"}, {Type: "input", ID: "limit"}}},
+		State: map[string]plugins.ParamSpec{"query": {Type: "string", MaxLength: 5}, "limit": {Type: "integer", Minimum: &min, Maximum: &max}},
+	}
+	req := widgetRequest{State: map[string]any{"query": "song", "limit": "3"}}
+	w := httptest.NewRecorder()
+	if !normalizeWidgetRequest(w, definition, &req) {
+		t.Fatalf("valid state rejected: %s", w.Body.String())
+	}
+	if got := req.State["limit"]; got != int64(3) {
+		t.Fatalf("numeric state lost type: %T %v", got, got)
+	}
+	for _, value := range []map[string]any{{"limit": 11}, {"query": "longer"}, {"secret": "x"}} {
+		check := httptest.NewRecorder()
+		if normalizeWidgetRequest(check, definition, &widgetRequest{State: value}) {
+			t.Fatalf("accepted invalid state: %v", value)
+		}
+		if check.Code != http.StatusBadRequest {
+			t.Fatalf("unexpected status %d", check.Code)
+		}
+	}
+	for _, value := range []any{nil, false, "", "  ", float64(0)} {
+		if widgetCondition(value) {
+			t.Fatalf("accepted false condition %v", value)
+		}
+	}
+	for _, value := range []any{true, "song", float64(1)} {
+		if !widgetCondition(value) {
+			t.Fatalf("rejected true condition %v", value)
+		}
 	}
 }
 
@@ -93,6 +130,27 @@ func TestWidgetSourceRejectsMalformedAndOversizedOutput(t *testing.T) {
 		if (err == nil) != tc.valid {
 			t.Errorf("source result valid=%v, err=%v", tc.valid, err)
 		}
+	}
+}
+
+func TestWidgetSourceLargeResultUsesArtifactBudget(t *testing.T) {
+	source := plugins.WidgetSource{Decoder: "json"}
+	large := mcp.CallToolResult{StructuredContent: map[string]any{"items": []any{map[string]any{"id": "exact-id", "details": strings.Repeat("x", 40<<10)}}}}
+	if _, err := decodeWidgetSourceResult(large, source); err == nil {
+		t.Fatal("legacy inline limit accepted large data")
+	}
+	data, err := decodeWidgetSourceResultLimit(large, source, 256<<10)
+	if err != nil {
+		t.Fatalf("artifact budget rejected large data: %v", err)
+	}
+	preview := widgetDataPreview(data)
+	encoded, _ := json.Marshal(preview)
+	if len(encoded) > 16<<10 || !bytes.Contains(encoded, []byte("exact-id")) {
+		t.Fatalf("preview lost ID or exceeded bound: %d %s", len(encoded), encoded)
+	}
+	tooLarge := mcp.CallToolResult{StructuredContent: map[string]any{"data": strings.Repeat("x", 257<<10)}}
+	if _, err := decodeWidgetSourceResultLimit(tooLarge, source, 256<<10); err == nil {
+		t.Fatal("artifact budget accepted oversized data")
 	}
 }
 

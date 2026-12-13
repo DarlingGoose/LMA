@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { extractApiError, useApi } from '~/composables/useApi'
 import type { WidgetContext, WidgetDefinition, WidgetSource } from '~/types/widgets'
 import { acquireWidgetSubscription, type WidgetEnvelope } from '~/utils/widgetSubscriptions'
 
@@ -19,6 +21,9 @@ const state = reactive<Record<string, unknown>>({})
 const sourceStatus = reactive<Record<string, string>>({})
 const sourceErrors = reactive<Record<string, string>>({})
 const lastUpdated = reactive<Record<string, string>>({})
+const sourceArtifacts = reactive<Record<string, { id: string; total_bytes: number; expires_at: string }>>({})
+const artifactPages = reactive<Record<string, { content: string; next_offset: number; has_more: boolean }>>({})
+const artifactErrors = reactive<Record<string, string>>({})
 // Keep SSR and the first client render identical; start the live clock on mount.
 const now = ref(0)
 const busy = ref(false)
@@ -45,6 +50,9 @@ const params = computed(() => {
 const context = computed<WidgetContext>(() => ({ sources: data, state, params: params.value, updated: lastUpdated, now: now.value }))
 const releases = new Map<string, () => void>()
 const inFlight = new Set<string>()
+const controllers = new Map<string, AbortController>()
+const generations = new Map<string, number>()
+const timers = new Map<string, ReturnType<typeof setTimeout>>()
 let observer: IntersectionObserver | null = null
 let clock: ReturnType<typeof setInterval> | null = null
 let active = true
@@ -61,6 +69,9 @@ const widgetPath = computed(() => `/v1/widgets/${encodeURIComponent(props.connec
 const widgetRequest = computed(() => ({ revision: props.definition.revision, parameters: params.value }))
 function acceptEnvelope(source: WidgetSource, envelope: WidgetEnvelope) {
   if (!active) return
+  const previous = JSON.stringify(data[source.id])
+  if (envelope.artifact?.id) sourceArtifacts[source.id] = envelope.artifact
+  else if (envelope.status === 'ready' || envelope.status === 'empty') { delete sourceArtifacts[source.id]; delete artifactPages[source.id] }
   if (envelope.status === 'denied') envelope = { ...envelope, status: 'permission_denied', data: null }
   if (envelope.data !== undefined) data[source.id] = envelope.data
   if (envelope.timestamp) lastUpdated[source.id] = envelope.timestamp
@@ -68,24 +79,46 @@ function acceptEnvelope(source: WidgetSource, envelope: WidgetEnvelope) {
   sourceStatus[source.id] = envelope.status === 'ready' && (envelope.data == null || (Array.isArray(envelope.data) && !envelope.data.length)) ? 'empty' : envelope.status
   if (envelope.status === 'ready' || envelope.status === 'empty') delete sourceErrors[source.id]
   else if (envelope.error) sourceErrors[source.id] = envelope.error
+  if (previous !== JSON.stringify(data[source.id]) && (envelope.status === 'ready' || envelope.status === 'empty')) {
+    for (const dependent of props.definition.sources ?? []) {
+      if (dependent.id !== source.id && sourceReferences(dependent, source.id) && !timers.has(dependent.id)) scheduleRefresh(dependent)
+    }
+  }
 }
-async function refreshSource(source: WidgetSource) {
-  if (!active || !visible.value || inFlight.has(source.id) || document.hidden) return
+async function refreshSource(source: WidgetSource, replace = false) {
+  if (!active || !visible.value || document.hidden || props.snapshot || props.mode === 'snapshot') return
+  if (inFlight.has(source.id) && !replace) return
+  controllers.get(source.id)?.abort()
+  const controller = new AbortController()
+  controllers.set(source.id, controller)
+  const generation = (generations.get(source.id) ?? 0) + 1
+  generations.set(source.id, generation)
   inFlight.add(source.id)
   sourceStatus[source.id] = data[source.id] === undefined ? 'loading' : sourceStatus[source.id] || 'ready'
   try {
-    const reply = await api.request<{ data: unknown; timestamp: string }>(`${widgetPath.value}/sources/${encodeURIComponent(source.id)}/snapshot`, { method: 'POST', body: widgetRequest.value })
-    if (active) acceptEnvelope(source, { status: 'ready', data: reply.data, timestamp: reply.timestamp })
+    const reply = await api.request<{ data: unknown; timestamp: string; status?: string; artifact?: { id: string; total_bytes: number; expires_at: string } }>(`${widgetPath.value}/sources/${encodeURIComponent(source.id)}/snapshot`, { method: 'POST', body: { ...widgetRequest.value, state: { ...state } }, signal: controller.signal })
+    if (active && !controller.signal.aborted && generations.get(source.id) === generation) {
+      acceptEnvelope(source, { status: reply.status === 'empty' ? 'empty' : 'ready', data: reply.data, timestamp: reply.timestamp, artifact: reply.artifact })
+    }
   } catch (error) {
-    if (active) {
+    if (active && generations.get(source.id) === generation && !controller.signal.aborted) {
       const status = (error as { statusCode?: number; status?: number }).statusCode ?? (error as { status?: number }).status
       sourceStatus[source.id] = status === 401 || status === 403 ? 'permission_denied' : data[source.id] === undefined ? 'error' : 'stale'
       sourceErrors[source.id] = widgetErrorMessage(error)
       if (sourceStatus[source.id] === 'permission_denied') delete data[source.id]
     }
-  } finally { inFlight.delete(source.id) }
+  } finally { if (generations.get(source.id) === generation) { inFlight.delete(source.id); controllers.delete(source.id) } }
 }
-async function refreshAll() { if (!props.snapshot) await Promise.all((props.definition.sources ?? []).map(refreshSource)) }
+async function readArtifactPage(sourceId: string) {
+  const artifact = sourceArtifacts[sourceId]
+  if (!artifact) return
+  const offset = artifactPages[sourceId]?.has_more ? artifactPages[sourceId].next_offset : 0
+  delete artifactErrors[sourceId]
+  try {
+    artifactPages[sourceId] = await api.request<{ content: string; next_offset: number; has_more: boolean }>(`${widgetPath.value}/sources/${encodeURIComponent(sourceId)}/artifacts/${encodeURIComponent(artifact.id)}`, { query: { revision: props.definition.revision, view: 'page', offset, limit: 4096 } })
+  } catch (error) { artifactErrors[sourceId] = widgetErrorMessage(error) }
+}
+async function refreshAll() { if (!props.snapshot) await Promise.all((props.definition.sources ?? []).map(source => refreshSource(source, true))) }
 function stopPolling() { for (const release of releases.values()) release(); releases.clear() }
 function startPolling(source: WidgetSource) {
   if (!active || !visible.value || document.hidden || releases.has(source.id) || props.mode === 'snapshot') return
@@ -95,12 +128,43 @@ function startPolling(source: WidgetSource) {
 }
 function onDocumentVisibility() {
   if (props.snapshot) return
-  if (document.hidden) stopPolling()
+  if (document.hidden) { stopPolling(); for (const controller of controllers.values()) controller.abort() }
   else if (visible.value) for (const source of props.definition.sources ?? []) {
     if (source.refresh === 'polling' && props.mode !== 'snapshot') startPolling(source)
     else if (sourceStatus[source.id] === undefined) void refreshSource(source)
   }
 }
+function sourceReferences(source: WidgetSource, id: string): boolean {
+  const bindings = JSON.stringify([source.arguments, source.when])
+  return bindings.includes(`$sources.${id}.`) || bindings.includes(`"$sources.${id}"`)
+}
+function reactiveSources(): WidgetSource[] {
+  const sources = props.definition.sources ?? []
+  const marked = new Set<string>()
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const source of sources) {
+      if (marked.has(source.id)) continue
+      const bindings = JSON.stringify([source.arguments, source.when])
+      if (/\$state\./.test(bindings) || [...marked].some(id => sourceReferences(source, id))) { marked.add(source.id); changed = true }
+    }
+  }
+  return sources.filter(source => marked.has(source.id))
+}
+function scheduleRefresh(source: WidgetSource) {
+  const prior = timers.get(source.id)
+  if (prior) clearTimeout(prior)
+  controllers.get(source.id)?.abort()
+  generations.set(source.id, (generations.get(source.id) ?? 0) + 1)
+  inFlight.delete(source.id)
+  sourceStatus[source.id] = data[source.id] === undefined ? 'loading' : 'stale'
+  timers.set(source.id, setTimeout(() => { timers.delete(source.id); void refreshSource(source, true) }, source.debounce_ms || 300))
+}
+watch(state, () => {
+  if (props.snapshot || props.mode === 'snapshot') return
+  for (const source of reactiveSources()) scheduleRefresh(source)
+}, { deep: true })
 async function invoke(actionId: string, eventValue?: unknown) {
   const action = props.definition.actions?.find(item => item.id === actionId)
   if (!action || busy.value) return
@@ -146,7 +210,7 @@ onMounted(() => {
   })
   if (root.value) observer.observe(root.value)
 })
-onUnmounted(() => { active = false; if (clock) clearInterval(clock); document.removeEventListener('visibilitychange', onDocumentVisibility); observer?.disconnect(); stopPolling() })
+onUnmounted(() => { active = false; for (const timer of timers.values()) clearTimeout(timer); for (const controller of controllers.values()) controller.abort(); if (clock) clearInterval(clock); document.removeEventListener('visibilitychange', onDocumentVisibility); observer?.disconnect(); stopPolling() })
 </script>
 
 <template>
@@ -160,6 +224,12 @@ onUnmounted(() => { active = false; if (clock) clearInterval(clock); document.re
     <p v-if="actionNotice" role="status" class="text-xs text-muted">{{ actionNotice }}</p>
     <p v-if="actionError" role="alert" class="text-sm text-error">{{ actionError }}</p>
     <div v-for="(status, id) in sourceStatus" :key="id" role="status" class="text-xs" :class="status === 'permission_denied' || status === 'error' ? 'text-error' : 'text-muted'">{{ id }}: {{ status.replaceAll('_', ' ') }}<template v-if="sourceErrors[id]"> — {{ sourceErrors[id] }}</template></div>
+    <div v-for="(artifact, id) in sourceArtifacts" :key="`artifact-${id}`" class="text-xs space-y-1">
+      <p>Showing a preview of {{ id }} ({{ artifact.total_bytes.toLocaleString() }} bytes).</p>
+      <button type="button" class="text-primary underline" @click="readArtifactPage(id)">{{ artifactPages[id]?.has_more ? 'Next result page' : artifactPages[id] ? 'Read from start' : 'Inspect stored result' }}</button>
+      <pre v-if="artifactPages[id]" class="max-h-64 overflow-auto whitespace-pre-wrap break-all">{{ artifactPages[id].content }}</pre>
+      <p v-if="artifactErrors[id]" role="alert" class="text-error">{{ artifactErrors[id] }}</p>
+    </div>
     <p v-if="Object.keys(lastUpdated).length" class="text-xs text-muted">Updated {{ new Date(Object.values(lastUpdated).sort().at(-1) || '').toLocaleTimeString() }}</p>
   </section>
 </template>

@@ -300,8 +300,8 @@ func (p Plugin) Validate() error {
 			return err
 		}
 	case "http":
-		if p.Auth != nil && p.Auth.Type != "" && p.Auth.Type != "none" {
-			return errors.New("HTTP plugin auth configuration is not supported; use a connector-local header reference")
+		if err := p.Auth.Validate("http"); err != nil {
+			return err
 		}
 		if err := validateHTTPPlugin(p); err != nil {
 			return err
@@ -566,11 +566,12 @@ func ListInstalledSummaries(dir string) []tunnel.InstalledPluginSummary {
 // CommandRunner executes allowlisted `kind: command` plugins safely via direct
 // exec.CommandContext (never sh -c) and exposes them as MCP servers/tools.
 type CommandRunner struct {
-	mu            sync.RWMutex
-	plugins       map[string]Plugin
-	order         []string
-	logger        *slog.Logger
-	tokenProvider func(ctx context.Context, pluginID, provider string) (mcp.CallAuth, error)
+	mu             sync.RWMutex
+	plugins        map[string]Plugin
+	order          []string
+	logger         *slog.Logger
+	tokenProvider  func(ctx context.Context, pluginID, provider string) (mcp.CallAuth, error)
+	staticProvider func(ctx context.Context, pluginID, key, kind, origin string) (mcp.CallAuth, error)
 }
 
 // SetTokenProvider registers a local OAuth2 token resolver (e.g. backed by
@@ -581,6 +582,15 @@ func (r *CommandRunner) SetTokenProvider(fn func(ctx context.Context, pluginID, 
 	}
 	r.mu.Lock()
 	r.tokenProvider = fn
+	r.mu.Unlock()
+}
+
+func (r *CommandRunner) SetStaticCredentialProvider(fn func(ctx context.Context, pluginID, key, kind, origin string) (mcp.CallAuth, error)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.staticProvider = fn
 	r.mu.Unlock()
 }
 
@@ -800,8 +810,13 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 			Transport:       transport,
 			CatalogRevision: 1,
 			Healthy:         true,
-			Auth:            p.Auth.ToMetadata(p.ID, p.URL),
-			Tools:           tools,
+			Auth: p.Auth.ToMetadata(p.ID, func() string {
+				if p.Kind == "http" {
+					return p.BaseURL
+				}
+				return p.URL
+			}()),
+			Tools: tools,
 		})
 	}
 	return out
@@ -866,6 +881,7 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 	r.mu.RLock()
 	p, ok := r.plugins[serverID]
 	tp := r.tokenProvider
+	sp := r.staticProvider
 	r.mu.RUnlock()
 	if !ok {
 		return mcp.CallResponse{}, fmt.Errorf("unknown command plugin %q", serverID)
@@ -881,8 +897,8 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 		return mcp.CallResponse{}, fmt.Errorf("unknown tool %q in plugin %q", toolName, serverID)
 	}
 	effectiveAuth := auth
-	if p.Auth != nil && p.Auth.Type == "oauth2" {
-		if effectiveAuth == nil && tp != nil {
+	if p.Auth != nil && p.Auth.Type != "none" && p.Auth.Type != "local_ref" {
+		if effectiveAuth == nil && p.Auth.Type == "oauth2" && tp != nil {
 			key := strings.TrimSpace(p.Auth.CredentialKey)
 			if key == "" {
 				key = strings.TrimSpace(p.Auth.Provider)
@@ -895,12 +911,22 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 				effectiveAuth = &resolved
 			}
 		}
+		if effectiveAuth == nil && p.Auth.Type != "oauth2" && sp != nil {
+			origin := ""
+			if p.Kind == "http" {
+				origin = p.BaseURL
+			}
+			resolved, terr := sp(ctx, p.ID, p.Auth.CredentialKey, p.Auth.Type, origin)
+			if terr == nil && strings.TrimSpace(resolved.AccessToken) != "" {
+				effectiveAuth = &resolved
+			}
+		}
 		if effectiveAuth == nil || strings.TrimSpace(effectiveAuth.AccessToken) == "" {
-			return mcp.CallResponse{}, errors.New("OAuth2 credential required for plugin")
+			return mcp.CallResponse{}, errors.New("credential required for plugin")
 		}
 	}
 	if p.Kind == "http" {
-		return callHTTPPlugin(ctx, p, *tool, args)
+		return callHTTPPluginInternal(ctx, p, *tool, args, false, effectiveAuth)
 	}
 
 	finalArgs, err := RenderCommandToolArgs(*tool, args)
@@ -950,15 +976,24 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 		}
 	}
 	var ephemeralSecrets []string
-	if len(tool.Env) > 0 || (p.Auth != nil && p.Auth.Type == "oauth2" && p.Auth.Inject == "env" && effectiveAuth != nil && strings.TrimSpace(effectiveAuth.AccessToken) != "") {
+	if len(tool.Env) > 0 || (p.Auth != nil && p.Auth.Type != "none" && p.Auth.Inject == "env") {
 		env := os.Environ()
 		for k, v := range tool.Env {
 			env = append(env, k+"="+v)
 		}
-		if p.Auth != nil && p.Auth.Type == "oauth2" && p.Auth.Inject == "env" && effectiveAuth != nil && strings.TrimSpace(effectiveAuth.AccessToken) != "" {
-			env = append(env, p.Auth.EnvVar+"="+effectiveAuth.AccessToken)
-			if len(effectiveAuth.AccessToken) >= 4 {
-				ephemeralSecrets = append(ephemeralSecrets, effectiveAuth.AccessToken)
+		if p.Auth != nil && p.Auth.Type != "none" && p.Auth.Inject == "env" {
+			value := ""
+			if p.Auth.Type == "local_ref" {
+				value = os.Getenv(p.Auth.LocalRef)
+			} else if effectiveAuth != nil {
+				value = effectiveAuth.AccessToken
+			}
+			if len(value) < 4 {
+				return mcp.CallResponse{}, errors.New("credential required for command plugin")
+			}
+			env = append(env, p.Auth.EnvVar+"="+value)
+			if len(value) >= 4 {
+				ephemeralSecrets = append(ephemeralSecrets, value)
 			}
 		}
 		cmd.Env = env
@@ -1005,6 +1040,7 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 		ServerID:        p.ID,
 		ToolName:        tool.Name,
 		CatalogRevision: 1,
+		Truncated:       limited.truncated,
 		Result: mcp.CallToolResult{
 			Content: []map[string]any{{"type": "text", "text": outText}},
 		},

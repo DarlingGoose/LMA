@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/datastore"
@@ -68,11 +67,12 @@ func registerBuiltInMemoryAndHistoryTools(
 			"type": "function",
 			"function": map[string]any{
 				"name":        ToolReadToolResult,
-				"description": "Read a bounded chunk of an original tool result artifact from this conversation. Use the artifact ID in a tool receipt; offset and limit are byte counts.",
+				"description": "Inspect or read a bounded chunk of an original tool result artifact from this conversation. Use the artifact ID in a tool receipt; offset and limit are byte counts.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"artifact_id": map[string]any{"type": "string", "description": "Artifact ID from a tool result receipt"},
+						"view":        map[string]any{"type": "string", "enum": []string{"summary"}, "description": "Return compact status, provenance, format and typed resource reference without the full content"},
 						"path":        map[string]any{"type": "string", "description": "Optional JSON path, e.g. $.result.content[0].text or $.results.songs.data"},
 						"offset":      map[string]any{"type": "integer", "description": "Byte offset for text, record offset for a JSON array; default 0"},
 						"limit":       map[string]any{"type": "integer", "description": "Maximum bytes for text (1-8192), records for JSON arrays (1-100); default 4096 or 10"},
@@ -201,35 +201,33 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if err := s.authorizeStoredToolResultArtifact(ctx, backend, userID, artifact); err != nil {
 			return "", true, artifactAccessError(err)
 		}
+		if view, _ := args["view"].(string); view != "" {
+			if view != "summary" {
+				return "", true, errors.New("view must be summary")
+			}
+			if _, hasPath := args["path"]; hasPath {
+				return "", true, errors.New("view=summary cannot be combined with path")
+			}
+			body, _ := json.Marshal(toolResultModelSummary(artifact))
+			return string(body), true, nil
+		}
 		if path, _ := args["path"].(string); path != "" {
 			result, err := selectToolResultJSON(artifact, path, args)
 			return result, true, err
 		}
-		offset, limit := 0, 4096
-		if raw, ok := args["offset"].(float64); ok {
-			offset = int(raw)
+		offset, err := toolResultIntArg(args, "offset", 0)
+		if err != nil {
+			return "", true, err
 		}
-		if raw, ok := args["limit"].(float64); ok {
-			limit = int(raw)
+		limit, err := toolResultIntArg(args, "limit", 4096)
+		if err != nil {
+			return "", true, err
 		}
-		if offset < 0 || offset > len(artifact.Content) || limit < 1 || limit > 8192 {
-			return "", true, errors.New("offset or limit is outside the tool result bounds")
+		page, err := toolResultPage(artifact, offset, limit)
+		if err != nil {
+			return "", true, err
 		}
-		if offset < len(artifact.Content) && !utf8.RuneStart(artifact.Content[offset]) {
-			return "", true, errors.New("offset must start at a UTF-8 character boundary")
-		}
-		end := min(len(artifact.Content), offset+limit)
-		for end < len(artifact.Content) && end > offset && !utf8.RuneStart(artifact.Content[end]) {
-			end--
-		}
-		if end == offset && offset < len(artifact.Content) {
-			return "", true, errors.New("limit is too small for the next UTF-8 character")
-		}
-		body, _ := json.Marshal(map[string]any{
-			"artifact_id": artifact.ID, "status": artifact.Status,
-			"offset": offset, "next_offset": end, "total_bytes": len(artifact.Content),
-			"has_more": end < len(artifact.Content), "content": artifact.Content[offset:end],
-		})
+		body, _ := json.Marshal(page)
 		return string(body), true, nil
 	case ToolSearchHistory:
 		query, _ := args["query"].(string)

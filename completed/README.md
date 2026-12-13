@@ -2,6 +2,12 @@
 
 Move a task file here only after its acceptance criteria pass. Add a `Completion` section to that file with the implementation references and verification results. Keep the same task ID and filename so dependencies remain traceable.
 
+## Generic plugin and widget platform
+
+- [PLT-01 — Unified credentials and settings](PLT-01.md)
+- [PLT-02 — Structured results and artifact retrieval](PLT-02.md)
+- [PLT-03 — Reactive widget runtime](PLT-03.md)
+
 ## Chat activity
 
 - [ACT-01 — Structured execution events and lifecycle states](ACT-01-execution-events.md)

@@ -115,7 +115,7 @@ widgets:
       package_id: cider
       entry: player.html
       version: 1.0.0
-      digest: b6050d5b580f82d2f8826a4c94744513af86e855d0015cdc89c60f383a9b1074
+      digest: fed785007fd2da2e327bac323fb7c8e7e39624291c7161724d00aa0286089112
       capabilities: [snapshot, subscribe, invoke, resize]
     sources:
       - id: current

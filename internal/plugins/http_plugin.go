@@ -3,6 +3,7 @@ package plugins
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,7 +30,38 @@ var errHTTPResponsePathMissing = errors.New("response path is missing")
 // project or persist it before applying its model-context budget.
 const MaxHTTPOutputBytes = 256 << 10
 
+func resolveHTTPPluginAuth(cfg *mcp.AuthConfig, call *mcp.CallAuth) (string, error) {
+	if cfg == nil || cfg.Type == "none" {
+		return "", nil
+	}
+	var token string
+	if cfg.Type == "local_ref" {
+		token = os.Getenv(cfg.LocalRef)
+	} else if call != nil {
+		token = call.AccessToken
+	}
+	if len(token) < 4 {
+		return "", errors.New("credential required for HTTP plugin")
+	}
+	if strings.ContainsAny(token, "\r\n") {
+		return "", errors.New("invalid credential value")
+	}
+	if cfg.Inject == "header" {
+		return token, nil
+	}
+	if cfg.Type == "basic" {
+		return "Basic " + token, nil
+	}
+	return "Bearer " + token, nil
+}
+
 func validateHTTPPlugin(p Plugin) error {
+	if err := p.Auth.Validate("http"); err != nil {
+		return err
+	}
+	if p.Auth != nil && p.Auth.Type != "none" && p.BaseURL == "" {
+		return errors.New("authenticated HTTP plugin requires a fixed plugin base_url")
+	}
 	if p.BaseURL != "" {
 		if err := validateHTTPBase(p.BaseURL); err != nil {
 			return err
@@ -68,6 +100,13 @@ func validateHTTPPlugin(p Plugin) error {
 		if tool.BaseURL != "" {
 			if err := validateHTTPBase(tool.BaseURL); err != nil {
 				return fmt.Errorf("http tool %q: %w", tool.Name, err)
+			}
+			if p.Auth != nil && p.Auth.Type != "none" {
+				pluginURL, _ := url.Parse(p.BaseURL)
+				toolURL, _ := url.Parse(tool.BaseURL)
+				if pluginURL.Scheme != toolURL.Scheme || !strings.EqualFold(pluginURL.Host, toolURL.Host) {
+					return fmt.Errorf("authenticated http tool %q changes credential origin", tool.Name)
+				}
 			}
 		}
 		if !strings.HasPrefix(tool.Path, "/") || strings.Contains(tool.Path, "?") || strings.Contains(tool.Path, "#") || strings.Contains(tool.Path, "..") || strings.Contains(tool.Path, "://") {
@@ -213,10 +252,10 @@ func validateHTTPBodyBindings(value any, params map[string]ParamSpec) error {
 }
 
 func callHTTPPlugin(ctx context.Context, p Plugin, tool CommandToolSpec, args map[string]any) (mcp.CallResponse, error) {
-	return callHTTPPluginInternal(ctx, p, tool, args, false)
+	return callHTTPPluginInternal(ctx, p, tool, args, false, nil)
 }
 
-func callHTTPPluginInternal(ctx context.Context, p Plugin, tool CommandToolSpec, args map[string]any, skipGuard bool) (mcp.CallResponse, error) {
+func callHTTPPluginInternal(ctx context.Context, p Plugin, tool CommandToolSpec, args map[string]any, skipGuard bool, auth *mcp.CallAuth) (mcp.CallResponse, error) {
 	if err := validateHTTPPlugin(p); err != nil {
 		return mcp.CallResponse{}, err
 	}
@@ -246,7 +285,7 @@ func callHTTPPluginInternal(ctx context.Context, p Plugin, tool CommandToolSpec,
 			}
 		}
 		if active {
-			if err := enforceHTTPVolumeGuard(ctx, p, g); err != nil {
+			if err := enforceHTTPVolumeGuard(ctx, p, g, auth); err != nil {
 				return mcp.CallResponse{}, err
 			}
 		}
@@ -315,6 +354,36 @@ func callHTTPPluginInternal(ctx context.Context, p Plugin, tool CommandToolSpec,
 			secrets = append(secrets, value)
 		}
 		req.Header.Set(name, value)
+	}
+	if p.Auth != nil && p.Auth.Type != "none" {
+		credential, err := resolveHTTPPluginAuth(p.Auth, auth)
+		if err != nil {
+			return mcp.CallResponse{}, err
+		}
+		if p.Auth.Inject == "header" {
+			req.Header.Set(p.Auth.Header, credential)
+		} else {
+			req.Header.Set("Authorization", credential)
+		}
+		if len(credential) >= 4 {
+			secrets = append(secrets, credential)
+		}
+		if auth != nil && len(auth.AccessToken) >= 4 {
+			secrets = append(secrets, auth.AccessToken)
+		}
+		if p.Auth.Type == "local_ref" {
+			if value := os.Getenv(p.Auth.LocalRef); len(value) >= 4 {
+				secrets = append(secrets, value)
+			}
+		}
+		if p.Auth.Type == "basic" && auth != nil {
+			if decoded, err := base64.StdEncoding.DecodeString(auth.AccessToken); err == nil {
+				secrets = append(secrets, string(decoded))
+				if i := bytes.IndexByte(decoded, ':'); i >= 0 && len(decoded[i+1:]) >= 4 {
+					secrets = append(secrets, string(decoded[i+1:]))
+				}
+			}
+		}
 	}
 	client := &http.Client{Timeout: time.Duration(timeout) * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
@@ -484,11 +553,11 @@ func projectHTTPResponse(raw []byte, spec HTTPResponseSpec) (map[string]any, err
 	return map[string]any{"value": selected}, nil
 }
 
-func enforceHTTPVolumeGuard(ctx context.Context, p Plugin, g HTTPVolumeGuard) error {
+func enforceHTTPVolumeGuard(ctx context.Context, p Plugin, g HTTPVolumeGuard, auth *mcp.CallAuth) error {
 	read, _ := findHTTPTool(p.Tools, g.ReadTool)
 	set, _ := findHTTPTool(p.Tools, g.SetTool)
 	check := func() (float64, error) {
-		resp, err := callHTTPPluginInternal(ctx, p, read, nil, true)
+		resp, err := callHTTPPluginInternal(ctx, p, read, nil, true, auth)
 		if err != nil {
 			return 0, err
 		}
@@ -509,7 +578,7 @@ func enforceHTTPVolumeGuard(ctx context.Context, p Plugin, g HTTPVolumeGuard) er
 	if current <= g.Maximum {
 		return nil
 	}
-	if _, err := callHTTPPluginInternal(ctx, p, set, map[string]any{g.SetParameter: g.Maximum}, true); err != nil {
+	if _, err := callHTTPPluginInternal(ctx, p, set, map[string]any{g.SetParameter: g.Maximum}, true, auth); err != nil {
 		return fmt.Errorf("volume guard could not set volume: %w", err)
 	}
 	current, err = check()
