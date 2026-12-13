@@ -270,6 +270,7 @@ type MCPToolSummary struct {
 type MCPAuthMetadata struct {
 	Type            string   `json:"type"`                       // "none" | "oauth2"
 	CredentialScope string   `json:"credential_scope,omitempty"` // "owner" | "caller"
+	CredentialKey   string   `json:"credential_key,omitempty"`
 	Provider        string   `json:"provider,omitempty"`
 	Inject          string   `json:"inject,omitempty"` // "bearer_header" | "env"
 	AuthURL         string   `json:"auth_url,omitempty"`

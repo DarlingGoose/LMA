@@ -226,6 +226,7 @@ export interface MCPToolRecord {
 export interface MCPAuthMetadata {
   type: 'none' | 'oauth2'
   credential_scope?: 'owner' | 'caller'
+  credential_key?: string
   provider?: string
   inject?: 'bearer_header' | 'env'
   auth_url?: string

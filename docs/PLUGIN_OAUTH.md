@@ -28,11 +28,14 @@ allow_remote_http: true
 auth:
   type: oauth2
   credential_scope: caller   # "owner" (default) or "caller"
-  provider: linear           # logical credential key (defaults to id)
+  provider: linear           # OAuth provider/configuration ID (defaults to plugin/server ID)
+  credential_key: linear-work # optional exact stored account key; defaults to provider/server ID
   inject: bearer_header      # "bearer_header" (HTTP MCP) or "env" (command plugins)
   client_id: "your-client-id"
   scopes: ["read", "write"]
 ```
+
+To connect more than one account for the same provider, give each one a distinct `integration_key` (for example `linear-work` and `linear-personal`) in Settings and use `auth.credential_key` to select the intended account. `provider` remains the shared OAuth provider ID. Settings may also store an optional account label; the label is display metadata and does not select a token. Existing manifests without `credential_key` continue using their provider/server ID. Owner-scoped calls now require the owner's selected token; a missing or offline credential cannot silently run the tool without authentication.
 
 For `kind: command` plugins, set `inject: env` and `env_var`:
 

@@ -16,7 +16,7 @@
 | [WGT-10](WGT-10-canvas-placement-actions.md) | Canvas placement and actions | Planned |
 | [WGT-11](WGT-11-media-viewers-discovery.md) | Video, PDF and discovery | Planned |
 
-WGT-09 adds connector-native event streams. Inspect the actual code before choosing package paths, endpoint names or migrations.
+WGT-09 adds connector-native event streams. Follow the [platform/widget sequence](../README.md#sequence-with-the-remaining-widget-tasks) when planning WGT-09–11; inspect the actual code before choosing package paths, endpoint names or migrations.
 
 WGT-10 extends widget placement and contextual actions into Live Canvas and the right side panel. WGT-11 adds trusted video and PDF viewers plus provider-backed media discovery. A plugin declares widget data and actions; the host controls placement, permissions and confirmation. Core actions such as Canvas sandbox execution can use the same host surfaces without becoming a third-party plugin.
 

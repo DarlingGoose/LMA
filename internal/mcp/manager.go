@@ -78,6 +78,9 @@ func (m *Manager) SetTokenProvider(fn func(ctx context.Context, serverID, provid
 		if ms.cfg.Auth != nil && ms.cfg.Auth.Type == "oauth2" && fn != nil {
 			serverID := ms.cfg.ID
 			provider := ms.cfg.Auth.Provider
+			if ms.cfg.Auth.CredentialKey != "" {
+				provider = ms.cfg.Auth.CredentialKey
+			}
 			if provider == "" {
 				provider = serverID
 			}
@@ -128,6 +131,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		if sc.Auth != nil && sc.Auth.Type == "oauth2" && tp != nil {
 			serverID := sc.ID
 			provider := sc.Auth.Provider
+			if sc.Auth.CredentialKey != "" {
+				provider = sc.Auth.CredentialKey
+			}
 			if provider == "" {
 				provider = serverID
 			}

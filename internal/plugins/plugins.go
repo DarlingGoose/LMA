@@ -300,6 +300,9 @@ func (p Plugin) Validate() error {
 			return err
 		}
 	case "http":
+		if p.Auth != nil && p.Auth.Type != "" && p.Auth.Type != "none" {
+			return errors.New("HTTP plugin auth configuration is not supported; use a connector-local header reference")
+		}
 		if err := validateHTTPPlugin(p); err != nil {
 			return err
 		}
@@ -877,6 +880,25 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 	if tool == nil {
 		return mcp.CallResponse{}, fmt.Errorf("unknown tool %q in plugin %q", toolName, serverID)
 	}
+	effectiveAuth := auth
+	if p.Auth != nil && p.Auth.Type == "oauth2" {
+		if effectiveAuth == nil && tp != nil {
+			key := strings.TrimSpace(p.Auth.CredentialKey)
+			if key == "" {
+				key = strings.TrimSpace(p.Auth.Provider)
+			}
+			if key == "" {
+				key = p.ID
+			}
+			resolved, terr := tp(ctx, p.ID, key)
+			if terr == nil && strings.TrimSpace(resolved.AccessToken) != "" {
+				effectiveAuth = &resolved
+			}
+		}
+		if effectiveAuth == nil || strings.TrimSpace(effectiveAuth.AccessToken) == "" {
+			return mcp.CallResponse{}, errors.New("OAuth2 credential required for plugin")
+		}
+	}
 	if p.Kind == "http" {
 		return callHTTPPlugin(ctx, p, *tool, args)
 	}
@@ -925,18 +947,6 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 		cmd = exec.CommandContext(runCtx, tool.Command, finalArgs...)
 		if strings.TrimSpace(tool.Workdir) != "" {
 			cmd.Dir = tool.Workdir
-		}
-	}
-	// Resolve local OAuth token via TokenProvider if auth.type == "oauth2" and
-	// no ephemeral per-call token was provided.
-	effectiveAuth := auth
-	if effectiveAuth == nil && p.Auth != nil && p.Auth.Type == "oauth2" && tp != nil {
-		prov := strings.TrimSpace(p.Auth.Provider)
-		if prov == "" {
-			prov = p.ID
-		}
-		if resolved, terr := tp(runCtx, p.ID, prov); terr == nil && strings.TrimSpace(resolved.AccessToken) != "" {
-			effectiveAuth = &resolved
 		}
 	}
 	var ephemeralSecrets []string
@@ -1951,6 +1961,29 @@ for blk in blocks:
 			Transport:   "stdio",
 			Command:     "uvx",
 			Args:        []string{"mcp-server-sqlite", "--db-path", "/REPLACE_WITH_PATH_TO_DB.sqlite"},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "plugin-widget-builder",
+			Name:        "Plugin and Widget Builder Skill",
+			Description: "Design and write Local Model Anywhere plugin manifests and widgets, including tool contracts, declarative layouts, and packaged custom views.",
+			Kind:        "skill",
+			Enabled:     true,
+			Instructions: `# Plugin and Widget Builder
+
+Use this skill when the user asks to create, extend, or debug an LMA plugin or widget. Produce the requested files or a complete manifest the user can save, not just a design sketch.
+
+1. Inspect the target service, existing manifest, or repository examples before choosing a transport. Use ` + "`kind: http`" + ` for fixed HTTP APIs, ` + "`kind: command`" + ` for local executables, and ` + "`kind: mcp`" + ` for an MCP server. A widget belongs in the same version 1 manifest as its tools. If LMA's ` + "`lma_builtin__docs_search`" + ` is available, consult ` + "`docs/WIDGET_MANIFESTS.md`" + ` and the relevant transport guide; otherwise use the installed repository docs and examples. Do not invent manifest fields or tool behavior.
+2. Define each tool's inputs and read-only status accurately. A widget source must call a read-only tool in the same plugin. Use manual or polling refresh, with polling intervals from 2 to 3600 seconds. Bind source arguments to ` + "`$params.*`" + ` only. Map action arguments to declared parameters; mutating actions require ` + "`confirm: true`" + `. Keep credentials in connector-local environment or supported auth configuration, never in a manifest or sample response.
+3. Prefer a declarative ` + "`root`" + ` using supported components and simple bindings such as ` + "`$sources.status.value`" + `, ` + "`$params.device`" + `, and ` + "`$event.value`" + `. For a custom view, retain a usable declarative root, bundle a self-contained HTML asset, declare its exact SHA-256 digest and capabilities, and use the ` + "`window.LMAWidget`" + ` bridge for data and actions. Do not assume arbitrary scripts, network access, or browser-side tool calls are allowed.
+4. Give widgets stable IDs and positive revisions; increase a revision when changing a published definition. Match bindings to the actual tool JSON shape. Include useful empty, loading, and error states where the renderer or custom view supports them. Keep sample data synthetic and bounded.
+5. Validate the result with ` + "`lma plugin validate --dir <directory>`" + ` when a local CLI and files are available. For repository changes, run focused plugin or widget tests as appropriate. Report what was validated, required connector setup, and any unverified external API assumptions. Publish or install only when requested.
+
+Useful starting points: ` + "`configs/plugins/widget-controls.example.yaml`" + `, ` + "`configs/plugins/cider-v1-widget.example.yaml`" + `, ` + "`docs/HTTP_PLUGINS.md`" + `, and ` + "`docs/WIDGET_REFERENCE_GUIDE.md`" + `.`,
+			ExamplePrompts: []string{
+				"Write an LMA HTTP plugin and a live widget for my local service's status endpoint.",
+				"Add a confirmable action and a custom view to this widget manifest.",
+			},
 		},
 		{
 			Version:     SchemaVersion,

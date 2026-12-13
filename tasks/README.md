@@ -20,9 +20,19 @@ Goal: independently installable plugins and components, with human/agent interac
 
 Start PLT-01, PLT-02 and PLT-04 independently. Follow dependency declarations; PLT-08 is required for the MVP. PLT-09 and PLT-10 are follow-up capabilities. PLT-11 begins with schemas and fixtures early and finishes after its dependencies. Custom declarative components are MVP; executable components require a separate security review.
 
+### Sequence with the remaining widget tasks
+
+Implement PLT foundations alongside WGT-09–11 rather than waiting until every widget task is complete:
+
+1. Start PLT-01 (credentials), PLT-02 (structured results and artifacts), and PLT-04 (component registry). They have no PLT prerequisites. Reconcile their contracts with the existing widget implementation before changing shared schemas.
+2. Design WGT-09 and the event transport portion of PLT-09 together. WGT-09 provides visible widget streams; PLT-09 also covers background execution. Use one subscription and event contract, while respecting PLT-09's declared prerequisites before closing that broader task.
+3. WGT-10 can proceed after the completed widget foundations and dashboards. Coordinate its host actions and placement references with PLT-07 and PLT-08, but the full PLT backlog is not a prerequisite for Canvas placement.
+4. Complete PLT-03 and PLT-07 before finishing WGT-11. Reactive source state, structured results, and secure resource loading should underpin media search and PDF access. This is a recommended implementation order, not an existing formal dependency in WGT-11. Use PLT-06's collection and accessibility contracts where WGT-11 result lists need them.
+5. Continue PLT-05, PLT-06, PLT-08, PLT-10, and PLT-11 according to their own dependency declarations. WGT-08 supplies an isolated single-widget package path; PLT-05 still needs reusable components and cross-plugin dependency behavior.
+
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [PLT-01: Unified credentials and settings](PLT-01.md) | Planned | None |
+| [PLT-01: Unified credentials and settings](PLT-01.md) | In progress | None |
 | [PLT-02: Structured results and artifact retrieval](PLT-02.md) | Planned | None |
 | [PLT-03: Reactive widget runtime](PLT-03.md) | Planned | PLT-02 |
 | [PLT-04: Component registry and dependency resolution](PLT-04.md) | Planned | None |

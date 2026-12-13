@@ -798,6 +798,9 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		if intKey == "" {
 			intKey = srv.ServerID
 		}
+		if strings.TrimSpace(srv.Auth.CredentialKey) != "" {
+			intKey = srv.Auth.CredentialKey
+		}
 		switch srv.Auth.CredentialScope {
 		case "caller":
 			if s.OAuthResolver == nil {
@@ -846,11 +849,23 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 			}
 			callAuth = &CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
 		default: // "owner"
-			if s.OAuthResolver != nil {
-				if cred, oerr := s.OAuthResolver.ResolveValidToken(r.Context(), srv.OwnerUserID, intKey); oerr == nil {
-					callAuth = &CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
-				}
+			if s.OAuthResolver == nil {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeAuthRequired)
+				writeErrReq(w, http.StatusUnauthorized, tunnel.ErrCodeAuthRequired, "owner OAuth2 credential required for this integration", reqID)
+				return
 			}
+			cred, oerr := s.OAuthResolver.ResolveValidToken(r.Context(), srv.OwnerUserID, intKey)
+			if errors.Is(oerr, datastore.ErrConnectorOffline) {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeConnectorOffline)
+				writeErrReq(w, http.StatusServiceUnavailable, tunnel.ErrCodeConnectorOffline, "owner credential storage is offline", reqID)
+				return
+			}
+			if oerr != nil || strings.TrimSpace(cred.AccessToken) == "" {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeAuthRequired)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"code": tunnel.ErrCodeAuthRequired, "message": "owner OAuth2 credential required for this integration", "integration_key": intKey, "provider": srv.Auth.Provider, "connector_id": srv.ConnectorID, "server_id": srv.ServerID, "request_id": reqID})
+				return
+			}
+			callAuth = &CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
 		}
 	}
 

@@ -46,12 +46,13 @@ func openLocalDataStoreFromFlag(dataCfgFlag string) (*datastore.LocalStore, erro
 	return datastore.OpenLocalStore(cfg.StorageDir, key)
 }
 
-func lookupLocalAuthConfig(id, pluginsDir, mcpCfgPath string) (provider, authURL, tokenURL, resourceURL, clientID, clientSecret string, scopes []string) {
+func lookupLocalAuthConfig(id, pluginsDir, mcpCfgPath string) (provider, credentialKey, authURL, tokenURL, resourceURL, clientID, clientSecret string, scopes []string) {
 	if pluginsDir != "" {
 		res := plugins.LoadDir(pluginsDir, nil)
 		for _, p := range res.Plugins {
 			if strings.EqualFold(p.ID, id) && p.Auth != nil {
 				provider = p.Auth.Provider
+				credentialKey = p.Auth.CredentialKey
 				if provider == "" {
 					provider = p.ID
 				}
@@ -73,6 +74,7 @@ func lookupLocalAuthConfig(id, pluginsDir, mcpCfgPath string) (provider, authURL
 			for _, s := range cfg.Servers {
 				if strings.EqualFold(s.ID, id) && s.Auth != nil {
 					provider = s.Auth.Provider
+					credentialKey = s.Auth.CredentialKey
 					if provider == "" {
 						provider = s.ID
 					}
@@ -90,7 +92,7 @@ func lookupLocalAuthConfig(id, pluginsDir, mcpCfgPath string) (provider, authURL
 			}
 		}
 	}
-	return id, "", "", "", "", "", nil
+	return id, "", "", "", "", "", "", nil
 }
 
 func newPluginAuthLoginCommand() *cobra.Command {
@@ -120,7 +122,7 @@ func newPluginAuthLoginCommand() *cobra.Command {
 				mcpCfgFlag, _ = defaultMCPConfigPath()
 			}
 
-			prov, aURL, tURL, rURL, cID, cSec, sc := lookupLocalAuthConfig(id, pluginsDir, mcpCfgFlag)
+			prov, configuredKey, aURL, tURL, rURL, cID, cSec, sc := lookupLocalAuthConfig(id, pluginsDir, mcpCfgFlag)
 			if providerFlag != "" {
 				prov = providerFlag
 			}
@@ -254,7 +256,10 @@ func newPluginAuthLoginCommand() *cobra.Command {
 			if strings.TrimSpace(tr.Scope) != "" {
 				sc = strings.Fields(tr.Scope)
 			}
-			intKey := prov
+			intKey := configuredKey
+			if intKey == "" {
+				intKey = prov
+			}
 			if intKey == "" {
 				intKey = id
 			}

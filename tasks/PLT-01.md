@@ -15,3 +15,7 @@ Test missing credentials, multiple accounts, refresh races, revocation, redactio
 - Enforce server-side authorization, bounded execution, untrusted-data handling, audit and accessible errors. Never log secrets.
 - Add unit/integration tests and relevant browser tests; run Go tests, UI typecheck/build and report actual results. Update documentation and examples. Do not claim unrun tests passed.
 - Keep changes scoped to this task; document decisions, remaining limitations and dependencies. Do not push to main.
+
+## Status (2026-12-13)
+
+In progress. The [credential audit](../docs/PLUGIN_CREDENTIALS_PLT01.md) records the existing paths, the first named-OAuth and fail-closed implementation slice, and the remaining typed credential, storage, form, scope, and test work. Do not move this task to `completed/` yet.

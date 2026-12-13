@@ -24,6 +24,7 @@ const (
 )
 
 var validServerID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+var validCredentialKey = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 
 // Config is the CLI-side local MCP server configuration file.
 // Commands, arguments, URLs, and environment variables live ONLY on the local
@@ -34,8 +35,9 @@ type Config struct {
 
 // AuthConfig configures OAuth2 authentication for an MCP server or plugin.
 type AuthConfig struct {
-	Type            string   `yaml:"type" json:"type"`                                     // "none" | "oauth2"
+	Type            string   `yaml:"type" json:"type"`                                             // "none" | "oauth2"
 	CredentialScope string   `yaml:"credential_scope,omitempty" json:"credential_scope,omitempty"` // "owner" | "caller"
+	CredentialKey   string   `yaml:"credential_key,omitempty" json:"credential_key,omitempty"`     // exact stored integration key; defaults to provider/server ID
 	Provider        string   `yaml:"provider,omitempty" json:"provider,omitempty"`
 	Inject          string   `yaml:"inject,omitempty" json:"inject,omitempty"` // "bearer_header" | "env"
 	EnvVar          string   `yaml:"env_var,omitempty" json:"env_var,omitempty"`
@@ -68,6 +70,9 @@ func (a *AuthConfig) Validate(transport string) error {
 		return fmt.Errorf("invalid auth credential_scope %q (must be owner or caller)", a.CredentialScope)
 	}
 	a.CredentialScope = cs
+	if a.CredentialKey != "" && !validCredentialKey.MatchString(a.CredentialKey) {
+		return fmt.Errorf("invalid auth credential_key %q", a.CredentialKey)
+	}
 
 	inj := strings.ToLower(strings.TrimSpace(a.Inject))
 	if inj == "" {
@@ -103,6 +108,7 @@ func (a *AuthConfig) ToMetadata(defaultProvider, defaultResourceURL string) *tun
 	return &tunnel.MCPAuthMetadata{
 		Type:            "oauth2",
 		CredentialScope: a.CredentialScope,
+		CredentialKey:   a.CredentialKey,
 		Provider:        prov,
 		Inject:          a.Inject,
 		AuthURL:         strings.TrimSpace(a.AuthURL),

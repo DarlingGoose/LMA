@@ -192,6 +192,24 @@ func TestHelperMCPStdioServer(t *testing.T) {
 	os.Exit(0)
 }
 
+func TestNamedOAuthCredentialMetadata(t *testing.T) {
+	auth := &AuthConfig{Type: "oauth2", CredentialScope: "caller", CredentialKey: "github-work", Provider: "github", Inject: "bearer_header"}
+	if err := auth.Validate(TransportStreamableHTTP); err != nil {
+		t.Fatal(err)
+	}
+	meta := auth.ToMetadata("fallback", "https://example.com/mcp")
+	if meta.CredentialKey != "github-work" || meta.Provider != "github" {
+		t.Fatalf("wrong non-secret metadata: %+v", meta)
+	}
+	for _, key := range []string{"../secret", "https://example.com", "name with spaces"} {
+		bad := *auth
+		bad.CredentialKey = key
+		if err := bad.Validate(TransportStreamableHTTP); err == nil {
+			t.Fatalf("accepted credential key %q", key)
+		}
+	}
+}
+
 func TestConfigValidationAndRedaction(t *testing.T) {
 	cfg := Config{
 		Servers: []ServerConfig{

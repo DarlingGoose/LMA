@@ -1112,6 +1112,8 @@ const oauthLoading = ref(false)
 const oauthStarting = ref(false)
 
 const newOAuthKey = ref('')
+const newOAuthProvider = ref('')
+const newOAuthAccountLabel = ref('')
 const newOAuthResourceURL = ref('')
 const newOAuthAuthURL = ref('')
 const newOAuthTokenURL = ref('')
@@ -1310,7 +1312,8 @@ async function startOAuthIntegration() {
       method: 'POST',
       body: {
         integration_key: newOAuthKey.value.trim(),
-        provider: newOAuthKey.value.trim(),
+        provider: newOAuthProvider.value.trim() || newOAuthKey.value.trim(),
+        account_label: newOAuthAccountLabel.value.trim() || undefined,
         resource_url: newOAuthResourceURL.value.trim() || undefined,
         auth_url: newOAuthAuthURL.value.trim() || undefined,
         token_url: newOAuthTokenURL.value.trim() || undefined,
@@ -2587,12 +2590,12 @@ onMounted(async () => {
             <div class="flex items-start justify-between gap-2">
               <div class="space-y-1">
                 <div class="flex items-center gap-2">
-                  <span class="font-medium text-sm text-highlighted">{{ cred.integration_key }}</span>
+                  <span class="font-medium text-sm text-highlighted">{{ cred.account_label || cred.integration_key }}</span>
                   <UBadge color="success" variant="soft" size="xs">Connected</UBadge>
                   <UBadge v-if="cred.has_refresh_token" color="neutral" variant="subtle" size="xs">Auto-refresh</UBadge>
                 </div>
                 <p class="text-xs text-muted">
-                  Provider: {{ cred.provider }}
+                  Provider: {{ cred.provider }} · Key: {{ cred.integration_key }}
                   <span v-if="cred.expires_at"> · Expires {{ new Date(cred.expires_at).toLocaleString() }}</span>
                 </p>
                 <div v-if="cred.scopes?.length" class="flex flex-wrap gap-1 pt-0.5">
@@ -2666,9 +2669,17 @@ onMounted(async () => {
         </template>
 
         <form class="space-y-3" @submit.prevent="startOAuthIntegration">
-          <UFormField label="Integration / Provider Key" required>
-            <UInput v-model="newOAuthKey" placeholder="e.g. linear, github, notion" />
+          <UFormField label="Credential key" hint="Unique key for this account. Use the same key in a plugin's auth.credential_key; existing integrations can keep their current key." required>
+            <UInput v-model="newOAuthKey" placeholder="e.g. github-work" />
           </UFormField>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <UFormField label="Provider ID" hint="Optional. Defaults to the credential key; use the same provider for multiple accounts.">
+              <UInput v-model="newOAuthProvider" placeholder="e.g. github" />
+            </UFormField>
+            <UFormField label="Account label" hint="Optional display name; never contains a token.">
+              <UInput v-model="newOAuthAccountLabel" maxlength="80" placeholder="e.g. Work account" />
+            </UFormField>
+          </div>
           <UFormField label="MCP Resource URL (for auto-discovery)">
             <UInput v-model="newOAuthResourceURL" placeholder="https://mcp.linear.app/mcp" />
           </UFormField>
