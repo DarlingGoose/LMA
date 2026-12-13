@@ -22,5 +22,12 @@ Implement this layer of the generic LMA widget system without breaking existing 
 ## Completion
 Inspect repository first, reuse existing abstractions, add automated tests and documentation, run relevant checks, and report changed files, test results and unresolved limitations. Do not mark complete on scaffolding alone.
 
-## Status (2026-12-13)
-In progress. Reference manifests and helpers cover system, GPU, containers, MPRIS and PipeWire/AirPlay; the developer guide records local hardware smoke checks. The required bounded streaming example and full browser end-to-end run remain open. Event and stream source modes are explicitly rejected until WGT-09 provides an adapter. See `docs/WIDGET_REFERENCE_GUIDE.md` and `docs/WIDGET_MANIFESTS.md`.
+## Completion record (2026-12-13)
+
+- Reference manifests and structured helpers: `configs/plugins/system-widgets.example.yaml`, `containers-widget.example.yaml`, `mpris-player-widget.example.yaml`, `audio-outputs-widget.example.yaml`, `mcp-widget-fixture.example.yaml`, and `internal/widgetdata`. The generic renderer is `ui/app/components/widgets/WidgetNode.vue`.
+- Lifecycle and security fixtures: `internal/plugins/widget_references_test.go`, `internal/apiserver/widgets_integration_test.go`, `internal/apiserver/widgets_test.go`, `internal/chat/widget_tools_test.go`, and `ui/tests/widgets.test.ts`. These cover local installation/discovery, MCP catalog matching, chat widget blocks, dashboard persistence, direct actions and approval, source refresh, access isolation, malformed data, revocation, audio guard, and bounded polling history.
+- Bounded stream: the authenticated SSE endpoint at `/v1/widgets/subscriptions/{subscriptionId}/events` reuses the authorized polling group. The integration test verifies ordered updates and cross-user rejection. A slow reader holds one pending sample.
+- Real-browser renderer: `ui/tests/browser/widget-browser.mjs` launches headless Chrome against the Vue component and checks reactive updates, a direct button action, and safe markdown output.
+- Verification: `go test ./internal/apiserver -count=1` passed (173 seconds); `go test ./internal/plugins ./internal/widgetdata ./internal/chat ./internal/connector ./cmd -count=1` passed; `node --experimental-strip-types --test tests/widgets.test.ts`, `node tests/browser/widget-browser.mjs`, `npm run typecheck`, and `npm run build` passed in `ui/`; `git diff --check` passed.
+
+Native connector event/stream adapters, Socket.IO, and browser SSE adoption remain WGT-09. Browser tests use fixtures; hardware-specific service checks remain per connector and are not claimed by this completion record. See `docs/WIDGET_REFERENCE_GUIDE.md`.

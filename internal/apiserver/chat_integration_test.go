@@ -312,6 +312,10 @@ func TestChatEngineTwoPodStreamingToolsCompactionMemoryRetentionAndOfflineUnsave
 	if convID == "" {
 		t.Fatalf("failed to extract conversation_id from SSE:\n%s", sseStr)
 	}
+	status, body = doJSON(http.MethodGet, urlB+"/v1/chat/conversations/"+convID, aliceCookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"activity_events"`)) || !bytes.Contains(body, []byte(`"activity_seq"`)) || !bytes.Contains(body, []byte(`"operation_id"`)) {
+		t.Fatalf("saved chat activity missing after reload: status=%d body=%s", status, body)
+	}
 
 	// Saved preference must affect the actual stream handler and execute a
 	// semantic check on explicitly supplied reference material.

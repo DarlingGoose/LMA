@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { DOC_GUIDES } from '~/data/docs'
 import { parseContentSegments } from '~/utils/markdown'
+import { activityRows, legacyActivityRows } from '~/utils/activity'
 import type { SlashCommandItem } from '~/components/ChatComposer.vue'
 import type { ChatPluginSuggestion } from '~/components/PluginSuggestionCard.vue'
 import type { ChatPluginDraft, EphemeralSkillPayload } from '~/components/PluginDraftCard.vue'
 import type { WidgetBlock } from '~/types/widgets'
 import type {
   ActivityEventItem,
+  ActivityEventV1,
   AttachmentRef,
   ChatMessage,
   ChatSearchHit,
@@ -857,6 +859,12 @@ async function watchSharedConversation(conversationId: string, skipOpen = false)
               }
               liveMsg.content += String(payload.delta ?? '')
               scrollToBottom()
+            } else if (curEv === 'activity_event') {
+              if (!liveMsg) {
+                liveMsg = { id: `watch-${Date.now()}`, role: 'assistant', content: '' }
+                messages.value.push(liveMsg)
+              }
+              appendActivityEvent(liveMsg, payload)
             } else if (curEv === 'final') {
               sawFinal = true
             }
@@ -2615,6 +2623,19 @@ function pushActivity(kind: ActivityEventItem['kind'], label: string, detail?: s
   })
 }
 
+function appendActivityEvent(message: ChatMessage, payload: Record<string, unknown>) {
+  if (payload.version !== 1 || typeof payload.event_id !== 'string' || typeof payload.activity_seq !== 'number') return
+  message.activity_events ||= []
+  if (message.activity_events.some(event => event.event_id === payload.event_id)) return
+  message.activity_events.push(payload as unknown as ActivityEventV1)
+}
+
+function displayActivity(message: ChatMessage, isLatest: boolean): ActivityEventItem[] {
+  if (message.activity_events?.length) return activityRows(message.activity_events)
+  if (isLatest && streaming.value) return activityEvents.value
+  return legacyActivityRows(message)
+}
+
 async function sendMessage(content: string, opts?: { truncateFromMessageId?: string }) {
   if (!selectedConnectorId.value || !selectedModel.value) {
     toast.add({
@@ -2811,6 +2832,8 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           pushRunActivity('connection', 'Connected to model', `${activeRoute.value.connectorName} · ${activeRoute.value.model}${ctxSuffix}`, 'completed')
         } else if (ev.event === 'status') {
           pushRunActivity('status', String(payload.state || 'working').replace(/_/g, ' '), payload.detail, 'running')
+        } else if (ev.event === 'activity_event') {
+          appendActivityEvent(assistantMsg, payload)
         } else if (ev.event === 'text_delta') {
           if (payload.provisional) {
             assistantMsg.provisional = true
@@ -4780,10 +4803,12 @@ onMounted(async () => {
 
             <!-- Live status & tool activity inside the active assistant bubble (above streamed text, matching jpn-learning) -->
             <ActivityTimeline
-              v-if="msg.role === 'assistant' && msgIdx === messages.length - 1"
-              :events="activityEvents"
-              :streaming="streaming"
+              v-if="msg.role === 'assistant' && (msg.activity_events?.length || msg.tool_calls?.length || msg.interrupted || msgIdx === messages.length - 1)"
+              :events="displayActivity(msg, msgIdx === messages.length - 1)"
+              :streaming="streaming && msgIdx === messages.length - 1"
               :compact="!msg.content"
+              :conversation-id="activeConversationId || undefined"
+              :project-id="activeProjectId || undefined"
             />
 
             <div
@@ -4913,10 +4938,10 @@ onMounted(async () => {
 
             <!-- Tool calls & memory activity summary -->
             <div
-              v-if="(msg.tool_calls && msg.tool_calls.length > 0 && !(streaming && msgIdx === messages.length - 1)) || turnMemorySummary[msg.id]"
+              v-if="(msg.tool_calls && msg.tool_calls.length > 0 && !msg.activity_events?.length && !(streaming && msgIdx === messages.length - 1)) || turnMemorySummary[msg.id]"
               class="flex flex-wrap items-center gap-1.5 pt-1"
             >
-              <template v-if="msg.tool_calls && msg.tool_calls.length > 0 && !(streaming && msgIdx === messages.length - 1)">
+              <template v-if="msg.tool_calls && msg.tool_calls.length > 0 && !msg.activity_events?.length && !(streaming && msgIdx === messages.length - 1)">
                 <button
                   v-for="(tc, idx) in msg.tool_calls"
                   :key="idx"

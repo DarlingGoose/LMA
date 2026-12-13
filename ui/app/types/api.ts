@@ -601,6 +601,7 @@ export interface ChatMessage {
   widget_blocks?: import('./widgets').WidgetBlock[]
   attachments?: AttachmentRef[]
   tool_calls?: ToolCallRecord[]
+  activity_events?: ActivityEventV1[]
   sandbox_runs?: Array<{
     call_id: string
     runtime: string
@@ -639,6 +640,20 @@ export interface ChatMessage {
   plugin_suggestions?: Array<{ query?: string; plugins: any[] }>
   plugin_drafts?: any[]
   created_at?: string
+}
+
+export interface ActivityEventV1 {
+  version: 1
+  event_id: string
+  turn_id: string
+  activity_seq: number
+  timestamp: string
+  operation_id: string
+  parent_id?: string
+  source: string
+  kind: string
+  state: 'queued' | 'running' | 'waiting' | 'approval_required' | 'succeeded' | 'failed' | 'rejected' | 'cancelled' | 'interrupted' | 'budget_exhausted'
+  payload?: Record<string, string | number | boolean>
 }
 
 export interface ConversationSummary {
@@ -807,11 +822,20 @@ export interface ActivityEventItem {
   id: string
   operation_id?: string
   seq?: number
-  kind: 'connection' | 'status' | 'tool' | 'compaction' | 'verification' | 'repair' | 'error' | 'cancelled'
+  kind: 'connection' | 'status' | 'tool' | 'retrieval' | 'compaction' | 'verification' | 'repair' | 'error' | 'cancelled'
   label: string
   detail?: string
   status?: 'running' | 'completed' | 'failed'
   timestamp: string
+  started_at?: string
+  parent_id?: string
+  server_id?: string
+  tool_name?: string
+  connector_id?: string
+  duration_ms?: number
+  outcome?: string
+  artifact_id?: string
+  turn_outcome?: string
 }
 
 export interface ConnectorFileEntry {

@@ -4,13 +4,13 @@ Priority: P0
 
 Dependencies: None
 
-Status: In progress (2026-12-13)
+Status: Complete (2026-12-13)
 
-## Progress
-- Added versioned, metadata-only `activity_event` companions to the existing chat SSE stream and active-turn replay buffer. Known tool lifecycle events carry a stable `call_id` as `operation_id`; payloads omit arguments, results, and raw errors.
-- Chat tool activity rows now update by `call_id` instead of matching only tool names.
-- Unit tests cover event mapping, bounded names, approval rejection, and terminal turn states.
-- Remaining: durable structured history after the active stream ends, a full client reducer for duplicate/out-of-order events and terminal precedence, round-vs-tool budget reason, reconnect and concurrency acceptance checks, and comprehensive legacy adaptation.
+## Completion
+- Added versioned, metadata-only `activity_event` companions to the existing chat SSE stream. Each carries a turn ID, stable operation ID, event ID, activity sequence, timestamp, source, kind, state and bounded payload. Tool, sandbox, model phase, retrieval, verification, repair, compaction, metrics and terminal turn events are represented without arguments, output or raw error text. Workflow runs retain their existing ordered durable outbox and SSE endpoint.
+- Saved the normalized activity log with assistant messages in local and hosted stores. Conversation reload and cross-pod reads return the same events. The active-turn replay cursor remains monotonic after provisional text replacement. Legacy messages are adapted from stored tool receipts without exposing summaries.
+- The browser reducer sorts, deduplicates and folds activity into one row per operation. First terminal state wins for each operation and the turn. Tool rows correlate by `call_id`; approval rejection, cancellation, interruption, context budget, round and call limits remain distinct. Metrics state explicit units and limits; absent context values remain unknown.
+- Verified with `go test ./internal/chat ./internal/datastore`, the targeted two-pod chat API integration test, `node --experimental-strip-types app/utils/activity.test.mjs`, `npm run typecheck`, and `git diff --check`. The existing Vue language plugin warns during typecheck, which still exits successfully.
 
 ## Objective
 Structured execution events and lifecycle states for LMA chat without changing authorization or execution semantics.

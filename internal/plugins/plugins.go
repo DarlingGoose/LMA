@@ -490,11 +490,12 @@ func LoadDir(dir string, logger *slog.Logger) LoadResult {
 // RemoteManageRequest is sent over StreamPluginManage (0x09) for owner-only
 // remote plugin & config management.
 type RemoteManageRequest struct {
-	Action         string `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
-	ID             string `json:"id"`
-	ConfigKind     string `json:"config_kind,omitempty"` // web | files | opencode
-	YAMLManifest   string `json:"yaml_manifest,omitempty"`
-	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	Action         string            `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
+	ID             string            `json:"id"`
+	ConfigKind     string            `json:"config_kind,omitempty"` // web | files | opencode
+	YAMLManifest   string            `json:"yaml_manifest,omitempty"`
+	ExpectedSHA256 string            `json:"expected_sha256,omitempty"`
+	WidgetPackages map[string]string `json:"widget_packages,omitempty"`
 }
 
 type RemoteManageResponse struct {

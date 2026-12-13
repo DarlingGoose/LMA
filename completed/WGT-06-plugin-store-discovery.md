@@ -27,5 +27,11 @@ Make the existing Plugin Store useful for browsing both plugin packages and the 
 Inspect repository first, reuse existing store and renderer contracts, run relevant backend and frontend checks, and report changed files, results and remaining limitations. Do not mark complete on a visual mockup alone.
 
 
-## Status (2026-12-13)
-In progress. Store discovery, preview metadata and pagination are implemented, but the task explicitly requires WGT-05 end-to-end validation before closure. The live install/pin path still needs verification.
+## Completion record (2026-12-13)
+
+- `internal/plugins/store_discovery.go` and `internal/plugins/store_discovery_test.go` validate bounded publisher images and samples, expose widget entries with parent package identity, and handle mixed search, filters and pagination. The Store API and migration retain legacy package behavior.
+- `ui/app/pages/plugins.vue` provides All, Plugins and Widgets browsing, card images or placeholders, sample-only previews through the generic renderer, package review and install, and Add to Overview for authorized installed widgets.
+- `internal/apiserver/store_discovery_integration_test.go` covers legacy entries, mixed pagination, search, preview authorization and removal. `internal/apiserver/store_widget_install_integration_test.go` exercises an actual opted-in connector: owner-only Store install, catalog update, duplicate install count protection, dashboard pin/reload, cross-user isolation and live snapshot.
+- Verification: `go test ./internal/apiserver -run '^TestStoreWidgetInstallDiscoveryAndOverviewPin$' -count=1`, `go test ./internal/plugins ./internal/apiserver -run 'TestStore|TestReferenceWidget' -count=1`, `npm run typecheck` in `ui/`, and `git diff --check` passed. WGT-05's full API and UI build checks also passed in the same checkout.
+
+The integration uses local fixture commands. A deployed-browser click-through remains a release smoke check, and custom package asset installation remains WGT-08. See `docs/PLUGIN_STORE_WIDGETS.md`.

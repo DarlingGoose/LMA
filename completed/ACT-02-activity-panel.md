@@ -20,3 +20,9 @@ Render 12 calls with 10 completed and 2 rejected as one group with accurate coun
 
 ## Agent handoff
 Inspect the current repository and identify affected files first. Reuse existing abstractions, implement the smallest compatible change, add tests, run relevant lint/build/test commands, and report changed files, test results, migration impact and unresolved issues. Do not invent paths or replace working infrastructure unnecessarily.
+
+## Completion (2026-12-13)
+- Replaced the raw activity list with a compact, expandable panel showing phase, elapsed time, call totals and visible blockers. Consecutive calls group by parent turn, connector, server and tool identity; individual calls retain status, duration and operation ID.
+- Added explicit application failure handling for tool results with nonzero exit codes and an artifact ID in bounded activity metadata. Stored output loads only when opened through the existing authenticated, conversation-scoped endpoint. Raw arguments and inline results remain outside the activity event record; the panel states when they are unavailable.
+- Suppressed duplicate tool badges on structured-event messages while preserving legacy messages and memory badges. No schema migration was needed beyond ACT-01.
+- Verification: `node --experimental-strip-types app/utils/activity.test.mjs`, `npm run typecheck`, `npm run build`, `go test ./internal/chat ./internal/apiserver`, `node tests/browser/activity-browser.mjs` (360 px fixture), and `git diff --check` passed. The browser fixture covers the 12-call group, both rejected calls, narrow width and on-demand artifact display.

@@ -3,6 +3,8 @@
 ## Goal
 Let widgets receive live updates from connector-side event providers, including Cider Socket.IO events and system metrics, without exposing local services to the browser.
 
+The existing polling subscription now has an authenticated SSE observation endpoint. This task still owns connector-native event adapters, source refresh modes, resume semantics, and browser adoption of push delivery.
+
 ## Plan
 1. Extend source manifests with `refresh: event` and `refresh: stream`, a named connector-side adapter, event types, schema, reconnect policy, and a bounded snapshot fallback.
 2. Add connector adapters for Socket.IO/WebSocket and metric samplers. Normalize messages into timestamped source envelopes; validate size and schema before forwarding.

@@ -162,6 +162,7 @@ onMounted(() => { void refreshInventory() })
               <UBadge :color="item.parent.online && item.parent.plugin.enabled ? 'success' : 'warning'" variant="soft" size="xs">{{ !item.parent.online ? 'Offline' : item.parent.plugin.enabled ? 'Live' : 'Disabled' }}</UBadge>
             </div>
             <p v-if="item.definition.description" class="text-sm text-default">{{ item.definition.description }}</p>
+            <p v-if="item.definition.view" class="text-xs text-muted">Optional custom package: {{ item.definition.view.package_id }} {{ item.definition.view.version }} · {{ item.definition.view.capabilities?.join(', ') || 'parameters only' }}. Enable it from a dashboard widget header.</p>
             <details class="rounded-lg border border-muted p-3">
               <summary class="cursor-pointer text-sm font-medium">Widget tool calls</summary>
               <ul class="mt-2 space-y-1 text-xs text-muted">

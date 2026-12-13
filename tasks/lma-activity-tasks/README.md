@@ -2,12 +2,12 @@
 
 Six implementation tasks based on the supplied screenshot and approved rendered concepts. Execute ACT-01 first, then ACT-02 and ACT-03, followed by ACT-04 and ACT-05, and finally ACT-06. ACT-05 may proceed in parallel with ACT-04 after its dependencies.
 
-**Status (2026-12-13):** ACT-01 is in progress. The chat stream now emits bounded versioned activity metadata for known lifecycle events, and the chat UI correlates tool rows by call ID. Durable structured history, a full lifecycle reducer, and the remaining acceptance checks are still open.
+**Status (2026-12-13):** ACT-01 and ACT-02 are complete and recorded in [completed/](../../completed/README.md). ACT-03 through ACT-06 remain planned.
 
 | Task | Scope | Status |
 | --- | --- | --- |
-| [ACT-01](ACT-01-execution-events.md) | Execution events and lifecycle states | In progress |
-| [ACT-02](ACT-02-activity-panel.md) | Compact activity panel | Planned |
+| [ACT-01](../../completed/ACT-01-execution-events.md) | Execution events and lifecycle states | Complete |
+| [ACT-02](../../completed/ACT-02-activity-panel.md) | Compact activity panel | Complete |
 | [ACT-03](ACT-03-progress-terminal.md) | Streaming and terminal states | Planned |
 | [ACT-04](ACT-04-execution-inspector.md) | Execution inspector | Planned |
 | [ACT-05](ACT-05-plugin-presentation.md) | Plugin presentation | Planned |

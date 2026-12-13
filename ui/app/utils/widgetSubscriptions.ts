@@ -22,6 +22,14 @@ function statusCode(error: unknown): number | undefined {
   const e = error as { statusCode?: number; status?: number; response?: { status?: number } } | null
   return e?.statusCode ?? e?.status ?? e?.response?.status
 }
+export function widgetRetryDelay(intervalSeconds: number, failures: number, status?: number): number {
+  const normal = Math.min(30000, Math.max(1, intervalSeconds) * 1000 * 2 ** Math.min(failures, 4))
+  // A gateway failure often arrives without a readable status because the
+  // proxy's error page has no CORS headers. Give the origin time to recover.
+  return status === undefined || status === 502 || status === 503 || status === 504
+    ? Math.max(60000, normal)
+    : normal
+}
 function publish(entry: Entry, envelope: WidgetEnvelope) {
   if (envelope.status === 'denied') envelope = { ...envelope, status: 'permission_denied', data: null }
   entry.value = { ...entry.value, ...envelope, data: envelope.data === undefined ? entry.value.data : envelope.data }
@@ -37,6 +45,7 @@ async function tick(entry: Entry) {
   pending.delete(entry)
   activeRequests++
   entry.running = true
+  let retryStatus: number | undefined
   try {
     if (!entry.id) {
       const reply = await entry.request<{ subscription_id: string; snapshot: WidgetEnvelope }>(entry.path, { method: 'POST', body: entry.body })
@@ -55,6 +64,7 @@ async function tick(entry: Entry) {
   } catch (error) {
     if (entry.closed) return
     const code = statusCode(error)
+    retryStatus = code
     if (code === 401 || code === 403) {
       publish(entry, { status: 'permission_denied', data: null, error: 'Permission denied' })
       return
@@ -67,7 +77,7 @@ async function tick(entry: Entry) {
     activeRequests--
     const next = pending.values().next().value
     if (next) { pending.delete(next); void tick(next) }
-    if (!entry.closed && entry.value.status !== 'permission_denied') schedule(entry, Math.min(30000, entry.interval * 1000 * 2 ** Math.min(entry.failures, 4)))
+    if (!entry.closed && entry.value.status !== 'permission_denied') schedule(entry, entry.failures ? widgetRetryDelay(entry.interval, entry.failures, retryStatus) : entry.interval * 1000)
   }
 }
 export function acquireWidgetSubscription(key: string, request: WidgetRequest, path: string, body: Record<string, unknown>, interval: number, listener: (value: WidgetSubscriptionValue) => void): () => void {
