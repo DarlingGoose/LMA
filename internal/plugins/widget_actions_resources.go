@@ -1,0 +1,199 @@
+package plugins
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+var widgetResourcePath = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}(\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,3}$`)
+var widgetResourceMIME = map[string]bool{
+	"image/png": true, "image/jpeg": true, "image/webp": true, "image/gif": true,
+	"application/pdf": true, "text/plain": true,
+}
+var widgetBlockedIPs = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("2001:db8::/32"),
+}
+
+// WidgetPublicIP is the IP policy used both for manifest origins and pinned dials.
+func WidgetPublicIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
+		return false
+	}
+	for _, prefix := range widgetBlockedIPs {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
+
+func widgetURL(raw string) (*url.URL, error) {
+	if len(raw) > 2048 || strings.ContainsAny(raw, "\\\r\n\x00") {
+		return nil, errors.New("invalid URL")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
+		return nil, errors.New("HTTPS URL without credentials or fragment is required")
+	}
+	if u.Port() != "" && u.Port() != "443" {
+		return nil, errors.New("resource URL must use HTTPS port 443")
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".localhost") || host == "localhost" || strings.HasSuffix(host, ".internal") {
+		return nil, errors.New("local resource host is forbidden")
+	}
+	if ip := net.ParseIP(host); ip != nil && !WidgetPublicIP(ip) {
+		return nil, errors.New("non-public resource IP is forbidden")
+	}
+	return u, nil
+}
+
+// ValidateWidgetResourceURL requires an exact approved origin on every URL and redirect.
+func ValidateWidgetResourceURL(raw, origin string) (*url.URL, error) {
+	u, err := widgetURL(raw)
+	if err != nil {
+		return nil, err
+	}
+	base, err := widgetURL(origin)
+	if err != nil || (base.Path != "" && base.Path != "/") || base.RawQuery != "" {
+		return nil, errors.New("invalid approved resource origin")
+	}
+	if !strings.EqualFold(u.Hostname(), base.Hostname()) || u.Port() != base.Port() {
+		return nil, errors.New("resource origin is not approved")
+	}
+	return u, nil
+}
+
+func validateWidgetResource(resource WidgetResource, sources map[string]bool) error {
+	if _, err := ValidateWidgetResourceURL(resource.Origin, resource.Origin); err != nil {
+		return err
+	}
+	if !sources[resource.Source] || !widgetResourcePath.MatchString(resource.Path) {
+		return errors.New("resource requires declared source and simple path")
+	}
+	if (resource.ItemKey == "") != (resource.URLField == "") {
+		return errors.New("item_key and url_field must be declared together")
+	}
+	if resource.ItemKey != "" && (!reWidgetField.MatchString(resource.ItemKey) || !reWidgetField.MatchString(resource.URLField)) {
+		return errors.New("invalid resource item fields")
+	}
+	if len(resource.MIMETypes) == 0 || len(resource.MIMETypes) > 6 {
+		return errors.New("resource requires 1–6 MIME types")
+	}
+	seen := map[string]bool{}
+	for _, mime := range resource.MIMETypes {
+		if !widgetResourceMIME[mime] || seen[mime] {
+			return fmt.Errorf("unsupported or duplicate resource MIME %q", mime)
+		}
+		seen[mime] = true
+	}
+	if resource.MaxBytes < 0 || resource.MaxBytes > 8<<20 {
+		return errors.New("resource max_bytes exceeds 8 MiB")
+	}
+	return nil
+}
+
+func validateWidgetResourceRefs(node WidgetNode, resources map[string]bool) error {
+	if node.ResourceID != "" {
+		if !resources[node.ResourceID] || (node.Type != "image" && node.Type != "file") {
+			return fmt.Errorf("invalid resource reference %q", node.ResourceID)
+		}
+	}
+	for _, child := range node.Children {
+		if err := validateWidgetResourceRefs(child, resources); err != nil {
+			return err
+		}
+	}
+	if node.Detail != nil {
+		if err := validateWidgetResourceRefs(*node.Detail, resources); err != nil {
+			return err
+		}
+	}
+	for _, children := range node.Slots {
+		for _, child := range children {
+			if err := validateWidgetResourceRefs(child, resources); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateLocalWidgetAction(action WidgetAction, state, resources map[string]bool) error {
+	if action.Tool != "" || len(action.Arguments) != 0 || action.Confirm || action.ResultSource != "" {
+		return errors.New("local action cannot invoke a tool or require tool approval")
+	}
+	if action.Kind != "refresh" && len(action.RefreshSources) != 0 {
+		return errors.New("refresh_sources is only valid on tool or refresh actions")
+	}
+	switch action.Kind {
+	case "refresh":
+		if action.Target != "" || action.Value != nil {
+			return errors.New("refresh action cannot have target or value")
+		}
+	case "state":
+		if !state[action.Target] || action.Value == nil {
+			return errors.New("state action requires an input ID and value")
+		}
+		switch value := action.Value.(type) {
+		case string:
+			if len(value) > 512 {
+				return errors.New("state action value is too long")
+			}
+		case bool, int, int64, float64:
+		default:
+			return errors.New("state action value must be scalar")
+		}
+	case "navigate":
+		if !safeWidgetLocalPath(action.Target) || action.Value != nil {
+			return errors.New("navigate action requires a fixed local path")
+		}
+	case "link":
+		link, err := widgetURL(action.Target)
+		if err != nil || link == nil || net.ParseIP(link.Hostname()) != nil || action.Value != nil {
+			return errors.New("link action requires a fixed public HTTPS URL")
+		}
+	case "dialog", "copy", "send_to_chat":
+		value, ok := action.Value.(string)
+		if action.Target != "" || !ok || value == "" || len(value) > 2000 {
+			return errors.New("text action requires a short value")
+		}
+	case "download":
+		if !resources[action.Target] {
+			return errors.New("download action requires a resource ID")
+		}
+		if action.Value != nil {
+			if value, ok := action.Value.(string); !ok || len(value) > 512 {
+				return errors.New("download item ID must be a short binding or string")
+			}
+		}
+	case "auth":
+		if action.Target != "" || action.Value != nil {
+			return errors.New("auth action uses the current plugin identity")
+		}
+	default:
+		return fmt.Errorf("unsupported action kind %q", action.Kind)
+	}
+	return nil
+}
+
+func safeWidgetLocalPath(value string) bool {
+	if len(value) == 0 || len(value) > 512 || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.ContainsAny(value, "\\\r\n\x00") {
+		return false
+	}
+	u, err := url.Parse(value)
+	return err == nil && u.Scheme == "" && u.Host == "" && u.Fragment == "" && !strings.Contains(u.Path, "..")
+}

@@ -15,3 +15,9 @@ Test missing credentials, multiple accounts, refresh races, revocation, redactio
 - Enforce server-side authorization, bounded execution, untrusted-data handling, audit and accessible errors. Never log secrets.
 - Add unit/integration tests and relevant browser tests; run Go tests, UI typecheck/build and report actual results. Update documentation and examples. Do not claim unrun tests passed.
 - Keep changes scoped to this task; document decisions, remaining limitations and dependencies. Do not push to main.
+
+## Completion record (2026-12-14)
+
+Implemented the versioned credential contract, encrypted hosted/local static credential storage, redacted settings API, schema-generated accessible form, account labels and named selection, owner/caller scope, project/connector precedence, shared connector trust, approved origin/header/environment injection, connector-local references, and fail-closed missing/offline behavior. Existing OAuth refresh and encrypted storage remain in use. See the [contract](../docs/PLUGIN_CREDENTIALS.md) and [audit](../docs/PLUGIN_CREDENTIALS_PLT01.md) for transport limits and migration notes.
+
+Validation: `go test ./internal/datastore ./internal/pluginoauth ./internal/mcp ./internal/plugins ./cmd -count=1`; `go test ./internal/apiserver -run '^TestPluginCredentialHostedStorageAndBrowserIsolation$' -count=1`; `npm run typecheck`; `npm run build`; `node tests/browser/credential-browser.mjs`; `git diff --check`. The UI typecheck exits 0 with an existing Volar plugin warning, and the UI build exits 0 with a chunk-size warning.

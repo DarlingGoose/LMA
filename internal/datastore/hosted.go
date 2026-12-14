@@ -136,10 +136,12 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			server_id VARCHAR(128) NOT NULL DEFAULT '',
 			tool_name VARCHAR(128) NOT NULL DEFAULT '',
 			content LONGTEXT NOT NULL,
+			output_schema MEDIUMTEXT NULL,
 			status VARCHAR(32) NOT NULL,
 			exit_code INT NULL,
 			error_text TEXT NOT NULL,
 			created_at DATETIME(6) NOT NULL,
+			expires_at DATETIME(6) NULL,
 			INDEX (conversation_id, created_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS lma_user_instructions (
@@ -194,6 +196,8 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE lma_chat_tool_outputs ADD COLUMN IF NOT EXISTS connector_id VARCHAR(128) NOT NULL DEFAULT ''`,
 		`ALTER TABLE lma_chat_tool_outputs ADD COLUMN IF NOT EXISTS server_id VARCHAR(128) NOT NULL DEFAULT ''`,
 		`ALTER TABLE lma_chat_tool_outputs ADD COLUMN IF NOT EXISTS tool_name VARCHAR(128) NOT NULL DEFAULT ''`,
+		`ALTER TABLE lma_chat_tool_outputs ADD COLUMN IF NOT EXISTS expires_at DATETIME(6) NULL`,
+		`ALTER TABLE lma_chat_tool_outputs ADD COLUMN IF NOT EXISTS output_schema MEDIUMTEXT NULL`,
 		`CREATE TABLE IF NOT EXISTS lma_chat_checkpoint_heads (
 			conversation_id CHAR(36) PRIMARY KEY,
 			project_id CHAR(36) NOT NULL,
@@ -210,6 +214,18 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			updated_at DATETIME(6) NOT NULL,
 			PRIMARY KEY (user_id, integration_key),
 			INDEX idx_oauth_cred_user (user_id, updated_at)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_plugin_credentials (
+			user_id VARCHAR(36) NOT NULL,
+			credential_key VARCHAR(128) NOT NULL,
+			project_id VARCHAR(36) NOT NULL DEFAULT '',
+			connector_id VARCHAR(128) NOT NULL DEFAULT '',
+			payload_enc MEDIUMBLOB NOT NULL,
+			version BIGINT NOT NULL DEFAULT 1,
+			created_at DATETIME(6) NOT NULL,
+			updated_at DATETIME(6) NOT NULL,
+			PRIMARY KEY (user_id, credential_key, project_id, connector_id),
+			INDEX idx_plugin_cred_user (user_id, updated_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TABLE IF NOT EXISTS lma_usage_model_rollups (
 			user_id VARCHAR(36) NOT NULL,
@@ -712,11 +728,21 @@ func (s HostedStore) SaveToolOutput(ctx context.Context, output ToolOutputArtifa
 	if output.CreatedAt.IsZero() {
 		output.CreatedAt = time.Now().UTC()
 	}
+	if output.ExpiresAt != nil && !output.ExpiresAt.After(output.CreatedAt) {
+		return ToolOutputArtifact{}, ErrInvalidInput
+	}
+	if len(output.OutputSchema) > 65536 || (len(output.OutputSchema) > 0 && !json.Valid(output.OutputSchema)) {
+		return ToolOutputArtifact{}, ErrInvalidInput
+	}
 	var exit any
 	if output.ExitCode != nil {
 		exit = *output.ExitCode
 	}
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO lma_chat_tool_outputs (id, project_id, conversation_id, call_id, connector_id, server_id, tool_name, content, status, exit_code, error_text, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, output.ID, output.ProjectID, output.ConversationID, output.CallID, output.ConnectorID, output.ServerID, output.ToolName, output.Content, output.Status, exit, output.Error, output.CreatedAt)
+	var schema any
+	if len(output.OutputSchema) > 0 {
+		schema = string(output.OutputSchema)
+	}
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO lma_chat_tool_outputs (id, project_id, conversation_id, call_id, connector_id, server_id, tool_name, content, output_schema, status, exit_code, error_text, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, output.ID, output.ProjectID, output.ConversationID, output.CallID, output.ConnectorID, output.ServerID, output.ToolName, output.Content, schema, output.Status, exit, output.Error, output.CreatedAt, output.ExpiresAt)
 	if err != nil {
 		return ToolOutputArtifact{}, err
 	}
@@ -726,7 +752,9 @@ func (s HostedStore) SaveToolOutput(ctx context.Context, output ToolOutputArtifa
 func (s HostedStore) GetToolOutput(ctx context.Context, projectID, convID, artifactID string) (ToolOutputArtifact, error) {
 	var out ToolOutputArtifact
 	var exit sql.NullInt64
-	err := s.DB.QueryRowContext(ctx, `SELECT id, project_id, conversation_id, call_id, connector_id, server_id, tool_name, content, status, exit_code, error_text, created_at FROM lma_chat_tool_outputs WHERE id=? AND project_id=? AND conversation_id=?`, artifactID, projectID, convID).Scan(&out.ID, &out.ProjectID, &out.ConversationID, &out.CallID, &out.ConnectorID, &out.ServerID, &out.ToolName, &out.Content, &out.Status, &exit, &out.Error, &out.CreatedAt)
+	var expires sql.NullTime
+	var schema sql.NullString
+	err := s.DB.QueryRowContext(ctx, `SELECT id, project_id, conversation_id, call_id, connector_id, server_id, tool_name, content, output_schema, status, exit_code, error_text, created_at, expires_at FROM lma_chat_tool_outputs WHERE id=? AND project_id=? AND conversation_id=? AND (expires_at IS NULL OR expires_at>?)`, artifactID, projectID, convID, time.Now().UTC()).Scan(&out.ID, &out.ProjectID, &out.ConversationID, &out.CallID, &out.ConnectorID, &out.ServerID, &out.ToolName, &out.Content, &schema, &out.Status, &exit, &out.Error, &out.CreatedAt, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ToolOutputArtifact{}, ErrNotFound
 	}
@@ -736,6 +764,12 @@ func (s HostedStore) GetToolOutput(ctx context.Context, projectID, convID, artif
 	if exit.Valid {
 		code := int(exit.Int64)
 		out.ExitCode = &code
+	}
+	if expires.Valid {
+		out.ExpiresAt = &expires.Time
+	}
+	if schema.Valid {
+		out.OutputSchema = json.RawMessage(schema.String)
 	}
 	return out, nil
 }
@@ -1063,7 +1097,7 @@ func (s HostedStore) ExportAll(ctx context.Context, userID, projectID string) (E
 		if active, err := s.GetActiveCheckpoint(ctx, projectID, c.ID); err == nil && active != nil {
 			bundle.ActiveCheckpointIDs[c.ID] = active.ID
 		}
-		rows, err := s.DB.QueryContext(ctx, `SELECT id FROM lma_chat_tool_outputs WHERE project_id=? AND conversation_id=?`, projectID, c.ID)
+		rows, err := s.DB.QueryContext(ctx, `SELECT id FROM lma_chat_tool_outputs WHERE project_id=? AND conversation_id=? AND (expires_at IS NULL OR expires_at>?)`, projectID, c.ID, time.Now().UTC())
 		if err != nil {
 			return ExportBundle{}, err
 		}
@@ -1083,6 +1117,9 @@ func (s HostedStore) ExportAll(ctx context.Context, userID, projectID string) (E
 		rows.Close()
 		for _, id := range ids {
 			output, err := s.GetToolOutput(ctx, projectID, c.ID, id)
+			if errors.Is(err, ErrNotFound) { // It may have expired after the ID query.
+				continue
+			}
 			if err != nil {
 				return ExportBundle{}, err
 			}

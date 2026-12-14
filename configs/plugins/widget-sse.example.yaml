@@ -1,0 +1,39 @@
+version: 1
+id: telemetry_example
+name: Telemetry example
+kind: http
+enabled: true
+base_url: http://127.0.0.1:18080
+tools:
+  - name: snapshot
+    description: Current telemetry sample
+    method: GET
+    path: /snapshot
+    read_only: true
+widgets:
+  - id: live
+    name: Live telemetry
+    revision: 1
+    sources:
+      - id: sample
+        tool: snapshot
+        decoder: json
+        refresh: event
+        interval_seconds: 15
+        event:
+          version: 1
+          adapter: http_sse
+          path: /events
+          types: [sample]
+        output_schema:
+          type: object
+          required: [value]
+          properties:
+            value:
+              type: number
+    root:
+      type: card
+      children:
+        - type: statistic
+          label: Current value
+          value: $sources.sample.value

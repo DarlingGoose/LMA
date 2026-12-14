@@ -24,6 +24,9 @@ const (
 )
 
 var validServerID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+var validCredentialKey = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+var validEnvVar = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,127}$`)
+var validAuthHeader = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9-]{0,127}$`)
 
 // Config is the CLI-side local MCP server configuration file.
 // Commands, arguments, URLs, and environment variables live ONLY on the local
@@ -34,11 +37,15 @@ type Config struct {
 
 // AuthConfig configures OAuth2 authentication for an MCP server or plugin.
 type AuthConfig struct {
-	Type            string   `yaml:"type" json:"type"`                                     // "none" | "oauth2"
+	Version         int      `yaml:"version,omitempty" json:"version,omitempty"`                   // 1; omitted in existing OAuth manifests
+	Type            string   `yaml:"type" json:"type"`                                             // "none" | "oauth2"
 	CredentialScope string   `yaml:"credential_scope,omitempty" json:"credential_scope,omitempty"` // "owner" | "caller"
+	CredentialKey   string   `yaml:"credential_key,omitempty" json:"credential_key,omitempty"`     // exact stored integration key; defaults to provider/server ID
 	Provider        string   `yaml:"provider,omitempty" json:"provider,omitempty"`
 	Inject          string   `yaml:"inject,omitempty" json:"inject,omitempty"` // "bearer_header" | "env"
 	EnvVar          string   `yaml:"env_var,omitempty" json:"env_var,omitempty"`
+	Header          string   `yaml:"header,omitempty" json:"header,omitempty"`
+	LocalRef        string   `yaml:"local_ref,omitempty" json:"local_ref,omitempty"`
 	ClientID        string   `yaml:"client_id,omitempty" json:"client_id,omitempty"`
 	ClientSecret    string   `yaml:"client_secret,omitempty" json:"client_secret,omitempty"`
 	AuthURL         string   `yaml:"auth_url,omitempty" json:"auth_url,omitempty"`
@@ -51,15 +58,18 @@ func (a *AuthConfig) Validate(transport string) error {
 	if a == nil {
 		return nil
 	}
+	if a.Version != 0 && a.Version != 1 {
+		return fmt.Errorf("unsupported auth version %d", a.Version)
+	}
 	t := strings.ToLower(strings.TrimSpace(a.Type))
 	if t == "" || t == "none" {
 		a.Type = "none"
 		return nil
 	}
-	if t != "oauth2" {
-		return fmt.Errorf("unsupported auth type %q (supported: none, oauth2)", a.Type)
+	if t != "oauth2" && t != "api_key" && t != "bearer" && t != "basic" && t != "local_ref" {
+		return fmt.Errorf("unsupported auth type %q", a.Type)
 	}
-	a.Type = "oauth2"
+	a.Type = t
 	cs := strings.ToLower(strings.TrimSpace(a.CredentialScope))
 	if cs == "" {
 		cs = "owner"
@@ -68,20 +78,54 @@ func (a *AuthConfig) Validate(transport string) error {
 		return fmt.Errorf("invalid auth credential_scope %q (must be owner or caller)", a.CredentialScope)
 	}
 	a.CredentialScope = cs
+	if a.CredentialKey != "" && !validCredentialKey.MatchString(a.CredentialKey) {
+		return fmt.Errorf("invalid auth credential_key %q", a.CredentialKey)
+	}
+	if t != "oauth2" && t != "local_ref" && a.CredentialKey == "" {
+		return errors.New("auth.credential_key is required for static credentials")
+	}
+	if t == "local_ref" {
+		if cs != "owner" || !validEnvVar.MatchString(a.LocalRef) {
+			return errors.New("local_ref requires owner scope and a valid local_ref environment variable")
+		}
+	}
 
 	inj := strings.ToLower(strings.TrimSpace(a.Inject))
 	if inj == "" {
-		if transport == TransportStreamableHTTP {
+		if t == "api_key" && (transport == TransportStreamableHTTP || transport == "http") {
+			inj = "header"
+			if a.Header == "" {
+				a.Header = "X-API-Key"
+			}
+		} else if transport == TransportStreamableHTTP || transport == "http" {
 			inj = "bearer_header"
 		} else {
 			inj = "env"
 		}
 	}
-	if inj != "bearer_header" && inj != "env" {
-		return fmt.Errorf("invalid auth inject %q (must be bearer_header or env)", a.Inject)
+	if inj != "bearer_header" && inj != "env" && inj != "header" {
+		return fmt.Errorf("invalid auth inject %q", a.Inject)
 	}
-	if inj == "env" && strings.TrimSpace(a.EnvVar) == "" {
-		return errors.New("auth.env_var is required when auth.inject is env")
+	if inj == "env" && !validEnvVar.MatchString(a.EnvVar) {
+		return errors.New("auth.env_var must be a valid environment variable when auth.inject is env")
+	}
+	if inj == "header" && !validAuthHeader.MatchString(a.Header) {
+		return errors.New("auth.header must be a valid HTTP header name")
+	}
+	if inj == "header" && (strings.EqualFold(a.Header, "Host") || strings.EqualFold(a.Header, "Cookie") || strings.HasPrefix(strings.ToLower(a.Header), "proxy-")) {
+		return errors.New("auth.header is not an approved credential destination")
+	}
+	if (transport == "command" || transport == TransportStdio) && inj != "env" {
+		return errors.New("command and stdio authentication must inject into an environment variable")
+	}
+	if t == "basic" && (transport == "command" || transport == TransportStdio) {
+		return errors.New("basic authentication requires an HTTP transport")
+	}
+	if (transport == "http" || transport == TransportStreamableHTTP) && inj == "env" {
+		return errors.New("HTTP authentication must inject into a header")
+	}
+	if t == "basic" && inj != "bearer_header" {
+		return errors.New("basic authentication requires bearer_header injection into Authorization")
 	}
 	a.Inject = inj
 	return nil
@@ -89,7 +133,7 @@ func (a *AuthConfig) Validate(transport string) error {
 
 // ToMetadata returns the safe, non-secret wire representation of AuthConfig.
 func (a *AuthConfig) ToMetadata(defaultProvider, defaultResourceURL string) *tunnel.MCPAuthMetadata {
-	if a == nil || strings.ToLower(strings.TrimSpace(a.Type)) != "oauth2" {
+	if a == nil || a.Type == "" || a.Type == "none" {
 		return nil
 	}
 	prov := strings.TrimSpace(a.Provider)
@@ -101,10 +145,13 @@ func (a *AuthConfig) ToMetadata(defaultProvider, defaultResourceURL string) *tun
 		resURL = defaultResourceURL
 	}
 	return &tunnel.MCPAuthMetadata{
-		Type:            "oauth2",
+		Version:         1,
+		Type:            a.Type,
 		CredentialScope: a.CredentialScope,
+		CredentialKey:   a.CredentialKey,
 		Provider:        prov,
 		Inject:          a.Inject,
+		Header:          a.Header,
 		AuthURL:         strings.TrimSpace(a.AuthURL),
 		TokenURL:        strings.TrimSpace(a.TokenURL),
 		ResourceURL:     resURL,

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,6 +23,10 @@ func selectToolResultJSON(artifact datastore.ToolOutputArtifact, path string, ar
 	if err := dec.Decode(&value); err != nil {
 		return "", fmt.Errorf("artifact is not JSON: %w", err)
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return "", errors.New("artifact has trailing data after JSON value")
+	}
 	if path == "" || path[0] != '$' {
 		return "", errors.New("path must start with $")
 	}
@@ -36,6 +41,9 @@ func selectToolResultJSON(artifact datastore.ToolOutputArtifact, path string, ar
 			decoder.UseNumber()
 			if err := decoder.Decode(&nested); err != nil {
 				return "", fmt.Errorf("path %q enters text that is not JSON", path)
+			}
+			if err := decoder.Decode(&trailing); err != io.EOF {
+				return "", fmt.Errorf("path %q enters text with trailing data after JSON value", path)
 			}
 			value = nested
 		}
@@ -71,9 +79,9 @@ func selectToolResultJSON(artifact datastore.ToolOutputArtifact, path string, ar
 			return "", fmt.Errorf("invalid JSON path %q", path)
 		}
 	}
-	offset := 0
-	if n, ok := args["offset"].(float64); ok {
-		offset = int(n)
+	offset, err := toolResultIntArg(args, "offset", 0)
+	if err != nil {
+		return "", err
 	}
 	if offset < 0 {
 		return "", errors.New("offset must be nonnegative")
@@ -82,9 +90,9 @@ func selectToolResultJSON(artifact datastore.ToolOutputArtifact, path string, ar
 		if offset > len(items) {
 			return "", errors.New("offset exceeds record count")
 		}
-		limit := 10
-		if n, ok := args["limit"].(float64); ok {
-			limit = int(n)
+		limit, err := toolResultIntArg(args, "limit", 10)
+		if err != nil {
+			return "", err
 		}
 		if limit < 1 || limit > 100 {
 			return "", errors.New("record limit must be 1-100")

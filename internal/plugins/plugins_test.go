@@ -200,6 +200,20 @@ func TestCommandRunnerSafeArgvAndEnumEnforcement(t *testing.T) {
 	}
 }
 
+func TestCommandRunnerMarksTruncatedOutput(t *testing.T) {
+	runner := NewCommandRunner([]Plugin{{
+		Version: SchemaVersion, ID: "large_output", Name: "Large output", Kind: "command", Enabled: true,
+		Tools: []CommandToolSpec{{Name: "print", Description: "Print text", Command: "head", Args: []string{"-c", "40000", "/dev/zero"}, ReadOnly: true}},
+	}}, nil)
+	response, err := runner.CallMCP(context.Background(), "large_output", "print", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !response.Truncated || !strings.Contains(response.Result.Content[0]["text"].(string), "(output truncated)") {
+		t.Fatalf("missing explicit truncation: %+v", response)
+	}
+}
+
 func TestStoreSecretDetectionAndTagNormalization(t *testing.T) {
 	// Real GitHub token must be rejected from store publish.
 	leaky := Plugin{
@@ -258,6 +272,7 @@ func TestCommandPluginOAuthEnvInjectionAndRedaction(t *testing.T) {
 			Type:            "oauth2",
 			CredentialScope: "caller",
 			Provider:        "github",
+			CredentialKey:   "github-work",
 			Inject:          "env",
 			EnvVar:          "LMA_TEST_OAUTH_TOK",
 		},
@@ -275,6 +290,17 @@ func TestCommandPluginOAuthEnvInjectionAndRedaction(t *testing.T) {
 		t.Fatalf("validate oauth command plugin: %v", err)
 	}
 	runner := NewCommandRunner([]Plugin{p}, nil)
+	if _, err := runner.CallMCP(context.Background(), "oauth-cli", "check_env", nil); err == nil || !strings.Contains(err.Error(), "credential required") {
+		t.Fatalf("missing credential did not fail closed: %v", err)
+	}
+	var resolvedKey string
+	runner.SetTokenProvider(func(_ context.Context, _, key string) (mcp.CallAuth, error) {
+		resolvedKey = key
+		return mcp.CallAuth{AccessToken: "local-named-secret-1234", TokenType: "Bearer"}, nil
+	})
+	if _, err := runner.CallMCP(context.Background(), "oauth-cli", "check_env", nil); err != nil || resolvedKey != "github-work" {
+		t.Fatalf("named credential was not selected: %q %v", resolvedKey, err)
+	}
 	sums := runner.MCPSummaries()
 	if len(sums) != 1 || sums[0].Auth == nil || sums[0].Auth.CredentialScope != "caller" || sums[0].Auth.Provider != "github" {
 		t.Fatalf("expected OAuth metadata in command plugin summary, got %+v", sums)

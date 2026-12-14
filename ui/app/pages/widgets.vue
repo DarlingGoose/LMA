@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { extractApiError } from '~/composables/useApi'
 import type { ConnectorCapabilities, MCPServerRecord } from '~/types/api'
 import type { WidgetDefinition } from '~/types/widgets'
 
@@ -17,6 +18,52 @@ const loading = ref(false)
 const managing = ref('')
 const uninstallTarget = ref<Installed | null>(null)
 const uninstallOpen = ref(false)
+type BackgroundJob = { id: string; connector_id: string; plugin_id: string; widget_id: string; source_id: string; status: string; interval_seconds: number }
+type BackgroundNotice = { id: string; job_id: string; kind: string; created_at: string }
+const backgroundJobs = ref<BackgroundJob[]>([])
+const backgroundNotices = ref<BackgroundNotice[]>([])
+const backgroundBusy = ref('')
+function monitoringJob(item: WidgetEntry, sourceId: string) {
+  return backgroundJobs.value.find(job => job.connector_id === item.parent.connectorId && job.plugin_id === item.parent.plugin.id && job.widget_id === item.definition.id && job.source_id === sourceId)
+}
+async function refreshBackground() {
+  const [jobs, notices] = await Promise.all([
+    api.request<{ items: BackgroundJob[] }>('/v1/widgets/background-jobs'),
+    api.request<{ items: BackgroundNotice[] }>('/v1/widgets/background-notifications'),
+  ])
+  backgroundJobs.value = jobs.items
+  backgroundNotices.value = notices.items
+}
+async function toggleMonitoring(item: WidgetEntry, sourceId: string) {
+  const key = `${item.parent.connectorId}:${item.parent.plugin.id}:${item.definition.id}:${sourceId}`
+  if (backgroundBusy.value) return
+  backgroundBusy.value = key
+  try {
+    const existing = monitoringJob(item, sourceId)
+    if (existing) await api.request(`/v1/widgets/background-jobs/${encodeURIComponent(existing.id)}`, { method: 'DELETE' })
+    else await api.request('/v1/widgets/background-jobs', { method: 'POST', body: {
+      connector_id: item.parent.connectorId, plugin_id: item.parent.plugin.id, widget_id: item.definition.id,
+      source_id: sourceId, revision: item.definition.revision, interval_seconds: 60,
+      parameters: Object.fromEntries(Object.entries(item.definition.parameters ?? {}).filter(([, spec]) => spec.default !== undefined).map(([name, spec]) => [name, spec.default])),
+    } })
+    await refreshBackground()
+    toast.add({ title: existing ? 'Background monitoring stopped' : 'Background monitoring enabled', color: 'success' })
+  } catch (error) { toast.add({ title: 'Could not change background monitoring', description: extractApiError(error).message, color: 'error' }) }
+  finally { backgroundBusy.value = '' }
+}
+async function dismissBackgroundNotice(id: string) {
+  try { await api.request(`/v1/widgets/background-notifications/${encodeURIComponent(id)}`, { method: 'DELETE' }); backgroundNotices.value = backgroundNotices.value.filter(notice => notice.id !== id) }
+  catch (error) { toast.add({ title: 'Could not dismiss notification', description: extractApiError(error).message, color: 'error' }) }
+}
+async function cancelBackgroundJob(id: string) {
+  if (backgroundBusy.value) return
+  backgroundBusy.value = id
+  try {
+    await api.request(`/v1/widgets/background-jobs/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    await refreshBackground()
+  } catch (error) { toast.add({ title: 'Could not stop background monitoring', description: extractApiError(error).message, color: 'error' }) }
+  finally { backgroundBusy.value = '' }
+}
 
 const plugins = computed<Installed[]>(() => connectors.value.flatMap(connector =>
   (connector.capabilities?.plugins?.installed ?? []).map(plugin => ({
@@ -52,6 +99,7 @@ async function refreshInventory() {
     const [, catalog] = await Promise.all([
       refresh(),
       api.request<{ items?: MCPServerRecord[]; servers?: MCPServerRecord[] } | MCPServerRecord[]>('/v1/mcp/servers').catch(() => null),
+      refreshBackground().catch(() => {}),
     ])
     servers.value = Array.isArray(catalog) ? catalog : (catalog?.items ?? catalog?.servers ?? [])
   } finally { loading.value = false }
@@ -173,12 +221,37 @@ onMounted(() => { void refreshInventory() })
             </details>
             <WidgetsWidgetHost v-if="item.parent.online && item.parent.plugin.enabled" :connector-id="item.parent.connectorId" :plugin-id="item.parent.plugin.id" :definition="item.definition" />
             <p v-else class="rounded-lg border border-muted p-3 text-sm text-muted">This widget is unavailable while its parent plugin is offline or disabled.</p>
+            <details v-if="item.parent.owned && item.definition.sources?.length" class="rounded-lg border border-muted p-3">
+              <summary class="cursor-pointer text-sm font-medium">Background monitoring</summary>
+              <p class="mt-2 text-xs text-muted">Explicitly check a read-only source every minute. Changes and access failures appear below. Monitoring continues while this page is closed.</p>
+              <div v-for="source in item.definition.sources" :key="source.id" class="mt-2 flex items-center justify-between gap-2 text-xs">
+                <span class="break-all">{{ source.id }} <span v-if="monitoringJob(item, source.id)" class="text-muted">· {{ monitoringJob(item, source.id)?.status }}</span></span>
+                <UButton size="xs" :color="monitoringJob(item, source.id) ? 'warning' : 'primary'" variant="soft" :disabled="!monitoringJob(item, source.id) && (!item.parent.online || !item.parent.plugin.enabled)" :loading="backgroundBusy === `${item.parent.connectorId}:${item.parent.plugin.id}:${item.definition.id}:${source.id}`" @click="toggleMonitoring(item, source.id)">{{ monitoringJob(item, source.id) ? 'Stop' : 'Enable' }}</UButton>
+              </div>
+            </details>
             <div class="border-t border-muted pt-3 text-xs text-muted">
               Widgets belong to their parent plugin. Uninstalling it removes its tools and all its widgets from this device.
               <UButton v-if="item.parent.manageable" class="mt-2" size="xs" color="error" variant="outline" icon="i-lucide-trash-2" @click="confirmUninstall(item.parent)">Uninstall parent plugin</UButton>
             </div>
           </div>
         </UCard>
+      </div>
+    </section>
+
+    <section v-if="backgroundJobs.length" class="space-y-2" aria-label="Active background widget checks">
+      <h2 class="text-base font-semibold text-highlighted">Background widget checks</h2>
+      <p class="text-xs text-muted">These checks continue when widgets are hidden. Stop them here, including when a plugin or device is offline.</p>
+      <div v-for="job in backgroundJobs" :key="job.id" class="flex items-center justify-between gap-3 rounded-lg border border-muted p-3 text-sm">
+        <span class="min-w-0 break-all">{{ job.plugin_id }}/{{ job.widget_id }}/{{ job.source_id }} <span class="text-xs text-muted">· {{ job.status }} · every {{ job.interval_seconds }} seconds</span></span>
+        <UButton size="xs" color="warning" variant="soft" :loading="backgroundBusy === job.id" @click="cancelBackgroundJob(job.id)">Stop</UButton>
+      </div>
+    </section>
+
+    <section v-if="backgroundNotices.length" class="space-y-2" aria-label="Background widget notifications">
+      <h2 class="text-base font-semibold text-highlighted">Background widget notifications</h2>
+      <div v-for="notice in backgroundNotices" :key="notice.id" class="flex items-center justify-between gap-3 rounded-lg border border-muted p-3 text-sm">
+        <span>{{ notice.kind === 'changed' ? 'A monitored widget source changed.' : notice.kind === 'recovered' ? 'A monitored widget source recovered.' : notice.kind === 'revoked' ? 'Background monitoring stopped because access was revoked.' : 'A monitored widget source is unavailable.' }} <span class="text-xs text-muted">{{ new Date(notice.created_at).toLocaleString() }}</span></span>
+        <UButton size="xs" variant="ghost" @click="dismissBackgroundNotice(notice.id)">Dismiss</UButton>
       </div>
     </section>
 

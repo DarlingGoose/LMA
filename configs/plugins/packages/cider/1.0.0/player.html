@@ -38,7 +38,6 @@
   const byId = id => document.getElementById(id);
   let current = null;
   let state = null;
-  let sampleTime = Date.now();
   const fmt = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
   function render() {
     const song = current?.info || {};
@@ -50,17 +49,18 @@
     byId('art').src = /^https:\/\/is\d+(?:-ssl)?\.mzstatic\.com\/image\/thumb\//.test(artwork) ? artwork : '';
     const duration = Math.max(0, Number(song.durationInMillis || 0) / 1000);
     const base = Math.max(0, Number(song.currentPlaybackTime || 0));
-    const playing = state?.is_playing === true || state?.is_playing === 'playing';
-    const elapsed = Math.min(duration, base + (playing ? Math.min(30, (Date.now() - sampleTime) / 1000) : 0));
+    // Cider supplies this position. Do not advance a local clock when its
+    // playback state or the connector may be delayed or disconnected.
+    const elapsed = Math.min(duration, base);
     byId('progress').value = duration ? elapsed / duration * 100 : 0;
     byId('elapsed').textContent = fmt(elapsed);
     byId('duration').textContent = fmt(duration);
   }
   function update(source, envelope) {
     if (envelope.status === 'ready' || envelope.status === 'empty') {
-      if (source === 'current') { current = envelope.data; sampleTime = Date.now(); }
+      if (source === 'current') current = envelope.data;
       else state = envelope.data;
-      byId('status').textContent = '';
+      byId('status').textContent = state?.is_playing === false ? 'Paused' : '';
       render();
     } else byId('status').textContent = source + ': ' + (envelope.error || envelope.status);
   }
@@ -69,15 +69,24 @@
   for (const button of document.querySelectorAll('[data-action]')) button.addEventListener('click', async () => {
     button.disabled = true;
     byId('status').textContent = 'Working…';
-    try { await sdk.invoke(button.dataset.action); byId('status').textContent = 'Done'; }
+    try {
+      await sdk.invoke(button.dataset.action);
+      byId('status').textContent = 'Control sent';
+      try {
+        const [song, playback] = await Promise.all([sdk.getSnapshot('current'), sdk.getSnapshot('state')]);
+        current = song;
+        state = playback;
+        render();
+        byId('status').textContent = state?.is_playing === false ? 'Paused' : '';
+      } catch { byId('status').textContent = 'Control sent; playback status unavailable'; }
+    }
     catch (error) { byId('status').textContent = String(error.message || error); }
     finally { button.disabled = false; }
   });
   byId('refresh').addEventListener('click', async () => {
-    try { current = await sdk.getSnapshot('current'); sampleTime = Date.now(); render(); }
+    try { current = await sdk.getSnapshot('current'); state = await sdk.getSnapshot('state'); render(); byId('status').textContent = state?.is_playing === false ? 'Paused' : ''; }
     catch (error) { byId('status').textContent = String(error.message || error); }
   });
-  setInterval(render, 1000);
   sdk.setPreferredSize(250).catch(() => {});
 })();
 </script>

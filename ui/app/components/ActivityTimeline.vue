@@ -87,25 +87,26 @@ function duration(ms?: number): string {
 </script>
 
 <template>
-  <div v-if="shouldRender" class="min-w-0 text-xs" :class="compact ? '' : 'rounded-lg border border-default/70 bg-elevated/50 px-3 py-2'" aria-label="Turn activity">
-    <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-      <UIcon :name="streaming ? 'i-lucide-loader-circle' : interrupted || failed ? 'i-lucide-circle-alert' : rejected ? 'i-lucide-circle-minus' : 'i-lucide-check-circle-2'"
-        class="size-3.5 shrink-0" :class="streaming ? 'animate-spin text-primary' : statusColor" />
-      <span class="font-medium text-highlighted">{{ phaseLabel }}</span>
-      <span v-if="elapsed" class="text-muted">{{ elapsed }}</span>
-      <span v-if="toolCount" class="text-muted">{{ toolCount }} {{ toolCount === 1 ? 'call' : 'calls' }}</span>
-      <span v-if="failed" class="text-error">{{ failed }} failed {{ failed === 1 ? 'call' : 'calls' }}</span>
-      <span v-if="rejected" class="text-warning">{{ rejected }} rejected/interrupted</span>
-      <button v-if="groups.length" type="button" class="ml-auto inline-flex items-center gap-1 rounded px-1 text-muted hover:text-highlighted focus-visible:outline-2 focus-visible:outline-primary" :aria-expanded="expanded" @click="expanded = !expanded">
-        {{ expanded ? 'Hide' : 'Details' }} <UIcon name="i-lucide-chevron-down" class="size-3 transition-transform" :class="expanded ? 'rotate-180' : ''" />
+  <div v-if="shouldRender" class="min-w-0 text-xs" aria-label="Turn activity">
+    <UPopover v-model:open="expanded" :content="{ side: 'top', align: 'start', sideOffset: 8, collisionPadding: 12 }">
+      <button type="button" class="inline-flex max-w-full items-center gap-1.5 rounded-full border border-default bg-elevated px-2.5 py-1 text-xs text-muted shadow-sm transition-colors hover:bg-accented focus-visible:outline-2 focus-visible:outline-primary disabled:cursor-default disabled:hover:bg-elevated"
+        :disabled="groups.length === 0" :aria-expanded="groups.length ? expanded : undefined" :aria-label="groups.length ? `${phaseLabel}, ${toolCount} tool calls. Show activity details` : phaseLabel">
+        <UIcon :name="streaming ? 'i-lucide-loader-circle' : interrupted || failed ? 'i-lucide-circle-alert' : rejected ? 'i-lucide-circle-minus' : 'i-lucide-check-circle-2'"
+          class="size-3.5 shrink-0" :class="streaming ? 'animate-spin text-primary' : statusColor" />
+        <span class="truncate font-medium text-highlighted">{{ phaseLabel }}</span>
+        <span v-if="elapsed" class="shrink-0 text-[11px] text-muted">{{ elapsed }}</span>
+        <span v-if="toolCount" class="shrink-0 text-[11px] text-muted">· {{ toolCount }} {{ toolCount === 1 ? 'call' : 'calls' }}</span>
+        <span v-if="failed" class="shrink-0 text-[11px] text-error">· {{ failed }} failed</span>
+        <span v-if="rejected" class="shrink-0 text-[11px] text-warning">· {{ rejected }} rejected</span>
+        <UIcon v-if="groups.length" name="i-lucide-chevron-up" class="size-3 shrink-0 text-muted transition-transform" :class="expanded ? 'rotate-180' : ''" />
       </button>
-    </div>
-    <div v-if="!expanded && (streaming || failed || rejected || running)" class="mt-1 flex h-6 min-w-0 gap-1 overflow-x-auto overflow-y-hidden text-[11px]">
-      <span v-for="group in groups.filter(g => g.failed || g.rejected || g.running)" :key="group.id" class="shrink-0 whitespace-nowrap rounded bg-default/70 px-1.5 py-0.5" :class="group.failed ? 'text-error' : group.rejected ? 'text-warning' : 'text-primary'">
-        {{ group.label }} · {{ group.failed ? `${group.failed} failed` : group.rejected ? `${group.rejected} rejected` : `${group.running} running` }}
-      </span>
-    </div>
-    <div v-if="expanded" class="mt-2 max-h-80 space-y-1 overflow-y-auto border-t border-muted/70 pt-2">
+      <template #content>
+        <div class="w-[26rem] max-w-[calc(100vw-1rem)] p-2 text-xs">
+          <div class="flex items-center justify-between gap-2 px-1 pb-2">
+            <span class="font-semibold text-highlighted">Turn activity</span>
+            <span class="text-muted">{{ toolCount }} {{ toolCount === 1 ? 'tool call' : 'tool calls' }}</span>
+          </div>
+          <div class="max-h-[min(60vh,24rem)] space-y-1 overflow-y-auto">
       <div v-for="group in groups" :key="group.id" class="rounded border border-default/70 bg-default/30">
         <button type="button" class="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-left focus-visible:outline-2 focus-visible:outline-primary" :aria-expanded="openGroups.has(group.id)" @click="toggleGroup(group.id)">
           <UIcon :name="group.kind === 'tools' ? 'i-lucide-wrench' : 'i-lucide-activity'" class="size-3 shrink-0" :class="group.failed ? 'text-error' : group.rejected ? 'text-warning' : 'text-muted'" />
@@ -135,6 +136,9 @@ function duration(ms?: number): string {
           </div>
         </div>
       </div>
-    </div>
+      </div>
+          </div>
+      </template>
+    </UPopover>
   </div>
 </template>

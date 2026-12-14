@@ -272,13 +272,16 @@ interface CanvasSandboxRun {
   error?: string
 }
 
-const canvasRunConfirmOpen = ref(false)
-const canvasRunDraft = ref<{ artifactId: string; connectorId: string; runtime: 'go' | 'python_uv'; code: string; title: string } | null>(null)
+const canvasRunDraft = ref<{ artifactId: string; connectorId: string; runtime: 'go' | 'python_uv'; code: string } | null>(null)
 const canvasRun = ref<CanvasSandboxRun | null>(null)
 const canvasRunAbort = ref<AbortController | null>(null)
 const canvasRunCommand = computed(() => canvasRunDraft.value?.runtime === 'go'
   ? ['go', 'run', 'main.go']
   : ['python', 'script.py'])
+const canvasTerminalVisible = computed(() => !!activeArtifact.value && (canvasRunDraft.value?.artifactId === activeArtifact.value.id || canvasRun.value?.artifactId === activeArtifact.value.id))
+const canvasTerminalDraft = computed(() => canvasRunDraft.value && canvasRunDraft.value.artifactId === activeArtifact.value?.id
+  ? { runtime: canvasRunDraft.value.runtime, command: canvasRunCommand.value, connectorName: sandboxExecConnectors.value.find(c => c.id === canvasRunDraft.value?.connectorId)?.device_name || canvasRunDraft.value.connectorId }
+  : null)
 
 function runCanvasInSandbox() {
   const art = activeArtifact.value
@@ -292,15 +295,16 @@ function runCanvasInSandbox() {
     toast.add({ title: 'Add code and connect an execution-enabled file connector first', color: 'warning' })
     return
   }
-  canvasRunDraft.value = { artifactId: art.id, connectorId: target.id, runtime: isGo ? 'go' : 'python_uv', code: art.content, title: art.title }
-  canvasRunConfirmOpen.value = true
+  canvasRunDraft.value = { artifactId: art.id, connectorId: target.id, runtime: isGo ? 'go' : 'python_uv', code: art.content }
+  artifactPanelOpen.value = true
+  canvasMode.value = 'edit'
 }
 
 async function confirmCanvasRun() {
   const draft = canvasRunDraft.value
   if (!draft || canvasRunAbort.value) return
   const command = [...canvasRunCommand.value]
-  canvasRunConfirmOpen.value = false
+  canvasRunDraft.value = null
   const controller = new AbortController()
   canvasRunAbort.value = controller
   const run = reactive<CanvasSandboxRun>({ artifactId: draft.artifactId, connectorId: draft.connectorId, runtime: draft.runtime, command, code: draft.code, state: 'running', jobId: '', sourceFile: '', stdout: '', stderr: '' })
@@ -337,10 +341,18 @@ async function confirmCanvasRun() {
   }
 }
 
+watch(() => activeArtifact.value?.content, () => {
+  if (canvasRunDraft.value?.artifactId === activeArtifact.value?.id) canvasRunDraft.value = null
+})
+
 function openCanvasRunSource() {
   const run = canvasRun.value
   if (!run?.sourceFile) return
   openSavedFileChip({ path: run.sourceFile, name: run.sourceFile.split('/').pop() || run.sourceFile, connectorId: run.connectorId, isImage: false, isCanvasable: true })
+}
+
+function stopCanvasRun() {
+  canvasRunAbort.value?.abort()
 }
 
 watch(
@@ -4165,7 +4177,7 @@ onMounted(async () => {
             </select>
 
             <UButton
-              v-if="selectedModelLoadedConnector"
+              v-if="selectedModelLoadedConnector && selectedModelLoadedConnector.capabilities?.ollama?.provider !== 'strata'"
               size="xs"
               color="neutral"
               variant="outline"
@@ -4697,13 +4709,13 @@ onMounted(async () => {
             Checking your authorized connectors and models…
           </p>
           <p v-else-if="connectorDiscoveryState === 'empty'" class="text-xs text-muted">
-            No devices are connected yet. Connect a machine running Ollama when you are ready to run local models, or browse workspaces, history, and settings in the meantime.
+            No devices are connected yet. Connect a machine running Ollama or Strata when you are ready to run local models, or browse workspaces, history, and settings in the meantime.
           </p>
           <p v-else-if="connectorDiscoveryState === 'offline'" class="text-xs text-muted">
             Your registered connectors are currently offline. Bring a machine online to chat, or review past conversations and settings.
           </p>
           <p v-else-if="connectorDiscoveryState === 'no_models' || projectFilteredModels.length === 0" class="text-xs text-muted">
-            No permitted Ollama models are currently available on your online connectors. Ensure Ollama is running with a model installed, or check project model allowlists.
+            No permitted models are currently available on your online connectors. Ensure Ollama or Strata is serving a model, or check project model allowlists.
           </p>
           <p v-else class="text-xs text-muted">
             Select an online Ollama connector and model above. Messages stream directly from your local machine, with optional MCP tools and private local storage.
@@ -4766,12 +4778,12 @@ onMounted(async () => {
           </div>
 
           <article
-            class="border space-y-2.5 transition-all"
+            class="border transition-all"
             :class="msg.role === 'user'
-              ? 'max-w-[88%] sm:max-w-[78%] rounded-2xl rounded-br-sm border-primary/30 bg-accented/40 px-4 py-2.5'
+                ? 'max-w-[88%] sm:max-w-[78%] space-y-2.5 rounded-2xl rounded-br-sm border-primary/30 bg-accented/40 px-4 py-2.5'
               : (streaming && msgIdx === messages.length - 1 && !msg.content)
-                ? 'w-fit max-w-full rounded-2xl rounded-bl-sm border-muted bg-elevated px-4 py-3'
-                : 'w-full rounded-2xl rounded-bl-sm border-muted bg-elevated p-4'"
+                ? 'w-fit max-w-full space-y-1 rounded-2xl rounded-bl-sm border-muted bg-elevated px-3 py-2'
+                : 'w-full space-y-2.5 rounded-2xl rounded-bl-sm border-muted bg-elevated p-4'"
           >
             <div
               v-if="msg.role !== 'user'"
@@ -5374,17 +5386,19 @@ onMounted(async () => {
         />
       </div>
 
-      <div class="flex-1 min-h-0 overflow-y-auto p-3 flex flex-col">
+      <div class="flex flex-1 min-h-0 flex-col p-3" :class="canvasTerminalVisible ? 'gap-2 overflow-hidden' : 'overflow-y-auto'">
         <textarea
           v-if="activeArtifact.kind !== 'url' && canvasMode === 'edit'"
           :value="activeArtifact.content"
           aria-label="Edit Live Canvas document"
-          class="w-full flex-1 min-h-[420px] rounded-lg border border-muted bg-default p-3 font-mono text-xs text-default resize-none focus:outline-none focus:border-primary"
+          class="w-full flex-1 rounded-lg border border-muted bg-default p-3 font-mono text-xs text-default resize-none focus:outline-none focus:border-primary"
+          :class="canvasTerminalVisible ? 'min-h-0' : 'min-h-[420px]'"
           @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value, true)"
         />
         <div
           v-else-if="activeArtifact.kind === 'code'"
-          class="rounded-xl border border-muted bg-default p-3 overflow-x-auto"
+          class="rounded-xl border border-muted bg-default p-3"
+          :class="canvasTerminalVisible ? 'flex-1 min-h-0 overflow-auto' : 'overflow-x-auto'"
         >
           <pre class="font-mono text-xs text-default whitespace-pre"><code>{{ activeArtifact.content }}</code></pre>
         </div>
@@ -5419,7 +5433,17 @@ onMounted(async () => {
             Some websites block embedded frames via <code class="font-mono">X-Frame-Options</code>. Use the external link icon above to open directly.
           </p>
         </div>
-        <CanvasSandboxOutput v-if="canvasRun && canvasRun.artifactId === activeArtifact.id" :run="canvasRun" @open-source="openCanvasRunSource" />
+        <div v-if="canvasTerminalVisible" class="h-[36%] min-h-[180px] max-h-[50%] shrink-0">
+          <CanvasSandboxOutput
+            docked
+            :draft="canvasTerminalDraft"
+            :run="!canvasTerminalDraft && canvasRun?.artifactId === activeArtifact.id ? canvasRun : undefined"
+            @confirm="confirmCanvasRun"
+            @cancel="canvasRunDraft = null"
+            @stop="stopCanvasRun"
+            @open-source="openCanvasRunSource"
+          />
+        </div>
       </div>
     </aside>
 
@@ -5432,7 +5456,7 @@ onMounted(async () => {
       @update:open="(v) => { if (!v) closeArtifactPanel() }"
     >
       <template #body>
-        <div class="h-full flex flex-col gap-3">
+        <div class="flex h-full min-h-0 flex-col gap-3" :class="canvasTerminalVisible ? 'overflow-hidden' : 'overflow-y-auto'">
           <div v-if="activeArtifact.kind !== 'url'" class="flex flex-wrap items-center gap-2">
             <UButton
               size="xs"
@@ -5472,12 +5496,14 @@ onMounted(async () => {
             v-if="activeArtifact.kind !== 'url' && canvasMode === 'edit'"
             :value="activeArtifact.content"
             aria-label="Edit Live Canvas document"
-            class="w-full flex-1 min-h-[55vh] rounded-lg border border-muted bg-default p-3 font-mono text-xs text-default resize-none focus:outline-none focus:border-primary"
+            class="w-full flex-1 rounded-lg border border-muted bg-default p-3 font-mono text-xs text-default resize-none focus:outline-none focus:border-primary"
+            :class="canvasTerminalVisible ? 'min-h-0' : 'min-h-[55vh]'"
             @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value, true)"
           />
           <div
             v-else-if="activeArtifact.kind === 'code'"
-            class="rounded-xl border border-muted bg-default p-3 overflow-x-auto"
+            class="rounded-xl border border-muted bg-default p-3"
+            :class="canvasTerminalVisible ? 'flex-1 min-h-0 overflow-auto' : 'overflow-x-auto'"
           >
             <pre class="font-mono text-xs text-default whitespace-pre"><code>{{ activeArtifact.content }}</code></pre>
           </div>
@@ -5507,25 +5533,20 @@ onMounted(async () => {
             :title="activeArtifact.title"
             class="w-full flex-1 min-h-[65vh] rounded-lg border border-muted bg-white"
           />
-          <CanvasSandboxOutput v-if="canvasRun && canvasRun.artifactId === activeArtifact.id" :run="canvasRun" @open-source="openCanvasRunSource" />
+          <div v-if="canvasTerminalVisible" class="h-[38%] min-h-[190px] shrink-0">
+            <CanvasSandboxOutput
+              docked
+              :draft="canvasTerminalDraft"
+              :run="!canvasTerminalDraft && canvasRun?.artifactId === activeArtifact.id ? canvasRun : undefined"
+              @confirm="confirmCanvasRun"
+              @cancel="canvasRunDraft = null"
+              @stop="stopCanvasRun"
+              @open-source="openCanvasRunSource"
+            />
+          </div>
         </div>
       </template>
     </USlideover>
-
-    <UModal v-model:open="canvasRunConfirmOpen" title="Run code in sandbox?" :ui="{ footer: 'justify-end' }">
-      <template #body>
-        <div v-if="canvasRunDraft" class="space-y-3 text-sm">
-          <p>Run the exact {{ canvasRunDraft.runtime === 'go' ? 'Go' : 'Python' }} code shown below on {{ sandboxExecConnectors.find(c => c.id === canvasRunDraft?.connectorId)?.device_name || canvasRunDraft.connectorId }}.</p>
-          <p class="font-mono text-xs">$ {{ canvasRunCommand.join(' ') }}{{ canvasRunDraft.runtime === 'python_uv' ? ' (via uv)' : '' }}</p>
-          <pre class="max-h-56 overflow-auto whitespace-pre-wrap break-all rounded bg-elevated p-3 font-mono text-xs">{{ canvasRunDraft.code }}</pre>
-          <p class="text-xs text-muted">This is one approved run. Network access and package installation are disabled.</p>
-        </div>
-      </template>
-      <template #footer="{ close }">
-        <UButton label="Cancel" color="neutral" variant="outline" @click="close" />
-        <UButton label="Run once" color="success" icon="i-lucide-play" @click="confirmCanvasRun" />
-      </template>
-    </UModal>
 
     <!-- Move Conversation to Another Project / Workspace Modal -->
     <UModal v-model:open="moveModalOpen" title="Move Chat to Another Project">

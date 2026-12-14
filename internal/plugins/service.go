@@ -419,11 +419,12 @@ func (s StoreService) HandleRemoteManage(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req struct {
-		Action       string `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
-		Slug         string `json:"slug"`
-		PluginID     string `json:"plugin_id"`
-		ConfigKind   string `json:"config_kind"` // web | files | opencode
-		YAMLManifest string `json:"yaml_manifest"`
+		Action             string `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
+		Slug               string `json:"slug"`
+		PluginID           string `json:"plugin_id"`
+		ConfigKind         string `json:"config_kind"` // web | files | opencode
+		YAMLManifest       string `json:"yaml_manifest"`
+		ApprovedLockSHA256 string `json:"approved_lock_sha256"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
@@ -431,10 +432,11 @@ func (s StoreService) HandleRemoteManage(w http.ResponseWriter, r *http.Request)
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	wireReq := RemoteManageRequest{
-		Action:       action,
-		ID:           strings.TrimSpace(req.PluginID),
-		ConfigKind:   strings.ToLower(strings.TrimSpace(req.ConfigKind)),
-		YAMLManifest: req.YAMLManifest,
+		Action:             action,
+		ID:                 strings.TrimSpace(req.PluginID),
+		ConfigKind:         strings.ToLower(strings.TrimSpace(req.ConfigKind)),
+		YAMLManifest:       req.YAMLManifest,
+		ApprovedLockSHA256: strings.TrimSpace(req.ApprovedLockSHA256),
 	}
 	if wireReq.ID == "" {
 		wireReq.ID = strings.TrimSpace(req.Slug)
@@ -462,7 +464,7 @@ func (s StoreService) HandleRemoteManage(w http.ResponseWriter, r *http.Request)
 	}
 
 	var storeItem StorePlugin
-	if action == "install" {
+	if action == "install" || action == "preview_install" {
 		sp, err := s.Store.GetBySlug(r.Context(), req.Slug)
 		if err != nil {
 			writePluginJSON(w, http.StatusNotFound, map[string]string{"error": "store plugin not found"})
@@ -473,6 +475,15 @@ func (s StoreService) HandleRemoteManage(w http.ResponseWriter, r *http.Request)
 		wireReq.YAMLManifest = sp.YAMLManifest
 		wireReq.ExpectedSHA256 = sp.ManifestSHA256
 		wireReq.WidgetPackages = sp.WidgetPackages
+		wireReq.Origin = "store:" + sp.Slug
+		wireReq.Trust = sp.TrustTier
+		if parsed, err := ParseYAML(sp.YAMLManifest); err == nil && parsed.ComponentContractVersion == 1 {
+			wireReq.ComponentBundles, err = s.Store.ComponentDependencyBundles(r.Context(), parsed)
+			if err != nil {
+				writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		}
 	}
 
 	wireBody, err := json.Marshal(wireReq)
@@ -538,13 +549,15 @@ func (s StoreService) HandleRemoteManage(w http.ResponseWriter, r *http.Request)
 	}
 
 	writePluginJSON(w, http.StatusOK, map[string]any{
-		"ok":            true,
-		"action":        action,
-		"plugin_id":     manageResp.PluginID,
-		"config_kind":   manageResp.ConfigKind,
-		"config_name":   manageResp.ConfigName,
-		"yaml_manifest": manageResp.YAMLManifest,
-		"installed":     manageResp.Installed,
-		"install_count": storeItem.InstallCount,
+		"ok":                true,
+		"action":            action,
+		"plugin_id":         manageResp.PluginID,
+		"config_kind":       manageResp.ConfigKind,
+		"config_name":       manageResp.ConfigName,
+		"yaml_manifest":     manageResp.YAMLManifest,
+		"installed":         manageResp.Installed,
+		"install_count":     storeItem.InstallCount,
+		"component_preview": manageResp.ComponentPreview,
+		"component_lock":    manageResp.ComponentLock,
 	})
 }

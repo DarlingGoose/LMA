@@ -161,10 +161,14 @@ func TestToolOutputUsesRemainingInlineBudget(t *testing.T) {
 func TestToolResultOriginFollowsSelectedDeviceAndPersists(t *testing.T) {
 	origin := toolResultOriginForCall(allowedToolSpec{
 		ConnectorID: "default", ServerID: "cider", ToolName: "search_songs",
+		OutputSchema:  json.RawMessage(`{"type":"object"}`),
 		DeviceTargets: map[string]string{"studio": "studio-connector"},
 	}, map[string]any{"device": "Studio"})
 	if origin.ConnectorID != "studio-connector" {
 		t.Fatalf("wrong device origin: %+v", origin)
+	}
+	if len(origin.OutputSchema) != 0 {
+		t.Fatal("stored output schema from a different device")
 	}
 	dir := t.TempDir()
 	store, err := datastore.OpenLocalStore(dir, nil)

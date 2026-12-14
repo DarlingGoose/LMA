@@ -7,19 +7,25 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/lma/internal/connector"
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/plugins"
+	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
 )
 
@@ -28,20 +34,81 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	secret := strings.Repeat("w", 48)
 	peer := strings.Repeat("q", 48)
 	pod, url := startModelsPod(t, dsn, "widget-pod", secret, peer, nil)
-	_, connectorID, token, cookies := registerUserAndDevice(t, pod, url, "widget_owner", "WidgetPass!2026")
+	ownerUserID, connectorID, token, cookies := registerUserAndDevice(t, pod, url, "widget_owner", "WidgetPass!2026")
 	_, _, _, otherCookies := registerUserAndDevice(t, pod, url, "widget_other", "WidgetOtherPass!2026")
+	resourceCatalog := filepath.Join(t.TempDir(), "resource-catalog.json")
+	if err := os.WriteFile(resourceCatalog, []byte(`{"items":[{"id":"one","url":"https://assets.example.com/one.png"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	fixture := plugins.Plugin{
 		Version: 1, ID: "widget-fixture", Name: "Widget fixture", Kind: "command", Enabled: true,
 		Tools: []plugins.CommandToolSpec{
 			{Name: "choices", Description: "Read choices", Command: "/bin/echo", Args: []string{`{"items":[{"id":"one","name":"One"}]}`}, ReadOnly: true},
+			{Name: "search", Description: "Read sample search", Command: "/bin/echo", Args: []string{`{"query":"{{query}}"}`}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"query": {Type: "string", Required: true, MaxLength: 20}}},
+			{Name: "summary", Description: "Read sample summary", Command: "/bin/echo", Args: []string{"{{query}}"}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"query": {Type: "string", Required: true, MaxLength: 20}}},
 			{Name: "choose", Description: "Choose one", Command: "/bin/echo", Args: []string{"{{output}}"}, Parameters: map[string]plugins.ParamSpec{"output": {Type: "string", Required: true, Enum: []string{"one"}}}},
+			{Name: "inspect", Description: "Inspect one", Command: "/bin/echo", Args: []string{"{{item_id}}", "{{item_name}}"}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"item_id": {Type: "string", Required: true}, "item_name": {Type: "string", Required: true}}},
+			{Name: "resource_catalog", Description: "Read resource catalog", Command: "/bin/cat", Args: []string{resourceCatalog}, ReadOnly: true},
 		},
 		Widgets: []plugins.WidgetDefinition{{
 			ID: "picker", Name: "Picker", Revision: 1,
 			Sources: []plugins.WidgetSource{{ID: "choices", Tool: "choices", Decoder: "json", Refresh: "polling", IntervalSeconds: 2}},
 			Actions: []plugins.WidgetAction{{ID: "choose", Tool: "choose", Confirm: true, Arguments: map[string]any{"output": "$event.value"}}},
 			Root:    plugins.WidgetNode{Type: "select", ActionID: "choose", Options: "$sources.choices.items", OptionLabel: "name", OptionValue: "id"},
+		}, {
+			ID: "search", Name: "Search", Revision: 1,
+			State: map[string]plugins.ParamSpec{"query": {Type: "string", MaxLength: 20}},
+			Sources: []plugins.WidgetSource{
+				{ID: "results", Tool: "search", Decoder: "json", Arguments: map[string]any{"query": "$state.query"}, When: "$state.query"},
+				{ID: "summary", Tool: "summary", Decoder: "text", Arguments: map[string]any{"query": "$sources.results.query"}, When: "$state.query"},
+			},
+			Root: plugins.WidgetNode{Type: "column", Children: []plugins.WidgetNode{{Type: "input", ID: "query", Label: "Search"}, {Type: "text", Value: "$sources.summary"}}},
+		}, {
+			ID: "collection", Name: "Collection", Revision: 1,
+			Sources: []plugins.WidgetSource{{ID: "choices", Tool: "choices", Decoder: "json"}},
+			Actions: []plugins.WidgetAction{{ID: "open", Tool: "inspect", Arguments: map[string]any{"item_id": "$event.value", "item_name": "$item.name"}}},
+			Root:    plugins.WidgetNode{Type: "list", Items: "$sources.choices.items", ItemKey: "id", ActionID: "open"},
+		}, {
+			ID: "resources", Name: "Resources", Revision: 1,
+			Sources:   []plugins.WidgetSource{{ID: "catalog", Tool: "resource_catalog", Decoder: "json"}},
+			Resources: []plugins.WidgetResource{{ID: "cover", Origin: "https://assets.example.com", Source: "catalog", Path: "items", ItemKey: "id", URLField: "url", MIMETypes: []string{"image/png"}}},
+			Actions: []plugins.WidgetAction{
+				{ID: "open", Tool: "inspect", Arguments: map[string]any{"item_id": "$event.value", "item_name": "$item.url"}},
+				{ID: "download", Kind: "download", Target: "cover", Value: "$item.id"},
+			},
+			Root: plugins.WidgetNode{Type: "list", Items: "$sources.catalog.items", ItemKey: "id", ActionID: "open", Children: []plugins.WidgetNode{{Type: "image", ResourceID: "cover", Value: "$item.id"}}},
+		}},
+	}
+	var upstreamEvents atomic.Int64
+	largeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sample" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"value":1}`))
+			return
+		}
+		if r.URL.Path == "/events" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "id: %d\nevent: sample\ndata: {\"value\":2}\n\n", upstreamEvents.Add(1))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		items := make([]map[string]string, 2500)
+		for i := range items {
+			items[i] = map[string]string{"id": fmt.Sprintf("item-%04d", i), "name": "Example"}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+	}))
+	defer largeServer.Close()
+	largeFixture := plugins.Plugin{
+		Version: 1, ID: "large-fixture", Name: "Large HTTP fixture", Kind: "http", Enabled: true, BaseURL: largeServer.URL,
+		Tools: []plugins.CommandToolSpec{{Name: "large", Description: "Read a large catalog", Method: "GET", Path: "/items", ReadOnly: true}, {Name: "sample", Description: "Read event sample", Method: "GET", Path: "/sample", ReadOnly: true}},
+		Widgets: []plugins.WidgetDefinition{{ID: "catalog", Name: "Large catalog", Revision: 1,
+			Sources: []plugins.WidgetSource{{ID: "items", Tool: "large", Decoder: "json"}},
+			Root:    plugins.WidgetNode{Type: "list", Items: "$sources.items.items", Children: []plugins.WidgetNode{{Type: "text", Value: "$item.name"}}},
+		}, {ID: "live", Name: "Live", Revision: 1,
+			Sources: []plugins.WidgetSource{{ID: "sample", Tool: "sample", Decoder: "json", Refresh: "event", IntervalSeconds: 2, Event: &plugins.WidgetEvent{Version: 1, Adapter: "http_sse", Path: "/events", Types: []string{"sample"}}, OutputSchema: map[string]any{"type": "object", "required": []string{"value"}, "properties": map[string]any{"value": map[string]any{"type": "number"}}}}},
+			Root:    plugins.WidgetNode{Type: "statistic", Value: "$sources.sample.value"},
 		}},
 	}
 	packageAsset := []byte("<div>Packaged player</div><script>window.LMAWidget.getParameters()</script>")
@@ -57,6 +124,9 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := plugins.SaveFile(filepath.Join(pluginDir, fixture.ID+".yaml"), fixture); err != nil {
+		t.Fatal(err)
+	}
+	if err := plugins.SaveFile(filepath.Join(pluginDir, largeFixture.ID+".yaml"), largeFixture); err != nil {
 		t.Fatal(err)
 	}
 	routeMarker := filepath.Join(t.TempDir(), "routed")
@@ -78,7 +148,7 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	connected := make(chan int64, 1)
 	agent, err := connector.NewAgent(connector.AgentConfig{
 		ServerURL: url, ConnectorID: connectorID, Token: token, DeviceName: "widget-fixture-device",
-		PluginRunner: plugins.NewCommandRunner([]plugins.Plugin{fixture, audioFixture}, nil), PluginsDir: pluginDir,
+		PluginRunner: plugins.NewCommandRunner([]plugins.Plugin{fixture, audioFixture, largeFixture}, nil), PluginsDir: pluginDir,
 		HeartbeatInterval: 200 * time.Millisecond, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		OnConnected: func(g int64) { connected <- g },
 	})
@@ -126,6 +196,227 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	if status != http.StatusOK || !bytes.Contains(body, []byte(`"id":"one"`)) {
 		t.Fatalf("snapshot: %d %s", status, body)
 	}
+	eventBase := "/v1/widgets/" + connectorID + "/large-fixture/live"
+	status, body = request(http.MethodPost, eventBase+"/sources/sample/subscriptions", cookies, map[string]any{"revision": 1})
+	var eventSubscription struct {
+		ID string `json:"subscription_id"`
+	}
+	if status != http.StatusCreated || json.Unmarshal(body, &eventSubscription) != nil || eventSubscription.ID == "" {
+		t.Fatalf("event subscribe: %d %s", status, body)
+	}
+	eventDeadline := time.Now().Add(8 * time.Second)
+	for upstreamEvents.Load() < 2 && time.Now().Before(eventDeadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if upstreamEvents.Load() < 2 {
+		t.Fatalf("API-to-connector SSE stream did not reconnect, opens = %d", upstreamEvents.Load())
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/subscriptions/"+eventSubscription.ID, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"value":2`)) {
+		t.Fatalf("API-to-connector event was not published: %d %s", status, body)
+	}
+	status, _ = request(http.MethodDelete, "/v1/widgets/subscriptions/"+eventSubscription.ID, cookies, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("event cancellation status = %d", status)
+	}
+	jobInput := map[string]any{"connector_id": connectorID, "plugin_id": "widget-fixture", "widget_id": "picker", "source_id": "choices", "revision": 1, "interval_seconds": 60}
+	status, body = request(http.MethodGet, "/v1/widgets/background-jobs", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"items":[]`)) {
+		t.Fatalf("background jobs must start empty: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, "/v1/widgets/background-jobs", otherCookies, jobInput)
+	if status != http.StatusNotFound {
+		t.Fatalf("other owner background job status = %d", status)
+	}
+	jobInput["interval_seconds"] = 1
+	status, _ = request(http.MethodPost, "/v1/widgets/background-jobs", cookies, jobInput)
+	if status != http.StatusBadRequest {
+		t.Fatalf("short background interval status = %d", status)
+	}
+	jobInput["interval_seconds"] = 60
+	status, body = request(http.MethodPost, "/v1/widgets/background-jobs", cookies, jobInput)
+	var createdJob struct {
+		ID string `json:"id"`
+	}
+	if status != http.StatusCreated || json.Unmarshal(body, &createdJob) != nil || createdJob.ID == "" {
+		t.Fatalf("create background job: %d %s", status, body)
+	}
+	status, _ = request(http.MethodDelete, "/v1/widgets/background-jobs/"+createdJob.ID, otherCookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("other owner cancel status = %d", status)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET next_run_at=?,lease_token=?,lease_until=? WHERE job_id=?`, time.Now().UTC().Add(-time.Second), uuid.NewString(), time.Now().UTC().Add(time.Minute), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	(&widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: pod.MCP}).runOneBackgroundJob(context.Background())
+	var stillPending string
+	if err := pod.DB.QueryRow(`SELECT status FROM lma_widget_background_jobs WHERE job_id=?`, createdJob.ID).Scan(&stillPending); err != nil || stillPending != "pending" {
+		t.Fatalf("active lease was stolen: %q %v", stillPending, err)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET next_run_at=? WHERE job_id=?`, time.Now().UTC().Add(-time.Second), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET lease_until=? WHERE job_id=?`, time.Now().UTC().Add(-time.Second), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	(&widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: pod.MCP}).runOneBackgroundJob(context.Background())
+	var jobStatus string
+	if err := pod.DB.QueryRow(`SELECT status FROM lma_widget_background_jobs WHERE job_id=?`, createdJob.ID).Scan(&jobStatus); err != nil || jobStatus != "ok" {
+		t.Fatalf("background execution status = %q, err = %v", jobStatus, err)
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/background-notifications", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"items":[]`)) {
+		t.Fatalf("first sample should be baseline: %d %s", status, body)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET result_hash=?,next_run_at=? WHERE job_id=?`, strings.Repeat("0", 64), time.Now().UTC().Add(-time.Second), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	(&widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: pod.MCP}).runOneBackgroundJob(context.Background())
+	status, body = request(http.MethodGet, "/v1/widgets/background-notifications", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"kind":"changed"`)) {
+		t.Fatalf("missing changed notification: %d %s", status, body)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET source_id='missing',next_run_at=? WHERE job_id=?`, time.Now().UTC().Add(-time.Second), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	(&widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: pod.MCP}).runOneBackgroundJob(context.Background())
+	var enabled bool
+	if err := pod.DB.QueryRow(`SELECT status,enabled FROM lma_widget_background_jobs WHERE job_id=?`, createdJob.ID).Scan(&jobStatus, &enabled); err != nil || jobStatus != "revoked" || enabled {
+		t.Fatalf("revoked job remains enabled: %q %v %v", jobStatus, enabled, err)
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/background-notifications", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"kind":"revoked"`)) {
+		t.Fatalf("missing revoked notification: %d %s", status, body)
+	}
+	status, _ = request(http.MethodDelete, "/v1/widgets/background-jobs/"+createdJob.ID, cookies, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("cancel background job status = %d", status)
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/background-jobs", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"items":[]`)) {
+		t.Fatalf("cancelled background job remains: %d %s", status, body)
+	}
+	jobIDs := make([]string, 0, 8)
+	for i := 0; i < 8; i++ {
+		status, body = request(http.MethodPost, "/v1/widgets/background-jobs", cookies, jobInput)
+		if status != http.StatusCreated || json.Unmarshal(body, &createdJob) != nil {
+			t.Fatalf("quota slot %d: %d %s", i, status, body)
+		}
+		jobIDs = append(jobIDs, createdJob.ID)
+	}
+	status, _ = request(http.MethodPost, "/v1/widgets/background-jobs", cookies, jobInput)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("ninth background job status = %d", status)
+	}
+	for _, id := range jobIDs {
+		status, _ = request(http.MethodDelete, "/v1/widgets/background-jobs/"+id, cookies, nil)
+		if status != http.StatusNoContent {
+			t.Fatalf("quota job cancellation status = %d", status)
+		}
+	}
+	collectionBase := "/v1/widgets/" + connectorID + "/widget-fixture/collection"
+	status, body = request(http.MethodPost, collectionBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusOK {
+		t.Fatalf("collection selection: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, collectionBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "forged"})
+	if status != http.StatusBadRequest {
+		t.Fatalf("forged collection selection status = %d", status)
+	}
+	resourceBase := "/v1/widgets/" + connectorID + "/widget-fixture/resources"
+	status, _ = request(http.MethodPost, resourceBase+"/actions/download/invoke", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusBadRequest {
+		t.Fatalf("local action invoked through tool endpoint status = %d", status)
+	}
+	status, body = request(http.MethodPost, resourceBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusOK {
+		t.Fatalf("fresh resource item action: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, resourceBase+"/resources/cover", cookies, map[string]any{"revision": 1, "event": "forged"})
+	if status != http.StatusNotFound {
+		t.Fatalf("forged resource item status = %d", status)
+	}
+	status, _ = request(http.MethodPost, resourceBase+"/resources/cover", otherCookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusNotFound {
+		t.Fatalf("unauthorized resource status = %d", status)
+	}
+	if err := os.WriteFile(resourceCatalog, []byte(`{"items":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = request(http.MethodPost, resourceBase+"/resources/cover", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusNotFound {
+		t.Fatalf("revoked resource item status = %d", status)
+	}
+	status, _ = request(http.MethodPost, resourceBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusBadRequest {
+		t.Fatalf("stale selection action status = %d", status)
+	}
+	searchBase := "/v1/widgets/" + connectorID + "/widget-fixture/search"
+	status, body = request(http.MethodPost, searchBase+"/sources/summary/snapshot", cookies, map[string]any{"revision": 1})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"status":"empty"`)) {
+		t.Fatalf("conditional empty source: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, searchBase+"/sources/summary/snapshot", cookies, map[string]any{"revision": 1, "state": map[string]any{"query": "song"}})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"data":"song"`)) {
+		t.Fatalf("reactive dependency snapshot: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, searchBase+"/sources/summary/snapshot", otherCookies, map[string]any{"revision": 1, "state": map[string]any{"query": "song"}})
+	if status != http.StatusNotFound {
+		t.Fatalf("other user reactive snapshot status = %d", status)
+	}
+	catalogBase := "/v1/widgets/" + connectorID + "/large-fixture/catalog"
+	status, body = request(http.MethodPost, catalogBase+"/sources/items/snapshot", cookies, widgetReq)
+	var largeSnapshot struct {
+		Data struct {
+			Items []any `json:"items"`
+		} `json:"data"`
+		Artifact struct {
+			ID               string `json:"id"`
+			TotalBytes       int    `json:"total_bytes"`
+			PreviewTruncated bool   `json:"preview_truncated"`
+		} `json:"artifact"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &largeSnapshot) != nil || largeSnapshot.Artifact.ID == "" || largeSnapshot.Artifact.TotalBytes < 32<<10 || !largeSnapshot.Artifact.PreviewTruncated || len(largeSnapshot.Data.Items) == 0 || len(largeSnapshot.Data.Items) > 20 {
+		t.Fatalf("large snapshot artifact: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, catalogBase+"/sources/items/snapshot", cookies, widgetReq)
+	var repeated struct {
+		Artifact struct {
+			ID string `json:"id"`
+		} `json:"artifact"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &repeated) != nil || repeated.Artifact.ID != largeSnapshot.Artifact.ID {
+		t.Fatalf("identical widget result duplicated artifact: %d %s", status, body)
+	}
+	artifactPath := catalogBase + "/sources/items/artifacts/" + largeSnapshot.Artifact.ID + "?revision=1"
+	status, body = request(http.MethodGet, artifactPath+"&view=page&limit=4096", cookies, nil)
+	var firstPage struct {
+		Content    string `json:"content"`
+		NextOffset int    `json:"next_offset"`
+		HasMore    bool   `json:"has_more"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &firstPage) != nil || !firstPage.HasMore || !strings.Contains(firstPage.Content, "item-0000") || !bytes.Contains(body, []byte(`"truncated":true`)) || !bytes.Contains(body, []byte(`"connector_id":"`+connectorID+`"`)) {
+		t.Fatalf("artifact first page: %d %s", status, body)
+	}
+	status, body = request(http.MethodGet, artifactPath+"&view=page&offset="+strconv.Itoa(firstPage.NextOffset), cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"projection":"page"`)) {
+		t.Fatalf("artifact next page: %d %s", status, body)
+	}
+	status, _ = request(http.MethodGet, artifactPath, otherCookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("other user artifact status = %d", status)
+	}
+	status, _ = request(http.MethodGet, catalogBase+"/sources/items/artifacts/"+largeSnapshot.Artifact.ID+"?revision=2", cookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("stale artifact revision status = %d", status)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_artifacts SET expires_at=? WHERE id=?`, time.Now().UTC().Add(-time.Second), largeSnapshot.Artifact.ID); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = request(http.MethodGet, artifactPath, cookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("expired artifact status = %d", status)
+	}
 	assetPath := base + "/assets/" + packageDigest + "?revision=1"
 	status, body = request(http.MethodGet, assetPath, cookies, nil)
 	if status != http.StatusOK || !bytes.Equal(body, packageAsset) {
@@ -160,11 +451,142 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 		t.Fatalf("projects: %d %s", status, body)
 	}
 	projectID := projects.Projects[0].ID
+	backend, mode, _, err := pod.DataStore.ResolveBackend(context.Background(), ownerUserID, projectID)
+	if err != nil || mode != datastore.ModeHosted {
+		t.Fatalf("hosted artifact backend: %s %v", mode, err)
+	}
+	conversation, err := backend.CreateConversation(context.Background(), datastore.Conversation{ProjectID: projectID, OwnerUserID: ownerUserID, Title: "Artifact inspect fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolOutputs, ok := backend.(datastore.ToolOutputArtifacts)
+	if !ok {
+		t.Fatal("hosted tool output store unavailable")
+	}
+	chatArtifact, err := toolOutputs.SaveToolOutput(context.Background(), datastore.ToolOutputArtifact{ProjectID: projectID, ConversationID: conversation.ID, CallID: "large-call", Status: "finished", Content: `{"items":[{"id":"exact-0001"}]}`, ExpiresAt: func() *time.Time { expiry := time.Now().UTC().Add(time.Hour); return &expiry }()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatArtifactPath := "/v1/chat/conversations/" + conversation.ID + "/tool-outputs/" + chatArtifact.ID + "?project_id=" + projectID
+	status, body = request(http.MethodGet, chatArtifactPath+"&view=inspect", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"projection":"ui"`)) || !bytes.Contains(body, []byte(`"artifact_id":"`+chatArtifact.ID+`"`)) {
+		t.Fatalf("browser inspect: %d %s", status, body)
+	}
+	status, body = request(http.MethodGet, chatArtifactPath+"&view=page&limit=16", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"has_more":true`)) {
+		t.Fatalf("browser page: %d %s", status, body)
+	}
+	status, _ = request(http.MethodGet, chatArtifactPath+"&view=inspect", otherCookies, nil)
+	if status != http.StatusNotFound && status != http.StatusForbidden {
+		t.Fatalf("cross-user browser inspect status = %d", status)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_chat_tool_outputs SET expires_at=? WHERE id=?`, time.Now().UTC().Add(-time.Second), chatArtifact.ID); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = request(http.MethodGet, chatArtifactPath+"&view=inspect", cookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("expired hosted artifact status = %d", status)
+	}
 	block := datastore.WidgetBlock{InstanceID: uuid.NewString(), ConnectorID: connectorID, PluginID: "widget-fixture", WidgetID: "picker", Revision: 1, Mode: "live", Label: "Picker"}
-	layout := dashboardPayload{ProjectID: projectID, Widgets: []dashboardWidget{{Block: block, Size: "normal"}}}
+	searchBlock := datastore.WidgetBlock{InstanceID: uuid.NewString(), ConnectorID: connectorID, PluginID: "widget-fixture", WidgetID: "search", Revision: 1, Mode: "live", Label: "Search"}
+	collectionBlock := datastore.WidgetBlock{InstanceID: uuid.NewString(), ConnectorID: connectorID, PluginID: "widget-fixture", WidgetID: "collection", Revision: 1, Mode: "live", Label: "Collection"}
+	layout := dashboardPayload{ProjectID: projectID, Widgets: []dashboardWidget{{Block: block, Size: "normal"}, {Block: searchBlock, Size: "normal"}, {Block: collectionBlock, Size: "normal"}}}
 	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
 	if status != http.StatusOK {
 		t.Fatalf("save dashboard: %d %s", status, body)
+	}
+	instancePath := "/v1/widget-instances/" + searchBlock.InstanceID
+	status, body = request(http.MethodGet, instancePath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"state_version":1`)) || !bytes.Contains(body, []byte(`"state_schema"`)) {
+		t.Fatalf("inspect saved widget instance: %d %s", status, body)
+	}
+	status, _ = request(http.MethodGet, instancePath, otherCookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("other user widget instance status = %d", status)
+	}
+	status, body = request(http.MethodGet, "/v1/widget-instances?limit=6", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(searchBlock.InstanceID)) {
+		t.Fatalf("discover instances: %d %s", status, body)
+	}
+	stateKey := uuid.NewString()
+	stateChange := map[string]any{"expected_version": 1, "idempotency_key": stateKey, "state": map[string]any{"query": "music"}}
+	status, body = request(http.MethodPost, instancePath+"/state", cookies, stateChange)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"state_version":2`)) {
+		t.Fatalf("set instance state: %d %s", status, body)
+	}
+	status, replay := request(http.MethodPost, instancePath+"/state", cookies, stateChange)
+	if status != http.StatusOK || !bytes.Equal(body, replay) {
+		t.Fatalf("idempotent state replay: %d %s", status, replay)
+	}
+	stateChange["state"] = map[string]any{"query": "different"}
+	status, _ = request(http.MethodPost, instancePath+"/state", cookies, stateChange)
+	if status != http.StatusConflict {
+		t.Fatalf("idempotency key reused for different state status = %d", status)
+	}
+	stateChange["state"] = map[string]any{"query": "music"}
+	stateChange["idempotency_key"] = uuid.NewString()
+	status, _ = request(http.MethodPost, instancePath+"/state", cookies, stateChange)
+	if status != http.StatusConflict {
+		t.Fatalf("concurrent state conflict status = %d", status)
+	}
+	status, body = request(http.MethodGet, instancePath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"query":"music"`)) {
+		t.Fatalf("state after reload: %d %s", status, body)
+	}
+	status, body = request(http.MethodGet, instancePath+"/sources/results", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"music"`)) {
+		t.Fatalf("source uses saved state: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, instancePath+"/refresh", cookies, map[string]any{"expected_version": 2, "idempotency_key": uuid.NewString(), "source_id": "results"})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"state_version":3`)) || !bytes.Contains(body, []byte(`"music"`)) {
+		t.Fatalf("instance refresh: %d %s", status, body)
+	}
+	agentAudited := false
+	agentRuntime := &widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: mcp.Service{SessionUser: func(*http.Request) (*session.UserSessionData, error) {
+		return &session.UserSessionData{UserID: ownerUserID}, nil
+	}, OnAudit: func(_ context.Context, _ string, action, _, _, outcome string, detail map[string]any) {
+		if action == "widget.instance.state" && outcome == "allowed" && detail["actor"] == "agent" {
+			agentAudited = true
+		}
+	}}}
+	agentRequest := httptest.NewRequest(http.MethodPost, "/v1/chat", nil)
+	agentList, err := agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "list_instances", map[string]any{"limit": float64(6)}, []string{"widget-fixture"})
+	if err != nil || !strings.Contains(agentList, searchBlock.InstanceID) {
+		t.Fatalf("agent instance discovery: %s %v", agentList, err)
+	}
+	agentInspect, err := agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "use_instance", map[string]any{"instance_id": searchBlock.InstanceID, "operation": "inspect"}, []string{"widget-fixture"})
+	if err != nil || !strings.Contains(agentInspect, `"controls"`) || strings.Contains(agentInspect, `"tree"`) {
+		t.Fatalf("compact agent inspection: %s %v", agentInspect, err)
+	}
+	agentState, err := agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "use_instance", map[string]any{"instance_id": searchBlock.InstanceID, "operation": "state", "expected_version": float64(3), "idempotency_key": uuid.NewString(), "state": map[string]any{"query": "agent"}}, []string{"widget-fixture"})
+	if err != nil || !strings.Contains(agentState, `"state_version":4`) {
+		t.Fatalf("agent state change: %s %v", agentState, err)
+	}
+	if !agentAudited {
+		t.Fatal("agent widget state change lacked actor attribution")
+	}
+	status, body = request(http.MethodGet, instancePath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"query":"agent"`)) {
+		t.Fatalf("human did not see agent state: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, instancePath+"/state", cookies, map[string]any{"expected_version": 4, "idempotency_key": uuid.NewString(), "state": map[string]any{"query": "human"}})
+	if status != http.StatusOK {
+		t.Fatalf("human handoff state: %d %s", status, body)
+	}
+	agentInspect, err = agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "use_instance", map[string]any{"instance_id": searchBlock.InstanceID, "operation": "inspect"}, []string{"widget-fixture"})
+	if err != nil || !strings.Contains(agentInspect, `"query":"human"`) {
+		t.Fatalf("agent did not see human state: %s %v", agentInspect, err)
+	}
+	if _, err = agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "use_instance", map[string]any{"instance_id": searchBlock.InstanceID, "operation": "inspect"}, []string{"other-plugin"}); err == nil {
+		t.Fatal("agent bypassed plugin allowlist")
+	}
+	status, _ = request(http.MethodPost, "/v1/widget-instances/"+block.InstanceID+"/actions/choose", cookies, map[string]any{"expected_version": 1, "idempotency_key": uuid.NewString(), "event": "one"})
+	if status != http.StatusForbidden {
+		t.Fatalf("agent self-approval status = %d", status)
+	}
+	status, body = request(http.MethodPost, "/v1/widget-instances/"+collectionBlock.InstanceID+"/actions/open", cookies, map[string]any{"expected_version": 1, "idempotency_key": uuid.NewString(), "event": "one"})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"state_version":2`)) {
+		t.Fatalf("instance action: %d %s", status, body)
 	}
 	status, body = request(http.MethodGet, "/v1/widgets/dashboard?project_id="+projectID, cookies, nil)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(block.InstanceID)) {
@@ -251,6 +673,15 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
 	if status != http.StatusOK || bytes.Contains(body, []byte("forged")) || !bytes.Contains(body, []byte(`"id":"one"`)) {
 		t.Fatalf("trusted dashboard snapshot: %d %s", status, body)
+	}
+	snapshotPath := "/v1/widget-instances/" + snapshotBlock.InstanceID
+	status, body = request(http.MethodGet, snapshotPath+"/sources/choices", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"id":"one"`)) {
+		t.Fatalf("read saved instance snapshot: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, snapshotPath+"/state", cookies, map[string]any{"expected_version": 1, "idempotency_key": uuid.NewString(), "state": map[string]any{}})
+	if status != http.StatusConflict {
+		t.Fatalf("mutate saved snapshot status = %d", status)
 	}
 	status, body = request(http.MethodPost, base+"/actions/forged/invoke", cookies, widgetReq)
 	if status != http.StatusNotFound {
@@ -359,5 +790,26 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, body = request(http.MethodGet, "/v1/mcp/audit", cookies, nil)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(`"origin":"widget:widget-fixture/picker/action/choose"`)) {
 		t.Fatalf("widget audit origin: %d %s", status, body)
+	}
+	layout.Widgets = layout.Widgets[1:]
+	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
+	if status != http.StatusOK {
+		t.Fatalf("remove dashboard instance: %d %s", status, body)
+	}
+	status, _ = request(http.MethodGet, "/v1/widget-instances/"+block.InstanceID, cookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("removed instance still available: %d", status)
+	}
+	cancel()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, body = request(http.MethodPost, searchBase+"/sources/summary/snapshot", cookies, map[string]any{"revision": 1, "state": map[string]any{"query": "song"}})
+		if status == http.StatusServiceUnavailable {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("offline reactive snapshot: %d %s", status, body)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

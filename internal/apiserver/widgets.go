@@ -3,6 +3,7 @@ package apiserver
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,15 +28,21 @@ import (
 // owner-visible catalog. Execution is forwarded into the existing MCP HTTP
 // handlers so grants, approval consumption, rate limits and audit stay intact.
 type widgetRuntime struct {
-	connectors tunnel.Store
-	mcp        mcp.Service
-	sequence   atomic.Uint64
-	mu         sync.Mutex
-	groups     map[string]*widgetPollGroup
-	subs       map[string]*widgetSubscription
-	pollSlots  chan struct{}
-	provider   widgetSourceProvider
+	db            *sql.DB
+	connectors    tunnel.Store
+	mcp           mcp.Service
+	sequence      atomic.Uint64
+	mu            sync.Mutex
+	groups        map[string]*widgetPollGroup
+	subs          map[string]*widgetSubscription
+	pollSlots     chan struct{}
+	provider      widgetSourceProvider
+	resourceCache map[string]widgetResourceCacheEntry
+	actionGuards  map[widgetActionGuardKey]widgetActionGuard
 }
+
+type widgetActionGuardKey struct{ pluginID, toolName string }
+type widgetActionGuard func(*http.Request, string, map[string]any) error
 
 type widgetRequest struct {
 	Revision   int            `json:"revision"`
@@ -44,6 +51,7 @@ type widgetRequest struct {
 	Event      any            `json:"event,omitempty"`
 	ApprovalID string         `json:"approval_id,omitempty"`
 	Sources    map[string]any `json:"-"`
+	Item       map[string]any `json:"-"`
 }
 
 func widgetError(w http.ResponseWriter, status int, message string) {
@@ -110,7 +118,56 @@ func normalizeWidgetRequest(w http.ResponseWriter, definition plugins.WidgetDefi
 		return false
 	}
 	req.Parameters = params
+	state, err := plugins.ValidateWidgetState(definition, req.State)
+	if err != nil {
+		widgetError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	req.State = state
 	return true
+}
+
+type widgetDepthKey struct{}
+type widgetBudgetKey struct{}
+
+func (s *widgetRuntime) hydrateSourceDependencies(r *http.Request, req *widgetRequest, source plugins.WidgetSource) error {
+	names := map[string]struct{}{}
+	collectActionSources(source.Arguments, names)
+	collectActionSources(source.When, names)
+	if len(names) == 0 {
+		return nil
+	}
+	if len(names) > 2 {
+		return errors.New("source dependency limit exceeded")
+	}
+	req.Sources = make(map[string]any, len(names))
+	for name := range names {
+		vars := make(map[string]string)
+		for key, value := range mux.Vars(r) {
+			vars[key] = value
+		}
+		vars["sourceId"] = name
+		encoded, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		check := r.Clone(r.Context())
+		check.Body = io.NopCloser(bytes.NewReader(encoded))
+		check = mux.SetURLVars(check, vars)
+		w := httptest.NewRecorder()
+		s.HandleSnapshot(w, check)
+		if w.Code != http.StatusOK {
+			return fmt.Errorf("source dependency %q is unavailable", name)
+		}
+		var envelope struct {
+			Data any `json:"data"`
+		}
+		if json.Unmarshal(w.Body.Bytes(), &envelope) != nil {
+			return fmt.Errorf("source dependency %q is invalid", name)
+		}
+		req.Sources[name] = envelope.Data
+	}
+	return nil
 }
 
 func actionEventAllowed(node plugins.WidgetNode, actionID string, event any) bool {
@@ -119,6 +176,20 @@ func actionEventAllowed(node plugins.WidgetNode, actionID string, event any) boo
 		case "button":
 			if event == nil {
 				return true
+			}
+		case "form":
+			if event == nil {
+				return true
+			}
+		case "list", "table":
+			if key, ok := event.(string); ok && key != "" && len(key) <= 128 {
+				return true
+			}
+		case "date":
+			if value, ok := event.(string); ok && len(value) == 10 && regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`).MatchString(value) {
+				if parsed, err := time.Parse("2006-01-02", value); err == nil && parsed.Format("2006-01-02") == value {
+					return true
+				}
 			}
 		case "input", "select":
 			if value, ok := event.(string); ok && len(value) <= 512 {
@@ -139,6 +210,9 @@ func actionEventAllowed(node plugins.WidgetNode, actionID string, event any) boo
 			return true
 		}
 	}
+	if node.Detail != nil && actionEventAllowed(*node.Detail, actionID, event) {
+		return true
+	}
 	return false
 }
 
@@ -151,7 +225,86 @@ func findSelectAction(node plugins.WidgetNode, actionID string) *plugins.WidgetN
 			return found
 		}
 	}
+	if node.Detail != nil {
+		return findSelectAction(*node.Detail, actionID)
+	}
 	return nil
+}
+
+func findCollectionAction(node plugins.WidgetNode, actionID string) *plugins.WidgetNode {
+	if (node.Type == "list" || node.Type == "table") && node.ActionID == actionID {
+		return &node
+	}
+	for _, child := range node.Children {
+		if found := findCollectionAction(child, actionID); found != nil {
+			return found
+		}
+	}
+	if node.Detail != nil {
+		return findCollectionAction(*node.Detail, actionID)
+	}
+	return nil
+}
+
+func (s *widgetRuntime) collectionEventItem(r *http.Request, req widgetRequest, node plugins.WidgetNode) (map[string]any, bool) {
+	parts := strings.Split(strings.TrimPrefix(node.Items, "$"), ".")
+	if len(parts) < 2 || parts[0] != "sources" || node.ItemKey == "" {
+		return nil, false
+	}
+	vars := make(map[string]string)
+	for key, value := range mux.Vars(r) {
+		vars[key] = value
+	}
+	vars["sourceId"] = parts[1]
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return nil, false
+	}
+	check := mux.SetURLVars(r.Clone(r.Context()), vars)
+	check.Body = io.NopCloser(bytes.NewReader(encoded))
+	w := httptest.NewRecorder()
+	s.HandleSnapshot(w, check)
+	if w.Code != http.StatusOK {
+		return nil, false
+	}
+	var envelope struct {
+		Data any `json:"data"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &envelope) != nil {
+		return nil, false
+	}
+	var current any = envelope.Data
+	for _, field := range parts[2:] {
+		object, ok := current.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		current, ok = object[field]
+		if !ok {
+			return nil, false
+		}
+	}
+	rows, ok := current.([]any)
+	if !ok {
+		return nil, false
+	}
+	key, ok := req.Event.(string)
+	if !ok {
+		return nil, false
+	}
+	matches := 0
+	var selected map[string]any
+	for _, row := range rows {
+		object, ok := row.(map[string]any)
+		if !ok {
+			continue
+		}
+		if value, ok := object[node.ItemKey]; ok && fmt.Sprint(value) == key {
+			matches++
+			selected = object
+		}
+	}
+	return selected, matches == 1
 }
 
 func (s *widgetRuntime) selectEventAllowed(r *http.Request, req widgetRequest, node plugins.WidgetNode) bool {
@@ -234,6 +387,8 @@ func resolveWidgetValue(value any, req widgetRequest) (any, error) {
 			current = req.State
 		case "event":
 			current = map[string]any{"value": req.Event}
+		case "item":
+			current = req.Item
 		default:
 			return nil, fmt.Errorf("widget binding %q is not supported for server actions", parts[0])
 		}
@@ -381,6 +536,21 @@ func (s *widgetRuntime) forward(w http.ResponseWriter, r *http.Request, handler 
 }
 
 func (s *widgetRuntime) HandleSnapshot(w http.ResponseWriter, r *http.Request) {
+	budget, _ := r.Context().Value(widgetBudgetKey{}).(*atomic.Int32)
+	if budget == nil {
+		budget = &atomic.Int32{}
+		r = r.WithContext(context.WithValue(r.Context(), widgetBudgetKey{}, budget))
+	}
+	if budget.Add(1) > 8 {
+		widgetError(w, http.StatusBadRequest, "source dependency execution limit exceeded")
+		return
+	}
+	depth, _ := r.Context().Value(widgetDepthKey{}).(int)
+	if depth >= 8 {
+		widgetError(w, http.StatusBadRequest, "source dependency depth exceeded")
+		return
+	}
+	r = r.WithContext(context.WithValue(r.Context(), widgetDepthKey{}, depth+1))
 	req, ok := decodeWidgetRequest(w, r)
 	if !ok {
 		return
@@ -404,6 +574,24 @@ func (s *widgetRuntime) HandleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if source == nil {
 		widgetError(w, http.StatusNotFound, "source not found")
 		return
+	}
+	if source.When != "" && !strings.HasPrefix(source.When, "$sources.") {
+		condition, err := resolveWidgetValue(source.When, req)
+		if err != nil || !widgetCondition(condition) {
+			widgetEmptySource(w, s.sequence.Add(1))
+			return
+		}
+	}
+	if err := s.hydrateSourceDependencies(r, &req, *source); err != nil {
+		widgetError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.HasPrefix(source.When, "$sources.") {
+		condition, err := resolveWidgetValue(source.When, req)
+		if err != nil || !widgetCondition(condition) {
+			widgetEmptySource(w, s.sequence.Add(1))
+			return
+		}
 	}
 	tool, err := s.mcp.Store.GetTool(r.Context(), connectorID, mux.Vars(r)["pluginId"], source.Tool)
 	if err != nil || tool == nil || !tool.ReadOnlyHint || tool.DestructiveHint {
@@ -443,17 +631,48 @@ func (s *widgetRuntime) HandleSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	// A projected HTTP call can include a 256 KiB original alongside its
 	// model-facing result. Read the bounded envelope before selecting a view.
-	if json.NewDecoder(io.LimitReader(response.Body, 320<<10)).Decode(&call) != nil {
+	if json.NewDecoder(io.LimitReader(response.Body, mcp.HardMaxOutputBytes)).Decode(&call) != nil {
 		widgetError(w, http.StatusBadGateway, "source returned an error")
 		return
 	}
-	data, err := decodeWidgetSourceResult(widgetSourceResult(call.Result, call.RawResponse, *source), *source)
+	data, err := decodeWidgetSourceResultLimit(widgetSourceResult(call.Result, call.RawResponse, *source), *source, 256<<10)
 	if err != nil {
 		widgetError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	result := map[string]any{"sequence": s.sequence.Add(1), "timestamp": time.Now().UTC(), "status": "ready", "data": data}
+	dataJSON, _ := json.Marshal(data)
+	if len(dataJSON) > 32<<10 {
+		artifact, err := s.saveWidgetArtifact(r, definition, *source, dataJSON)
+		if err != nil {
+			widgetError(w, http.StatusServiceUnavailable, "widget artifact storage is unavailable")
+			return
+		}
+		result["data"] = widgetDataPreview(data)
+		result["artifact"] = artifact
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"sequence": s.sequence.Add(1), "timestamp": time.Now().UTC(), "status": "ready", "data": data})
+	_ = json.NewEncoder(w).Encode(result)
+}
+
+func widgetCondition(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		return strings.TrimSpace(v) != ""
+	case float64:
+		return v != 0
+	default:
+		return true
+	}
+}
+
+func widgetEmptySource(w http.ResponseWriter, sequence uint64) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"sequence": sequence, "timestamp": time.Now().UTC(), "status": "empty", "data": nil})
 }
 
 func widgetSourceResult(result mcp.CallToolResult, rawResponse string, source plugins.WidgetSource) mcp.CallToolResult {
@@ -464,6 +683,10 @@ func widgetSourceResult(result mcp.CallToolResult, rawResponse string, source pl
 }
 
 func decodeWidgetSourceResult(result mcp.CallToolResult, source plugins.WidgetSource) (any, error) {
+	return decodeWidgetSourceResultLimit(result, source, 32<<10)
+}
+
+func decodeWidgetSourceResultLimit(result mcp.CallToolResult, source plugins.WidgetSource, limit int) (any, error) {
 	if result.IsError {
 		return nil, errors.New("source returned an error")
 	}
@@ -485,12 +708,12 @@ func decodeWidgetSourceResult(result mcp.CallToolResult, source plugins.WidgetSo
 		}
 	}
 	dataJSON, err := json.Marshal(data)
-	if err != nil || len(dataJSON) > 32<<10 {
+	if err != nil || len(dataJSON) > limit {
 		return nil, errors.New("source result exceeds limit")
 	}
 	if len(source.OutputSchema) > 0 {
 		schema, _ := json.Marshal(source.OutputSchema)
-		check, err := reliability.ValidateJSONAgainstSchema(schema, dataJSON, reliability.SchemaOptions{MaxPayloadBytes: 32 << 10})
+		check, err := reliability.ValidateJSONAgainstSchema(schema, dataJSON, reliability.SchemaOptions{MaxPayloadBytes: limit})
 		if err != nil || check.Status != reliability.StatusPassed {
 			return nil, errors.New("source result failed schema validation")
 		}
@@ -530,6 +753,10 @@ func (s *widgetRuntime) handleAction(w http.ResponseWriter, r *http.Request, app
 		widgetError(w, http.StatusNotFound, "action not found")
 		return
 	}
+	if action.Kind != "" && action.Kind != "tool" {
+		widgetError(w, http.StatusBadRequest, "local action cannot invoke a tool")
+		return
+	}
 	if !actionEventAllowed(definition.Root, actionID, req.Event) {
 		widgetError(w, http.StatusBadRequest, "invalid action event")
 		return
@@ -537,6 +764,14 @@ func (s *widgetRuntime) handleAction(w http.ResponseWriter, r *http.Request, app
 	if node := findSelectAction(definition.Root, actionID); node != nil && req.Event != nil && !s.selectEventAllowed(r, req, *node) {
 		widgetError(w, http.StatusBadRequest, "selected option is unavailable")
 		return
+	}
+	if node := findCollectionAction(definition.Root, actionID); node != nil {
+		item, allowed := s.collectionEventItem(r, req, *node)
+		if !allowed {
+			widgetError(w, http.StatusBadRequest, "selected item is unavailable")
+			return
+		}
+		req.Item = item
 	}
 	if !approve && action.Confirm && req.ApprovalID == "" {
 		widgetError(w, http.StatusForbidden, "action approval is required")
@@ -560,8 +795,11 @@ func (s *widgetRuntime) handleAction(w http.ResponseWriter, r *http.Request, app
 		s.forward(w, r, s.mcp.HandleCreateApproval, vars, map[string]any{"connector_id": connectorID, "server_id": vars["serverId"], "tool_name": action.Tool, "arguments": args})
 		return
 	}
-	if vars["serverId"] == "audio" && (action.Tool == "set_default_output" || action.Tool == "move_stream" || action.Tool == "unmute_output" || action.Tool == "start_playback") {
-		if err := s.guardAudioDestination(r, connectorID, args); err != nil {
+	if guard := s.actionGuards[widgetActionGuardKey{pluginID: vars["serverId"], toolName: action.Tool}]; guard != nil {
+		if err := guard(r, connectorID, args); err != nil {
+			if session, sessionErr := s.mcp.SessionUser(r); sessionErr == nil && session != nil && s.mcp.OnAudit != nil {
+				s.mcp.OnAudit(r.Context(), session.UserID, "widget.action.guard", "user", session.UserID, "denied", map[string]any{"connector_id": connectorID, "plugin_id": vars["serverId"], "widget_id": definition.ID, "action_id": actionID})
+			}
 			widgetError(w, http.StatusConflict, err.Error())
 			return
 		}

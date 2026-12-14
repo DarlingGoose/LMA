@@ -21,8 +21,8 @@ usePageSeo({
     ? "You're invited to Local Model Anywhere"
     : 'Sign in — Local Model Anywhere',
   description: () => hasInviteParam.value
-    ? 'Use this invite link to create your account on Local Model Anywhere and reach shared local Ollama models, MCP tools, and workspaces.'
-    : 'Sign in or create an account to reach your local Ollama models, MCP tools, and private data stores.',
+    ? 'Use this invite link to create your account on Local Model Anywhere and reach shared local models, MCP tools, and workspaces.'
+    : 'Sign in or create an account to reach your local models, MCP tools, and private data stores.',
   path: '/login',
   type: 'website',
 })
@@ -68,7 +68,7 @@ const highlights = [
   {
     icon: 'i-lucide-cable',
     title: 'Outbound GPU tunnel',
-    description: 'Connect your home Ollama instance without opening inbound firewall ports.',
+    description: 'Connect your home Ollama or Strata server without opening inbound firewall ports.',
   },
   {
     icon: 'i-lucide-wrench',
@@ -260,10 +260,10 @@ async function handleSubmit() {
           </h2>
           <p class="text-xs sm:text-sm text-muted">
             {{ mode === 'register'
-              ? 'Register to connect your local Ollama models, MCP tools, and private data stores.'
+              ? 'Register to connect your local models, MCP tools, and private data stores.'
               : mode === 'totp'
                 ? 'Enter the 6-digit code from your authenticator app.'
-                : 'Sign in to reach your local Ollama models, MCP tools, and private data stores.' }}
+                : 'Sign in to reach your local models, MCP tools, and private data stores.' }}
           </p>
         </div>
 

@@ -35,7 +35,7 @@ export const ONBOARDING_STEPS: OnboardingStepMeta[] = [
     id: 'devices',
     title: 'Devices',
     shortTitle: 'Devices',
-    description: 'Connect local Ollama hardware',
+    description: 'Connect local Ollama or Strata models',
     icon: 'i-lucide-laptop',
   },
   {

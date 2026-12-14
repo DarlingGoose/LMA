@@ -2,8 +2,10 @@ package cmd
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -42,10 +44,12 @@ func newConnectCommand() *cobra.Command {
 	v := newIsolatedViper()
 	cmd := &cobra.Command{
 		Use:   "connect",
-		Short: "Connect all configured local services (Ollama, files, data, MCP) over one shared tunnel",
-		Long:  "Runs configured local Ollama, sandboxed files, private data store, and MCP connectors in a single process sharing one authenticated WebSocket+yamux tunnel to LMA.",
+		Short: "Connect local models, files, data, and MCP over one shared tunnel",
+		Long:  "Runs a local Ollama or Strata model server, sandboxed files, private data store, and MCP connectors in a single process sharing one authenticated WebSocket+yamux tunnel to LMA.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			enableOllama := v.GetBool("ollama")
+			enableStrata := v.GetBool("strata")
+			enableModel := enableOllama || enableStrata
 
 			// Files: enabled explicitly via --files/--files-config, or auto-enabled
 			// when ~/.config/lma/files.yaml exists and --files=false was not passed.
@@ -135,8 +139,8 @@ func newConnectCommand() *cobra.Command {
 				}
 			}
 
-			if !enableOllama && !enableFiles && !enableData && !enableMCP && !enableWeb && !enablePlugins {
-				return fmt.Errorf("no services enabled; enable --ollama, --files, --data, --web, --plugins, and/or --mcp-config")
+			if !enableModel && !enableFiles && !enableData && !enableMCP && !enableWeb && !enablePlugins {
+				return fmt.Errorf("no services enabled; enable --ollama, --strata, --files, --data, --web, --plugins, and/or --mcp-config")
 			}
 
 			configPath, credPath, err := configFiles()
@@ -171,8 +175,12 @@ func newConnectCommand() *cobra.Command {
 			defer stop()
 
 			activeServices := make([]string, 0, 4)
-			if enableOllama {
-				activeServices = append(activeServices, "ollama")
+			if enableModel {
+				if enableStrata {
+					activeServices = append(activeServices, "strata")
+				} else {
+					activeServices = append(activeServices, "ollama")
+				}
 			}
 
 			var sb *files.Sandbox
@@ -233,6 +241,27 @@ func newConnectCommand() *cobra.Command {
 				}
 				return mcp.CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}, nil
 			}
+			localStaticProvider := func(ctx context.Context, serverID, key, kind, origin string) (mcp.CallAuth, error) {
+				if ls == nil {
+					return mcp.CallAuth{}, pluginoauth.ErrAuthRequired
+				}
+				found, err := ls.FindDefaultPluginCredential(ctx, key)
+				if err != nil || found.Kind != kind {
+					return mcp.CallAuth{}, pluginoauth.ErrAuthRequired
+				}
+				if origin != "" {
+					u, err := url.Parse(origin)
+					if err != nil || !strings.EqualFold(found.AllowedOrigin, u.Scheme+"://"+u.Host) {
+						return mcp.CallAuth{}, pluginoauth.ErrAuthRequired
+					}
+				} else if found.AllowedOrigin != "" {
+					return mcp.CallAuth{}, pluginoauth.ErrAuthRequired
+				}
+				if kind == "basic" {
+					return mcp.CallAuth{AccessToken: base64.StdEncoding.EncodeToString([]byte(found.Username + ":" + found.Secret)), TokenType: "Basic"}, nil
+				}
+				return mcp.CallAuth{AccessToken: found.Secret, TokenType: "Bearer"}, nil
+			}
 
 			var pluginRes plugins.LoadResult
 			var pluginRunner *plugins.CommandRunner
@@ -255,6 +284,7 @@ func newConnectCommand() *cobra.Command {
 				pluginRunner = plugins.NewCommandRunner(pluginRes.CommandPlugins(), logger)
 				if ls != nil {
 					pluginRunner.SetTokenProvider(localTokenProvider)
+					pluginRunner.SetStaticCredentialProvider(localStaticProvider)
 				}
 				if pluginRunner.Count() > 0 {
 					activeServices = append(activeServices, fmt.Sprintf("plugins(%d)", pluginRunner.Count()))
@@ -297,6 +327,7 @@ func newConnectCommand() *cobra.Command {
 				} else {
 					if ls != nil {
 						mgr.SetTokenProvider(localTokenProvider)
+						mgr.SetStaticCredentialProvider(localStaticProvider)
 					}
 					if err := mgr.Start(runCtx); err != nil {
 						logger.Warn("one or more mcp servers failed to start; continuing", "error", err)
@@ -379,17 +410,26 @@ func newConnectCommand() *cobra.Command {
 				allowRemoteConfigEdit = v.GetBool("allow-remote-config-edit")
 			}
 			agent, err := connector.NewAgent(connector.AgentConfig{
-				ServerURL:                  serverURL,
-				ConnectorID:                cred.ConnectorID,
-				Token:                      cred.AccessToken,
-				TokenProvider:              tokenProvider,
-				DeviceName:                 v.GetString("device-name"),
-				ClientVersion:              effectiveCLIVersion(),
-				Capacity:                   v.GetInt("capacity"),
-				HeartbeatInterval:          v.GetDuration("heartbeat-interval"),
-				Logger:                     logger,
-				EnableOllama:               enableOllama,
+				ServerURL:         serverURL,
+				ConnectorID:       cred.ConnectorID,
+				Token:             cred.AccessToken,
+				TokenProvider:     tokenProvider,
+				DeviceName:        v.GetString("device-name"),
+				ClientVersion:     effectiveCLIVersion(),
+				Capacity:          v.GetInt("capacity"),
+				HeartbeatInterval: v.GetDuration("heartbeat-interval"),
+				Logger:            logger,
+				EnableOllama:      enableModel,
+				ModelProvider: func() string {
+					if enableStrata {
+						return "strata"
+					}
+					return "ollama"
+				}(),
 				OllamaURL:                  v.GetString("ollama-url"),
+				StrataURL:                  v.GetString("strata-url"),
+				StrataAPIKey:               v.GetString("strata-api-key"),
+				AllowRemoteStrata:          v.GetBool("allow-remote-strata"),
 				AllowRemoteOllama:          v.GetBool("allow-remote-ollama"),
 				MaxRAMPercent:              maxRAMPct,
 				MaxVRAMPercent:             maxVRAMPct,
@@ -441,7 +481,11 @@ func newConnectCommand() *cobra.Command {
 	}
 
 	cmd.Flags().Bool("ollama", true, "enable local Ollama connector on this tunnel")
+	cmd.Flags().Bool("strata", false, "use a local Strata server as the model backend on this tunnel")
 	cmd.Flags().String("ollama-url", connector.DefaultOllamaURL, "local Ollama base URL (loopback by default)")
+	cmd.Flags().String("strata-url", connector.DefaultStrataURL, "local Strata base URL (loopback by default)")
+	cmd.Flags().String("strata-api-key", "", "Strata API key (prefer LMA_STRATA_API_KEY environment variable)")
+	cmd.Flags().Bool("allow-remote-strata", false, "allow connecting to a non-loopback Strata URL")
 	cmd.Flags().Bool("allow-remote-ollama", false, "allow connecting to a non-loopback Ollama URL")
 	cmd.Flags().Int("max-ram-percent", 90, "reject new inference when host RAM usage reaches this percent (1-100, 0=unlimited)")
 	cmd.Flags().Int("max-vram-percent", 90, "reject new inference when host GPU VRAM usage reaches this percent (1-100, 0=unlimited)")
@@ -470,7 +514,7 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().Int("capacity", 4, "maximum concurrent streams handled by this connector")
 	cmd.Flags().Duration("heartbeat-interval", 5*time.Second, "capability and health heartbeat interval")
 	for _, key := range []string{
-		"ollama", "ollama-url", "allow-remote-ollama", "max-ram-percent", "max-vram-percent", "auto-unload-on-gpu-busy",
+		"ollama", "strata", "ollama-url", "strata-url", "strata-api-key", "allow-remote-strata", "allow-remote-ollama", "max-ram-percent", "max-vram-percent", "auto-unload-on-gpu-busy",
 		"files", "files-config",
 		"mcp", "mcp-config",
 		"data", "data-config",

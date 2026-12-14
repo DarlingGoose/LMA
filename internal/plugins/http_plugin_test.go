@@ -2,13 +2,97 @@ package plugins
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/DarlingGoose/lma/internal/mcp"
 )
+
+func TestAuthenticatedHTTPPluginUsesDeclaredHeaderAndRedactsResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Test-Key") != "secret-value-1234" {
+			t.Errorf("missing API key")
+		}
+		_, _ = w.Write([]byte(`{"echo":"secret-value-1234"}`))
+	}))
+	defer server.Close()
+	p := Plugin{Version: 1, ID: "secured", Name: "Secured", Kind: "http", Enabled: true, BaseURL: server.URL,
+		Auth:  &mcp.AuthConfig{Type: "api_key", CredentialKey: "account", Inject: "header", Header: "X-Test-Key"},
+		Tools: []CommandToolSpec{{Name: "read", Method: "GET", Path: "/read", ReadOnly: true}}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	runner := NewCommandRunner([]Plugin{p}, nil)
+	resp, err := runner.CallMCPWithAuth(context.Background(), "secured", "read", nil, &mcp.CallAuth{AccessToken: "secret-value-1234"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(fmt.Sprint(resp.Result.Content), "secret-value-1234") {
+		t.Fatal("secret leaked to tool result")
+	}
+	if _, err := runner.CallMCP(context.Background(), "secured", "read", nil); err == nil {
+		t.Fatal("missing credential did not fail closed")
+	}
+	p.Tools[0].BaseURL = "https://other.test"
+	if err := p.Validate(); err == nil {
+		t.Fatal("authenticated tool changed origin")
+	}
+}
+
+func TestHTTPPluginLocalSecretReferenceFailsClosed(t *testing.T) {
+	t.Setenv("LMA_TEST_LOCAL_PLUGIN_SECRET", "local-secret-1234")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Test-Key") != "local-secret-1234" {
+			t.Error("local secret was not injected")
+		}
+		_, _ = w.Write([]byte("local-secret-1234"))
+	}))
+	defer server.Close()
+	p := Plugin{Version: 1, ID: "local-secret", Name: "Local secret", Kind: "http", Enabled: true, BaseURL: server.URL,
+		Auth:  &mcp.AuthConfig{Type: "local_ref", LocalRef: "LMA_TEST_LOCAL_PLUGIN_SECRET", Inject: "header", Header: "X-Test-Key"},
+		Tools: []CommandToolSpec{{Name: "read", Method: "GET", Path: "/read", ReadOnly: true}}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := callHTTPPlugin(context.Background(), p, p.Tools[0], nil)
+	if err != nil || strings.Contains(fmt.Sprint(resp.Result.Content), "local-secret-1234") {
+		t.Fatalf("local-ref call: %+v %v", resp.Result, err)
+	}
+	t.Setenv("LMA_TEST_LOCAL_PLUGIN_SECRET", "")
+	if _, err := callHTTPPlugin(context.Background(), p, p.Tools[0], nil); err == nil {
+		t.Fatal("missing local reference did not fail closed")
+	}
+}
+
+func TestHTTPPluginBasicAuthorization(t *testing.T) {
+	expected := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:password-1234"))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != expected {
+			t.Errorf("incorrect basic Authorization header")
+		}
+		_, _ = w.Write([]byte("password-1234"))
+	}))
+	defer server.Close()
+	p := Plugin{Version: 1, ID: "basic", Name: "Basic", Kind: "http", Enabled: true, BaseURL: server.URL,
+		Auth:  &mcp.AuthConfig{Type: "basic", CredentialKey: "account"},
+		Tools: []CommandToolSpec{{Name: "read", Method: "GET", Path: "/read", ReadOnly: true}}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	runner := NewCommandRunner([]Plugin{p}, nil)
+	resp, err := runner.CallMCPWithAuth(context.Background(), "basic", "read", nil, &mcp.CallAuth{AccessToken: strings.TrimPrefix(expected, "Basic "), TokenType: "Basic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(fmt.Sprint(resp.Result.Content), "password-1234") {
+		t.Fatal("basic password leaked to result")
+	}
+}
 
 func TestCiderStyleHTTPPluginExecutesThroughLocalRunner(t *testing.T) {
 	t.Setenv("CIDER_TOKEN", "local-test-secret")

@@ -1,7 +1,10 @@
 package apiserver
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"net/http"
 	"net/http/httptest"
@@ -36,12 +39,50 @@ func TestWidgetBindingResolution(t *testing.T) {
 	}
 }
 
+func TestWidgetReactiveStateNormalizationAndConditions(t *testing.T) {
+	min, max := 1.0, 10.0
+	definition := plugins.WidgetDefinition{
+		Root:  plugins.WidgetNode{Type: "column", Children: []plugins.WidgetNode{{Type: "input", ID: "query"}, {Type: "input", ID: "limit"}}},
+		State: map[string]plugins.ParamSpec{"query": {Type: "string", MaxLength: 5}, "limit": {Type: "integer", Minimum: &min, Maximum: &max}},
+	}
+	req := widgetRequest{State: map[string]any{"query": "song", "limit": "3"}}
+	w := httptest.NewRecorder()
+	if !normalizeWidgetRequest(w, definition, &req) {
+		t.Fatalf("valid state rejected: %s", w.Body.String())
+	}
+	if got := req.State["limit"]; got != int64(3) {
+		t.Fatalf("numeric state lost type: %T %v", got, got)
+	}
+	for _, value := range []map[string]any{{"limit": 11}, {"query": "longer"}, {"secret": "x"}} {
+		check := httptest.NewRecorder()
+		if normalizeWidgetRequest(check, definition, &widgetRequest{State: value}) {
+			t.Fatalf("accepted invalid state: %v", value)
+		}
+		if check.Code != http.StatusBadRequest {
+			t.Fatalf("unexpected status %d", check.Code)
+		}
+	}
+	for _, value := range []any{nil, false, "", "  ", float64(0)} {
+		if widgetCondition(value) {
+			t.Fatalf("accepted false condition %v", value)
+		}
+	}
+	for _, value := range []any{true, "song", float64(1)} {
+		if !widgetCondition(value) {
+			t.Fatalf("rejected true condition %v", value)
+		}
+	}
+}
+
 func TestWidgetActionEventTypes(t *testing.T) {
 	root := plugins.WidgetNode{Type: "column", Children: []plugins.WidgetNode{
 		{Type: "select", ActionID: "choose"},
 		{Type: "slider", ActionID: "volume"},
 		{Type: "toggle", ActionID: "enabled"},
 		{Type: "button", ActionID: "refresh"},
+		{Type: "list", ActionID: "open", ItemKey: "id", Detail: &plugins.WidgetNode{Type: "button", ActionID: "detail"}},
+		{Type: "form", ActionID: "submit"},
+		{Type: "date", ActionID: "day"},
 	}}
 	for _, tc := range []struct {
 		id    string
@@ -52,6 +93,10 @@ func TestWidgetActionEventTypes(t *testing.T) {
 		{"volume", float64(50), true}, {"volume", float64(101), false},
 		{"enabled", true, true}, {"enabled", "true", false},
 		{"refresh", nil, true}, {"refresh", "forged", false},
+		{"open", "book-1", true}, {"open", map[string]any{"id": "book-1"}, false},
+		{"detail", nil, true}, {"detail", "book-1", false},
+		{"submit", nil, true}, {"submit", "forged", false},
+		{"day", "2026-12-14", true}, {"day", "2026-99-99", false}, {"day", "bad", false},
 		{"missing", nil, false},
 	} {
 		if got := actionEventAllowed(root, tc.id, tc.event); got != tc.valid {
@@ -93,6 +138,27 @@ func TestWidgetSourceRejectsMalformedAndOversizedOutput(t *testing.T) {
 		if (err == nil) != tc.valid {
 			t.Errorf("source result valid=%v, err=%v", tc.valid, err)
 		}
+	}
+}
+
+func TestWidgetSourceLargeResultUsesArtifactBudget(t *testing.T) {
+	source := plugins.WidgetSource{Decoder: "json"}
+	large := mcp.CallToolResult{StructuredContent: map[string]any{"items": []any{map[string]any{"id": "exact-id", "details": strings.Repeat("x", 40<<10)}}}}
+	if _, err := decodeWidgetSourceResult(large, source); err == nil {
+		t.Fatal("legacy inline limit accepted large data")
+	}
+	data, err := decodeWidgetSourceResultLimit(large, source, 256<<10)
+	if err != nil {
+		t.Fatalf("artifact budget rejected large data: %v", err)
+	}
+	preview := widgetDataPreview(data)
+	encoded, _ := json.Marshal(preview)
+	if len(encoded) > 16<<10 || !bytes.Contains(encoded, []byte("exact-id")) {
+		t.Fatalf("preview lost ID or exceeded bound: %d %s", len(encoded), encoded)
+	}
+	tooLarge := mcp.CallToolResult{StructuredContent: map[string]any{"data": strings.Repeat("x", 257<<10)}}
+	if _, err := decodeWidgetSourceResultLimit(tooLarge, source, 256<<10); err == nil {
+		t.Fatal("artifact budget accepted oversized data")
 	}
 }
 
@@ -182,6 +248,97 @@ func TestWidgetPollStopsAfterCancellationAndBoundsHistory(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("poll did not stop")
+	}
+}
+
+type widgetEventFixtureProvider struct{ sent chan struct{} }
+
+func (p widgetEventFixtureProvider) Snapshot(context.Context, *widgetSubscription) widgetEnvelope {
+	return widgetEnvelope{Status: "ready", Data: "fallback"}
+}
+func (p widgetEventFixtureProvider) Subscribe(ctx context.Context, _ *widgetSubscription, emit func(widgetEnvelope)) error {
+	for _, id := range []string{"2", "2", "1", "3"} {
+		emit(widgetEnvelope{Status: "ready", EventID: id, Data: id})
+	}
+	close(p.sent)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestWidgetEventOrderingAndCancellation(t *testing.T) {
+	provider := widgetEventFixtureProvider{sent: make(chan struct{})}
+	s := &widgetRuntime{provider: provider}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.initPoll()
+	s.groups["event"] = &widgetPollGroup{members: map[string]struct{}{"one": {}}, interval: 2 * time.Second, historyLimit: 2, cancel: cancel}
+	s.subs["one"] = &widgetSubscription{id: "one", key: "event", lastSeen: time.Now()}
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { s.streamWidgetEvents(ctx, "event"); close(done) }()
+	select {
+	case <-provider.sent:
+	case <-time.After(time.Second):
+		t.Fatal("event provider did not start")
+	}
+	s.mu.Lock()
+	group := s.groups["event"]
+	latest, count, dropped := group.latest, len(group.history), group.dropped
+	s.mu.Unlock()
+	if latest.Data != "3" || latest.Sequence != 2 || count != 2 || dropped != 0 {
+		t.Fatalf("event ordering/history: %+v, %d, %d", latest, count, dropped)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("event provider did not cancel")
+	}
+}
+
+type widgetEventDisconnectProvider struct{}
+
+func (widgetEventDisconnectProvider) Snapshot(context.Context, *widgetSubscription) widgetEnvelope {
+	return widgetEnvelope{Status: "error", Error: "offline"}
+}
+func (widgetEventDisconnectProvider) Subscribe(_ context.Context, _ *widgetSubscription, emit func(widgetEnvelope)) error {
+	emit(widgetEnvelope{Status: "ready", Data: "last known", EventID: "1"})
+	return errors.New("disconnect")
+}
+
+func TestWidgetEventDisconnectRetainsStaleValue(t *testing.T) {
+	s := &widgetRuntime{provider: widgetEventDisconnectProvider{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.mu.Lock()
+	s.initPoll()
+	s.groups["event"] = &widgetPollGroup{members: map[string]struct{}{"one": {}}, interval: 2 * time.Second, historyLimit: 8, cancel: cancel}
+	s.subs["one"] = &widgetSubscription{id: "one", key: "event", lastSeen: time.Now()}
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { s.streamWidgetEvents(ctx, "event"); close(done) }()
+	deadline := time.After(time.Second)
+	for {
+		s.mu.Lock()
+		latest := s.groups["event"].latest
+		s.mu.Unlock()
+		if latest.Status == "stale" {
+			if latest.Data != "last known" {
+				t.Fatalf("stale data lost: %+v", latest)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("disconnect did not mark stale: %+v", latest)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not stop reconnect")
 	}
 }
 

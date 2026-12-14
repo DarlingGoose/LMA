@@ -54,3 +54,22 @@ func TestWidgetToolsSearchShowAndSnapshot(t *testing.T) {
 		t.Fatal("revoked source accepted")
 	}
 }
+
+func TestWidgetInstanceToolsAreCompactAndDelegated(t *testing.T) {
+	definitions, tools := registerWidgetTools(nil, nil, nil)
+	if len(definitions) != 4 || tools[ToolListInstances].ToolName != "list_instances" || tools[ToolUseInstance].ToolName != "use_instance" {
+		t.Fatalf("widget tool registration missing instance operations: %+v", tools)
+	}
+	called := false
+	svc := &Service{WidgetInteract: func(_ context.Context, _ *http.Request, userID, tool string, args map[string]any, allowed []string) (string, error) {
+		called = true
+		if userID != "owner" || tool != "use_instance" || args["operation"] != "inspect" || len(allowed) != 1 || allowed[0] != "gpu" {
+			t.Fatalf("incorrect widget interaction context: %s %s %+v %+v", userID, tool, args, allowed)
+		}
+		return `{"instance_id":"example"}`, nil
+	}}
+	out, block, err := svc.runWidgetTool(context.Background(), httptest.NewRequest("POST", "/", nil), "owner", "use_instance", map[string]any{"operation": "inspect"}, []string{"gpu"})
+	if err != nil || block != nil || !called || !strings.Contains(out, "instance_id") {
+		t.Fatalf("instance tool dispatch: %s %v %v", out, block, err)
+	}
+}

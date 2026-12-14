@@ -798,6 +798,9 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		if intKey == "" {
 			intKey = srv.ServerID
 		}
+		if strings.TrimSpace(srv.Auth.CredentialKey) != "" {
+			intKey = srv.Auth.CredentialKey
+		}
 		switch srv.Auth.CredentialScope {
 		case "caller":
 			if s.OAuthResolver == nil {
@@ -832,6 +835,11 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
+			if !oauthOriginMatches(cred.ResourceURL, srv.Auth.ResourceURL) {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeAuthRequired)
+				writeErrReq(w, http.StatusUnauthorized, tunnel.ErrCodeAuthRequired, "OAuth credential is not bound to this integration origin; reconnect it", reqID)
+				return
+			}
 			if terr := pluginoauth.CheckConnectorTrust(cred, principal.UserID, srv.OwnerUserID, srv.ConnectorID); terr != nil {
 				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeTrustRequired)
 				writeJSON(w, http.StatusForbidden, map[string]any{
@@ -846,11 +854,44 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 			}
 			callAuth = &CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
 		default: // "owner"
-			if s.OAuthResolver != nil {
-				if cred, oerr := s.OAuthResolver.ResolveValidToken(r.Context(), srv.OwnerUserID, intKey); oerr == nil {
-					callAuth = &CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
-				}
+			if s.OAuthResolver == nil {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeAuthRequired)
+				writeErrReq(w, http.StatusUnauthorized, tunnel.ErrCodeAuthRequired, "owner OAuth2 credential required for this integration", reqID)
+				return
 			}
+			cred, oerr := s.OAuthResolver.ResolveValidToken(r.Context(), srv.OwnerUserID, intKey)
+			if errors.Is(oerr, datastore.ErrConnectorOffline) {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeConnectorOffline)
+				writeErrReq(w, http.StatusServiceUnavailable, tunnel.ErrCodeConnectorOffline, "owner credential storage is offline", reqID)
+				return
+			}
+			if oerr != nil || strings.TrimSpace(cred.AccessToken) == "" {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeAuthRequired)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"code": tunnel.ErrCodeAuthRequired, "message": "owner OAuth2 credential required for this integration", "integration_key": intKey, "provider": srv.Auth.Provider, "connector_id": srv.ConnectorID, "server_id": srv.ServerID, "request_id": reqID})
+				return
+			}
+			if !oauthOriginMatches(cred.ResourceURL, srv.Auth.ResourceURL) {
+				recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeAuthRequired)
+				writeErrReq(w, http.StatusUnauthorized, tunnel.ErrCodeAuthRequired, "owner OAuth credential is not bound to this integration origin", reqID)
+				return
+			}
+			callAuth = &CallAuth{AccessToken: cred.AccessToken, TokenType: cred.TokenType}
+		}
+	}
+	if srv.Auth != nil && (srv.Auth.Type == "api_key" || srv.Auth.Type == "bearer" || srv.Auth.Type == "basic") {
+		var credErr error
+		callAuth, credErr = s.resolveStaticCallAuth(r.Context(), srv.Auth, principal.UserID, srv.OwnerUserID, srv.ConnectorID, req.ProjectID)
+		if credErr != nil {
+			status, code, message := http.StatusUnauthorized, tunnel.ErrCodeAuthRequired, "plugin credential required for this integration"
+			if errors.Is(credErr, datastore.ErrConnectorOffline) {
+				status, code, message = http.StatusServiceUnavailable, tunnel.ErrCodeConnectorOffline, "credential storage is offline"
+			}
+			if errors.Is(credErr, pluginoauth.ErrTrustRequired) {
+				status, code, message = http.StatusForbidden, tunnel.ErrCodeTrustRequired, "explicit consent required before forwarding this credential to a shared connector"
+			}
+			recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", code)
+			writeErrReq(w, status, code, message, reqID)
+			return
 		}
 	}
 

@@ -1,5 +1,5 @@
-export interface WidgetEnvelope { status: string; data?: unknown; timestamp?: string; error?: string }
-export interface WidgetSubscriptionValue { status: string; data?: unknown; timestamp?: string; error?: string }
+export interface WidgetEnvelope { sequence?: number; status: string; data?: unknown; timestamp?: string; error?: string; dropped?: number; artifact?: { id: string; total_bytes: number; expires_at: string } }
+export interface WidgetSubscriptionValue extends WidgetEnvelope {}
 export type WidgetRequest = <T>(path: string, options?: { method?: 'GET' | 'POST' | 'DELETE'; body?: Record<string, unknown> }) => Promise<T>
 interface Entry {
   listeners: Set<(value: WidgetSubscriptionValue) => void>
@@ -13,6 +13,8 @@ interface Entry {
   path: string
   body: Record<string, unknown>
   interval: number
+  stream?: EventSource
+  streamFailed?: boolean
 }
 const entries = new Map<string, Entry>()
 const maxConcurrentRequests = 6
@@ -31,6 +33,7 @@ export function widgetRetryDelay(intervalSeconds: number, failures: number, stat
     : normal
 }
 function publish(entry: Entry, envelope: WidgetEnvelope) {
+  if (envelope.sequence && entry.value.sequence && envelope.sequence <= entry.value.sequence) return
   if (envelope.status === 'denied') envelope = { ...envelope, status: 'permission_denied', data: null }
   entry.value = { ...entry.value, ...envelope, data: envelope.data === undefined ? entry.value.data : envelope.data }
   for (const listener of entry.listeners) listener(entry.value)
@@ -38,6 +41,26 @@ function publish(entry: Entry, envelope: WidgetEnvelope) {
 function schedule(entry: Entry, delay: number) {
   if (entry.closed) return
   entry.timer = setTimeout(() => { void tick(entry) }, delay)
+}
+function openStream(entry: Entry) {
+  if (!entry.id || entry.stream || entry.streamFailed || typeof EventSource === 'undefined') return
+  const base = entry.path.match(/^https?:\/\/[^/]+/)?.[0] ?? ''
+  const stream = new EventSource(`${base}/v1/widgets/subscriptions/${encodeURIComponent(entry.id)}/events`, { withCredentials: true })
+  entry.stream = stream
+  stream.addEventListener('snapshot', (event) => {
+    if (entry.closed) return
+    try {
+      const envelope = JSON.parse((event as MessageEvent).data) as WidgetEnvelope
+      if (typeof envelope.status === 'string') publish(entry, envelope)
+    } catch { /* ignore malformed stream frames */ }
+  })
+  stream.onerror = () => {
+    stream.close()
+    if (entry.stream === stream) entry.stream = undefined
+    entry.streamFailed = true
+    publish(entry, { status: entry.value.data === undefined ? 'offline' : 'stale', error: 'Live updates disconnected. Retrying.' })
+    if (!entry.closed) schedule(entry, widgetRetryDelay(entry.interval, 1))
+  }
 }
 async function tick(entry: Entry) {
   if (entry.closed || entry.running) return
@@ -55,10 +78,13 @@ async function tick(entry: Entry) {
       }
       entry.id = reply.subscription_id
       publish(entry, reply.snapshot)
-    } else {
+      openStream(entry)
+    } else if (!entry.stream) {
       const reply = await entry.request<{ snapshot: WidgetEnvelope }>(`/v1/widgets/subscriptions/${encodeURIComponent(entry.id)}`)
       if (entry.closed) return
       publish(entry, reply.snapshot)
+      entry.streamFailed = false
+      openStream(entry)
     }
     entry.failures = 0
   } catch (error) {
@@ -77,7 +103,7 @@ async function tick(entry: Entry) {
     activeRequests--
     const next = pending.values().next().value
     if (next) { pending.delete(next); void tick(next) }
-    if (!entry.closed && entry.value.status !== 'permission_denied') schedule(entry, entry.failures ? widgetRetryDelay(entry.interval, entry.failures, retryStatus) : entry.interval * 1000)
+    if (!entry.closed && !entry.stream && entry.value.status !== 'permission_denied') schedule(entry, entry.failures ? widgetRetryDelay(entry.interval, entry.failures, retryStatus) : entry.interval * 1000)
   }
 }
 export function acquireWidgetSubscription(key: string, request: WidgetRequest, path: string, body: Record<string, unknown>, interval: number, listener: (value: WidgetSubscriptionValue) => void): () => void {
@@ -95,6 +121,7 @@ export function acquireWidgetSubscription(key: string, request: WidgetRequest, p
     entry!.closed = true
     pending.delete(entry!)
     if (entry!.timer) clearTimeout(entry!.timer)
+    entry!.stream?.close()
     entries.delete(key)
     if (entry!.id) void entry!.request(`/v1/widgets/subscriptions/${encodeURIComponent(entry!.id)}`, { method: 'DELETE' }).catch(() => {})
   }

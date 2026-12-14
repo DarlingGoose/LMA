@@ -487,7 +487,7 @@ async function toggleInferencePause(c: ConnectorSummary) {
         method: 'POST',
         body: {
           paused: nextPaused,
-          unload_models: nextPaused,
+          unload_models: nextPaused && c.capabilities?.ollama?.provider !== 'strata',
         },
       },
     )
@@ -750,7 +750,7 @@ onMounted(async () => {
       <div>
         <h1 class="text-xl font-semibold text-highlighted">Devices &amp; Models</h1>
         <p class="text-sm text-muted">
-          Connect local Ollama machines, inspect live capacity, and manage pulled models.
+          Connect local Ollama or Strata servers, inspect live capacity, and manage supported models.
         </p>
       </div>
       <UButton
@@ -828,6 +828,7 @@ onMounted(async () => {
                 <p class="text-xs text-muted">
                   Active {{ c.active_count }}/{{ c.capacity || 1 }}
                   <span v-if="c.client_version"> · CLI {{ c.client_version }}</span>
+                  <span v-if="c.capabilities?.ollama?.provider === 'strata'"> · Strata</span>
                   <span v-if="c.capabilities?.files?.enabled"> · Files</span>
                   <span v-if="c.capabilities?.data?.enabled"> · Local data</span>
                   <span v-if="c.capabilities?.mcp?.servers?.length"> · {{ c.capabilities.mcp.servers.length }} MCP</span>
@@ -873,7 +874,7 @@ onMounted(async () => {
                 >
                   Gaming / Paused
                 </UBadge>
-                <UBadge v-if="c.single_model_per_device" color="primary" variant="soft" size="xs" title="Other Ollama models are unloaded before inference">
+                <UBadge v-if="c.single_model_per_device && c.capabilities?.ollama?.provider !== 'strata'" color="primary" variant="soft" size="xs" title="Other Ollama models are unloaded before inference">
                   One loaded model
                 </UBadge>
                 <UBadge
@@ -921,11 +922,11 @@ onMounted(async () => {
                   :icon="c.inference_paused ? 'i-lucide-play' : 'i-lucide-gamepad-2'"
                   :loading="pausingConnectorId === c.id"
                   :label="c.inference_paused ? 'Resume inference' : 'Gaming / Pause'"
-                  :title="c.inference_paused ? 'Resume auto-routing to this device' : 'Pause inference routing to this device and unload Ollama models from VRAM'"
+                  :title="c.inference_paused ? 'Resume auto-routing to this device' : c.capabilities?.ollama?.provider === 'strata' ? 'Pause inference routing to this device' : 'Pause inference routing to this device and unload Ollama models from VRAM'"
                   @click="toggleInferencePause(c)"
                 />
                 <UButton
-                  v-if="!c.shared && c.capabilities?.ollama"
+                  v-if="!c.shared && c.capabilities?.ollama && c.capabilities.ollama.provider !== 'strata'"
                   size="xs"
                   :color="c.single_model_per_device ? 'primary' : 'neutral'"
                   :variant="c.single_model_per_device ? 'solid' : 'outline'"
@@ -935,7 +936,7 @@ onMounted(async () => {
                   @click="toggleSingleModel(c)"
                 />
                 <UButton
-                  v-if="c.connected && !c.shared && (c.capabilities?.ollama?.running_models?.length ?? 0) > 0"
+                  v-if="c.connected && !c.shared && c.capabilities?.ollama?.provider !== 'strata' && (c.capabilities?.ollama?.running_models?.length ?? 0) > 0"
                   size="xs"
                   color="neutral"
                   variant="outline"
@@ -991,11 +992,14 @@ onMounted(async () => {
         </template>
 
         <div v-if="!selectedConnectorId" class="py-8 text-center text-sm text-muted">
-          Select an online connector to inspect or pull Ollama models.
+          Select an online connector to inspect its models.
         </div>
 
         <div v-else class="space-y-4">
-          <form class="flex gap-2" @submit.prevent="runPreflight">
+          <p v-if="selectedConnector?.capabilities?.ollama?.provider === 'strata'" class="text-xs text-muted">
+            Strata manages model installation and loading locally. Use <code class="font-mono">strata launch</code> to change the active model.
+          </p>
+          <form v-else class="flex gap-2" @submit.prevent="runPreflight">
             <UInput
               v-model="pullModelName"
               placeholder="Pull model (e.g. llama3.2:latest)"
@@ -1006,7 +1010,7 @@ onMounted(async () => {
           </form>
 
           <UAlert
-            v-if="preflight"
+            v-if="preflight && selectedConnector?.capabilities?.ollama?.provider !== 'strata'"
             :color="preflight.disk_fit === 'insufficient' ? 'error' : preflight.requires_memory_ack || preflight.disk_fit === 'tight' ? 'warning' : 'info'"
             variant="soft"
             :title="preflight.disk_fit === 'insufficient' ? `Cannot pull ${preflight.name}` : `Ready to pull ${preflight.name}`"
@@ -1138,7 +1142,7 @@ onMounted(async () => {
                   <span v-if="m.max_context_length"> · up to {{ formatContextLength(m.max_context_length) }} max</span>
                 </p>
                 <div
-                  v-if="selectedConnector && !selectedConnector.shared"
+                  v-if="selectedConnector && !selectedConnector.shared && selectedConnector.capabilities?.ollama?.provider !== 'strata'"
                   class="flex flex-wrap items-center gap-1.5 pt-1"
                 >
                   <span class="text-[11px] text-muted">Context:</span>
@@ -1191,6 +1195,7 @@ onMounted(async () => {
                   {{ modelSpeeds[m.name]?.toFixed(1) }} tok/s
                 </UBadge>
                 <UButton
+                  v-if="selectedConnector?.capabilities?.ollama?.provider !== 'strata'"
                   size="xs"
                   color="neutral"
                   variant="outline"
@@ -1210,6 +1215,7 @@ onMounted(async () => {
                   @click="chooseDefaultModel(m.name)"
                 />
                 <UButton
+                  v-if="selectedConnector?.capabilities?.ollama?.provider !== 'strata'"
                   size="xs"
                   color="error"
                   variant="ghost"

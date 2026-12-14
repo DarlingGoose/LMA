@@ -204,4 +204,109 @@ widgets:
 	if status != http.StatusOK || !bytes.Contains(body, []byte("Fixture song")) {
 		t.Fatalf("installed widget snapshot: %d %s", status, body)
 	}
+	componentManifest := `version: 1
+id: library-test
+name: Library test
+description: Metadata-only component fixture
+kind: component
+enabled: true
+component_contract_version: 1
+package_version: 1.0.0
+components:
+  - id: library-test/card
+    version: 1.0.0
+    accessibility:
+      role: group
+      keyboard: true
+    runtime:
+      kind: sandbox
+      permissions: [snapshot]
+`
+	if _, err := store.Publish(context.Background(), "library-test", "Library test", "Metadata-only component fixture", nil, componentManifest, "publisher", "publisher", plugins.TrustCommunity); err != nil {
+		t.Fatal(err)
+	}
+	previewRequest := map[string]any{"action": "preview_install", "slug": "library-test", "plugin_id": "library-test"}
+	status, _ = request(http.MethodPost, managePath, otherCookies, previewRequest)
+	if status != http.StatusForbidden {
+		t.Fatalf("other user component preview status = %d", status)
+	}
+	status, body = request(http.MethodPost, managePath, ownerCookies, previewRequest)
+	var previewResponse struct {
+		ComponentPreview struct {
+			Lock struct {
+				SHA256  string `json:"sha256"`
+				Entries []any  `json:"entries"`
+			} `json:"lock"`
+		} `json:"component_preview"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &previewResponse) != nil || len(previewResponse.ComponentPreview.Lock.Entries) != 2 || previewResponse.ComponentPreview.Lock.SHA256 == "" {
+		t.Fatalf("component preview: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, managePath, ownerCookies, map[string]any{"action": "install", "slug": "library-test", "plugin_id": "library-test"})
+	if status == http.StatusOK {
+		t.Fatal("component install without approved lock succeeded")
+	}
+	status, body = request(http.MethodPost, managePath, ownerCookies, map[string]any{"action": "install", "slug": "library-test", "plugin_id": "library-test", "approved_lock_sha256": previewResponse.ComponentPreview.Lock.SHA256})
+	if status != http.StatusOK {
+		t.Fatalf("component install: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, managePath, ownerCookies, map[string]any{"action": "inspect_components", "plugin_id": "library-test"})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(previewResponse.ComponentPreview.Lock.SHA256)) {
+		t.Fatalf("component inspect: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, managePath, ownerCookies, map[string]any{"action": "uninstall", "plugin_id": "library-test"})
+	if status != http.StatusOK {
+		t.Fatalf("component uninstall: %d %s", status, body)
+	}
+	dependentManifest := `version: 1
+id: app-test
+name: App test
+description: Component dependency fixture
+kind: component
+enabled: true
+component_contract_version: 1
+package_version: 1.0.0
+plugin_dependencies:
+  - id: library-test
+    version: ^1.0.0
+components:
+  - id: app-test/panel
+    version: 1.0.0
+    accessibility:
+      role: group
+      keyboard: true
+    runtime:
+      kind: sandbox
+    dependencies:
+      - id: library-test/card
+        version: ^1.0.0
+`
+	if _, err := store.Publish(context.Background(), "app-test", "App test", "Component dependency fixture", nil, dependentManifest, "publisher", "publisher", plugins.TrustCommunity); err != nil {
+		t.Fatal(err)
+	}
+	status, body = request(http.MethodPost, managePath, ownerCookies, map[string]any{"action": "preview_install", "slug": "app-test", "plugin_id": "app-test"})
+	previewResponse.ComponentPreview.Lock.Entries = nil
+	previewResponse.ComponentPreview.Lock.SHA256 = ""
+	if status != http.StatusOK || json.Unmarshal(body, &previewResponse) != nil || len(previewResponse.ComponentPreview.Lock.Entries) != 4 {
+		t.Fatalf("transitive Store preview: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, managePath, ownerCookies, map[string]any{"action": "install", "slug": "app-test", "plugin_id": "app-test", "approved_lock_sha256": previewResponse.ComponentPreview.Lock.SHA256})
+	if status != http.StatusOK {
+		t.Fatalf("transitive Store install: %d %s", status, body)
+	}
+	if _, err := os.Stat(filepath.Join(pluginDir, "library-test.yaml")); err != nil {
+		t.Fatalf("dependency was not installed from Store: %v", err)
+	}
+	status, _ = request(http.MethodPost, managePath, ownerCookies, map[string]any{"action": "uninstall", "plugin_id": "library-test"})
+	if status == http.StatusOK {
+		t.Fatal("dependent package uninstall succeeded")
+	}
+	status, body = request(http.MethodPost, managePath, ownerCookies, map[string]any{"action": "uninstall", "plugin_id": "app-test"})
+	if status != http.StatusOK {
+		t.Fatalf("dependent uninstall: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, managePath, ownerCookies, map[string]any{"action": "uninstall", "plugin_id": "library-test"})
+	if status != http.StatusOK {
+		t.Fatalf("dependency uninstall: %d %s", status, body)
+	}
 }

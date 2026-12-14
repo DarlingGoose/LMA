@@ -19,6 +19,8 @@ const (
 	WidgetServerID    = "lma_widgets"
 	ToolSearchWidgets = "lma_widgets__search_widgets"
 	ToolShowWidget    = "lma_widgets__show_widget"
+	ToolListInstances = "lma_widgets__list_instances"
+	ToolUseInstance   = "lma_widgets__use_instance"
 )
 
 type widgetCandidate struct {
@@ -43,6 +45,8 @@ func registerWidgetTools(defs []map[string]any, byName map[string]allowedToolSpe
 	}{
 		{ToolSearchWidgets, "search_widgets", "Search authorized installed widgets by name or capability. Returns compact widget references. Call before show_widget.", map[string]any{"query": map[string]any{"type": "string"}, "offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, nil},
 		{ToolShowWidget, "show_widget", "Display one previously found widget in chat. Use the exact widget_ref returned by search_widgets. This does not inspect live data unless mode is snapshot.", map[string]any{"widget_ref": map[string]any{"type": "string"}, "mode": map[string]any{"type": "string", "enum": []string{"live", "snapshot"}}, "parameters": map[string]any{"type": "object"}}, []string{"widget_ref"}},
+		{ToolListInstances, "list_instances", "Find displayed widget instances. Returns IDs and versions; use use_instance to inspect or interact.", map[string]any{"offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, nil},
+		{ToolUseInstance, "use_instance", "Inspect, read, change state, invoke a permitted action, refresh, or navigate a displayed widget. Mutations require the current state_version and a new UUID idempotency_key. Restricted actions need a human.", map[string]any{"instance_id": map[string]any{"type": "string"}, "operation": map[string]any{"type": "string", "enum": []string{"inspect", "read", "state", "invoke", "refresh", "navigate"}}, "source_id": map[string]any{"type": "string"}, "action_id": map[string]any{"type": "string"}, "state": map[string]any{"type": "object"}, "event": map[string]any{}, "expected_version": map[string]any{"type": "integer"}, "idempotency_key": map[string]any{"type": "string"}}, []string{"instance_id", "operation"}},
 	} {
 		if denied[item.name] {
 			continue
@@ -79,6 +83,13 @@ func (s *Service) availableWidgets(ctx context.Context, userID string) ([]widget
 }
 
 func (s *Service) runWidgetTool(ctx context.Context, request *http.Request, userID, tool string, args map[string]any, allowedServers []string) (string, *datastore.WidgetBlock, error) {
+	if tool == "list_instances" || tool == "use_instance" {
+		if s.WidgetInteract == nil {
+			return "", nil, errors.New("widget instance interaction is unavailable")
+		}
+		output, err := s.WidgetInteract(ctx, request, userID, tool, args, allowedServers)
+		return output, nil, err
+	}
 	candidates, err := s.availableWidgets(ctx, userID)
 	if err != nil {
 		return "", nil, err
@@ -96,7 +107,13 @@ func (s *Service) runWidgetTool(ctx context.Context, request *http.Request, user
 		}
 		candidates = filtered
 	}
-	return s.runWidgetToolWithCandidates(ctx, request, candidates, tool, args)
+	output, block, err := s.runWidgetToolWithCandidates(ctx, request, candidates, tool, args)
+	if err == nil && block != nil && s.WidgetRegister != nil {
+		if err := s.WidgetRegister(ctx, userID, *block); err != nil {
+			return "", nil, err
+		}
+	}
+	return output, block, err
 }
 
 func (s *Service) runWidgetToolWithCandidates(ctx context.Context, request *http.Request, candidates []widgetCandidate, tool string, args map[string]any) (string, *datastore.WidgetBlock, error) {

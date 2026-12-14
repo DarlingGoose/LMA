@@ -25,6 +25,7 @@ const (
 	StreamPluginManage byte = 0x09
 	StreamSelfUpdate   byte = 0x0A
 	StreamWidgetAsset  byte = 0x0B
+	StreamWidgetEvent  byte = 0x0C
 
 	MaxEnvelopeBytes uint32 = 1 << 20 // 1 MiB
 	MaxChunkBytes    uint32 = 4 << 20 // 4 MiB
@@ -246,6 +247,7 @@ type RunningModel struct {
 }
 
 type OllamaCapability struct {
+	Provider      string         `json:"provider,omitempty"` // ollama or strata; model routing uses this shared capability
 	Version       string         `json:"version,omitempty"`
 	Healthy       bool           `json:"healthy"`
 	Capacity      int            `json:"capacity,omitempty"`
@@ -268,10 +270,13 @@ type MCPToolSummary struct {
 // plugin so LMA API pods can broker per-user or owner OAuth2 flows.
 // Secrets such as client_secret or tokens must NEVER appear here.
 type MCPAuthMetadata struct {
+	Version         int      `json:"version,omitempty"`
 	Type            string   `json:"type"`                       // "none" | "oauth2"
 	CredentialScope string   `json:"credential_scope,omitempty"` // "owner" | "caller"
+	CredentialKey   string   `json:"credential_key,omitempty"`
 	Provider        string   `json:"provider,omitempty"`
 	Inject          string   `json:"inject,omitempty"` // "bearer_header" | "env"
+	Header          string   `json:"header,omitempty"`
 	AuthURL         string   `json:"auth_url,omitempty"`
 	TokenURL        string   `json:"token_url,omitempty"`
 	ResourceURL     string   `json:"resource_url,omitempty"`

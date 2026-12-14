@@ -61,6 +61,121 @@ widgets:
           action_id: pause
 `
 
+func TestReactiveWidgetSourceValidation(t *testing.T) {
+	p, err := ParseYAML(musicWidgetYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &p.Widgets[0]
+	w.Root.Children = append(w.Root.Children, WidgetNode{Type: "input", ID: "query", Label: "Search"})
+	w.State = map[string]ParamSpec{"query": {Type: "string", MaxLength: 80}}
+	w.Sources[0].Refresh = "manual"
+	w.Sources[0].When = "$state.query"
+	w.Sources[0].DebounceMS = 300
+	if err := validatePluginWidgets(p); err != nil {
+		t.Fatalf("valid reactive widget: %v", err)
+	}
+	if _, err := ValidateWidgetState(*w, map[string]any{"query": "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateWidgetState(*w, map[string]any{"query": strings.Repeat("x", 81)}); err == nil {
+		t.Fatal("expected state length error")
+	}
+	if _, err := ValidateWidgetState(*w, map[string]any{"other": "hello"}); err == nil {
+		t.Fatal("expected unknown state error")
+	}
+	w.Sources = append(w.Sources, WidgetSource{ID: "other", Tool: "now_playing", When: "$sources.current.name"})
+	w.Sources[0].When = "$sources.other.name"
+	if err := validatePluginWidgets(p); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("expected dependency cycle, got %v", err)
+	}
+	w.Sources[0].When = "$state.query"
+	if err := validatePluginWidgets(p); err != nil {
+		t.Fatalf("valid source dependency: %v", err)
+	}
+	w.Sources[0].Refresh = "polling"
+	if err := validatePluginWidgets(p); err == nil || !strings.Contains(err.Error(), "reactive bindings") {
+		t.Fatalf("expected polling rejection, got %v", err)
+	}
+}
+
+func TestWidgetEventSourceContract(t *testing.T) {
+	p, err := ParseYAML(musicWidgetYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &p.Widgets[0].Sources[0]
+	s.Refresh = "event"
+	s.IntervalSeconds = 2
+	s.Event = &WidgetEvent{Version: 1, Adapter: "http_sse", Path: "/events", Types: []string{"state"}}
+	if err := validatePluginWidgets(p); err != nil {
+		t.Fatalf("valid SSE source: %v", err)
+	}
+	s.Event.Path = "/../private"
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("event path traversal accepted")
+	}
+	s.Event.Path = "/events"
+	s.Event.Version = 2
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("unknown event contract accepted")
+	}
+	s.Event.Version = 1
+	s.Refresh = "manual"
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("event adapter on manual source accepted")
+	}
+}
+
+func TestWidgetSSEExampleManifest(t *testing.T) {
+	p, err := LoadFile("../../configs/plugins/widget-sse.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("example manifest invalid: %v", err)
+	}
+}
+
+func TestCollectionAndFormVocabularyValidation(t *testing.T) {
+	sources := map[string]bool{"catalog": true}
+	state := map[string]bool{"cursor": true, "day": true}
+	actions := map[string]bool{"open": true, "submit": true}
+	valid := WidgetNode{Type: "column", Children: []WidgetNode{
+		{Type: "list", Label: "Books", Items: "$sources.catalog.rows", ItemKey: "id", PageSize: 25, SortFields: []string{"title"}, FilterFields: []string{"author"}, Selectable: true, ActionID: "open", ID: "cursor", NextCursor: "$sources.catalog.next_cursor", Detail: &WidgetNode{Type: "text", Value: "$item.title"}},
+		{Type: "form", ActionID: "submit", Children: []WidgetNode{{Type: "date", ID: "day"}}},
+	}}
+	count := 0
+	if err := validateWidgetNode(valid, sources, nil, state, actions, 0, &count); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []WidgetNode{
+		{Type: "list", Items: "$sources.catalog.rows", Selectable: true},
+		{Type: "table", Items: "$sources.catalog.rows", PageSize: 101},
+		{Type: "list", Items: "$item.rows", ItemKey: "id", ActionID: "open"},
+		{Type: "list", Items: "$sources.catalog.rows", SortFields: []string{"bad.field"}},
+		{Type: "list", Items: "$sources.catalog.rows", NextCursor: "$sources.catalog.next_cursor"},
+		{Type: "text", Detail: &WidgetNode{Type: "text"}},
+		{Type: "form"},
+		{Type: "date"},
+	} {
+		count = 0
+		if err := validateWidgetNode(tc, sources, nil, state, actions, 0, &count); err == nil {
+			t.Errorf("accepted invalid %s node: %+v", tc.Type, tc)
+		}
+	}
+}
+
+func TestReactiveSearchExampleManifest(t *testing.T) {
+	data, err := os.ReadFile("../../configs/plugins/reactive-search-widget.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseYAML(string(data)); err != nil {
+		t.Fatalf("reactive example invalid: %v", err)
+	}
+}
+
 func TestWidgetManifestRoundTripAndRegistry(t *testing.T) {
 	p, err := ParseYAML(musicWidgetYAML)
 	if err != nil {

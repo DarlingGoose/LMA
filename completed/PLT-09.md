@@ -1,5 +1,7 @@
 # PLT-09: Events and background execution
 
+Status: Complete. The version 1 connector-side HTTP SSE adapter, source contract, server fan-out, fallback, resume, and browser cleanup are implemented. Explicit owner-enabled background checks, durable leases, notification inbox, quota, cancellation, revocation handling, and a combined API-to-connector SSE fixture are also implemented. See [implementation notes](../docs/WIDGET_EVENTS_PLT09.md). Socket.IO and metric adapters belong to WGT-09.
+
 Dependencies: PLT-02, PLT-03, PLT-07
 
 ## Objective and implementation

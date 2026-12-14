@@ -22,10 +22,11 @@ const (
 // ToolReceipt captures the deterministic execution receipt of a tool call.
 type ToolReceipt struct {
 	CallID          string         `json:"call_id"`
+	ArtifactID      string         `json:"artifact_id,omitempty"`
 	ServerID        string         `json:"server_id"`
 	ToolName        string         `json:"tool_name"`
 	ConnectorID     string         `json:"connector_id,omitempty"`
-	Status          string         `json:"status"` // "finished" | "failed"
+	Status          string         `json:"status"` // "finished" | "partial" | "failed"
 	Error           string         `json:"error,omitempty"`
 	StructuredFacts map[string]any `json:"structured_facts,omitempty"`
 }

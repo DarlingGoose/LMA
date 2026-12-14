@@ -38,7 +38,7 @@ import (
 var ErrRestartRequested = errors.New("connector restart requested after self-update")
 
 // AgentConfig configures a multi-service connector agent that can advertise
-// Ollama, local MCP servers, or both over one outbound WebSocket+yamux tunnel.
+// a local model server, MCP servers, and other services over one outbound tunnel.
 type AgentConfig struct {
 	ServerURL   string
 	ConnectorID string
@@ -56,9 +56,14 @@ type AgentConfig struct {
 	HardwareProbe     func(context.Context) *tunnel.HardwareSummary
 	OnConnected       func(generation int64)
 
-	// Optional Ollama service.
+	// Optional local model service. The shared model capability keeps existing
+	// server routing compatible while Provider identifies the actual backend.
 	EnableOllama               bool
+	ModelProvider              string // ollama (default) or strata
 	OllamaURL                  string
+	StrataURL                  string
+	StrataAPIKey               string
+	AllowRemoteStrata          bool
 	AllowRemoteOllama          bool
 	MaxRAMPercent              int  // 1..100 ceiling; 0 = unlimited
 	MaxVRAMPercent             int  // 1..100 ceiling; 0 = unlimited
@@ -94,7 +99,7 @@ type AgentConfig struct {
 }
 
 // Agent maintains one outbound tunnel to LMA and multiplexes configured local
-// services (Ollama and/or MCP) over yamux streams.
+// services over yamux streams.
 type Agent struct {
 	cfg       AgentConfig
 	ollamaURL *url.URL
@@ -130,7 +135,17 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	var ollamaURL *url.URL
 	if cfg.EnableOllama {
 		var err error
-		ollamaURL, err = ValidateOllamaURL(cfg.OllamaURL, cfg.AllowRemoteOllama)
+		if cfg.ModelProvider == "" {
+			cfg.ModelProvider = "ollama"
+		}
+		switch cfg.ModelProvider {
+		case "ollama":
+			ollamaURL, err = ValidateOllamaURL(cfg.OllamaURL, cfg.AllowRemoteOllama)
+		case "strata":
+			ollamaURL, err = ValidateStrataURL(cfg.StrataURL, cfg.AllowRemoteStrata)
+		default:
+			return nil, fmt.Errorf("unsupported model provider %q", cfg.ModelProvider)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -328,12 +343,19 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 	healthy := true
 
 	if a.cfg.EnableOllama {
-		services = append(services, "ollama")
-		oc, err := DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity)
+		services = append(services, a.cfg.ModelProvider)
+		var oc *tunnel.OllamaCapability
+		var err error
+		if a.cfg.ModelProvider == "strata" {
+			oc, err = DiscoverStrata(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.StrataAPIKey, a.cfg.Capacity)
+		} else {
+			oc, err = DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity)
+		}
 		if oc == nil {
 			oc = &tunnel.OllamaCapability{Healthy: false, Capacity: a.cfg.Capacity}
 		}
 		ollamaCap = oc
+		ollamaCap.Provider = a.cfg.ModelProvider
 		if err != nil || !oc.Healthy {
 			healthy = false
 		}
@@ -404,31 +426,34 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		if a.cfg.MCPManager != nil && strings.TrimSpace(a.cfg.PluginsDir) != "" {
 			pluginsCap.Widgets = append(pluginsCap.Widgets, plugins.MCPWidgetSummaries(plugins.LoadDir(a.cfg.PluginsDir, nil).Plugins, mcpCap)...)
 		}
+		pluginsCap.Widgets = plugins.ExpandWidgetSummaries(a.cfg.PluginsDir, pluginsCap.Widgets)
 	}
 
 	var hw *tunnel.HardwareSummary
 	if a.cfg.EnableOllama {
 		hw = a.cfg.HardwareProbe(ctx)
-		activeReqs := int(a.active.Load())
-		EvaluateExternalGPUPressure(hw, ollamaCap, activeReqs)
-		if hw != nil && hw.ExternalGPUBusy && activeReqs == 0 && ollamaCap != nil && len(ollamaCap.RunningModels) > 0 && !a.cfg.DisableAutoUnloadOnGPUBusy {
-			names := make([]string, 0, len(ollamaCap.RunningModels))
-			for _, rm := range ollamaCap.RunningModels {
-				names = append(names, rm.Name)
-			}
-			if unloaded, uerr := UnloadOllamaModels(ctx, a.probeHTTP, a.ollamaURL.String(), names); unloaded > 0 {
-				a.log.Info("auto-unloaded idle Ollama models due to external GPU pressure",
-					"reason", hw.ExternalGPUBusyReason,
-					"unloaded", unloaded,
-				)
-				// Refresh running models + hardware snapshot so heartbeat reflects freed VRAM.
-				if refreshed, rerr := DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity); rerr == nil && refreshed != nil {
-					ollamaCap = refreshed
+		if a.cfg.ModelProvider != "strata" {
+			activeReqs := int(a.active.Load())
+			EvaluateExternalGPUPressure(hw, ollamaCap, activeReqs)
+			if hw != nil && hw.ExternalGPUBusy && activeReqs == 0 && ollamaCap != nil && len(ollamaCap.RunningModels) > 0 && !a.cfg.DisableAutoUnloadOnGPUBusy {
+				names := make([]string, 0, len(ollamaCap.RunningModels))
+				for _, rm := range ollamaCap.RunningModels {
+					names = append(names, rm.Name)
 				}
-				hw = a.cfg.HardwareProbe(ctx)
-				EvaluateExternalGPUPressure(hw, ollamaCap, 0)
-			} else if uerr != nil {
-				a.log.Warn("failed to auto-unload idle Ollama models on GPU pressure", "err", uerr)
+				if unloaded, uerr := UnloadOllamaModels(ctx, a.probeHTTP, a.ollamaURL.String(), names); unloaded > 0 {
+					a.log.Info("auto-unloaded idle Ollama models due to external GPU pressure",
+						"reason", hw.ExternalGPUBusyReason,
+						"unloaded", unloaded,
+					)
+					// Refresh running models + hardware snapshot so heartbeat reflects freed VRAM.
+					if refreshed, rerr := DiscoverOllama(ctx, a.probeHTTP, a.ollamaURL.String(), a.cfg.Capacity); rerr == nil && refreshed != nil {
+						ollamaCap = refreshed
+					}
+					hw = a.cfg.HardwareProbe(ctx)
+					EvaluateExternalGPUPressure(hw, ollamaCap, 0)
+				} else if uerr != nil {
+					a.log.Warn("failed to auto-unload idle Ollama models on GPU pressure", "err", uerr)
+				}
 			}
 		}
 	}
@@ -721,7 +746,11 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "ollama service is not enabled on this connector")
 			return
 		}
-		a.handleOllamaStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+		if a.cfg.ModelProvider == "strata" {
+			a.handleStrataStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+		} else {
+			a.handleOllamaStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
+		}
 	case tunnel.StreamMCPCall:
 		if a.cfg.MCPManager == nil && a.webMCP() == nil && (a.cfg.PluginRunner == nil || a.cfg.PluginRunner.Count() == 0) {
 			writeStreamErr(stream, streamType, env.RequestID, gen, tunnel.ErrCodeProtocolUnsupported, "mcp service is not enabled on this connector")
@@ -767,6 +796,10 @@ func (a *Agent) handleStream(parentCtx context.Context, stream *yamux.Stream, ge
 		a.handlePluginManageStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamWidgetAsset:
 		a.handleWidgetAssetStream(stream, env, gen, bodyBuf.Bytes())
+	case tunnel.StreamWidgetEvent:
+		reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+		defer stop()
+		a.handleWidgetEventStream(reqCtx, stream, env, gen, bodyBuf.Bytes())
 	case tunnel.StreamSelfUpdate:
 		a.handleSelfUpdateStream(parentCtx, stream, env, gen, bodyBuf.Bytes())
 	default:
@@ -1097,11 +1130,13 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 	var targetID string
 	var respYAML string
 	var respConfigKind, respConfigName string
+	var componentPreview *plugins.ComponentInstallPreview
+	var componentLock *plugins.ComponentLock
 	var opErr error
 	reloadPlugins := false
 
 	switch action {
-	case "install":
+	case "install", "preview_install":
 		if strings.TrimSpace(req.ExpectedSHA256) != "" {
 			if actual := plugins.ManifestSHA256(req.YAMLManifest); !strings.EqualFold(actual, strings.TrimSpace(req.ExpectedSHA256)) {
 				opErr = errors.New("manifest SHA-256 mismatch")
@@ -1119,6 +1154,48 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		}
 		targetID = p.ID
 		destPath := filepath.Join(dir, p.ID+".yaml")
+		if p.ComponentContractVersion == 1 {
+			catalog, err := plugins.LoadComponentBundles(dir)
+			if err != nil {
+				opErr = err
+				break
+			}
+			for _, remote := range req.ComponentBundles {
+				if remote.ManifestSHA256 == "" || plugins.ManifestSHA256(remote.YAMLManifest) != remote.ManifestSHA256 {
+					opErr = errors.New("component dependency manifest hash mismatch")
+					break
+				}
+				dep, err := plugins.ParseYAML(remote.YAMLManifest)
+				if err != nil {
+					opErr = err
+					break
+				}
+				catalog = append(catalog, plugins.ComponentBundle{Candidate: plugins.PackageCandidate{Plugin: dep, Manifest: []byte(remote.YAMLManifest), ManifestSHA256: remote.ManifestSHA256, Origin: remote.Origin, Trust: remote.Trust}, WidgetPackages: remote.WidgetPackages})
+			}
+			if opErr != nil {
+				break
+			}
+			root := plugins.ComponentBundle{Candidate: plugins.PackageCandidate{Plugin: p, Manifest: []byte(req.YAMLManifest), ManifestSHA256: req.ExpectedSHA256, Origin: req.Origin, Trust: req.Trust}, WidgetPackages: req.WidgetPackages}
+			preview, err := plugins.PreviewComponentInstall(dir, root, catalog)
+			if err != nil {
+				opErr = err
+				break
+			}
+			componentPreview = &preview
+			if action == "preview_install" {
+				break
+			}
+			if req.ApprovedLockSHA256 == "" || req.ApprovedLockSHA256 != preview.Lock.SHA256 {
+				opErr = errors.New("component dependency plan changed or was not approved; preview again")
+				break
+			}
+			_, opErr = plugins.InstallComponentBundle(dir, root, catalog)
+			reloadPlugins = opErr == nil
+			break
+		}
+		if action == "preview_install" {
+			break
+		}
 		if err := plugins.InstallWidgetPackageAssets(dir, p, req.WidgetPackages); err != nil {
 			opErr = err
 			break
@@ -1143,10 +1220,26 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		}
 		respYAML = string(rawBytes)
 
+	case "inspect_components":
+		targetID = strings.TrimSpace(req.ID)
+		lock, err := plugins.ReadComponentLock(dir, targetID)
+		if err != nil {
+			opErr = err
+			break
+		}
+		componentLock = &lock
+
 	case "save_plugin":
 		targetID = strings.TrimSpace(req.ID)
 		if targetID == "" || strings.ContainsAny(targetID, "/\\..") {
 			opErr = errors.New("invalid plugin id")
+			break
+		}
+		if _, err := plugins.ReadComponentLock(dir, targetID); err == nil {
+			opErr = errors.New("component plugin changes require a reviewed install plan")
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			opErr = err
 			break
 		}
 		val := plugins.ValidateRemoteYAML("plugin", targetID, req.YAMLManifest)
@@ -1157,6 +1250,10 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		p, err := plugins.ParseYAML(req.YAMLManifest)
 		if err != nil {
 			opErr = err
+			break
+		}
+		if p.ComponentContractVersion == 1 {
+			opErr = errors.New("component plugin changes require a reviewed install plan")
 			break
 		}
 		if missing := plugins.CheckDependencies(p); len(missing) > 0 {
@@ -1301,6 +1398,36 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 			break
 		}
 		p.Enabled = action == "enable"
+		if p.ComponentContractVersion == 1 {
+			catalog, err := plugins.LoadComponentBundles(dir)
+			if err != nil {
+				opErr = err
+				break
+			}
+			var root plugins.ComponentBundle
+			found := false
+			installed := make([]plugins.ComponentBundle, 0, len(catalog))
+			for _, bundle := range catalog {
+				if bundle.Candidate.Origin != "installed" {
+					continue
+				}
+				if bundle.Candidate.Plugin.ID == p.ID {
+					root = bundle
+					found = true
+				}
+				installed = append(installed, bundle)
+			}
+			if !found {
+				opErr = fmt.Errorf("component package %q is not installed", p.ID)
+				break
+			}
+			root.Candidate.Plugin = p
+			root.Candidate.Manifest = nil
+			root.Candidate.ManifestSHA256 = ""
+			_, opErr = plugins.InstallComponentBundle(dir, root, installed)
+			reloadPlugins = opErr == nil
+			break
+		}
 		opErr = plugins.SaveFile(path, p)
 		reloadPlugins = opErr == nil
 
@@ -1308,6 +1435,18 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		targetID = strings.TrimSpace(req.ID)
 		if targetID == "" || strings.ContainsAny(targetID, "/\\..") {
 			opErr = errors.New("invalid plugin id")
+			break
+		}
+		if err := plugins.CheckComponentRemoval(dir, targetID); err != nil {
+			opErr = err
+			break
+		}
+		if _, err := plugins.ReadComponentLock(dir, targetID); err == nil {
+			opErr = plugins.UninstallComponentBundle(dir, targetID)
+			reloadPlugins = opErr == nil
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			opErr = err
 			break
 		}
 		removed := false
@@ -1340,13 +1479,15 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 	}
 
 	respPayload := plugins.RemoteManageResponse{
-		OK:           true,
-		PluginID:     targetID,
-		ConfigKind:   respConfigKind,
-		ConfigName:   respConfigName,
-		YAMLManifest: respYAML,
-		Action:       action,
-		Installed:    plugins.ListInstalledSummaries(dir),
+		OK:               true,
+		PluginID:         targetID,
+		ConfigKind:       respConfigKind,
+		ConfigName:       respConfigName,
+		YAMLManifest:     respYAML,
+		Action:           action,
+		Installed:        plugins.ListInstalledSummaries(dir),
+		ComponentPreview: componentPreview,
+		ComponentLock:    componentLock,
 	}
 	raw, _ := json.Marshal(respPayload)
 	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamPluginManage, tunnel.StreamEnvelope{

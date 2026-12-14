@@ -1,0 +1,46 @@
+version: 1
+id: reactive-search-demo
+name: Reactive search demo
+kind: command
+enabled: false
+tools:
+  - name: search_catalog
+    description: Search a fixed local sample catalog
+    command: python3
+    args: [-c, 'import json,sys; q=sys.argv[1].lower(); print(json.dumps({"items":[{"name":x} for x in ["Blue Train","Kind of Blue","Time Out"] if q in x.lower()]}))', '{{query}}']
+    read_only: true
+    parameters:
+      query:
+        type: string
+        required: true
+        max_length: 80
+widgets:
+  - id: search
+    name: Local catalog search
+    revision: 1
+    state:
+      query:
+        type: string
+        max_length: 80
+    sources:
+      - id: results
+        tool: search_catalog
+        decoder: json
+        refresh: manual
+        arguments:
+          query: $state.query
+        when: $state.query
+        debounce_ms: 300
+    root:
+      type: column
+      children:
+        - type: input
+          id: query
+          label: Search titles
+          placeholder: Type a title
+        - type: list
+          label: Matches
+          items: $sources.results.items
+          children:
+            - type: text
+              value: $item.name

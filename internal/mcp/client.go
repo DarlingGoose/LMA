@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -251,12 +252,23 @@ func (c *Client) Start(ctx context.Context) error {
 }
 
 func (c *Client) startStdio() error {
+	if c.cfg.Auth != nil && c.cfg.Auth.Type != "none" && c.cfg.Auth.Type != "local_ref" {
+		return errors.New("per-call credentials are not supported by persistent stdio MCP servers; use streamable_http or a connector-local secret reference")
+	}
 	// Execute command directly without a shell wrapper so arguments cannot be shell-interpreted.
 	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
 	// Controlled environment: start with minimal safe base env, then apply explicit config env.
 	env := minimalBaseEnv()
 	for k, v := range c.cfg.Env {
 		env = append(env, k+"="+v)
+	}
+	if c.cfg.Auth != nil && c.cfg.Auth.Type == "local_ref" {
+		secret := os.Getenv(c.cfg.Auth.LocalRef)
+		if len(secret) < 4 {
+			return errors.New("connector-local secret reference is missing")
+		}
+		env = append(env, c.cfg.Auth.EnvVar+"="+secret)
+		c.secrets = append(c.secrets, secret)
 	}
 	cmd.Env = env
 
@@ -745,7 +757,10 @@ func (c *Client) callHTTP(ctx context.Context, req jsonRPCRequest, out any) erro
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
-	extraSecrets := c.applyHTTPHeaders(ctx, httpReq)
+	extraSecrets, err := c.applyHTTPHeaders(ctx, httpReq)
+	if err != nil {
+		return err
+	}
 	c.mu.RLock()
 	sid := c.sessionID
 	c.mu.RUnlock()
@@ -827,7 +842,7 @@ func (c *Client) callHTTP(ctx context.Context, req jsonRPCRequest, out any) erro
 	return decodeRPCResult(msg, out, secrets)
 }
 
-func (c *Client) applyHTTPHeaders(ctx context.Context, httpReq *http.Request) []string {
+func (c *Client) applyHTTPHeaders(ctx context.Context, httpReq *http.Request) ([]string, error) {
 	for k, v := range c.cfg.Headers {
 		if strings.TrimSpace(k) != "" {
 			httpReq.Header.Set(k, v)
@@ -845,17 +860,38 @@ func (c *Client) applyHTTPHeaders(ctx context.Context, httpReq *http.Request) []
 			}
 		}
 	}
+	if auth == nil && c.cfg.Auth != nil && c.cfg.Auth.Type == "local_ref" {
+		auth = &CallAuth{AccessToken: os.Getenv(c.cfg.Auth.LocalRef), TokenType: "Bearer"}
+	}
+	if c.cfg.Auth != nil && (isStaticAuthType(c.cfg.Auth.Type) || c.cfg.Auth.Type == "local_ref") && (auth == nil || len(auth.AccessToken) < 4) {
+		return nil, errors.New("credential required for MCP HTTP server")
+	}
 	if auth != nil && strings.TrimSpace(auth.AccessToken) != "" {
+		if strings.ContainsAny(auth.AccessToken, "\r\n") {
+			return nil, errors.New("invalid credential value")
+		}
 		tt := strings.TrimSpace(auth.TokenType)
 		if tt == "" {
 			tt = "Bearer"
 		}
-		httpReq.Header.Set("Authorization", tt+" "+strings.TrimSpace(auth.AccessToken))
+		if c.cfg.Auth != nil && c.cfg.Auth.Inject == "header" {
+			httpReq.Header.Set(c.cfg.Auth.Header, auth.AccessToken)
+		} else {
+			httpReq.Header.Set("Authorization", tt+" "+auth.AccessToken)
+		}
 		if len(auth.AccessToken) >= 4 {
 			extraSecrets = append(extraSecrets, auth.AccessToken)
 		}
+		if strings.EqualFold(auth.TokenType, "Basic") {
+			if decoded, err := base64.StdEncoding.DecodeString(auth.AccessToken); err == nil {
+				extraSecrets = append(extraSecrets, string(decoded))
+				if i := bytes.IndexByte(decoded, ':'); i >= 0 && len(decoded[i+1:]) >= 4 {
+					extraSecrets = append(extraSecrets, string(decoded[i+1:]))
+				}
+			}
+		}
 	}
-	return extraSecrets
+	return extraSecrets, nil
 }
 
 func (c *Client) notifyHTTP(ctx context.Context, req jsonRPCRequest) error {
@@ -868,7 +904,9 @@ func (c *Client) notifyHTTP(ctx context.Context, req jsonRPCRequest) error {
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	c.applyHTTPHeaders(ctx, httpReq)
+	if _, err := c.applyHTTPHeaders(ctx, httpReq); err != nil {
+		return err
+	}
 	c.mu.RLock()
 	sid := c.sessionID
 	c.mu.RUnlock()

@@ -27,6 +27,7 @@ type PendingState struct {
 	UserID         string    `json:"user_id"`
 	IntegrationKey string    `json:"integration_key"`
 	Provider       string    `json:"provider"`
+	AccountLabel   string    `json:"account_label,omitempty"`
 	AuthURL        string    `json:"auth_url"`
 	TokenURL       string    `json:"token_url"`
 	ResourceURL    string    `json:"resource_url,omitempty"`
@@ -246,6 +247,7 @@ func (s Service) HandleStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IntegrationKey string   `json:"integration_key"`
 		Provider       string   `json:"provider"`
+		AccountLabel   string   `json:"account_label"`
 		ConnectorID    string   `json:"connector_id"`
 		ServerID       string   `json:"server_id"`
 		AuthURL        string   `json:"auth_url"`
@@ -264,7 +266,10 @@ func (s Service) HandleStart(w http.ResponseWriter, r *http.Request) {
 
 	// If connector_id + server_id are supplied, hydrate defaults from advertised MCPAuthMetadata.
 	if req.ConnectorID != "" && req.ServerID != "" && s.LookupAuth != nil {
-		if meta, err := s.LookupAuth(r.Context(), req.ConnectorID, req.ServerID); err == nil && meta != nil {
+		if meta, err := s.LookupAuth(r.Context(), req.ConnectorID, req.ServerID); err == nil && meta != nil && meta.Type == "oauth2" {
+			if req.IntegrationKey == "" {
+				req.IntegrationKey = meta.CredentialKey
+			}
 			if req.Provider == "" {
 				req.Provider = meta.Provider
 			}
@@ -342,6 +347,10 @@ func (s Service) HandleStart(w http.ResponseWriter, r *http.Request) {
 	if req.Provider == "" {
 		req.Provider = intKey
 	}
+	if len([]rune(req.AccountLabel)) > 80 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "account_label must be 80 characters or fewer")
+		return
+	}
 
 	redirectURI := strings.TrimSpace(req.RedirectURI)
 	if redirectURI == "" {
@@ -381,6 +390,7 @@ func (s Service) HandleStart(w http.ResponseWriter, r *http.Request) {
 		UserID:         userID,
 		IntegrationKey: intKey,
 		Provider:       req.Provider,
+		AccountLabel:   strings.TrimSpace(req.AccountLabel),
 		AuthURL:        req.AuthURL,
 		TokenURL:       req.TokenURL,
 		ResourceURL:    req.ResourceURL,
@@ -465,6 +475,9 @@ func (s Service) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	var trusted []string
 	if existing, err := backend.GetOAuthCredential(r.Context(), userID, pending.IntegrationKey); err == nil {
 		trusted = append(trusted, existing.TrustedConnectors...)
+		if pending.AccountLabel == "" {
+			pending.AccountLabel = existing.AccountLabel
+		}
 	}
 	if pending.TrustConnector != "" && !containsString(trusted, pending.TrustConnector) {
 		trusted = append(trusted, pending.TrustConnector)
@@ -483,6 +496,7 @@ func (s Service) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		UserID:            userID,
 		IntegrationKey:    pending.IntegrationKey,
 		Provider:          pending.Provider,
+		AccountLabel:      pending.AccountLabel,
 		AccessToken:       tr.AccessToken,
 		RefreshToken:      tr.RefreshToken,
 		TokenType:         tr.TokenType,

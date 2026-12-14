@@ -118,12 +118,16 @@ type MissingDependency struct {
 }
 
 type Plugin struct {
-	Version     int    `yaml:"version" json:"version"`
-	ID          string `yaml:"id" json:"id"`
-	Name        string `yaml:"name" json:"name"`
-	Description string `yaml:"description,omitempty" json:"description,omitempty"`
-	Kind        string `yaml:"kind" json:"kind"` // mcp | command | http | skill
-	Enabled     bool   `yaml:"enabled" json:"enabled"`
+	Version                  int                   `yaml:"version" json:"version"`
+	ID                       string                `yaml:"id" json:"id"`
+	Name                     string                `yaml:"name" json:"name"`
+	Description              string                `yaml:"description,omitempty" json:"description,omitempty"`
+	Kind                     string                `yaml:"kind" json:"kind"` // mcp | command | http | skill | component
+	Enabled                  bool                  `yaml:"enabled" json:"enabled"`
+	ComponentContractVersion int                   `yaml:"component_contract_version,omitempty" json:"component_contract_version,omitempty"`
+	PackageVersion           string                `yaml:"package_version,omitempty" json:"package_version,omitempty"`
+	PluginDependencies       []PackageDependency   `yaml:"plugin_dependencies,omitempty" json:"plugin_dependencies,omitempty"`
+	Components               []ComponentDefinition `yaml:"components,omitempty" json:"components,omitempty"`
 
 	// Required system binaries checked before installing the plugin.
 	Dependencies []DependencySpec `yaml:"dependencies,omitempty" json:"dependencies,omitempty"`
@@ -300,6 +304,9 @@ func (p Plugin) Validate() error {
 			return err
 		}
 	case "http":
+		if err := p.Auth.Validate("http"); err != nil {
+			return err
+		}
 		if err := validateHTTPPlugin(p); err != nil {
 			return err
 		}
@@ -311,8 +318,15 @@ func (p Plugin) Validate() error {
 		if len(inst) > MaxSkillInstructionsBytes {
 			return fmt.Errorf("skill instructions exceed %d bytes", MaxSkillInstructionsBytes)
 		}
+	case "component":
+		if p.ComponentContractVersion != 1 || len(p.Components) == 0 || len(p.Tools) != 0 || len(p.Widgets) != 0 {
+			return errors.New("component plugin requires component contract v1 and metadata-only components")
+		}
 	default:
-		return fmt.Errorf("invalid plugin kind %q (must be mcp, command, http, or skill)", p.Kind)
+		return fmt.Errorf("invalid plugin kind %q (must be mcp, command, http, skill, or component)", p.Kind)
+	}
+	if err := validateComponentContract(p); err != nil {
+		return err
 	}
 	return validatePluginWidgets(p)
 }
@@ -490,23 +504,37 @@ func LoadDir(dir string, logger *slog.Logger) LoadResult {
 // RemoteManageRequest is sent over StreamPluginManage (0x09) for owner-only
 // remote plugin & config management.
 type RemoteManageRequest struct {
-	Action         string            `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
-	ID             string            `json:"id"`
-	ConfigKind     string            `json:"config_kind,omitempty"` // web | files | opencode
-	YAMLManifest   string            `json:"yaml_manifest,omitempty"`
-	ExpectedSHA256 string            `json:"expected_sha256,omitempty"`
+	Action             string                  `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
+	ID                 string                  `json:"id"`
+	ConfigKind         string                  `json:"config_kind,omitempty"` // web | files | opencode
+	YAMLManifest       string                  `json:"yaml_manifest,omitempty"`
+	ExpectedSHA256     string                  `json:"expected_sha256,omitempty"`
+	WidgetPackages     map[string]string       `json:"widget_packages,omitempty"`
+	ApprovedLockSHA256 string                  `json:"approved_lock_sha256,omitempty"`
+	Origin             string                  `json:"origin,omitempty"`
+	Trust              string                  `json:"trust,omitempty"`
+	ComponentBundles   []RemoteComponentBundle `json:"component_bundles,omitempty"`
+}
+
+type RemoteComponentBundle struct {
+	YAMLManifest   string            `json:"yaml_manifest"`
+	ManifestSHA256 string            `json:"manifest_sha256"`
 	WidgetPackages map[string]string `json:"widget_packages,omitempty"`
+	Origin         string            `json:"origin"`
+	Trust          string            `json:"trust"`
 }
 
 type RemoteManageResponse struct {
-	OK           bool                            `json:"ok"`
-	Error        string                          `json:"error,omitempty"`
-	PluginID     string                          `json:"plugin_id,omitempty"`
-	ConfigKind   string                          `json:"config_kind,omitempty"`
-	ConfigName   string                          `json:"config_name,omitempty"`
-	YAMLManifest string                          `json:"yaml_manifest,omitempty"`
-	Action       string                          `json:"action,omitempty"`
-	Installed    []tunnel.InstalledPluginSummary `json:"installed,omitempty"`
+	OK               bool                            `json:"ok"`
+	Error            string                          `json:"error,omitempty"`
+	PluginID         string                          `json:"plugin_id,omitempty"`
+	ConfigKind       string                          `json:"config_kind,omitempty"`
+	ConfigName       string                          `json:"config_name,omitempty"`
+	YAMLManifest     string                          `json:"yaml_manifest,omitempty"`
+	Action           string                          `json:"action,omitempty"`
+	Installed        []tunnel.InstalledPluginSummary `json:"installed,omitempty"`
+	ComponentPreview *ComponentInstallPreview        `json:"component_preview,omitempty"`
+	ComponentLock    *ComponentLock                  `json:"component_lock,omitempty"`
 }
 
 // ListInstalledSummaries inspects dir and returns all valid plugin files (enabled & disabled).
@@ -563,11 +591,12 @@ func ListInstalledSummaries(dir string) []tunnel.InstalledPluginSummary {
 // CommandRunner executes allowlisted `kind: command` plugins safely via direct
 // exec.CommandContext (never sh -c) and exposes them as MCP servers/tools.
 type CommandRunner struct {
-	mu            sync.RWMutex
-	plugins       map[string]Plugin
-	order         []string
-	logger        *slog.Logger
-	tokenProvider func(ctx context.Context, pluginID, provider string) (mcp.CallAuth, error)
+	mu             sync.RWMutex
+	plugins        map[string]Plugin
+	order          []string
+	logger         *slog.Logger
+	tokenProvider  func(ctx context.Context, pluginID, provider string) (mcp.CallAuth, error)
+	staticProvider func(ctx context.Context, pluginID, key, kind, origin string) (mcp.CallAuth, error)
 }
 
 // SetTokenProvider registers a local OAuth2 token resolver (e.g. backed by
@@ -578,6 +607,15 @@ func (r *CommandRunner) SetTokenProvider(fn func(ctx context.Context, pluginID, 
 	}
 	r.mu.Lock()
 	r.tokenProvider = fn
+	r.mu.Unlock()
+}
+
+func (r *CommandRunner) SetStaticCredentialProvider(fn func(ctx context.Context, pluginID, key, kind, origin string) (mcp.CallAuth, error)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.staticProvider = fn
 	r.mu.Unlock()
 }
 
@@ -797,8 +835,13 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 			Transport:       transport,
 			CatalogRevision: 1,
 			Healthy:         true,
-			Auth:            p.Auth.ToMetadata(p.ID, p.URL),
-			Tools:           tools,
+			Auth: p.Auth.ToMetadata(p.ID, func() string {
+				if p.Kind == "http" {
+					return p.BaseURL
+				}
+				return p.URL
+			}()),
+			Tools: tools,
 		})
 	}
 	return out
@@ -863,6 +906,7 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 	r.mu.RLock()
 	p, ok := r.plugins[serverID]
 	tp := r.tokenProvider
+	sp := r.staticProvider
 	r.mu.RUnlock()
 	if !ok {
 		return mcp.CallResponse{}, fmt.Errorf("unknown command plugin %q", serverID)
@@ -877,8 +921,37 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 	if tool == nil {
 		return mcp.CallResponse{}, fmt.Errorf("unknown tool %q in plugin %q", toolName, serverID)
 	}
+	effectiveAuth := auth
+	if p.Auth != nil && p.Auth.Type != "none" && p.Auth.Type != "local_ref" {
+		if effectiveAuth == nil && p.Auth.Type == "oauth2" && tp != nil {
+			key := strings.TrimSpace(p.Auth.CredentialKey)
+			if key == "" {
+				key = strings.TrimSpace(p.Auth.Provider)
+			}
+			if key == "" {
+				key = p.ID
+			}
+			resolved, terr := tp(ctx, p.ID, key)
+			if terr == nil && strings.TrimSpace(resolved.AccessToken) != "" {
+				effectiveAuth = &resolved
+			}
+		}
+		if effectiveAuth == nil && p.Auth.Type != "oauth2" && sp != nil {
+			origin := ""
+			if p.Kind == "http" {
+				origin = p.BaseURL
+			}
+			resolved, terr := sp(ctx, p.ID, p.Auth.CredentialKey, p.Auth.Type, origin)
+			if terr == nil && strings.TrimSpace(resolved.AccessToken) != "" {
+				effectiveAuth = &resolved
+			}
+		}
+		if effectiveAuth == nil || strings.TrimSpace(effectiveAuth.AccessToken) == "" {
+			return mcp.CallResponse{}, errors.New("credential required for plugin")
+		}
+	}
 	if p.Kind == "http" {
-		return callHTTPPlugin(ctx, p, *tool, args)
+		return callHTTPPluginInternal(ctx, p, *tool, args, false, effectiveAuth)
 	}
 
 	finalArgs, err := RenderCommandToolArgs(*tool, args)
@@ -927,28 +1000,25 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 			cmd.Dir = tool.Workdir
 		}
 	}
-	// Resolve local OAuth token via TokenProvider if auth.type == "oauth2" and
-	// no ephemeral per-call token was provided.
-	effectiveAuth := auth
-	if effectiveAuth == nil && p.Auth != nil && p.Auth.Type == "oauth2" && tp != nil {
-		prov := strings.TrimSpace(p.Auth.Provider)
-		if prov == "" {
-			prov = p.ID
-		}
-		if resolved, terr := tp(runCtx, p.ID, prov); terr == nil && strings.TrimSpace(resolved.AccessToken) != "" {
-			effectiveAuth = &resolved
-		}
-	}
 	var ephemeralSecrets []string
-	if len(tool.Env) > 0 || (p.Auth != nil && p.Auth.Type == "oauth2" && p.Auth.Inject == "env" && effectiveAuth != nil && strings.TrimSpace(effectiveAuth.AccessToken) != "") {
+	if len(tool.Env) > 0 || (p.Auth != nil && p.Auth.Type != "none" && p.Auth.Inject == "env") {
 		env := os.Environ()
 		for k, v := range tool.Env {
 			env = append(env, k+"="+v)
 		}
-		if p.Auth != nil && p.Auth.Type == "oauth2" && p.Auth.Inject == "env" && effectiveAuth != nil && strings.TrimSpace(effectiveAuth.AccessToken) != "" {
-			env = append(env, p.Auth.EnvVar+"="+effectiveAuth.AccessToken)
-			if len(effectiveAuth.AccessToken) >= 4 {
-				ephemeralSecrets = append(ephemeralSecrets, effectiveAuth.AccessToken)
+		if p.Auth != nil && p.Auth.Type != "none" && p.Auth.Inject == "env" {
+			value := ""
+			if p.Auth.Type == "local_ref" {
+				value = os.Getenv(p.Auth.LocalRef)
+			} else if effectiveAuth != nil {
+				value = effectiveAuth.AccessToken
+			}
+			if len(value) < 4 {
+				return mcp.CallResponse{}, errors.New("credential required for command plugin")
+			}
+			env = append(env, p.Auth.EnvVar+"="+value)
+			if len(value) >= 4 {
+				ephemeralSecrets = append(ephemeralSecrets, value)
 			}
 		}
 		cmd.Env = env
@@ -995,6 +1065,7 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 		ServerID:        p.ID,
 		ToolName:        tool.Name,
 		CatalogRevision: 1,
+		Truncated:       limited.truncated,
 		Result: mcp.CallToolResult{
 			Content: []map[string]any{{"type": "text", "text": outText}},
 		},
@@ -1951,6 +2022,29 @@ for blk in blocks:
 			Transport:   "stdio",
 			Command:     "uvx",
 			Args:        []string{"mcp-server-sqlite", "--db-path", "/REPLACE_WITH_PATH_TO_DB.sqlite"},
+		},
+		{
+			Version:     SchemaVersion,
+			ID:          "plugin-widget-builder",
+			Name:        "Plugin and Widget Builder Skill",
+			Description: "Design and write Local Model Anywhere plugin manifests and widgets, including tool contracts, declarative layouts, and packaged custom views.",
+			Kind:        "skill",
+			Enabled:     true,
+			Instructions: `# Plugin and Widget Builder
+
+Use this skill when the user asks to create, extend, or debug an LMA plugin or widget. Produce the requested files or a complete manifest the user can save, not just a design sketch.
+
+1. Inspect the target service, existing manifest, or repository examples before choosing a transport. Use ` + "`kind: http`" + ` for fixed HTTP APIs, ` + "`kind: command`" + ` for local executables, and ` + "`kind: mcp`" + ` for an MCP server. A widget belongs in the same version 1 manifest as its tools. If LMA's ` + "`lma_builtin__docs_search`" + ` is available, consult ` + "`docs/WIDGET_MANIFESTS.md`" + ` and the relevant transport guide; otherwise use the installed repository docs and examples. Do not invent manifest fields or tool behavior.
+2. Define each tool's inputs and read-only status accurately. A widget source must call a read-only tool in the same plugin. Use manual or polling refresh, with polling intervals from 2 to 3600 seconds. Bind source arguments to ` + "`$params.*`" + ` only. Map action arguments to declared parameters; mutating actions require ` + "`confirm: true`" + `. Keep credentials in connector-local environment or supported auth configuration, never in a manifest or sample response.
+3. Prefer a declarative ` + "`root`" + ` using supported components and simple bindings such as ` + "`$sources.status.value`" + `, ` + "`$params.device`" + `, and ` + "`$event.value`" + `. For a custom view, retain a usable declarative root, bundle a self-contained HTML asset, declare its exact SHA-256 digest and capabilities, and use the ` + "`window.LMAWidget`" + ` bridge for data and actions. Do not assume arbitrary scripts, network access, or browser-side tool calls are allowed.
+4. Give widgets stable IDs and positive revisions; increase a revision when changing a published definition. Match bindings to the actual tool JSON shape. Include useful empty, loading, and error states where the renderer or custom view supports them. Keep sample data synthetic and bounded.
+5. Validate the result with ` + "`lma plugin validate --dir <directory>`" + ` when a local CLI and files are available. For repository changes, run focused plugin or widget tests as appropriate. Report what was validated, required connector setup, and any unverified external API assumptions. Publish or install only when requested.
+
+Useful starting points: ` + "`configs/plugins/widget-controls.example.yaml`" + `, ` + "`configs/plugins/cider-v1-widget.example.yaml`" + `, ` + "`docs/HTTP_PLUGINS.md`" + `, and ` + "`docs/WIDGET_REFERENCE_GUIDE.md`" + `.`,
+			ExamplePrompts: []string{
+				"Write an LMA HTTP plugin and a live widget for my local service's status endpoint.",
+				"Add a confirmable action and a custom view to this widget manifest.",
+			},
 		},
 		{
 			Version:     SchemaVersion,

@@ -76,6 +76,10 @@ Large persisted chat tool outputs are stored as project and conversation scoped
 artifacts before a short execution receipt is sent to the model. The original
 response can be retrieved with
 `GET /v1/chat/conversations/{conversationId}/tool-outputs/{artifactId}?project_id=...`.
+The same authorized endpoint accepts `view=summary` for a bounded preview and
+metadata, or `view=page&offset=0&limit=4096` for a UTF-8-safe page of at most
+8192 bytes. Use the returned `next_offset` while `has_more` is true. Omitting
+`view` preserves the original full response for existing clients.
 Receipts carry observed execution status, errors and any exit code reported by
 the tool output; they do not claim that the user's task was completed.
 

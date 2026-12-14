@@ -268,6 +268,14 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate widget dashboards: %w", err)
 	}
+	if err := migrateWidgetInstances(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate widget instances: %w", err)
+	}
+	if err := migrateWidgetBackgroundJobs(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate widget background jobs: %w", err)
+	}
 	if err := plugins.MigrateStore(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -306,6 +314,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, err
 	}
 	if err := datastore.Migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := migrateWidgetArtifacts(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -774,8 +786,14 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		},
 	}
 
-	widgetSvc := &widgetRuntime{connectors: tunnel.Store{DB: db}, mcp: mcpSvc}
+	widgetSvc := &widgetRuntime{db: db, connectors: tunnel.Store{DB: db}, mcp: mcpSvc}
+	widgetSvc.actionGuards = make(map[widgetActionGuardKey]widgetActionGuard)
+	for _, toolName := range []string{"set_default_output", "move_stream", "unmute_output", "start_playback"} {
+		widgetSvc.actionGuards[widgetActionGuardKey{pluginID: "audio", toolName: toolName}] = widgetSvc.guardAudioDestination
+	}
 	chatSvc.WidgetSnapshot = widgetSvc.snapshotForChat
+	chatSvc.WidgetRegister = widgetSvc.registerInstance
+	chatSvc.WidgetInteract = widgetSvc.agentInteract
 	widgetDashboardSvc := widgetDashboardService{DB: db, Workspaces: workspaceSvc.Store, Connectors: tunnel.Store{DB: db}, Runtime: widgetSvc, SessionUser: mcpSvc.SessionUser}
 	if err := s.AddEndpoints(ctx,
 		&mserve.Endpoint{Path: "/v1/plugins/store", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: pluginStoreSvc.HandleList},
@@ -926,13 +944,25 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/connectors/{connectorId}/opencode/sessions/{sessionId}/commands/{cmdId}/respond", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: openCodeWS.HandleRespondCommand},
 		&mserve.Endpoint{Path: "/v1/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleInferenceStream},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/snapshot", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSnapshot},
+		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleResource},
+		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/artifacts/{artifactId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleArtifact},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/assets/{digest}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleAsset},
 		&mserve.Endpoint{Path: "/v1/widgets/dashboard", Methods: []string{http.MethodGet, http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.Handle},
+		&mserve.Endpoint{Path: "/v1/widget-instances", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleInstanceCollection},
+		&mserve.Endpoint{Path: "/v1/widget-instances/{instanceId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleInstance},
+		&mserve.Endpoint{Path: "/v1/widget-instances/{instanceId}/state", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleInstanceState},
+		&mserve.Endpoint{Path: "/v1/widget-instances/{instanceId}/sources/{sourceId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleInstanceSource},
+		&mserve.Endpoint{Path: "/v1/widget-instances/{instanceId}/refresh", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleInstanceRefresh},
+		&mserve.Endpoint{Path: "/v1/widget-instances/{instanceId}/actions/{actionId}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleInstanceAction},
 		&mserve.Endpoint{Path: "/v1/widgets/dashboards", Methods: []string{http.MethodGet, http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.HandleNamedCollection},
 		&mserve.Endpoint{Path: "/v1/widgets/dashboards/{dashboardId}", Methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.HandleNamedItem},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/subscriptions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscribe},
 		&mserve.Endpoint{Path: "/v1/widgets/subscriptions/{subscriptionId}", Methods: []string{http.MethodGet, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscription},
 		&mserve.Endpoint{Path: "/v1/widgets/subscriptions/{subscriptionId}/events", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscriptionEvents},
+		&mserve.Endpoint{Path: "/v1/widgets/background-jobs", Methods: []string{http.MethodGet, http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleBackgroundJobs},
+		&mserve.Endpoint{Path: "/v1/widgets/background-jobs/{jobId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleBackgroundJob},
+		&mserve.Endpoint{Path: "/v1/widgets/background-notifications", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleBackgroundNotifications},
+		&mserve.Endpoint{Path: "/v1/widgets/background-notifications/{notificationId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleBackgroundNotification},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/actions/{actionId}/approve", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleApprove},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/actions/{actionId}/invoke", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleAction},
 		&mserve.Endpoint{Path: "/v1/mcp/servers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServers},
@@ -948,6 +978,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/call", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleCallTool},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/prompts/{promptName}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleGetPrompt},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleList},
+		&mserve.Endpoint{Path: "/v1/integrations/credentials", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleListStaticCredentials},
+		&mserve.Endpoint{Path: "/v1/integrations/credentials", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleUpsertStaticCredential},
+		&mserve.Endpoint{Path: "/v1/integrations/credentials/schema", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleCredentialSchema},
+		&mserve.Endpoint{Path: "/v1/integrations/credentials/{key}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleDeleteStaticCredential},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/providers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleListPublicProviders},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/start", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleStart},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth/callback", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleCallback},
@@ -1047,6 +1081,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("register work endpoints: %w", err)
 	}
+	go widgetSvc.runBackgroundJobs(ctx)
 	s.HealthCheck("/healthz", nil).HealthCheck("/readyz", func(ctx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
