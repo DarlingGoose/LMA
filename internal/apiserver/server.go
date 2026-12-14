@@ -272,6 +272,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate widget instances: %w", err)
 	}
+	if err := migrateWidgetBackgroundJobs(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate widget background jobs: %w", err)
+	}
 	if err := plugins.MigrateStore(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -955,6 +959,10 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/subscriptions", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscribe},
 		&mserve.Endpoint{Path: "/v1/widgets/subscriptions/{subscriptionId}", Methods: []string{http.MethodGet, http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscription},
 		&mserve.Endpoint{Path: "/v1/widgets/subscriptions/{subscriptionId}/events", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSubscriptionEvents},
+		&mserve.Endpoint{Path: "/v1/widgets/background-jobs", Methods: []string{http.MethodGet, http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleBackgroundJobs},
+		&mserve.Endpoint{Path: "/v1/widgets/background-jobs/{jobId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleBackgroundJob},
+		&mserve.Endpoint{Path: "/v1/widgets/background-notifications", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleBackgroundNotifications},
+		&mserve.Endpoint{Path: "/v1/widgets/background-notifications/{notificationId}", Methods: []string{http.MethodDelete}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleBackgroundNotification},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/actions/{actionId}/approve", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleApprove},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/actions/{actionId}/invoke", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleAction},
 		&mserve.Endpoint{Path: "/v1/mcp/servers", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleListServers},
@@ -1073,6 +1081,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("register work endpoints: %w", err)
 	}
+	go widgetSvc.runBackgroundJobs(ctx)
 	s.HealthCheck("/healthz", nil).HealthCheck("/readyz", func(ctx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()

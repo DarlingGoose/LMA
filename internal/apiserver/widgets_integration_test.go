@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,7 +80,18 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 			Root: plugins.WidgetNode{Type: "list", Items: "$sources.catalog.items", ItemKey: "id", ActionID: "open", Children: []plugins.WidgetNode{{Type: "image", ResourceID: "cover", Value: "$item.id"}}},
 		}},
 	}
+	var upstreamEvents atomic.Int64
 	largeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sample" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"value":1}`))
+			return
+		}
+		if r.URL.Path == "/events" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "id: %d\nevent: sample\ndata: {\"value\":2}\n\n", upstreamEvents.Add(1))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		items := make([]map[string]string, 2500)
 		for i := range items {
@@ -90,10 +102,13 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	defer largeServer.Close()
 	largeFixture := plugins.Plugin{
 		Version: 1, ID: "large-fixture", Name: "Large HTTP fixture", Kind: "http", Enabled: true, BaseURL: largeServer.URL,
-		Tools: []plugins.CommandToolSpec{{Name: "large", Description: "Read a large catalog", Method: "GET", Path: "/items", ReadOnly: true}},
+		Tools: []plugins.CommandToolSpec{{Name: "large", Description: "Read a large catalog", Method: "GET", Path: "/items", ReadOnly: true}, {Name: "sample", Description: "Read event sample", Method: "GET", Path: "/sample", ReadOnly: true}},
 		Widgets: []plugins.WidgetDefinition{{ID: "catalog", Name: "Large catalog", Revision: 1,
 			Sources: []plugins.WidgetSource{{ID: "items", Tool: "large", Decoder: "json"}},
 			Root:    plugins.WidgetNode{Type: "list", Items: "$sources.items.items", Children: []plugins.WidgetNode{{Type: "text", Value: "$item.name"}}},
+		}, {ID: "live", Name: "Live", Revision: 1,
+			Sources: []plugins.WidgetSource{{ID: "sample", Tool: "sample", Decoder: "json", Refresh: "event", IntervalSeconds: 2, Event: &plugins.WidgetEvent{Version: 1, Adapter: "http_sse", Path: "/events", Types: []string{"sample"}}, OutputSchema: map[string]any{"type": "object", "required": []string{"value"}, "properties": map[string]any{"value": map[string]any{"type": "number"}}}}},
+			Root:    plugins.WidgetNode{Type: "statistic", Value: "$sources.sample.value"},
 		}},
 	}
 	packageAsset := []byte("<div>Packaged player</div><script>window.LMAWidget.getParameters()</script>")
@@ -180,6 +195,124 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, body := request(http.MethodPost, base+"/sources/choices/snapshot", cookies, widgetReq)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(`"id":"one"`)) {
 		t.Fatalf("snapshot: %d %s", status, body)
+	}
+	eventBase := "/v1/widgets/" + connectorID + "/large-fixture/live"
+	status, body = request(http.MethodPost, eventBase+"/sources/sample/subscriptions", cookies, map[string]any{"revision": 1})
+	var eventSubscription struct {
+		ID string `json:"subscription_id"`
+	}
+	if status != http.StatusCreated || json.Unmarshal(body, &eventSubscription) != nil || eventSubscription.ID == "" {
+		t.Fatalf("event subscribe: %d %s", status, body)
+	}
+	eventDeadline := time.Now().Add(8 * time.Second)
+	for upstreamEvents.Load() < 2 && time.Now().Before(eventDeadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if upstreamEvents.Load() < 2 {
+		t.Fatalf("API-to-connector SSE stream did not reconnect, opens = %d", upstreamEvents.Load())
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/subscriptions/"+eventSubscription.ID, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"value":2`)) {
+		t.Fatalf("API-to-connector event was not published: %d %s", status, body)
+	}
+	status, _ = request(http.MethodDelete, "/v1/widgets/subscriptions/"+eventSubscription.ID, cookies, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("event cancellation status = %d", status)
+	}
+	jobInput := map[string]any{"connector_id": connectorID, "plugin_id": "widget-fixture", "widget_id": "picker", "source_id": "choices", "revision": 1, "interval_seconds": 60}
+	status, body = request(http.MethodGet, "/v1/widgets/background-jobs", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"items":[]`)) {
+		t.Fatalf("background jobs must start empty: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, "/v1/widgets/background-jobs", otherCookies, jobInput)
+	if status != http.StatusNotFound {
+		t.Fatalf("other owner background job status = %d", status)
+	}
+	jobInput["interval_seconds"] = 1
+	status, _ = request(http.MethodPost, "/v1/widgets/background-jobs", cookies, jobInput)
+	if status != http.StatusBadRequest {
+		t.Fatalf("short background interval status = %d", status)
+	}
+	jobInput["interval_seconds"] = 60
+	status, body = request(http.MethodPost, "/v1/widgets/background-jobs", cookies, jobInput)
+	var createdJob struct {
+		ID string `json:"id"`
+	}
+	if status != http.StatusCreated || json.Unmarshal(body, &createdJob) != nil || createdJob.ID == "" {
+		t.Fatalf("create background job: %d %s", status, body)
+	}
+	status, _ = request(http.MethodDelete, "/v1/widgets/background-jobs/"+createdJob.ID, otherCookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("other owner cancel status = %d", status)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET next_run_at=?,lease_token=?,lease_until=? WHERE job_id=?`, time.Now().UTC().Add(-time.Second), uuid.NewString(), time.Now().UTC().Add(time.Minute), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	(&widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: pod.MCP}).runOneBackgroundJob(context.Background())
+	var stillPending string
+	if err := pod.DB.QueryRow(`SELECT status FROM lma_widget_background_jobs WHERE job_id=?`, createdJob.ID).Scan(&stillPending); err != nil || stillPending != "pending" {
+		t.Fatalf("active lease was stolen: %q %v", stillPending, err)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET next_run_at=? WHERE job_id=?`, time.Now().UTC().Add(-time.Second), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET lease_until=? WHERE job_id=?`, time.Now().UTC().Add(-time.Second), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	(&widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: pod.MCP}).runOneBackgroundJob(context.Background())
+	var jobStatus string
+	if err := pod.DB.QueryRow(`SELECT status FROM lma_widget_background_jobs WHERE job_id=?`, createdJob.ID).Scan(&jobStatus); err != nil || jobStatus != "ok" {
+		t.Fatalf("background execution status = %q, err = %v", jobStatus, err)
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/background-notifications", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"items":[]`)) {
+		t.Fatalf("first sample should be baseline: %d %s", status, body)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET result_hash=?,next_run_at=? WHERE job_id=?`, strings.Repeat("0", 64), time.Now().UTC().Add(-time.Second), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	(&widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: pod.MCP}).runOneBackgroundJob(context.Background())
+	status, body = request(http.MethodGet, "/v1/widgets/background-notifications", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"kind":"changed"`)) {
+		t.Fatalf("missing changed notification: %d %s", status, body)
+	}
+	if _, err := pod.DB.Exec(`UPDATE lma_widget_background_jobs SET source_id='missing',next_run_at=? WHERE job_id=?`, time.Now().UTC().Add(-time.Second), createdJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	(&widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: pod.MCP}).runOneBackgroundJob(context.Background())
+	var enabled bool
+	if err := pod.DB.QueryRow(`SELECT status,enabled FROM lma_widget_background_jobs WHERE job_id=?`, createdJob.ID).Scan(&jobStatus, &enabled); err != nil || jobStatus != "revoked" || enabled {
+		t.Fatalf("revoked job remains enabled: %q %v %v", jobStatus, enabled, err)
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/background-notifications", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"kind":"revoked"`)) {
+		t.Fatalf("missing revoked notification: %d %s", status, body)
+	}
+	status, _ = request(http.MethodDelete, "/v1/widgets/background-jobs/"+createdJob.ID, cookies, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("cancel background job status = %d", status)
+	}
+	status, body = request(http.MethodGet, "/v1/widgets/background-jobs", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"items":[]`)) {
+		t.Fatalf("cancelled background job remains: %d %s", status, body)
+	}
+	jobIDs := make([]string, 0, 8)
+	for i := 0; i < 8; i++ {
+		status, body = request(http.MethodPost, "/v1/widgets/background-jobs", cookies, jobInput)
+		if status != http.StatusCreated || json.Unmarshal(body, &createdJob) != nil {
+			t.Fatalf("quota slot %d: %d %s", i, status, body)
+		}
+		jobIDs = append(jobIDs, createdJob.ID)
+	}
+	status, _ = request(http.MethodPost, "/v1/widgets/background-jobs", cookies, jobInput)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("ninth background job status = %d", status)
+	}
+	for _, id := range jobIDs {
+		status, _ = request(http.MethodDelete, "/v1/widgets/background-jobs/"+id, cookies, nil)
+		if status != http.StatusNoContent {
+			t.Fatalf("quota job cancellation status = %d", status)
+		}
 	}
 	collectionBase := "/v1/widgets/" + connectorID + "/widget-fixture/collection"
 	status, body = request(http.MethodPost, collectionBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "one"})

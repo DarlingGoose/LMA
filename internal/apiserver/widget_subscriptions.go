@@ -413,6 +413,7 @@ func (s *widgetRuntime) streamWidgetEvents(ctx context.Context, key string) {
 			provider = widgetTunnelEventProvider{runtime: s}
 		}
 		connectedAt := time.Now()
+		sawEvent := false
 		streamCtx, stop := context.WithCancel(ctx)
 		var lastEventAt atomic.Int64
 		lastEventAt.Store(time.Now().UnixNano())
@@ -496,6 +497,7 @@ func (s *widgetRuntime) streamWidgetEvents(ctx context.Context, key string) {
 			if envelope.EventID != "" {
 				lastEventID = envelope.EventID
 			}
+			sawEvent = true
 			lastEventAt.Store(time.Now().UnixNano())
 			envelope.Sequence = s.sequence.Add(1)
 			if envelope.Timestamp.IsZero() {
@@ -529,7 +531,13 @@ func (s *widgetRuntime) streamWidgetEvents(ctx context.Context, key string) {
 				s.mu.Unlock()
 				return
 			}
-			if fresh.Status != "ready" && current.latest.Data != nil {
+			if sawEvent && current.latest.Data != nil {
+				// A disconnected event stream may have newer data than the
+				// snapshot endpoint. Keep that value while reconnecting.
+				fresh.Data = current.latest.Data
+				fresh.Status = "stale"
+				fresh.Error = "event source disconnected"
+			} else if fresh.Status != "ready" && current.latest.Data != nil {
 				fresh.Data = current.latest.Data
 				fresh.Status = "stale"
 			}

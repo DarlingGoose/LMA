@@ -4,7 +4,7 @@ Status triaged against this checkout on 2026-12-13. A task belongs in [`complete
 
 | Workstream | Status | Next open work |
 | --- | --- | --- |
-| [Platform, PLT-01–11](#generic-plugin-and-widget-platform) | 8 complete, 1 in progress, 2 planned | PLT-09 event adapter in progress; background execution remains. |
+| [Platform, PLT-01–11](#generic-plugin-and-widget-platform) | 9 complete, 2 planned | PLT-09 event adapter and explicit background checks are complete. |
 | [Activity, ACT-01–06](lma-activity-tasks/README.md) | 2 complete, 4 planned | ACT-01 durable activity events and ACT-02 compact panel complete; progress terminal and inspector remain. |
 | [Widgets, WGT-01–11](lma-widget-tasks/README.md) | 8 complete, 3 planned | WGT-09 covers connector-native events; WGT-10/11 cover Canvas placement/actions and media viewers. |
 | [Onboarding, ONB-01–08](lma-onboarding-tasks/README.md) | 7 recorded complete, 1 verification pending | ONB-08 rendered-browser and screen-reader checks. |
@@ -18,14 +18,14 @@ Status triaged against this checkout on 2026-12-13. A task belongs in [`complete
 
 Goal: independently installable plugins and components, with human/agent interaction parity. Steam is only a motivating example; no Steam integration is requested. These PLT tasks were added as a proposed backlog, not a completed code audit. WGT covers the nearer-term widget implementation; reconcile overlapping contracts before coding either stream.
 
-PLT-01–08 are complete. Follow the remaining dependency declarations. PLT-09 and PLT-10 are follow-up capabilities. PLT-11 begins with schemas and fixtures early and finishes after its dependencies. Reusable declarative components are available; executable component exports require a separate security review.
+PLT-01–09 are complete. Follow the remaining dependency declarations. PLT-10 is a follow-up capability. PLT-11 begins with schemas and fixtures early and finishes after its dependencies. Reusable declarative components are available; executable component exports require a separate security review.
 
 ### Sequence with the remaining widget tasks
 
 Implement PLT foundations alongside WGT-09–11 rather than waiting until every widget task is complete:
 
 1. PLT-01 (credentials), PLT-02 (structured results and artifacts), and PLT-04 (component registry) are complete. Their contracts were reconciled with the existing widget implementation.
-2. Design WGT-09 and the event transport portion of PLT-09 together. WGT-09 provides visible widget streams; PLT-09 also covers background execution. Use one subscription and event contract, while respecting PLT-09's declared prerequisites before closing that broader task.
+2. Build WGT-09's connector-native event and metric adapters on PLT-09's completed subscription and event contract. Keep explicit background checks separate from visible-widget subscriptions.
 3. WGT-10 can proceed after the completed widget foundations and dashboards. Coordinate its host actions and placement references with PLT-07 and PLT-08, but the full PLT backlog is not a prerequisite for Canvas placement.
 4. Complete PLT-03 and PLT-07 before finishing WGT-11. Reactive source state, structured results, and secure resource loading should underpin media search and PDF access. This is a recommended implementation order, not an existing formal dependency in WGT-11. Use PLT-06's collection and accessibility contracts where WGT-11 result lists need them.
 5. Continue PLT-08, PLT-10, and PLT-11 according to their own dependency declarations. WGT-08 supplies an isolated single-widget package path; PLT-05 supplies reusable declarative components across plugins.
@@ -40,7 +40,7 @@ Implement PLT foundations alongside WGT-09–11 rather than waiting until every 
 | [PLT-06: Generic collections and accessible component vocabulary](../completed/PLT-06.md) | Complete | PLT-03, PLT-04 |
 | [PLT-07: Unified actions and secure resources](../completed/PLT-07.md) | Complete | PLT-02, PLT-03, PLT-04 |
 | [PLT-08: Human and agent widget interaction parity](../completed/PLT-08.md) | Complete | PLT-02, PLT-03, PLT-04, PLT-06, PLT-07 |
-| [PLT-09: Events and background execution](PLT-09.md) | In progress | PLT-02, PLT-03, PLT-07 |
+| [PLT-09: Events and background execution](../completed/PLT-09.md) | Complete | PLT-02, PLT-03, PLT-07 |
 | [PLT-10: Bounded orchestration and transformations](PLT-10.md) | Planned | PLT-02, PLT-07 |
 | [PLT-11: Plugin SDK, packaging and conformance](PLT-11.md) | Planned | PLT-04–08 |
 

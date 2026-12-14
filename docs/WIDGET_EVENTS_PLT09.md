@@ -1,4 +1,4 @@
-# Widget event sources (PLT-09 implementation slice)
+# Widget events and background checks (PLT-09)
 
 The checkout already had authenticated browser SSE, polling groups, bounded history, and visibility-based subscription cleanup. PLT-09 adds a version 1 `http_sse` connector adapter for `refresh: event` and `refresh: stream`. The installed HTTP plugin manifest names a fixed event path; the API supplies only plugin, widget, revision, and source IDs. The connector validates these against its current enabled manifest before opening a read-only SSE request. It does not accept an API-supplied URL or credential. Install permission summaries include each declared event source.
 
@@ -6,10 +6,17 @@ The source's existing read-only tool is still required. An initial snapshot pass
 
 Subscriptions are foreground only: a visible widget or sandboxed package explicitly subscribes, and hiding or unmounting releases it. The API permits at most 32 subscriptions per user and 256 total per process. A connector permits eight concurrent event streams in a separate capacity pool, so long-lived streams do not consume ordinary tool/model execution slots. A group exists while at least one browser subscription remains; orphaned members expire, closing the connector stream. No manifest field or widget action starts a background job.
 
-## Remaining PLT-09 work
+## Explicit background checks
 
-- Authorize and persist explicit background jobs through the workflow execution system, including notification delivery and durable leases across API replicas. The current workflow scheduler manages run capacity, and its webhook subscriptions are in memory and specific to repository events; neither schedules widget source jobs.
+An owner can enable a check for a declared read-only widget source from the Installed plugins & widgets page, or with `POST /v1/widgets/background-jobs`. The request supplies `connector_id`, `plugin_id`, `widget_id`, `source_id`, `revision`, optional `parameters`, and `interval_seconds` from 60 to 3600. The API executes the source once before accepting the job, then records a recurring schedule. `GET /v1/widgets/background-jobs` lists the owner's jobs; `DELETE /v1/widgets/background-jobs/{jobId}` cancels one. These jobs do not depend on an open browser tab and are never created by a manifest or foreground subscription.
+
+The API permits eight jobs per user, using unique database slots so concurrent requests cannot exceed the quota. Each run claims a 45-second database lease, executes a read-only snapshot with a 30-second deadline, and fences completion by lease token. Another API pod can recover an expired lease. The snapshot passes the same connector ownership, widget revision, MCP tool policy, grant, schema, rate limit, and audit path as a foreground snapshot. Jobs carry only owner and source references plus widget parameters; connector credentials and source results are not stored. Each successful result is hashed; the first result establishes a baseline. Subsequent changes, loss of access, and recovery create bounded, generic notifications. `GET /v1/widgets/background-notifications` lists up to 100 recent notices and `DELETE /v1/widgets/background-notifications/{notificationId}` dismisses one. A revoked source disables its job. Deleting a job prevents a late leased result from writing a notification.
+
+The scheduler's current queue is specific to model requests, and workflow subscriptions are specific to repository events. The background checker therefore uses the same durable MySQL lease and conditional claim pattern without inserting widget work into those unrelated queues. This is a dedicated recurring source scheduler, not a general workflow job executor. Checks run at most once per configured interval under normal operation; an expired lease may repeat a read-only check. Notifications are visible on the widgets page when it is opened or refreshed; push delivery is not implemented. The UI starts checks with default widget parameters. Sources needing custom parameter values can be configured through the API.
+
+## Follow-on work
+
 - Add a connector-native Socket.IO/WebSocket adapter and metric sampler for WGT-09. The v1 adapter supports HTTP SSE and connector-local credentials; OAuth-backed event streams need a credential broker path that never exposes tokens to the browser or API stream payload.
-- Test the complete API-to-connector route with reconnects and credential revocation. A direct connector yamux stream is covered by a generic SSE fixture; the API hub route is still unverified end to end.
+- Extend the API-to-connector SSE fixture with credential rotation and longer-running outage recovery when adding WGT-09 adapters. The current fixture exercises the combined route, connector reconnection, and cancellation; focused tests cover stale data, event ordering, and manifest validation.
 
-The task remains open until these gaps and its acceptance matrix are complete. The v1 widget manifest schema is unchanged for existing sources; only an optional versioned `event` object is added.
+The v1 widget manifest schema is unchanged for existing sources; only an optional versioned `event` object is added. Background jobs are an API-side capability and need no new manifest field.
