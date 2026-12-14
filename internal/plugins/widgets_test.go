@@ -99,6 +99,44 @@ func TestReactiveWidgetSourceValidation(t *testing.T) {
 	}
 }
 
+func TestWidgetEventSourceContract(t *testing.T) {
+	p, err := ParseYAML(musicWidgetYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &p.Widgets[0].Sources[0]
+	s.Refresh = "event"
+	s.IntervalSeconds = 2
+	s.Event = &WidgetEvent{Version: 1, Adapter: "http_sse", Path: "/events", Types: []string{"state"}}
+	if err := validatePluginWidgets(p); err != nil {
+		t.Fatalf("valid SSE source: %v", err)
+	}
+	s.Event.Path = "/../private"
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("event path traversal accepted")
+	}
+	s.Event.Path = "/events"
+	s.Event.Version = 2
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("unknown event contract accepted")
+	}
+	s.Event.Version = 1
+	s.Refresh = "manual"
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("event adapter on manual source accepted")
+	}
+}
+
+func TestWidgetSSEExampleManifest(t *testing.T) {
+	p, err := LoadFile("../../configs/plugins/widget-sse.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("example manifest invalid: %v", err)
+	}
+}
+
 func TestCollectionAndFormVocabularyValidation(t *testing.T) {
 	sources := map[string]bool{"catalog": true}
 	state := map[string]bool{"cursor": true, "day": true}

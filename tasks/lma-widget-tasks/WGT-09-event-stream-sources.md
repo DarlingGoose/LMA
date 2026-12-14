@@ -1,5 +1,7 @@
 # WGT-09 — Event and stream widget sources
 
+Platform progress: PLT-09 now has a generic connector-side HTTP SSE adapter and versioned source contract. WGT-09 remains open for Socket.IO/WebSocket, metric samplers, provider fixtures, and end-to-end connector validation. See [PLT-09 notes](../../docs/WIDGET_EVENTS_PLT09.md).
+
 ## Goal
 Let widgets receive live updates from connector-side event providers, including Cider Socket.IO events and system metrics, without exposing local services to the browser.
 

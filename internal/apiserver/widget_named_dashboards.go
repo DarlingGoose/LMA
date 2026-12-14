@@ -184,6 +184,11 @@ func (s widgetDashboardService) HandleNamedItem(w http.ResponseWriter, r *http.R
 				widgetError(w, http.StatusInternalServerError, "dashboard unavailable")
 				return
 			}
+			if s.Runtime != nil {
+				for _, item := range previous.Widgets {
+					s.Runtime.pruneInstance(r.Context(), userID, item.Block.InstanceID)
+				}
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -205,6 +210,21 @@ func (s widgetDashboardService) HandleNamedItem(w http.ResponseWriter, r *http.R
 			widgetError(w, http.StatusInternalServerError, "dashboard unavailable")
 			return
 		}
+		for _, item := range payload.Widgets {
+			if err := s.Runtime.registerInstance(r.Context(), userID, item.Block); err != nil {
+				widgetError(w, http.StatusInternalServerError, "widget instance unavailable")
+				return
+			}
+		}
+		kept := make(map[string]bool, len(payload.Widgets))
+		for _, item := range payload.Widgets {
+			kept[item.Block.InstanceID] = true
+		}
+		for _, item := range previous.Widgets {
+			if !kept[item.Block.InstanceID] {
+				s.Runtime.pruneInstance(r.Context(), userID, item.Block.InstanceID)
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(namedWidgetDashboard{dashboardPayload: payload, ID: id, Name: strings.TrimSpace(input.Name), UpdatedAt: now})
 		return
@@ -216,6 +236,11 @@ func (s widgetDashboardService) HandleNamedItem(w http.ResponseWriter, r *http.R
 	dashboard, ok := s.readNamed(w, r, userID, projectID, mux.Vars(r)["dashboardId"])
 	if !ok {
 		return
+	}
+	if s.Runtime != nil {
+		for _, item := range dashboard.Widgets {
+			_ = s.Runtime.registerInstance(r.Context(), userID, item.Block)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboard)

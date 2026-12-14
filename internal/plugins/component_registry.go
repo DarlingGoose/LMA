@@ -543,6 +543,13 @@ func pluginPermissions(p Plugin) []string {
 		}
 		permissions = append(permissions, "tool:"+tool.Name+":"+access)
 	}
+	for _, widget := range p.Widgets {
+		for _, source := range widget.Sources {
+			if source.Event != nil {
+				permissions = append(permissions, "event:"+widget.ID+"/"+source.ID+":"+source.Event.Adapter)
+			}
+		}
+	}
 	switch p.Kind {
 	case "command":
 		permissions = append(permissions, "runtime:host-command")

@@ -75,6 +75,8 @@ type Service struct {
 	Skills                   SkillProvider
 	PluginStore              PluginStoreProvider
 	WidgetSnapshot           func(context.Context, *http.Request, datastore.WidgetBlock, string) (any, time.Time, error)
+	WidgetRegister           func(context.Context, string, datastore.WidgetBlock) error
+	WidgetInteract           func(context.Context, *http.Request, string, string, map[string]any, []string) (string, error)
 	RepoRoot                 string
 	WebSearchURL             string
 	OllamaCatalogURL         string
@@ -315,6 +317,13 @@ func (s *Service) HandleGetConversation(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeErrForStore(w, err)
 		return
+	}
+	if s.WidgetRegister != nil {
+		for _, message := range msgs {
+			for _, block := range message.WidgetBlocks {
+				_ = s.WidgetRegister(r.Context(), userID, block)
+			}
+		}
 	}
 	cps, err := backend.ListCheckpoints(r.Context(), projID, convID)
 	if err != nil {

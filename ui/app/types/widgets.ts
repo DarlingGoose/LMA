@@ -24,6 +24,7 @@ export interface WidgetNode {
   placeholder?: string
   visible?: string
   action_id?: string
+  resource_id?: string
   format?: 'text' | 'number' | 'percent' | 'bytes' | 'duration' | 'date'
   unit?: string
   min?: number
@@ -41,7 +42,8 @@ export interface WidgetSource {
   tool: string
   arguments?: Record<string, unknown>
   decoder?: 'json' | 'text'
-  refresh?: 'manual' | 'polling'
+  refresh?: 'manual' | 'polling' | 'event' | 'stream'
+  event?: { version: 1; adapter: 'http_sse'; path: string; types?: string[] }
   interval_seconds?: number
   when?: string
   debounce_ms?: number
@@ -49,11 +51,25 @@ export interface WidgetSource {
 
 export interface WidgetAction {
   id: string
-  tool: string
+  kind?: 'tool' | 'refresh' | 'state' | 'navigate' | 'dialog' | 'copy' | 'download' | 'link' | 'auth' | 'send_to_chat'
+  tool?: string
   arguments?: Record<string, unknown>
+  target?: string
+  value?: unknown
   confirm?: boolean
   result_source?: string
   refresh_sources?: string[]
+}
+
+export interface WidgetResource {
+  id: string
+  origin: string
+  source: string
+  path: string
+  item_key?: string
+  url_field?: string
+  mime_types: string[]
+  max_bytes?: number
 }
 
 export interface WidgetDefinition {
@@ -65,6 +81,7 @@ export interface WidgetDefinition {
   parameters?: Record<string, { type: string; default?: string; required?: boolean; description?: string; enum?: string[]; minimum?: number; maximum?: number; max_length?: number }>
   state?: Record<string, { type: string; enum?: string[]; minimum?: number; maximum?: number; max_length?: number }>
   sources?: WidgetSource[]
+  resources?: WidgetResource[]
   actions?: WidgetAction[]
   root: WidgetNode
   view?: {
@@ -97,6 +114,7 @@ export interface WidgetContext {
   updated?: Record<string, string>
   status?: Record<string, string>
   errors?: Record<string, string>
+  resourceLoader?: (id: string, itemId?: string) => Promise<{ url: string; mime: string }>
   now?: number
 }
 
@@ -167,6 +185,26 @@ export function safeWidgetImageUrl(value: unknown, origin: string): string | nul
     if (/^https:\/\/is\d+(?:-ssl)?\.mzstatic\.com\/image\/thumb\//.test(url.href) && !url.username && !url.password) return url.href
     if (!value.startsWith('/') || value.startsWith('//')) return null
     if (url.origin !== origin || !/^\/(?:api\/)?(?:v1\/)?(?:files|images|assets)\//.test(url.pathname)) return null
+    return url.href
+  } catch { return null }
+}
+
+export function safeWidgetRoute(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//') || value.length > 512 || /[\\\u0000-\u001f]/.test(value)) return null
+  try {
+    if (decodeURIComponent(value.split(/[?#]/, 1)[0] || '').split('/').some(segment => segment === '..')) return null
+    const url = new URL(value, 'https://widget.invalid')
+    return url.origin === 'https://widget.invalid' && !url.hash && !url.pathname.includes('..') ? `${url.pathname}${url.search}` : null
+  } catch { return null }
+}
+
+export function safeWidgetLink(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 2048 || /[\\\u0000-\u001f]/.test(value)) return null
+  try {
+    const url = new URL(value)
+    const host = url.hostname.toLowerCase()
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash || (url.port && url.port !== '443')) return null
+    if (!/^[a-z0-9.-]+$/.test(host) || !host.includes('.') || /^\d+(?:\.\d+){3}$/.test(host) || /\.(?:local|localhost|internal)$/.test(host)) return null
     return url.href
   } catch { return null }
 }

@@ -11,9 +11,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/plugins"
+	"github.com/DarlingGoose/lma/internal/reliability"
+	"github.com/DarlingGoose/lma/internal/tunnel"
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 )
 
@@ -25,6 +31,7 @@ type widgetEnvelope struct {
 	Artifact  any       `json:"artifact,omitempty"`
 	Error     string    `json:"error,omitempty"`
 	Dropped   uint64    `json:"dropped,omitempty"`
+	EventID   string    `json:"-"`
 }
 
 // A source adapter produces one normalized sample. The MCP adapter is used for
@@ -44,12 +51,66 @@ func (f widgetSnapshotFunc) Snapshot(ctx context.Context, sub *widgetSubscriptio
 	return f(ctx, sub)
 }
 
+type widgetTunnelEventProvider struct{ runtime *widgetRuntime }
+
+func (p widgetTunnelEventProvider) Subscribe(ctx context.Context, sub *widgetSubscription, emit func(widgetEnvelope)) error {
+	body, _ := json.Marshal(map[string]any{"plugin_id": sub.vars["pluginId"], "widget_id": sub.vars["widgetId"], "revision": sub.req.Revision, "source_id": sub.vars["sourceId"]})
+	return p.runtime.mcp.Hub.RouteStream(ctx, tunnel.RouteRequest{
+		ConnectorID: sub.vars["connectorId"],
+		Actor:       authz.Principal{Kind: authz.BrowserPrincipal, UserID: sub.userID},
+		Action:      authz.MCPCall, StreamType: tunnel.StreamWidgetEvent,
+		Envelope: tunnel.StreamEnvelope{RequestID: uuid.NewString(), Service: "widget_event", TargetID: sub.vars["sourceId"], Method: http.MethodGet, MaxPayloadBytes: 4096},
+		Body:     body,
+	}, nil, func(chunk []byte) error {
+		if len(chunk) > 20<<10 {
+			return fmt.Errorf("event exceeds limit")
+		}
+		var frame struct {
+			ID   string          `json:"id"`
+			Type string          `json:"type"`
+			Data json.RawMessage `json:"data"`
+		}
+		if json.Unmarshal(chunk, &frame) != nil || len(frame.Data) == 0 || len(frame.Data) > 16<<10 {
+			return fmt.Errorf("invalid event")
+		}
+		if len(frame.ID) > 128 {
+			return fmt.Errorf("invalid event id")
+		}
+		if sub.source.Event != nil && len(sub.source.Event.Types) > 0 {
+			allowed := false
+			for _, eventType := range sub.source.Event.Types {
+				if frame.Type == eventType {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return fmt.Errorf("event type not allowed")
+			}
+		}
+		if len(sub.source.OutputSchema) > 0 {
+			schema, _ := json.Marshal(sub.source.OutputSchema)
+			check, err := reliability.ValidateJSONAgainstSchema(schema, frame.Data, reliability.SchemaOptions{MaxPayloadBytes: 16 << 10})
+			if err != nil || check.Status != reliability.StatusPassed {
+				return fmt.Errorf("event failed output schema")
+			}
+		}
+		var data any
+		if json.Unmarshal(frame.Data, &data) != nil {
+			return fmt.Errorf("invalid event data")
+		}
+		emit(widgetEnvelope{Status: "ready", Data: data, Timestamp: time.Now().UTC(), EventID: frame.ID})
+		return nil
+	})
+}
+
 type widgetSubscription struct {
 	id, userID, key string
 	req             widgetRequest
 	headers         http.Header
 	vars            map[string]string
 	lastSeen        time.Time
+	source          plugins.WidgetSource
 }
 
 type widgetPollGroup struct {
@@ -105,8 +166,8 @@ func (s *widgetRuntime) HandleSubscribe(w http.ResponseWriter, r *http.Request) 
 			break
 		}
 	}
-	if source == nil || source.Refresh != "polling" {
-		widgetError(w, http.StatusBadRequest, "polling source not found")
+	if source == nil || (source.Refresh != "polling" && source.Refresh != "event" && source.Refresh != "stream") {
+		widgetError(w, http.StatusBadRequest, "subscribable source not found")
 		return
 	}
 	req.State, req.Event, req.ApprovalID = nil, nil, ""
@@ -136,7 +197,7 @@ func (s *widgetRuntime) HandleSubscribe(w http.ResponseWriter, r *http.Request) 
 	for name, value := range mux.Vars(r) {
 		vars[name] = value
 	}
-	sub := &widgetSubscription{id: id, userID: principal.UserID, key: key, req: req, headers: r.Header.Clone(), vars: vars, lastSeen: time.Now()}
+	sub := &widgetSubscription{id: id, userID: principal.UserID, key: key, req: req, headers: r.Header.Clone(), vars: vars, lastSeen: time.Now(), source: *source}
 	// A successful subscription must have passed the same read authorization and
 	// schema checks as a direct snapshot, including any tool grant or policy.
 	body, _ := json.Marshal(req)
@@ -174,8 +235,11 @@ func (s *widgetRuntime) HandleSubscribe(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	group := s.groups[key]
+	created := false
+	var groupCtx context.Context
 	if group == nil {
 		ctx, cancel := context.WithCancel(context.Background())
+		groupCtx = ctx
 		limit := source.HistoryLimit
 		if limit < 1 {
 			limit = 20
@@ -183,11 +247,18 @@ func (s *widgetRuntime) HandleSubscribe(w http.ResponseWriter, r *http.Request) 
 		group = &widgetPollGroup{members: map[string]struct{}{}, interval: time.Duration(source.IntervalSeconds) * time.Second, historyLimit: limit, cancel: cancel, latest: initial, history: []widgetEnvelope{initial}}
 		group.historyBytes = check.Body.Len()
 		s.groups[key] = group
-		go s.pollWidget(ctx, key)
+		created = true
 	}
 	group.members[id] = struct{}{}
 	s.subs[id] = sub
 	latest := group.latest
+	if created {
+		if source.Refresh == "polling" {
+			go s.pollWidget(groupCtx, key)
+		} else {
+			go s.streamWidgetEvents(groupCtx, key)
+		}
+	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -302,6 +373,210 @@ func (s *widgetRuntime) pollWidget(ctx context.Context, key string) {
 	}
 }
 
+// Event groups exist only while explicit browser subscriptions are present.
+// Stream errors retain the last good value, then reconnect with bounded backoff.
+func (s *widgetRuntime) streamWidgetEvents(ctx context.Context, key string) {
+	backoff := 2 * time.Second
+	lastEventID := ""
+	for {
+		s.mu.Lock()
+		group := s.groups[key]
+		if group == nil {
+			s.mu.Unlock()
+			return
+		}
+		for id := range group.members {
+			if member := s.subs[id]; member == nil || time.Since(member.lastSeen) > 2*group.interval+30*time.Second {
+				delete(group.members, id)
+				delete(s.subs, id)
+			}
+		}
+		if len(group.members) == 0 {
+			group.cancel()
+			delete(s.groups, key)
+			s.mu.Unlock()
+			return
+		}
+		var sub *widgetSubscription
+		for id := range group.members {
+			sub = s.subs[id]
+			if sub != nil {
+				break
+			}
+		}
+		s.mu.Unlock()
+		if sub == nil {
+			return
+		}
+		provider, ok := s.provider.(widgetEventProvider)
+		if !ok {
+			provider = widgetTunnelEventProvider{runtime: s}
+		}
+		connectedAt := time.Now()
+		streamCtx, stop := context.WithCancel(ctx)
+		var lastEventAt atomic.Int64
+		lastEventAt.Store(time.Now().UnixNano())
+		// Recheck grants, revision, and connector health while upstream is open.
+		go func() {
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-streamCtx.Done():
+					return
+				case <-ticker.C:
+					s.mu.Lock()
+					current := s.groups[key]
+					if current == nil {
+						s.mu.Unlock()
+						stop()
+						return
+					}
+					for id := range current.members {
+						if member := s.subs[id]; member == nil || time.Since(member.lastSeen) > 2*current.interval+30*time.Second {
+							delete(current.members, id)
+							delete(s.subs, id)
+						}
+					}
+					if len(current.members) == 0 {
+						current.cancel()
+						delete(s.groups, key)
+						s.mu.Unlock()
+						stop()
+						return
+					}
+					s.mu.Unlock()
+					check := httptest.NewRecorder()
+					r := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(streamCtx)
+					r.Header = sub.headers.Clone()
+					r = mux.SetURLVars(r, map[string]string{"subscriptionId": sub.id})
+					if _, _, valid := s.subscriptionAccess(check, r); !valid {
+						stop()
+						return
+					}
+					threshold := 2 * sub.source.IntervalSeconds
+					if threshold < 15 {
+						threshold = 15
+					}
+					if time.Since(time.Unix(0, lastEventAt.Load())) > time.Duration(threshold)*time.Second {
+						fallback := s.provider
+						if fallback == nil {
+							fallback = widgetSnapshotFunc(s.fetchWidget)
+						}
+						fresh := fallback.Snapshot(streamCtx, sub)
+						if fresh.Status == "denied" {
+							stop()
+							return
+						}
+						s.mu.Lock()
+						if current := s.groups[key]; current != nil {
+							if fresh.Status != "ready" && current.latest.Data != nil {
+								fresh.Data = current.latest.Data
+								fresh.Status = "stale"
+							}
+							s.publishWidgetSampleLocked(current, fresh)
+						}
+						s.mu.Unlock()
+					}
+				}
+			}
+		}()
+		err := provider.Subscribe(streamCtx, sub, func(envelope widgetEnvelope) {
+			if envelope.Status != "ready" {
+				return
+			}
+			if envelope.EventID != "" && envelope.EventID == lastEventID {
+				return
+			}
+			if previous, parseErr := strconv.ParseUint(lastEventID, 10, 64); parseErr == nil {
+				if current, currentErr := strconv.ParseUint(envelope.EventID, 10, 64); currentErr == nil && current <= previous {
+					return
+				}
+			}
+			if envelope.EventID != "" {
+				lastEventID = envelope.EventID
+			}
+			lastEventAt.Store(time.Now().UnixNano())
+			envelope.Sequence = s.sequence.Add(1)
+			if envelope.Timestamp.IsZero() {
+				envelope.Timestamp = time.Now().UTC()
+			}
+			s.mu.Lock()
+			if current := s.groups[key]; current != nil {
+				s.publishWidgetSampleLocked(current, envelope)
+			}
+			s.mu.Unlock()
+		})
+		stop()
+		lastEventID = "" // upstream IDs may restart after a connector reconnect
+		if ctx.Err() != nil {
+			return
+		}
+		// An explicit fallback snapshot also detects revoked tool grants.
+		fallback := s.provider
+		if fallback == nil {
+			fallback = widgetSnapshotFunc(s.fetchWidget)
+		}
+		fresh := fallback.Snapshot(ctx, sub)
+		s.mu.Lock()
+		if current := s.groups[key]; current != nil {
+			if fresh.Status == "denied" {
+				for id := range current.members {
+					delete(s.subs, id)
+				}
+				current.cancel()
+				delete(s.groups, key)
+				s.mu.Unlock()
+				return
+			}
+			if fresh.Status != "ready" && current.latest.Data != nil {
+				fresh.Data = current.latest.Data
+				fresh.Status = "stale"
+			}
+			if err != nil && fresh.Status == "ready" {
+				fresh.Status = "stale"
+				fresh.Error = "event source disconnected"
+			}
+			s.publishWidgetSampleLocked(current, fresh)
+		}
+		s.mu.Unlock()
+		if time.Since(connectedAt) > 45*time.Second {
+			backoff = 2 * time.Second
+		} else if backoff < time.Minute {
+			backoff *= 2
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+	}
+}
+
+func (s *widgetRuntime) publishWidgetSampleLocked(group *widgetPollGroup, envelope widgetEnvelope) {
+	group.latest = envelope
+	for watcher := range group.watchers {
+		select {
+		case watcher <- envelope:
+		default:
+			select {
+			case <-watcher:
+			default:
+			}
+			watcher <- envelope
+		}
+	}
+	group.history = append(group.history, envelope)
+	encoded, _ := json.Marshal(envelope)
+	group.historyBytes += len(encoded)
+	for len(group.history) > group.historyLimit || group.historyBytes > 128<<10 {
+		old, _ := json.Marshal(group.history[0])
+		group.historyBytes -= len(old)
+		group.history = group.history[1:]
+		group.dropped++
+	}
+}
+
 // HandleSubscriptionEvents streams the already-authorized polling group. It
 // does not start a second connector read loop or grant access to another user.
 func (s *widgetRuntime) HandleSubscriptionEvents(w http.ResponseWriter, r *http.Request) {
@@ -327,6 +602,26 @@ func (s *widgetRuntime) HandleSubscriptionEvents(w http.ResponseWriter, r *http.
 	}
 	group.watchers[updates] = struct{}{}
 	initial := group.latest
+	resume := r.Header.Get("Last-Event-ID")
+	var replay []widgetEnvelope
+	if resume != "" {
+		if sequence, err := strconv.ParseUint(resume, 10, 64); err == nil {
+			found := false
+			for _, item := range group.history {
+				if item.Sequence == sequence {
+					found = true
+				}
+				if item.Sequence > sequence {
+					replay = append(replay, item)
+				}
+			}
+			if !found {
+				replay = nil
+			} else if len(replay) == 0 {
+				replay = append(replay, initial)
+			}
+		}
+	}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -349,8 +644,13 @@ func (s *widgetRuntime) HandleSubscriptionEvents(w http.ResponseWriter, r *http.
 		flusher.Flush()
 		return true
 	}
-	if !write(initial) {
-		return
+	if len(replay) == 0 {
+		replay = []widgetEnvelope{initial}
+	}
+	for _, item := range replay {
+		if !write(item) {
+			return
+		}
 	}
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { WidgetBlock, WidgetDefinition } from '~/types/widgets'
+import { resolveWidgetArguments, safeWidgetLink, safeWidgetRoute } from '~/types/widgets'
 import { acquireWidgetSubscription } from '~/utils/widgetSubscriptions'
 import { verifyWidgetPackageMessage } from '~/utils/widgetPackageProtocol'
 
@@ -14,6 +15,11 @@ const failed = ref('')
 const preferredHeight = ref(360)
 const token = crypto.randomUUID()
 const releases = new Map<string, () => void>()
+const subscriptionSources = new Map<string, string>()
+const sourceData = reactive<Record<string, unknown>>({})
+const state = reactive<Record<string, unknown>>({})
+const dialogText = ref('')
+const dialogRef = ref<HTMLDialogElement | null>(null)
 const pendingAction = ref<{ id: string; actionId: string; event: unknown } | null>(null)
 let active = true
 let messageWindowStart = 0
@@ -21,7 +27,33 @@ let messageCount = 0
 let handshake: ReturnType<typeof setTimeout> | null = null
 let observer: IntersectionObserver | null = null
 const path = computed(() => `/v1/widgets/${encodeURIComponent(props.block.connector_id)}/${encodeURIComponent(props.block.plugin_id)}/${encodeURIComponent(props.definition.id)}`)
-const requestBody = computed(() => ({ revision: props.definition.revision, parameters: props.block.parameters ?? {} }))
+const requestBody = computed(() => ({ revision: props.definition.revision, parameters: props.block.parameters ?? {}, state: { ...state } }))
+const instancePath = computed(() => `/v1/widget-instances/${encodeURIComponent(props.block.instance_id)}`)
+const instanceVersion = ref(0)
+let persistedState = '{}'
+let instancePoll: ReturnType<typeof setInterval> | null = null
+async function loadInstance() {
+  if (props.block.mode === 'snapshot') return
+  try {
+    const current = await api.request<{ state: Record<string, unknown>; state_version: number }>(instancePath.value)
+    if (!active || current.state_version <= instanceVersion.value) return
+    for (const key of Object.keys(state)) delete state[key]
+    Object.assign(state, current.state || {})
+    persistedState = JSON.stringify(state)
+    instanceVersion.value = current.state_version
+    for (const [subscription, sourceId] of subscriptionSources) { releases.get(subscription)?.(); bindSubscription(subscription, sourceId) }
+  } catch { /* A legacy placement can continue using its original widget route. */ }
+}
+async function persistState() {
+  if (!instanceVersion.value) await loadInstance()
+  if (!instanceVersion.value) return
+  if (JSON.stringify(state) === persistedState) return
+  const result = await api.request<{ state: Record<string, unknown>; state_version: number }>(`${instancePath.value}/state`, { method: 'POST', body: { expected_version: instanceVersion.value, idempotency_key: crypto.randomUUID(), state: { ...state } } })
+  for (const key of Object.keys(state)) delete state[key]
+  Object.assign(state, result.state)
+  instanceVersion.value = result.state_version
+  persistedState = JSON.stringify(state)
+}
 const allowed = (name: string) => Boolean(props.definition.view?.capabilities?.includes(name as 'snapshot' | 'subscribe' | 'invoke' | 'resize' | 'navigate'))
 
 const bridge = String.raw`(function(){
@@ -82,19 +114,83 @@ function reply(id: string, value?: unknown, error?: string) { post({ kind: 'repl
 function widgetError(reason: unknown) { return extractApiError(reason).message.slice(0, 300) }
 async function executeAction(id: string, actionId: string, event: unknown) {
   try {
+    if (props.block.mode === 'snapshot') throw new Error('Saved snapshots are read-only')
+    await persistState()
     const action = props.definition.actions?.find(item => item.id === actionId)
     if (!action) throw new Error('Action unavailable')
+    if (action.kind && action.kind !== 'tool') {
+      const resolved = resolveWidgetArguments(action.value, { sources: sourceData, state, params: props.block.parameters ?? {}, event: { value: event } })
+      const value = typeof resolved === 'string' ? resolved.slice(0, 2000) : String(resolved ?? '')
+      switch (action.kind) {
+        case 'refresh': {
+          const ids = action.refresh_sources?.length ? action.refresh_sources : (props.definition.sources ?? []).map(source => source.id)
+          if (instanceVersion.value && ids.length === (props.definition.sources ?? []).length) {
+            const result = await api.request<{ state_version: number; sources: Record<string, { data: unknown }> }>(`${instancePath.value}/refresh`, { method: 'POST', body: { expected_version: instanceVersion.value, idempotency_key: crypto.randomUUID() } })
+            instanceVersion.value = result.state_version
+            for (const sourceId of ids) { const envelope = result.sources[sourceId]; if (!envelope) continue; sourceData[sourceId] = envelope.data; for (const [subscription, subscribedSource] of subscriptionSources) if (subscribedSource === sourceId) post({ kind: 'event', subscription, value: envelope }) }
+          } else await Promise.all(ids.map(async sourceId => {
+            const envelope = await api.request<{ data: unknown }>(`${path.value}/sources/${encodeURIComponent(sourceId)}/snapshot`, { method: 'POST', body: requestBody.value })
+            sourceData[sourceId] = envelope.data
+            for (const [subscription, subscribedSource] of subscriptionSources) if (subscribedSource === sourceId) post({ kind: 'event', subscription, value: envelope })
+          }))
+          break
+        }
+        case 'state': {
+          if (action.target) state[action.target] = resolved
+          await persistState()
+          for (const [subscription, sourceId] of subscriptionSources) { releases.get(subscription)?.(); bindSubscription(subscription, sourceId) }
+          break
+        }
+        case 'navigate': { const target = safeWidgetRoute(action.target); if (!target) throw new Error('Navigation target is unavailable'); await navigateTo(target); break }
+        case 'dialog': dialogText.value = value; await nextTick(); dialogRef.value?.showModal(); break
+        case 'copy': await navigator.clipboard.writeText(value); break
+        case 'download': {
+          if (!action.target) throw new Error('Resource unavailable')
+          const response = await fetch(api.resolveUrl(`${path.value}/resources/${encodeURIComponent(action.target)}`), { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...requestBody.value, event: value || undefined }) })
+          if (!response.ok) throw new Error(`Resource unavailable (${response.status})`)
+          const blob = await response.blob()
+          if (blob.size > 8 * 1024 * 1024) throw new Error('Resource is too large')
+          const url = URL.createObjectURL(blob)
+          const link = document.createElement('a'); link.href = url; link.download = action.target; link.click()
+          setTimeout(() => URL.revokeObjectURL(url), 60_000)
+          break
+        }
+        case 'link': { const target = safeWidgetLink(action.target); if (!target) throw new Error('Link is unavailable'); window.open(target, '_blank', 'noopener,noreferrer'); break }
+        case 'auth': {
+          const result = await api.request<{ authorize_url: string }>('/v1/integrations/oauth/start', { method: 'POST', body: { connector_id: props.block.connector_id, server_id: props.block.plugin_id, provider: props.block.plugin_id } })
+          if (!result.authorize_url || new URL(result.authorize_url).protocol !== 'https:') throw new Error('Authentication URL unavailable')
+          window.location.assign(result.authorize_url)
+          break
+        }
+        case 'send_to_chat': await navigateTo({ path: '/', query: { prompt: value } }); break
+        default: throw new Error('Action unavailable')
+      }
+      reply(id, true)
+      return
+    }
     let approvalId: string | undefined
     if (action.confirm) {
       const approval = await api.request<{ approval_id: string }>(`${path.value}/actions/${encodeURIComponent(actionId)}/approve`, { method: 'POST', body: { ...requestBody.value, event } })
       approvalId = approval.approval_id
     }
-    const result = await api.request<{ result?: { isError?: boolean; is_error?: boolean; content?: Array<{ text?: string }> } }>(`${path.value}/actions/${encodeURIComponent(actionId)}/invoke`, { method: 'POST', body: { ...requestBody.value, event, approval_id: approvalId } })
+    let result: { result?: { isError?: boolean; is_error?: boolean; content?: Array<{ text?: string }> } }
+    if (instanceVersion.value) {
+      const instanceResult = await api.request<{ state_version: number; result: typeof result }>(`${instancePath.value}/actions/${encodeURIComponent(actionId)}`, { method: 'POST', body: { expected_version: instanceVersion.value, idempotency_key: crypto.randomUUID(), event, approval_id: approvalId } })
+      instanceVersion.value = instanceResult.state_version
+      result = instanceResult.result
+    } else result = await api.request<typeof result>(`${path.value}/actions/${encodeURIComponent(actionId)}/invoke`, { method: 'POST', body: { ...requestBody.value, event, approval_id: approvalId } })
     if (result?.result?.isError || result?.result?.is_error) throw new Error(result.result.content?.find(part => part.text)?.text || 'Action failed')
     reply(id, result)
   } catch (reason) { reply(id, undefined, widgetError(reason)) }
 }
-function releaseSubscriptions() { for (const release of releases.values()) release(); releases.clear() }
+function releaseSubscriptions() { for (const release of releases.values()) release(); releases.clear(); subscriptionSources.clear() }
+function bindSubscription(subscription: string, sourceId: string) {
+  const subPath = `${path.value}/sources/${encodeURIComponent(sourceId)}/subscriptions`
+  const body = requestBody.value
+  const release = acquireWidgetSubscription(JSON.stringify([subPath, body]), api.request, api.resolveUrl(subPath), body, props.definition.sources?.find(source => source.id === sourceId)?.interval_seconds || 2, value => { if (value.data !== undefined) sourceData[sourceId] = value.data; post({ kind: 'event', subscription, value }) })
+  releases.set(subscription, release)
+  subscriptionSources.set(subscription, sourceId)
+}
 function onVisibility() {
   if (document.hidden) { releaseSubscriptions(); visible.value = false }
   else if (root.value) visible.value = root.value.getBoundingClientRect().bottom > 0 && root.value.getBoundingClientRect().top < window.innerHeight
@@ -121,6 +217,7 @@ async function onMessage(message: MessageEvent) {
     const subscription = String(args.subscription ?? '')
     releases.get(subscription)?.()
     releases.delete(subscription)
+    subscriptionSources.delete(subscription)
     reply(id, true)
     return
   }
@@ -132,8 +229,8 @@ async function onMessage(message: MessageEvent) {
     return
   }
   if (method === 'emitNavigation' && allowed('navigate')) {
-    const target = args.target
-    if (typeof target !== 'string' || target.length > 512 || !target.startsWith('/') || target.startsWith('//') || /[\\\u0000-\u001f]/.test(target)) { reply(id, undefined, 'Invalid navigation target'); return }
+    const target = safeWidgetRoute(args.target)
+    if (!target) { reply(id, undefined, 'Invalid navigation target'); return }
     reply(id, true)
     await navigateTo(target)
     return
@@ -151,9 +248,10 @@ async function onMessage(message: MessageEvent) {
       return
     }
     if (method === 'getSnapshot' || method === 'getSnapshotEnvelope') {
-      if (props.block.mode === 'snapshot') { reply(id, method === 'getSnapshot' ? props.block.snapshot?.[sourceId]?.data : { data: props.block.snapshot?.[sourceId]?.data, status: 'snapshot' }); return }
+      if (props.block.mode === 'snapshot') { sourceData[sourceId] = props.block.snapshot?.[sourceId]?.data; reply(id, method === 'getSnapshot' ? sourceData[sourceId] : { data: sourceData[sourceId], status: 'snapshot' }); return }
       try {
         const result = await api.request<{ data: unknown; artifact?: unknown; status?: string }>(`${path.value}/sources/${encodeURIComponent(sourceId)}/snapshot`, { method: 'POST', body: requestBody.value })
+        sourceData[sourceId] = result.data
         reply(id, method === 'getSnapshot' ? result.data : { data: result.data, artifact: result.artifact, status: result.status })
       } catch (reason) { reply(id, undefined, widgetError(reason)) }
       return
@@ -161,9 +259,7 @@ async function onMessage(message: MessageEvent) {
     if (props.block.mode === 'snapshot' || !visible.value || document.hidden) { reply(id, undefined, 'Widget is not visible'); return }
     const subscription = args.subscription
     if (typeof subscription !== 'string' || !/^s\d{1,12}$/.test(subscription) || releases.size >= 8 || releases.has(subscription)) { reply(id, undefined, 'Subscription limit reached'); return }
-    const subPath = `${path.value}/sources/${encodeURIComponent(sourceId)}/subscriptions`
-    const release = acquireWidgetSubscription(JSON.stringify([subPath, requestBody.value]), api.request, api.resolveUrl(subPath), requestBody.value, props.definition.sources.find(source => source.id === sourceId)?.interval_seconds || 2, value => post({ kind: 'event', subscription, value }))
-    releases.set(subscription, release)
+    bindSubscription(subscription, sourceId)
     reply(id, true)
     return
   }
@@ -201,13 +297,15 @@ watch([srcdoc, visible], ([html, shown]) => {
   }
 })
 onMounted(() => {
+  void loadInstance()
+  instancePoll = setInterval(() => { if (!document.hidden) void loadInstance() }, 2000)
   window.addEventListener('message', onMessage)
   document.addEventListener('visibilitychange', onVisibility)
   observer = new IntersectionObserver(entries => { visible.value = Boolean(entries[0]?.isIntersecting) && !document.hidden })
   if (root.value) observer.observe(root.value)
   void loadPackage()
 })
-onUnmounted(() => { active = false; window.removeEventListener('message', onMessage); document.removeEventListener('visibilitychange', onVisibility); observer?.disconnect(); releaseSubscriptions(); if (handshake) clearTimeout(handshake) })
+onUnmounted(() => { active = false; if (instancePoll) clearInterval(instancePoll); window.removeEventListener('message', onMessage); document.removeEventListener('visibilitychange', onVisibility); observer?.disconnect(); releaseSubscriptions(); if (handshake) clearTimeout(handshake) })
 function confirmAction() { const action = pendingAction.value; pendingAction.value = null; if (action) void executeAction(action.id, action.actionId, action.event) }
 function cancelAction() { const action = pendingAction.value; pendingAction.value = null; if (action) reply(action.id, undefined, 'Action canceled') }
 </script>
@@ -217,9 +315,10 @@ function cancelAction() { const action = pendingAction.value; pendingAction.valu
     <p v-if="loading && !failed" role="status" class="text-sm text-muted">Loading custom widget…</p>
     <template v-if="failed">
       <p role="alert" class="text-xs text-error">Custom view unavailable: {{ failed }}. Showing the standard widget.</p>
-      <WidgetsWidgetHost :connector-id="block.connector_id" :plugin-id="block.plugin_id" :definition="definition" :parameters="block.parameters" :mode="block.mode" :snapshot="block.snapshot" :size="size" />
+      <WidgetsWidgetHost :instance-id="block.instance_id" :connector-id="block.connector_id" :plugin-id="block.plugin_id" :definition="definition" :parameters="block.parameters" :mode="block.mode" :snapshot="block.snapshot" :size="size" />
     </template>
     <iframe v-if="srcdoc && !failed && visible" ref="frame" :srcdoc="srcdoc" sandbox="allow-scripts" referrerpolicy="no-referrer" :title="`${definition.name} custom view`" class="w-full rounded-lg border border-default bg-default" :style="{ height: preferredHeight + 'px' }" />
     <div v-if="pendingAction" class="lma-panel flex flex-wrap items-center gap-2 p-3 text-sm" role="group" :aria-label="`Confirm ${pendingAction.actionId}`"><span>Run {{ pendingAction.actionId }}?</span><UButton size="xs" label="Confirm" @click="confirmAction" /><UButton size="xs" color="neutral" variant="outline" label="Cancel" @click="cancelAction" /></div>
+    <dialog ref="dialogRef" class="max-w-lg rounded-xl border border-default bg-default p-4 text-highlighted shadow-xl"><p class="whitespace-pre-wrap break-words">{{ dialogText }}</p><form method="dialog" class="mt-4 text-right"><button type="submit" class="rounded border border-default px-3 py-1.5">Close</button></form></dialog>
   </section>
 </template>

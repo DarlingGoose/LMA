@@ -3,6 +3,7 @@ package apiserver
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,15 +28,21 @@ import (
 // owner-visible catalog. Execution is forwarded into the existing MCP HTTP
 // handlers so grants, approval consumption, rate limits and audit stay intact.
 type widgetRuntime struct {
-	connectors tunnel.Store
-	mcp        mcp.Service
-	sequence   atomic.Uint64
-	mu         sync.Mutex
-	groups     map[string]*widgetPollGroup
-	subs       map[string]*widgetSubscription
-	pollSlots  chan struct{}
-	provider   widgetSourceProvider
+	db            *sql.DB
+	connectors    tunnel.Store
+	mcp           mcp.Service
+	sequence      atomic.Uint64
+	mu            sync.Mutex
+	groups        map[string]*widgetPollGroup
+	subs          map[string]*widgetSubscription
+	pollSlots     chan struct{}
+	provider      widgetSourceProvider
+	resourceCache map[string]widgetResourceCacheEntry
+	actionGuards  map[widgetActionGuardKey]widgetActionGuard
 }
+
+type widgetActionGuardKey struct{ pluginID, toolName string }
+type widgetActionGuard func(*http.Request, string, map[string]any) error
 
 type widgetRequest struct {
 	Revision   int            `json:"revision"`
@@ -44,6 +51,7 @@ type widgetRequest struct {
 	Event      any            `json:"event,omitempty"`
 	ApprovalID string         `json:"approval_id,omitempty"`
 	Sources    map[string]any `json:"-"`
+	Item       map[string]any `json:"-"`
 }
 
 func widgetError(w http.ResponseWriter, status int, message string) {
@@ -238,10 +246,10 @@ func findCollectionAction(node plugins.WidgetNode, actionID string) *plugins.Wid
 	return nil
 }
 
-func (s *widgetRuntime) collectionEventAllowed(r *http.Request, req widgetRequest, node plugins.WidgetNode) bool {
+func (s *widgetRuntime) collectionEventItem(r *http.Request, req widgetRequest, node plugins.WidgetNode) (map[string]any, bool) {
 	parts := strings.Split(strings.TrimPrefix(node.Items, "$"), ".")
 	if len(parts) < 2 || parts[0] != "sources" || node.ItemKey == "" {
-		return false
+		return nil, false
 	}
 	vars := make(map[string]string)
 	for key, value := range mux.Vars(r) {
@@ -250,41 +258,42 @@ func (s *widgetRuntime) collectionEventAllowed(r *http.Request, req widgetReques
 	vars["sourceId"] = parts[1]
 	encoded, err := json.Marshal(req)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	check := mux.SetURLVars(r.Clone(r.Context()), vars)
 	check.Body = io.NopCloser(bytes.NewReader(encoded))
 	w := httptest.NewRecorder()
 	s.HandleSnapshot(w, check)
 	if w.Code != http.StatusOK {
-		return false
+		return nil, false
 	}
 	var envelope struct {
 		Data any `json:"data"`
 	}
 	if json.Unmarshal(w.Body.Bytes(), &envelope) != nil {
-		return false
+		return nil, false
 	}
 	var current any = envelope.Data
 	for _, field := range parts[2:] {
 		object, ok := current.(map[string]any)
 		if !ok {
-			return false
+			return nil, false
 		}
 		current, ok = object[field]
 		if !ok {
-			return false
+			return nil, false
 		}
 	}
 	rows, ok := current.([]any)
 	if !ok {
-		return false
+		return nil, false
 	}
 	key, ok := req.Event.(string)
 	if !ok {
-		return false
+		return nil, false
 	}
 	matches := 0
+	var selected map[string]any
 	for _, row := range rows {
 		object, ok := row.(map[string]any)
 		if !ok {
@@ -292,9 +301,10 @@ func (s *widgetRuntime) collectionEventAllowed(r *http.Request, req widgetReques
 		}
 		if value, ok := object[node.ItemKey]; ok && fmt.Sprint(value) == key {
 			matches++
+			selected = object
 		}
 	}
-	return matches == 1
+	return selected, matches == 1
 }
 
 func (s *widgetRuntime) selectEventAllowed(r *http.Request, req widgetRequest, node plugins.WidgetNode) bool {
@@ -377,6 +387,8 @@ func resolveWidgetValue(value any, req widgetRequest) (any, error) {
 			current = req.State
 		case "event":
 			current = map[string]any{"value": req.Event}
+		case "item":
+			current = req.Item
 		default:
 			return nil, fmt.Errorf("widget binding %q is not supported for server actions", parts[0])
 		}
@@ -741,6 +753,10 @@ func (s *widgetRuntime) handleAction(w http.ResponseWriter, r *http.Request, app
 		widgetError(w, http.StatusNotFound, "action not found")
 		return
 	}
+	if action.Kind != "" && action.Kind != "tool" {
+		widgetError(w, http.StatusBadRequest, "local action cannot invoke a tool")
+		return
+	}
 	if !actionEventAllowed(definition.Root, actionID, req.Event) {
 		widgetError(w, http.StatusBadRequest, "invalid action event")
 		return
@@ -749,9 +765,13 @@ func (s *widgetRuntime) handleAction(w http.ResponseWriter, r *http.Request, app
 		widgetError(w, http.StatusBadRequest, "selected option is unavailable")
 		return
 	}
-	if node := findCollectionAction(definition.Root, actionID); node != nil && !s.collectionEventAllowed(r, req, *node) {
-		widgetError(w, http.StatusBadRequest, "selected item is unavailable")
-		return
+	if node := findCollectionAction(definition.Root, actionID); node != nil {
+		item, allowed := s.collectionEventItem(r, req, *node)
+		if !allowed {
+			widgetError(w, http.StatusBadRequest, "selected item is unavailable")
+			return
+		}
+		req.Item = item
 	}
 	if !approve && action.Confirm && req.ApprovalID == "" {
 		widgetError(w, http.StatusForbidden, "action approval is required")
@@ -775,8 +795,11 @@ func (s *widgetRuntime) handleAction(w http.ResponseWriter, r *http.Request, app
 		s.forward(w, r, s.mcp.HandleCreateApproval, vars, map[string]any{"connector_id": connectorID, "server_id": vars["serverId"], "tool_name": action.Tool, "arguments": args})
 		return
 	}
-	if vars["serverId"] == "audio" && (action.Tool == "set_default_output" || action.Tool == "move_stream" || action.Tool == "unmute_output" || action.Tool == "start_playback") {
-		if err := s.guardAudioDestination(r, connectorID, args); err != nil {
+	if guard := s.actionGuards[widgetActionGuardKey{pluginID: vars["serverId"], toolName: action.Tool}]; guard != nil {
+		if err := guard(r, connectorID, args); err != nil {
+			if session, sessionErr := s.mcp.SessionUser(r); sessionErr == nil && session != nil && s.mcp.OnAudit != nil {
+				s.mcp.OnAudit(r.Context(), session.UserID, "widget.action.guard", "user", session.UserID, "denied", map[string]any{"connector_id": connectorID, "plugin_id": vars["serverId"], "widget_id": definition.ID, "action_id": actionID})
+			}
 			widgetError(w, http.StatusConflict, err.Error())
 			return
 		}

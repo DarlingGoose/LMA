@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { WidgetContext, WidgetNode as Node } from '~/types/widgets'
 import { chartBars, clockTime, formatWidgetValue, playbackPosition, resolveWidgetPath, safeWidgetImageUrl, widgetRows, widgetText } from '~/types/widgets'
 import WidgetCollection from './WidgetCollection.vue'
@@ -19,6 +19,26 @@ const bars = computed(() => chartBars(items.value.length ? items.value : widgetR
 const mounted = ref(false)
 onMounted(() => { mounted.value = true })
 const imageUrl = computed(() => mounted.value ? safeWidgetImageUrl(value.value, window.location.origin) : null)
+const resourceUrl = ref('')
+const resourceError = ref('')
+let resourceGeneration = 0
+function releaseResource() { if (resourceUrl.value) URL.revokeObjectURL(resourceUrl.value); resourceUrl.value = '' }
+async function loadNodeResource() {
+  const generation = ++resourceGeneration
+  if (!mounted.value || !props.node.resource_id || !props.context.resourceLoader) return
+  resourceError.value = ''
+  releaseResource()
+  try {
+    const itemId = typeof value.value === 'string' || typeof value.value === 'number' ? String(value.value) : undefined
+    const resource = await props.context.resourceLoader(props.node.resource_id, itemId)
+    if (generation !== resourceGeneration) { URL.revokeObjectURL(resource.url); return }
+    if (props.node.type === 'image' && !resource.mime.startsWith('image/')) { URL.revokeObjectURL(resource.url); throw new Error('Resource is not an image') }
+    resourceUrl.value = resource.url
+  } catch { if (generation === resourceGeneration) resourceError.value = 'Resource unavailable' }
+}
+watch(() => [props.node.resource_id, value.value, props.context.resourceLoader], () => { void loadNodeResource() })
+onMounted(() => { void loadNodeResource() })
+onUnmounted(() => { resourceGeneration++; releaseResource() })
 const markdown = computed(() => renderSafeMarkdown(display.value.slice(0, 2000)))
 const numeric = computed(() => Number(value.value))
 const min = computed(() => Number.isFinite(props.node.min) ? Number(props.node.min) : 0)
@@ -89,9 +109,10 @@ function moveTab(event: KeyboardEvent) {
       </div>
     </template>
     <template v-else-if="node.type === 'image'">
-      <img v-if="imageUrl" :src="imageUrl" :alt="node.label || 'Widget image'" loading="lazy" referrerpolicy="no-referrer" class="rounded-xl object-cover" :class="node.image_size === 'small' ? 'h-16 w-16' : node.image_size === 'medium' ? 'h-28 w-28' : node.image_size === 'large' ? 'h-40 w-40' : 'max-h-64 max-w-full object-contain'">
-      <p v-else class="text-sm text-muted">Image unavailable</p>
+      <img v-if="node.resource_id ? resourceUrl : imageUrl" :src="node.resource_id ? resourceUrl : imageUrl || undefined" :alt="node.label || 'Widget image'" loading="lazy" referrerpolicy="no-referrer" class="rounded-xl object-cover" :class="node.image_size === 'small' ? 'h-16 w-16' : node.image_size === 'medium' ? 'h-28 w-28' : node.image_size === 'large' ? 'h-40 w-40' : 'max-h-64 max-w-full object-contain'">
+      <p v-else role="status" class="text-sm text-muted">{{ resourceError || 'Image unavailable' }}</p>
     </template>
+    <template v-else-if="node.type === 'file'"><a v-if="resourceUrl" :href="resourceUrl" :download="node.label || 'widget-resource'" class="text-primary underline">{{ node.label || 'Download file' }}</a><p v-else role="status" class="text-sm text-muted">{{ resourceError || 'File unavailable' }}</p></template>
     <figure v-else-if="node.type === 'chart'">
       <figcaption class="block text-xs text-muted">{{ node.label || 'Bar chart' }}</figcaption>
       <p v-if="!bars.length" class="text-sm text-muted">No chart data</p>

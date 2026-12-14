@@ -1,5 +1,7 @@
 # PLT-09: Events and background execution
 
+Status: In progress. The version 1 connector-side HTTP SSE adapter, source contract, server fan-out, fallback, resume, and browser cleanup are implemented in this checkout. See [implementation notes](../docs/WIDGET_EVENTS_PLT09.md). Explicit background jobs and notifications, Socket.IO/metric adapters for WGT-09, and a full connector tunnel fixture remain. Keep this task in `tasks/` until the acceptance matrix is complete.
+
 Dependencies: PLT-02, PLT-03, PLT-07
 
 ## Objective and implementation

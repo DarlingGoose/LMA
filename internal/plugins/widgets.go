@@ -24,6 +24,7 @@ type WidgetDefinition struct {
 	Parameters            map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
 	State                 map[string]ParamSpec `yaml:"state,omitempty" json:"state,omitempty"`
 	Sources               []WidgetSource       `yaml:"sources,omitempty" json:"sources,omitempty"`
+	Resources             []WidgetResource     `yaml:"resources,omitempty" json:"resources,omitempty"`
 	Actions               []WidgetAction       `yaml:"actions,omitempty" json:"actions,omitempty"`
 	Root                  WidgetNode           `yaml:"root" json:"root"`
 	View                  *WidgetView          `yaml:"view,omitempty" json:"view,omitempty"`
@@ -68,6 +69,7 @@ type WidgetSource struct {
 	Decoder         string         `yaml:"decoder,omitempty" json:"decoder,omitempty"`             // json | text
 	ResponseView    string         `yaml:"response_view,omitempty" json:"response_view,omitempty"` // raw | projected
 	Refresh         string         `yaml:"refresh,omitempty" json:"refresh,omitempty"`             // manual | polling | event | stream
+	Event           *WidgetEvent   `yaml:"event,omitempty" json:"event,omitempty"`
 	IntervalSeconds int            `yaml:"interval_seconds,omitempty" json:"interval_seconds,omitempty"`
 	TimeoutSeconds  int            `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
 	HistoryLimit    int            `yaml:"history_limit,omitempty" json:"history_limit,omitempty"`
@@ -76,13 +78,38 @@ type WidgetSource struct {
 	DebounceMS      int            `yaml:"debounce_ms,omitempty" json:"debounce_ms,omitempty"`
 }
 
+// WidgetEvent v1 selects a connector-side, read-only HTTP SSE endpoint. The
+// ordinary source tool remains the bounded snapshot and authorization fallback.
+type WidgetEvent struct {
+	Version int      `yaml:"version" json:"version"`
+	Adapter string   `yaml:"adapter" json:"adapter"`
+	Path    string   `yaml:"path" json:"path"`
+	Types   []string `yaml:"types,omitempty" json:"types,omitempty"`
+}
+
 type WidgetAction struct {
 	ID             string         `yaml:"id" json:"id"`
-	Tool           string         `yaml:"tool" json:"tool"`
+	Kind           string         `yaml:"kind,omitempty" json:"kind,omitempty"`
+	Tool           string         `yaml:"tool,omitempty" json:"tool,omitempty"`
 	Arguments      map[string]any `yaml:"arguments,omitempty" json:"arguments,omitempty"`
+	Target         string         `yaml:"target,omitempty" json:"target,omitempty"`
+	Value          any            `yaml:"value,omitempty" json:"value,omitempty"`
 	Confirm        bool           `yaml:"confirm,omitempty" json:"confirm,omitempty"`
 	ResultSource   string         `yaml:"result_source,omitempty" json:"result_source,omitempty"`
 	RefreshSources []string       `yaml:"refresh_sources,omitempty" json:"refresh_sources,omitempty"`
+}
+
+// WidgetResource resolves an untrusted URL only through a fresh authorized source.
+// Origin is an exact HTTPS origin; no browser-provided URL is accepted.
+type WidgetResource struct {
+	ID        string   `yaml:"id" json:"id"`
+	Origin    string   `yaml:"origin" json:"origin"`
+	Source    string   `yaml:"source" json:"source"`
+	Path      string   `yaml:"path" json:"path"`
+	ItemKey   string   `yaml:"item_key,omitempty" json:"item_key,omitempty"`
+	URLField  string   `yaml:"url_field,omitempty" json:"url_field,omitempty"`
+	MIMETypes []string `yaml:"mime_types" json:"mime_types"`
+	MaxBytes  int      `yaml:"max_bytes,omitempty" json:"max_bytes,omitempty"`
 }
 
 // WidgetNode has a bounded component vocabulary and data bindings only.
@@ -111,6 +138,7 @@ type WidgetNode struct {
 	Placeholder      string                  `yaml:"placeholder,omitempty" json:"placeholder,omitempty"`
 	Visible          string                  `yaml:"visible,omitempty" json:"visible,omitempty"`
 	ActionID         string                  `yaml:"action_id,omitempty" json:"action_id,omitempty"`
+	ResourceID       string                  `yaml:"resource_id,omitempty" json:"resource_id,omitempty"`
 	Format           string                  `yaml:"format,omitempty" json:"format,omitempty"`
 	Unit             string                  `yaml:"unit,omitempty" json:"unit,omitempty"`
 	Min              *float64                `yaml:"min,omitempty" json:"min,omitempty"`
@@ -125,13 +153,19 @@ type WidgetNode struct {
 }
 
 var widgetBinding = regexp.MustCompile(`^\$(sources|params|item|event|state)(\.[A-Za-z_][A-Za-z0-9_]*)+$`)
+var widgetEventPath = regexp.MustCompile(`^/[A-Za-z0-9/_-]{1,255}$`)
+
+func validWidgetEventPath(path string) bool {
+	return widgetEventPath.MatchString(path) && !strings.Contains(path, "//") && !strings.Contains(path, "..")
+}
+
 var reWidgetField = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 
 var widgetTypes = map[string]bool{
 	"row": true, "column": true, "grid": true, "card": true, "tabs": true,
 	"text": true, "markdown": true, "image": true, "badge": true, "statistic": true,
 	"progress": true, "gauge": true, "timer": true, "chart": true, "table": true, "list": true,
-	"logs": true, "button": true, "slider": true, "toggle": true, "select": true, "choice": true, "input": true, "date": true, "form": true,
+	"logs": true, "button": true, "slider": true, "toggle": true, "select": true, "choice": true, "input": true, "date": true, "form": true, "file": true,
 }
 
 func validatePluginWidgets(p Plugin) error {
@@ -168,7 +202,7 @@ func validatePluginWidgets(p Plugin) error {
 			return fmt.Errorf("widget %q package_id must match plugin id", w.ID)
 		}
 		seen[w.ID] = true
-		if len(w.Sources) > 8 || len(w.Actions) > 16 || len(w.Parameters) > 16 || len(w.State) > 16 {
+		if len(w.Sources) > 8 || len(w.Resources) > 8 || len(w.Actions) > 16 || len(w.Parameters) > 16 || len(w.State) > 16 {
 			return fmt.Errorf("widget %q exceeds source, action, or parameter limit", w.ID)
 		}
 		for name, spec := range w.Parameters {
@@ -194,6 +228,16 @@ func validatePluginWidgets(p Plugin) error {
 		sources := map[string]bool{}
 		for _, s := range w.Sources {
 			sources[s.ID] = true
+		}
+		resources := map[string]bool{}
+		for _, resource := range w.Resources {
+			if !reToolName.MatchString(resource.ID) || resources[resource.ID] {
+				return fmt.Errorf("widget %q has invalid or duplicate resource %q", w.ID, resource.ID)
+			}
+			resources[resource.ID] = true
+			if err := validateWidgetResource(resource, sources); err != nil {
+				return fmt.Errorf("widget %q resource %q: %w", w.ID, resource.ID, err)
+			}
 		}
 		graph := map[string][]string{}
 		for _, s := range w.Sources {
@@ -224,9 +268,25 @@ func validatePluginWidgets(p Plugin) error {
 					return fmt.Errorf("widget %q source %q polling interval must be 2..3600 seconds", w.ID, s.ID)
 				}
 			case "event", "stream":
-				return fmt.Errorf("widget %q source %q requires an event/stream adapter that is not available", w.ID, s.ID)
+				if s.Event == nil || s.Event.Version != 1 || s.Event.Adapter != "http_sse" || p.Kind != "http" || !validWidgetEventPath(s.Event.Path) || len(s.Event.Types) > 16 {
+					return fmt.Errorf("widget %q source %q requires a version 1 http_sse adapter on an HTTP plugin", w.ID, s.ID)
+				}
+				if p.Auth != nil && p.Auth.Type != "none" && p.Auth.Type != "local_ref" {
+					return fmt.Errorf("widget %q source %q http_sse currently supports local credentials only", w.ID, s.ID)
+				}
+				for _, eventType := range s.Event.Types {
+					if !reToolName.MatchString(eventType) {
+						return fmt.Errorf("widget %q source %q has invalid event type", w.ID, s.ID)
+					}
+				}
+				if s.IntervalSeconds < 2 || s.IntervalSeconds > 3600 {
+					return fmt.Errorf("widget %q source %q fallback interval must be 2..3600 seconds", w.ID, s.ID)
+				}
 			default:
 				return fmt.Errorf("widget %q source %q has invalid refresh mode", w.ID, s.ID)
+			}
+			if s.Refresh != "event" && s.Refresh != "stream" && s.Event != nil {
+				return fmt.Errorf("widget %q source %q event adapter requires event or stream refresh", w.ID, s.ID)
 			}
 			if s.TimeoutSeconds < 0 || s.TimeoutSeconds > MaxTimeoutSeconds || s.HistoryLimit < 0 || s.HistoryLimit > 120 {
 				return fmt.Errorf("widget %q source %q exceeds timeout or history limit", w.ID, s.ID)
@@ -292,17 +352,27 @@ func validatePluginWidgets(p Plugin) error {
 				return fmt.Errorf("widget %q has invalid or duplicate action %q", w.ID, a.ID)
 			}
 			actions[a.ID] = true
-			if err := validateWidgetTool(p, tools, a.Tool, false); err != nil {
+			if a.Kind == "" || a.Kind == "tool" {
+				if a.Target != "" || a.Value != nil {
+					return fmt.Errorf("widget %q action %q: tool action cannot declare local target or value", w.ID, a.ID)
+				}
+				if err := validateWidgetTool(p, tools, a.Tool, false); err != nil {
+					return fmt.Errorf("widget %q action %q: %w", w.ID, a.ID, err)
+				}
+				if err := validateWidgetToolArguments(tools[a.Tool], a.Arguments); err != nil {
+					return fmt.Errorf("widget %q action %q: %w", w.ID, a.ID, err)
+				}
+				if t, ok := tools[a.Tool]; ok && (!t.ReadOnly || t.Dangerous) && !a.Confirm {
+					return fmt.Errorf("widget %q action %q must require confirmation for mutation", w.ID, a.ID)
+				}
+			} else if err := validateLocalWidgetAction(a, state, resources); err != nil {
 				return fmt.Errorf("widget %q action %q: %w", w.ID, a.ID, err)
 			}
-			if err := validateWidgetToolArguments(tools[a.Tool], a.Arguments); err != nil {
+			if err := validateWidgetActionBindings(a.Arguments, sources, w.Parameters, state, widgetCollectionAction(w.Root, a.ID)); err != nil {
 				return fmt.Errorf("widget %q action %q: %w", w.ID, a.ID, err)
 			}
-			if t, ok := tools[a.Tool]; ok && (!t.ReadOnly || t.Dangerous) && !a.Confirm {
-				return fmt.Errorf("widget %q action %q must require confirmation for mutation", w.ID, a.ID)
-			}
-			if err := validateWidgetActionBindings(a.Arguments, sources, w.Parameters, state); err != nil {
-				return fmt.Errorf("widget %q action %q: %w", w.ID, a.ID, err)
+			if err := validateWidgetActionBindings(a.Value, sources, w.Parameters, state, a.Kind != "" && a.Kind != "tool" || widgetCollectionAction(w.Root, a.ID)); err != nil {
+				return fmt.Errorf("widget %q action %q value: %w", w.ID, a.ID, err)
 			}
 			for _, id := range a.RefreshSources {
 				if !sources[id] {
@@ -318,6 +388,9 @@ func validatePluginWidgets(p Plugin) error {
 		}
 		count := 0
 		if err := validateWidgetNode(w.Root, sources, w.Parameters, state, actions, 0, &count); err != nil {
+			return fmt.Errorf("widget %q: %w", w.ID, err)
+		}
+		if err := validateWidgetResourceRefs(w.Root, resources); err != nil {
 			return fmt.Errorf("widget %q: %w", w.ID, err)
 		}
 		if err := validateWidgetComponentRefs(w); err != nil {
@@ -470,21 +543,39 @@ func validateWidgetSourceBindings(value any, sources map[string]bool, params, st
 	return nil
 }
 
-func validateWidgetActionBindings(value any, sources map[string]bool, params map[string]ParamSpec, state map[string]bool) error {
+func widgetCollectionAction(node WidgetNode, actionID string) bool {
+	if (node.Type == "list" || node.Type == "table") && node.ActionID == actionID {
+		return true
+	}
+	for _, child := range node.Children {
+		if widgetCollectionAction(child, actionID) {
+			return true
+		}
+	}
+	if node.Detail != nil && widgetCollectionAction(*node.Detail, actionID) {
+		return true
+	}
+	return false
+}
+
+func validateWidgetActionBindings(value any, sources map[string]bool, params map[string]ParamSpec, state map[string]bool, allowItem bool) error {
 	switch v := value.(type) {
 	case map[string]any:
 		for _, item := range v {
-			if err := validateWidgetActionBindings(item, sources, params, state); err != nil {
+			if err := validateWidgetActionBindings(item, sources, params, state, allowItem); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for _, item := range v {
-			if err := validateWidgetActionBindings(item, sources, params, state); err != nil {
+			if err := validateWidgetActionBindings(item, sources, params, state, allowItem); err != nil {
 				return err
 			}
 		}
 	case string:
+		if strings.HasPrefix(v, "$item.") && !allowItem {
+			return fmt.Errorf("item binding requires a keyed collection action")
+		}
 		if strings.HasPrefix(v, "$state.") {
 			if !widgetBinding.MatchString(v) || !state[strings.Split(v[7:], ".")[0]] {
 				return fmt.Errorf("binding references unknown input state %q", v)
@@ -552,8 +643,8 @@ func collectWidgetState(node WidgetNode, state map[string]bool) error {
 	return nil
 }
 
-// ValidateWidgetState accepts only input values from the widget tree. State is
-// request-scoped and never stored with a widget placement or snapshot.
+// ValidateWidgetState accepts only input values from the widget tree. Saved
+// live instances may persist the validated state separately from placements.
 func ValidateWidgetState(definition WidgetDefinition, values map[string]any) (map[string]any, error) {
 	allowed := map[string]bool{}
 	if err := collectWidgetState(definition.Root, allowed); err != nil {

@@ -1,4 +1,4 @@
-export interface WidgetEnvelope { status: string; data?: unknown; timestamp?: string; error?: string; artifact?: { id: string; total_bytes: number; expires_at: string } }
+export interface WidgetEnvelope { sequence?: number; status: string; data?: unknown; timestamp?: string; error?: string; dropped?: number; artifact?: { id: string; total_bytes: number; expires_at: string } }
 export interface WidgetSubscriptionValue extends WidgetEnvelope {}
 export type WidgetRequest = <T>(path: string, options?: { method?: 'GET' | 'POST' | 'DELETE'; body?: Record<string, unknown> }) => Promise<T>
 interface Entry {
@@ -33,6 +33,7 @@ export function widgetRetryDelay(intervalSeconds: number, failures: number, stat
     : normal
 }
 function publish(entry: Entry, envelope: WidgetEnvelope) {
+  if (envelope.sequence && entry.value.sequence && envelope.sequence <= entry.value.sequence) return
   if (envelope.status === 'denied') envelope = { ...envelope, status: 'permission_denied', data: null }
   entry.value = { ...entry.value, ...envelope, data: envelope.data === undefined ? entry.value.data : envelope.data }
   for (const listener of entry.listeners) listener(entry.value)
@@ -57,7 +58,8 @@ function openStream(entry: Entry) {
     stream.close()
     if (entry.stream === stream) entry.stream = undefined
     entry.streamFailed = true
-    if (!entry.closed) schedule(entry, entry.interval * 1000)
+    publish(entry, { status: entry.value.data === undefined ? 'offline' : 'stale', error: 'Live updates disconnected. Retrying.' })
+    if (!entry.closed) schedule(entry, widgetRetryDelay(entry.interval, 1))
   }
 }
 async function tick(entry: Entry) {
@@ -81,6 +83,8 @@ async function tick(entry: Entry) {
       const reply = await entry.request<{ snapshot: WidgetEnvelope }>(`/v1/widgets/subscriptions/${encodeURIComponent(entry.id)}`)
       if (entry.closed) return
       publish(entry, reply.snapshot)
+      entry.streamFailed = false
+      openStream(entry)
     }
     entry.failures = 0
   } catch (error) {

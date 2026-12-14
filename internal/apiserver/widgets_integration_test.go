@@ -19,10 +19,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/lma/internal/connector"
 	"github.com/DarlingGoose/lma/internal/datastore"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/plugins"
+	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
 )
 
@@ -33,6 +35,10 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	pod, url := startModelsPod(t, dsn, "widget-pod", secret, peer, nil)
 	ownerUserID, connectorID, token, cookies := registerUserAndDevice(t, pod, url, "widget_owner", "WidgetPass!2026")
 	_, _, _, otherCookies := registerUserAndDevice(t, pod, url, "widget_other", "WidgetOtherPass!2026")
+	resourceCatalog := filepath.Join(t.TempDir(), "resource-catalog.json")
+	if err := os.WriteFile(resourceCatalog, []byte(`{"items":[{"id":"one","url":"https://assets.example.com/one.png"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	fixture := plugins.Plugin{
 		Version: 1, ID: "widget-fixture", Name: "Widget fixture", Kind: "command", Enabled: true,
@@ -41,7 +47,8 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 			{Name: "search", Description: "Read sample search", Command: "/bin/echo", Args: []string{`{"query":"{{query}}"}`}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"query": {Type: "string", Required: true, MaxLength: 20}}},
 			{Name: "summary", Description: "Read sample summary", Command: "/bin/echo", Args: []string{"{{query}}"}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"query": {Type: "string", Required: true, MaxLength: 20}}},
 			{Name: "choose", Description: "Choose one", Command: "/bin/echo", Args: []string{"{{output}}"}, Parameters: map[string]plugins.ParamSpec{"output": {Type: "string", Required: true, Enum: []string{"one"}}}},
-			{Name: "inspect", Description: "Inspect one", Command: "/bin/echo", Args: []string{"{{item_id}}"}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"item_id": {Type: "string", Required: true}}},
+			{Name: "inspect", Description: "Inspect one", Command: "/bin/echo", Args: []string{"{{item_id}}", "{{item_name}}"}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"item_id": {Type: "string", Required: true}, "item_name": {Type: "string", Required: true}}},
+			{Name: "resource_catalog", Description: "Read resource catalog", Command: "/bin/cat", Args: []string{resourceCatalog}, ReadOnly: true},
 		},
 		Widgets: []plugins.WidgetDefinition{{
 			ID: "picker", Name: "Picker", Revision: 1,
@@ -59,8 +66,17 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 		}, {
 			ID: "collection", Name: "Collection", Revision: 1,
 			Sources: []plugins.WidgetSource{{ID: "choices", Tool: "choices", Decoder: "json"}},
-			Actions: []plugins.WidgetAction{{ID: "open", Tool: "inspect", Arguments: map[string]any{"item_id": "$event.value"}}},
+			Actions: []plugins.WidgetAction{{ID: "open", Tool: "inspect", Arguments: map[string]any{"item_id": "$event.value", "item_name": "$item.name"}}},
 			Root:    plugins.WidgetNode{Type: "list", Items: "$sources.choices.items", ItemKey: "id", ActionID: "open"},
+		}, {
+			ID: "resources", Name: "Resources", Revision: 1,
+			Sources:   []plugins.WidgetSource{{ID: "catalog", Tool: "resource_catalog", Decoder: "json"}},
+			Resources: []plugins.WidgetResource{{ID: "cover", Origin: "https://assets.example.com", Source: "catalog", Path: "items", ItemKey: "id", URLField: "url", MIMETypes: []string{"image/png"}}},
+			Actions: []plugins.WidgetAction{
+				{ID: "open", Tool: "inspect", Arguments: map[string]any{"item_id": "$event.value", "item_name": "$item.url"}},
+				{ID: "download", Kind: "download", Target: "cover", Value: "$item.id"},
+			},
+			Root: plugins.WidgetNode{Type: "list", Items: "$sources.catalog.items", ItemKey: "id", ActionID: "open", Children: []plugins.WidgetNode{{Type: "image", ResourceID: "cover", Value: "$item.id"}}},
 		}},
 	}
 	largeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -173,6 +189,34 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, _ = request(http.MethodPost, collectionBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "forged"})
 	if status != http.StatusBadRequest {
 		t.Fatalf("forged collection selection status = %d", status)
+	}
+	resourceBase := "/v1/widgets/" + connectorID + "/widget-fixture/resources"
+	status, _ = request(http.MethodPost, resourceBase+"/actions/download/invoke", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusBadRequest {
+		t.Fatalf("local action invoked through tool endpoint status = %d", status)
+	}
+	status, body = request(http.MethodPost, resourceBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusOK {
+		t.Fatalf("fresh resource item action: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, resourceBase+"/resources/cover", cookies, map[string]any{"revision": 1, "event": "forged"})
+	if status != http.StatusNotFound {
+		t.Fatalf("forged resource item status = %d", status)
+	}
+	status, _ = request(http.MethodPost, resourceBase+"/resources/cover", otherCookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusNotFound {
+		t.Fatalf("unauthorized resource status = %d", status)
+	}
+	if err := os.WriteFile(resourceCatalog, []byte(`{"items":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, _ = request(http.MethodPost, resourceBase+"/resources/cover", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusNotFound {
+		t.Fatalf("revoked resource item status = %d", status)
+	}
+	status, _ = request(http.MethodPost, resourceBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusBadRequest {
+		t.Fatalf("stale selection action status = %d", status)
 	}
 	searchBase := "/v1/widgets/" + connectorID + "/widget-fixture/search"
 	status, body = request(http.MethodPost, searchBase+"/sources/summary/snapshot", cookies, map[string]any{"revision": 1})
@@ -311,10 +355,105 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 		t.Fatalf("expired hosted artifact status = %d", status)
 	}
 	block := datastore.WidgetBlock{InstanceID: uuid.NewString(), ConnectorID: connectorID, PluginID: "widget-fixture", WidgetID: "picker", Revision: 1, Mode: "live", Label: "Picker"}
-	layout := dashboardPayload{ProjectID: projectID, Widgets: []dashboardWidget{{Block: block, Size: "normal"}}}
+	searchBlock := datastore.WidgetBlock{InstanceID: uuid.NewString(), ConnectorID: connectorID, PluginID: "widget-fixture", WidgetID: "search", Revision: 1, Mode: "live", Label: "Search"}
+	collectionBlock := datastore.WidgetBlock{InstanceID: uuid.NewString(), ConnectorID: connectorID, PluginID: "widget-fixture", WidgetID: "collection", Revision: 1, Mode: "live", Label: "Collection"}
+	layout := dashboardPayload{ProjectID: projectID, Widgets: []dashboardWidget{{Block: block, Size: "normal"}, {Block: searchBlock, Size: "normal"}, {Block: collectionBlock, Size: "normal"}}}
 	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
 	if status != http.StatusOK {
 		t.Fatalf("save dashboard: %d %s", status, body)
+	}
+	instancePath := "/v1/widget-instances/" + searchBlock.InstanceID
+	status, body = request(http.MethodGet, instancePath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"state_version":1`)) || !bytes.Contains(body, []byte(`"state_schema"`)) {
+		t.Fatalf("inspect saved widget instance: %d %s", status, body)
+	}
+	status, _ = request(http.MethodGet, instancePath, otherCookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("other user widget instance status = %d", status)
+	}
+	status, body = request(http.MethodGet, "/v1/widget-instances?limit=6", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(searchBlock.InstanceID)) {
+		t.Fatalf("discover instances: %d %s", status, body)
+	}
+	stateKey := uuid.NewString()
+	stateChange := map[string]any{"expected_version": 1, "idempotency_key": stateKey, "state": map[string]any{"query": "music"}}
+	status, body = request(http.MethodPost, instancePath+"/state", cookies, stateChange)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"state_version":2`)) {
+		t.Fatalf("set instance state: %d %s", status, body)
+	}
+	status, replay := request(http.MethodPost, instancePath+"/state", cookies, stateChange)
+	if status != http.StatusOK || !bytes.Equal(body, replay) {
+		t.Fatalf("idempotent state replay: %d %s", status, replay)
+	}
+	stateChange["state"] = map[string]any{"query": "different"}
+	status, _ = request(http.MethodPost, instancePath+"/state", cookies, stateChange)
+	if status != http.StatusConflict {
+		t.Fatalf("idempotency key reused for different state status = %d", status)
+	}
+	stateChange["state"] = map[string]any{"query": "music"}
+	stateChange["idempotency_key"] = uuid.NewString()
+	status, _ = request(http.MethodPost, instancePath+"/state", cookies, stateChange)
+	if status != http.StatusConflict {
+		t.Fatalf("concurrent state conflict status = %d", status)
+	}
+	status, body = request(http.MethodGet, instancePath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"query":"music"`)) {
+		t.Fatalf("state after reload: %d %s", status, body)
+	}
+	status, body = request(http.MethodGet, instancePath+"/sources/results", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"music"`)) {
+		t.Fatalf("source uses saved state: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, instancePath+"/refresh", cookies, map[string]any{"expected_version": 2, "idempotency_key": uuid.NewString(), "source_id": "results"})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"state_version":3`)) || !bytes.Contains(body, []byte(`"music"`)) {
+		t.Fatalf("instance refresh: %d %s", status, body)
+	}
+	agentAudited := false
+	agentRuntime := &widgetRuntime{db: pod.DB, connectors: tunnel.Store{DB: pod.DB}, mcp: mcp.Service{SessionUser: func(*http.Request) (*session.UserSessionData, error) {
+		return &session.UserSessionData{UserID: ownerUserID}, nil
+	}, OnAudit: func(_ context.Context, _ string, action, _, _, outcome string, detail map[string]any) {
+		if action == "widget.instance.state" && outcome == "allowed" && detail["actor"] == "agent" {
+			agentAudited = true
+		}
+	}}}
+	agentRequest := httptest.NewRequest(http.MethodPost, "/v1/chat", nil)
+	agentList, err := agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "list_instances", map[string]any{"limit": float64(6)}, []string{"widget-fixture"})
+	if err != nil || !strings.Contains(agentList, searchBlock.InstanceID) {
+		t.Fatalf("agent instance discovery: %s %v", agentList, err)
+	}
+	agentInspect, err := agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "use_instance", map[string]any{"instance_id": searchBlock.InstanceID, "operation": "inspect"}, []string{"widget-fixture"})
+	if err != nil || !strings.Contains(agentInspect, `"controls"`) || strings.Contains(agentInspect, `"tree"`) {
+		t.Fatalf("compact agent inspection: %s %v", agentInspect, err)
+	}
+	agentState, err := agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "use_instance", map[string]any{"instance_id": searchBlock.InstanceID, "operation": "state", "expected_version": float64(3), "idempotency_key": uuid.NewString(), "state": map[string]any{"query": "agent"}}, []string{"widget-fixture"})
+	if err != nil || !strings.Contains(agentState, `"state_version":4`) {
+		t.Fatalf("agent state change: %s %v", agentState, err)
+	}
+	if !agentAudited {
+		t.Fatal("agent widget state change lacked actor attribution")
+	}
+	status, body = request(http.MethodGet, instancePath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"query":"agent"`)) {
+		t.Fatalf("human did not see agent state: %d %s", status, body)
+	}
+	status, body = request(http.MethodPost, instancePath+"/state", cookies, map[string]any{"expected_version": 4, "idempotency_key": uuid.NewString(), "state": map[string]any{"query": "human"}})
+	if status != http.StatusOK {
+		t.Fatalf("human handoff state: %d %s", status, body)
+	}
+	agentInspect, err = agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "use_instance", map[string]any{"instance_id": searchBlock.InstanceID, "operation": "inspect"}, []string{"widget-fixture"})
+	if err != nil || !strings.Contains(agentInspect, `"query":"human"`) {
+		t.Fatalf("agent did not see human state: %s %v", agentInspect, err)
+	}
+	if _, err = agentRuntime.agentInteract(context.Background(), agentRequest, ownerUserID, "use_instance", map[string]any{"instance_id": searchBlock.InstanceID, "operation": "inspect"}, []string{"other-plugin"}); err == nil {
+		t.Fatal("agent bypassed plugin allowlist")
+	}
+	status, _ = request(http.MethodPost, "/v1/widget-instances/"+block.InstanceID+"/actions/choose", cookies, map[string]any{"expected_version": 1, "idempotency_key": uuid.NewString(), "event": "one"})
+	if status != http.StatusForbidden {
+		t.Fatalf("agent self-approval status = %d", status)
+	}
+	status, body = request(http.MethodPost, "/v1/widget-instances/"+collectionBlock.InstanceID+"/actions/open", cookies, map[string]any{"expected_version": 1, "idempotency_key": uuid.NewString(), "event": "one"})
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"state_version":2`)) {
+		t.Fatalf("instance action: %d %s", status, body)
 	}
 	status, body = request(http.MethodGet, "/v1/widgets/dashboard?project_id="+projectID, cookies, nil)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(block.InstanceID)) {
@@ -401,6 +540,15 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
 	if status != http.StatusOK || bytes.Contains(body, []byte("forged")) || !bytes.Contains(body, []byte(`"id":"one"`)) {
 		t.Fatalf("trusted dashboard snapshot: %d %s", status, body)
+	}
+	snapshotPath := "/v1/widget-instances/" + snapshotBlock.InstanceID
+	status, body = request(http.MethodGet, snapshotPath+"/sources/choices", cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"id":"one"`)) {
+		t.Fatalf("read saved instance snapshot: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, snapshotPath+"/state", cookies, map[string]any{"expected_version": 1, "idempotency_key": uuid.NewString(), "state": map[string]any{}})
+	if status != http.StatusConflict {
+		t.Fatalf("mutate saved snapshot status = %d", status)
 	}
 	status, body = request(http.MethodPost, base+"/actions/forged/invoke", cookies, widgetReq)
 	if status != http.StatusNotFound {
@@ -509,6 +657,15 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, body = request(http.MethodGet, "/v1/mcp/audit", cookies, nil)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(`"origin":"widget:widget-fixture/picker/action/choose"`)) {
 		t.Fatalf("widget audit origin: %d %s", status, body)
+	}
+	layout.Widgets = layout.Widgets[1:]
+	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
+	if status != http.StatusOK {
+		t.Fatalf("remove dashboard instance: %d %s", status, body)
+	}
+	status, _ = request(http.MethodGet, "/v1/widget-instances/"+block.InstanceID, cookies, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("removed instance still available: %d", status)
 	}
 	cancel()
 	deadline := time.Now().Add(5 * time.Second)

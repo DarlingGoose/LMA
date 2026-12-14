@@ -10,6 +10,8 @@ Move a task file here only after its acceptance criteria pass. Add a `Completion
 - [PLT-04 — Component registry and dependency resolution](PLT-04.md)
 - [PLT-05 — Custom component packages and isolation](PLT-05.md)
 - [PLT-06 — Generic collections and accessible component vocabulary](PLT-06.md)
+- [PLT-07 — Unified actions and secure resources](PLT-07.md)
+- [PLT-08 — Human and agent widget interaction parity](PLT-08.md)
 
 ## Chat activity
 

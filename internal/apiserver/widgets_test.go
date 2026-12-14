@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"net/http"
 	"net/http/httptest"
@@ -247,6 +248,97 @@ func TestWidgetPollStopsAfterCancellationAndBoundsHistory(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("poll did not stop")
+	}
+}
+
+type widgetEventFixtureProvider struct{ sent chan struct{} }
+
+func (p widgetEventFixtureProvider) Snapshot(context.Context, *widgetSubscription) widgetEnvelope {
+	return widgetEnvelope{Status: "ready", Data: "fallback"}
+}
+func (p widgetEventFixtureProvider) Subscribe(ctx context.Context, _ *widgetSubscription, emit func(widgetEnvelope)) error {
+	for _, id := range []string{"2", "2", "1", "3"} {
+		emit(widgetEnvelope{Status: "ready", EventID: id, Data: id})
+	}
+	close(p.sent)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestWidgetEventOrderingAndCancellation(t *testing.T) {
+	provider := widgetEventFixtureProvider{sent: make(chan struct{})}
+	s := &widgetRuntime{provider: provider}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.initPoll()
+	s.groups["event"] = &widgetPollGroup{members: map[string]struct{}{"one": {}}, interval: 2 * time.Second, historyLimit: 2, cancel: cancel}
+	s.subs["one"] = &widgetSubscription{id: "one", key: "event", lastSeen: time.Now()}
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { s.streamWidgetEvents(ctx, "event"); close(done) }()
+	select {
+	case <-provider.sent:
+	case <-time.After(time.Second):
+		t.Fatal("event provider did not start")
+	}
+	s.mu.Lock()
+	group := s.groups["event"]
+	latest, count, dropped := group.latest, len(group.history), group.dropped
+	s.mu.Unlock()
+	if latest.Data != "3" || latest.Sequence != 2 || count != 2 || dropped != 0 {
+		t.Fatalf("event ordering/history: %+v, %d, %d", latest, count, dropped)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("event provider did not cancel")
+	}
+}
+
+type widgetEventDisconnectProvider struct{}
+
+func (widgetEventDisconnectProvider) Snapshot(context.Context, *widgetSubscription) widgetEnvelope {
+	return widgetEnvelope{Status: "error", Error: "offline"}
+}
+func (widgetEventDisconnectProvider) Subscribe(_ context.Context, _ *widgetSubscription, emit func(widgetEnvelope)) error {
+	emit(widgetEnvelope{Status: "ready", Data: "last known", EventID: "1"})
+	return errors.New("disconnect")
+}
+
+func TestWidgetEventDisconnectRetainsStaleValue(t *testing.T) {
+	s := &widgetRuntime{provider: widgetEventDisconnectProvider{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.mu.Lock()
+	s.initPoll()
+	s.groups["event"] = &widgetPollGroup{members: map[string]struct{}{"one": {}}, interval: 2 * time.Second, historyLimit: 8, cancel: cancel}
+	s.subs["one"] = &widgetSubscription{id: "one", key: "event", lastSeen: time.Now()}
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { s.streamWidgetEvents(ctx, "event"); close(done) }()
+	deadline := time.After(time.Second)
+	for {
+		s.mu.Lock()
+		latest := s.groups["event"].latest
+		s.mu.Unlock()
+		if latest.Status == "stale" {
+			if latest.Data != "last known" {
+				t.Fatalf("stale data lost: %+v", latest)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("disconnect did not mark stale: %+v", latest)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not stop reconnect")
 	}
 }
 

@@ -68,6 +68,33 @@ try {
     child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
   })
   assert.match(mobileCollectionOutput, /data-collection-result="pass"/, 'collection layout failed at mobile width')
+  const resourceOutput = await new Promise((resolveOutput, reject) => {
+    const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--virtual-time-budget=3000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/widget-resource.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
+  })
+  assert.match(resourceOutput, /data-resource-result="pass"/, 'resource image and file nodes failed in Chrome')
+  const instanceOutput = await new Promise((resolveOutput, reject) => {
+    const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--virtual-time-budget=4000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/widget-instance.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
+  })
+  assert.match(instanceOutput, /data-instance-result="pass"/, 'widget instance human-agent handoff failed in Chrome')
+  const eventOutput = await new Promise((resolveOutput, reject) => {
+    const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--virtual-time-budget=3000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/widget-event.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
+  })
+  assert.match(eventOutput, /data-event-result="pass"/, 'event stream ordering and cleanup failed in Chrome')
   await checkPackageAccessibility(chrome, `http://127.0.0.1:${address.port}/tests/browser/package.fixture.html`)
   process.stdout.write('Widget renderer browser fixture passed\n')
 } finally {

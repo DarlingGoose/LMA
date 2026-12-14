@@ -77,6 +77,7 @@ type liveSession struct {
 	generation  int64
 	capacity    int64
 	active      atomic.Int64
+	eventActive atomic.Int64
 	draining    atomic.Bool
 	lastSeq     atomic.Uint64
 
@@ -106,6 +107,20 @@ func (s *liveSession) tryAcquire() bool {
 func (s *liveSession) release() {
 	s.active.Add(-1)
 }
+
+func (s *liveSession) tryAcquireEvent() bool {
+	for {
+		current := s.eventActive.Load()
+		if current >= 8 {
+			return false
+		}
+		if s.eventActive.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
+func (s *liveSession) releaseEvent() { s.eventActive.Add(-1) }
 
 func (s *liveSession) addTask(t TaskSummary) []TaskSummary {
 	s.mu.Lock()
@@ -618,7 +633,13 @@ func (h *Hub) executeLocal(
 	if ls == nil || ls.generation != rec.Generation || ls.draining.Load() {
 		return &TunnelError{Code: ErrCodeConnectorOffline, Message: "connector session unavailable"}
 	}
-	if !ls.tryAcquire() {
+	acquire := ls.tryAcquire
+	release := ls.release
+	if req.StreamType == StreamWidgetEvent {
+		acquire = ls.tryAcquireEvent
+		release = ls.releaseEvent
+	}
+	if !acquire() {
 		return &TunnelError{Code: ErrCodeConnectorBusy, Message: "connector is at capacity"}
 	}
 	reqID := req.Envelope.RequestID
@@ -636,7 +657,7 @@ func (h *Hub) executeLocal(
 	_ = h.store.UpdateTasks(ctx, ls.connectorID, h.cfg.PodID, ls.generation, int(ls.active.Load()), tasks)
 	h.notifyUser(ls.ownerUserID)
 	defer func() {
-		ls.release()
+		release()
 		remaining := ls.removeTask(reqID)
 		_ = h.store.UpdateTasks(context.Background(), ls.connectorID, h.cfg.PodID, ls.generation, int(ls.active.Load()), remaining)
 		h.notifyUser(ls.ownerUserID)
