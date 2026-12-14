@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
 import type { WidgetContext, WidgetNode as Node } from '~/types/widgets'
-import { chartBars, clockTime, formatWidgetValue, playbackPosition, resolveWidgetPath, safeWidgetImageUrl, widgetColumns, widgetRows, widgetText } from '~/types/widgets'
+import { chartBars, clockTime, formatWidgetValue, playbackPosition, resolveWidgetPath, safeWidgetImageUrl, widgetRows, widgetText } from '~/types/widgets'
+import WidgetCollection from './WidgetCollection.vue'
 import { renderSafeMarkdown } from '~/utils/markdown'
 
 defineOptions({ name: 'WidgetNode' })
@@ -14,7 +15,6 @@ const value = computed(() => resolveWidgetPath(props.node.value, props.context))
 const display = computed(() => props.node.value ? formatWidgetValue(value.value, props.node.format, props.node.unit) : (props.node.text || 'Unavailable'))
 const items = computed(() => widgetRows(resolveWidgetPath(props.node.items, props.context), props.node.type === 'logs' ? 200 : 100))
 const options = computed(() => widgetRows(resolveWidgetPath(props.node.options, props.context)))
-const columns = computed(() => widgetColumns(items.value))
 const bars = computed(() => chartBars(items.value.length ? items.value : widgetRows(value.value)))
 const mounted = ref(false)
 onMounted(() => { mounted.value = true })
@@ -31,9 +31,6 @@ const timer = computed(() => {
 function field(item: unknown, name: string | undefined): string {
   if (name && item && typeof item === 'object' && !Array.isArray(item)) return widgetText((item as Record<string, unknown>)[name])
   return widgetText(item)
-}
-function cell(item: unknown, column: string): string {
-  return column === 'Value' ? widgetText(item) : field(item, column)
 }
 function emitAction(id: string | undefined, payload?: unknown) { if (id && !props.busy) emit('action', id, payload, props.context.item) }
 function changeSelect(event: Event) { emitAction(props.node.action_id, (event.target as HTMLSelectElement).value); (event.target as HTMLSelectElement).value = value.value == null ? '' : String(value.value) }
@@ -61,7 +58,8 @@ function moveTab(event: KeyboardEvent) {
     node.type === 'grid' ? 'grid gap-3 sm:grid-cols-2' : '',
     node.type === 'card' ? 'rounded-lg border border-default p-4' : '',
   ]">
-    <template v-if="node.type === 'tabs'">
+    <p v-if="node.type === 'component' || node.type === 'slot'" role="status" class="text-sm text-muted">Component unavailable. Install or review this widget's component dependencies.</p>
+    <template v-else-if="node.type === 'tabs'">
       <h3 v-if="node.label" class="font-medium text-highlighted">{{ node.label }}</h3>
       <div role="tablist" class="flex flex-wrap gap-1 border-b border-default" @keydown="moveTab">
         <button v-for="(child, index) in (node.children ?? []).slice(0, 128)" :key="child.id || index" type="button" role="tab" :aria-selected="activeTab === index" :tabindex="activeTab === index ? 0 : -1" class="rounded-t px-3 py-1.5 text-sm focus-visible:outline-2 focus-visible:outline-primary" :class="activeTab === index ? 'bg-elevated text-highlighted' : 'text-muted'" @click="activeTab = index">{{ child.label || `Tab ${index + 1}` }}</button>
@@ -94,19 +92,16 @@ function moveTab(event: KeyboardEvent) {
       <img v-if="imageUrl" :src="imageUrl" :alt="node.label || 'Widget image'" loading="lazy" referrerpolicy="no-referrer" class="rounded-xl object-cover" :class="node.image_size === 'small' ? 'h-16 w-16' : node.image_size === 'medium' ? 'h-28 w-28' : node.image_size === 'large' ? 'h-40 w-40' : 'max-h-64 max-w-full object-contain'">
       <p v-else class="text-sm text-muted">Image unavailable</p>
     </template>
-    <template v-else-if="node.type === 'chart'">
-      <span v-if="node.label" class="block text-xs text-muted">{{ node.label }}</span>
+    <figure v-else-if="node.type === 'chart'">
+      <figcaption class="block text-xs text-muted">{{ node.label || 'Bar chart' }}</figcaption>
       <p v-if="!bars.length" class="text-sm text-muted">No chart data</p>
-      <div v-else role="img" :aria-label="node.label || 'Bar chart'" class="max-h-64 space-y-1 overflow-auto text-xs">
+      <div v-else aria-hidden="true" class="max-h-64 space-y-1 overflow-auto text-xs">
         <div v-for="(bar, index) in bars" :key="index" class="grid grid-cols-[minmax(4rem,8rem)_1fr_auto] items-center gap-2"><span class="truncate">{{ bar.label }}</span><span class="h-3 rounded bg-elevated"><span class="block h-full rounded bg-primary" :style="{ width: `${bar.width}%` }" /></span><span class="tabular-nums">{{ bar.value }}</span></div>
       </div>
-    </template>
-    <template v-else-if="node.type === 'table'">
-      <span v-if="node.label" class="block text-xs text-muted">{{ node.label }}</span>
-      <p v-if="!items.length" class="text-sm text-muted">No items</p>
-      <div v-else class="max-h-72 overflow-auto"><table class="w-full text-left text-sm"><thead class="sticky top-0 bg-default"><tr><th v-for="column in columns" :key="column" scope="col" class="px-2 py-1 font-medium">{{ column }}</th></tr></thead><tbody><tr v-for="(item, index) in items" :key="index" class="border-t border-default"><td v-for="column in columns" :key="column" class="px-2 py-1 break-words">{{ cell(item, column) }}</td></tr></tbody></table></div>
-    </template>
-    <template v-else-if="node.type === 'list' || node.type === 'logs'">
+      <ul v-if="bars.length" class="sr-only"><li v-for="(bar, index) in bars" :key="index">{{ bar.label }}: {{ bar.value }}</li></ul>
+    </figure>
+    <WidgetCollection v-else-if="node.type === 'list' || node.type === 'table'" :node="node" :context="context" :busy="busy" :depth="depth" @action="(id, payload, item) => emit('action', id, payload, item)" @input="(id, payload) => emit('input', id, payload)" />
+    <template v-else-if="node.type === 'logs'">
       <span v-if="node.label" class="block text-xs text-muted">{{ node.label }}</span>
       <p v-if="!items.length" class="text-sm text-muted">No items</p>
       <div v-else :class="node.type === 'logs' ? 'max-h-64 overflow-auto font-mono text-xs' : 'max-h-72 overflow-auto text-sm'">
@@ -120,6 +115,8 @@ function moveTab(event: KeyboardEvent) {
     <label v-else-if="node.type === 'select'" class="flex flex-col gap-1 text-sm"><span>{{ node.label || 'Select' }}</span><select class="rounded-md border border-default bg-default px-2 py-1.5" :disabled="busy || !options.length" :value="value == null ? '' : String(value)" @change="changeSelect"><option value="" disabled>{{ node.placeholder || 'Choose an option' }}</option><option v-for="(option, index) in options" :key="index" :value="field(option, node.option_value)">{{ field(option, node.option_label) }}</option></select></label>
     <label v-else-if="node.type === 'choice'" class="flex flex-col gap-1 text-sm"><span>{{ node.label || 'Choose' }}</span><select class="rounded-md border border-default bg-default px-2 py-1.5" :disabled="busy || !options.length" :value="node.id ? String(context.state[node.id] ?? '') : ''" @change="changeChoice"><option value="" disabled>{{ node.placeholder || 'Choose an option' }}</option><option v-for="(option, index) in options" :key="index" :value="field(option, node.option_value)">{{ field(option, node.option_label) }}</option></select></label>
     <label v-else-if="node.type === 'input'" class="flex flex-col gap-1 text-sm"><span>{{ node.label || 'Search' }}</span><input type="search" class="rounded-md border border-default bg-default px-2 py-1.5" :placeholder="node.placeholder || ''" :value="node.id ? String(context.state[node.id] ?? '') : ''" :disabled="busy" maxlength="512" @input="node.id && emit('input', node.id, ($event.target as HTMLInputElement).value)" @keyup.enter="emitAction(node.action_id, node.id ? context.state[node.id] : undefined)"></label>
+    <label v-else-if="node.type === 'date'" class="flex flex-col gap-1 text-sm"><span>{{ node.label || 'Date' }}</span><input type="date" class="rounded-md border border-default bg-default px-2 py-1.5" :value="node.id ? String(context.state[node.id] ?? '') : ''" :disabled="busy" @change="node.id && emit('input', node.id, ($event.target as HTMLInputElement).value); emitAction(node.action_id, ($event.target as HTMLInputElement).value)"></label>
+    <form v-else-if="node.type === 'form'" class="space-y-3 rounded-lg border border-default p-3" @submit.prevent="emitAction(node.action_id)"><h3 v-if="node.label" class="font-medium">{{ node.label }}</h3><WidgetNode v-for="(child, index) in (node.children ?? []).slice(0, 128)" :key="child.id || index" :node="child" :context="context" :busy="busy" :depth="depth + 1" @action="(id, payload, item) => emit('action', id, payload, item)" @input="(id, payload) => emit('input', id, payload)" /><button type="submit" class="rounded-md border border-default px-3 py-1.5 text-sm disabled:opacity-50" :disabled="busy">{{ node.text || 'Submit' }}</button></form>
     <label v-else-if="node.type === 'toggle'" class="inline-flex items-center gap-2 text-sm"><input type="checkbox" :checked="Boolean(value)" :disabled="busy" @change="changeToggle">{{ node.label || 'Toggle' }}</label>
     <label v-else-if="node.type === 'slider'" class="flex flex-col gap-1 text-sm"><span>{{ node.label || 'Value' }}: {{ display }}</span><input type="range" :min="min" :max="max" :value="Number.isFinite(numeric) ? numeric : min" :disabled="busy" @change="changeSlider"></label>
     <p v-else class="text-sm text-muted">Unsupported widget element: {{ node.type }}</p>

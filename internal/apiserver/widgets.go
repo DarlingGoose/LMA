@@ -169,6 +169,20 @@ func actionEventAllowed(node plugins.WidgetNode, actionID string, event any) boo
 			if event == nil {
 				return true
 			}
+		case "form":
+			if event == nil {
+				return true
+			}
+		case "list", "table":
+			if key, ok := event.(string); ok && key != "" && len(key) <= 128 {
+				return true
+			}
+		case "date":
+			if value, ok := event.(string); ok && len(value) == 10 && regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`).MatchString(value) {
+				if parsed, err := time.Parse("2006-01-02", value); err == nil && parsed.Format("2006-01-02") == value {
+					return true
+				}
+			}
 		case "input", "select":
 			if value, ok := event.(string); ok && len(value) <= 512 {
 				return true
@@ -188,6 +202,9 @@ func actionEventAllowed(node plugins.WidgetNode, actionID string, event any) boo
 			return true
 		}
 	}
+	if node.Detail != nil && actionEventAllowed(*node.Detail, actionID, event) {
+		return true
+	}
 	return false
 }
 
@@ -200,7 +217,84 @@ func findSelectAction(node plugins.WidgetNode, actionID string) *plugins.WidgetN
 			return found
 		}
 	}
+	if node.Detail != nil {
+		return findSelectAction(*node.Detail, actionID)
+	}
 	return nil
+}
+
+func findCollectionAction(node plugins.WidgetNode, actionID string) *plugins.WidgetNode {
+	if (node.Type == "list" || node.Type == "table") && node.ActionID == actionID {
+		return &node
+	}
+	for _, child := range node.Children {
+		if found := findCollectionAction(child, actionID); found != nil {
+			return found
+		}
+	}
+	if node.Detail != nil {
+		return findCollectionAction(*node.Detail, actionID)
+	}
+	return nil
+}
+
+func (s *widgetRuntime) collectionEventAllowed(r *http.Request, req widgetRequest, node plugins.WidgetNode) bool {
+	parts := strings.Split(strings.TrimPrefix(node.Items, "$"), ".")
+	if len(parts) < 2 || parts[0] != "sources" || node.ItemKey == "" {
+		return false
+	}
+	vars := make(map[string]string)
+	for key, value := range mux.Vars(r) {
+		vars[key] = value
+	}
+	vars["sourceId"] = parts[1]
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return false
+	}
+	check := mux.SetURLVars(r.Clone(r.Context()), vars)
+	check.Body = io.NopCloser(bytes.NewReader(encoded))
+	w := httptest.NewRecorder()
+	s.HandleSnapshot(w, check)
+	if w.Code != http.StatusOK {
+		return false
+	}
+	var envelope struct {
+		Data any `json:"data"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &envelope) != nil {
+		return false
+	}
+	var current any = envelope.Data
+	for _, field := range parts[2:] {
+		object, ok := current.(map[string]any)
+		if !ok {
+			return false
+		}
+		current, ok = object[field]
+		if !ok {
+			return false
+		}
+	}
+	rows, ok := current.([]any)
+	if !ok {
+		return false
+	}
+	key, ok := req.Event.(string)
+	if !ok {
+		return false
+	}
+	matches := 0
+	for _, row := range rows {
+		object, ok := row.(map[string]any)
+		if !ok {
+			continue
+		}
+		if value, ok := object[node.ItemKey]; ok && fmt.Sprint(value) == key {
+			matches++
+		}
+	}
+	return matches == 1
 }
 
 func (s *widgetRuntime) selectEventAllowed(r *http.Request, req widgetRequest, node plugins.WidgetNode) bool {
@@ -653,6 +747,10 @@ func (s *widgetRuntime) handleAction(w http.ResponseWriter, r *http.Request, app
 	}
 	if node := findSelectAction(definition.Root, actionID); node != nil && req.Event != nil && !s.selectEventAllowed(r, req, *node) {
 		widgetError(w, http.StatusBadRequest, "selected option is unavailable")
+		return
+	}
+	if node := findCollectionAction(definition.Root, actionID); node != nil && !s.collectionEventAllowed(r, req, *node) {
+		widgetError(w, http.StatusBadRequest, "selected item is unavailable")
 		return
 	}
 	if !approve && action.Confirm && req.ApprovalID == "" {

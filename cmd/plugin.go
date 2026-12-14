@@ -44,8 +44,35 @@ func newPluginCommand() *cobra.Command {
 		newPluginToggleCommand("disable", false),
 		newPluginRemoveCommand(),
 		newPluginValidateCommand(),
+		newPluginComponentRevocationCommand("revoke-component", true),
+		newPluginComponentRevocationCommand("restore-component", false),
 		newPluginAuthCommand(),
 	)
+	return cmd
+}
+
+func newPluginComponentRevocationCommand(use string, revoke bool) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   use + " <component-id>@<version>",
+		Short: "Change local declarative component availability",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir, err := resolvePluginsDirFlag(cmd)
+			if err != nil {
+				return err
+			}
+			id, version, ok := strings.Cut(args[0], "@")
+			if !ok {
+				return errors.New("expected <component-id>@<version>")
+			}
+			if err := plugins.SetComponentRevocation(dir, id, version, revoke); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Updated component %s@%s; refresh the connector to update widgets.\n", id, version)
+			return nil
+		},
+	}
+	cmd.Flags().String("dir", "", "override plugins directory")
 	return cmd
 }
 
@@ -334,6 +361,19 @@ func newPluginInstallCommand() *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("store plugin manifest is invalid: %w", err)
 				}
+				var componentCatalog []plugins.ComponentBundle
+				componentRoot := plugins.ComponentBundle{Candidate: plugins.PackageCandidate{Plugin: p, Manifest: []byte(sp.YAMLManifest), ManifestSHA256: sp.ManifestSHA256, Origin: "store:" + sp.Slug, Trust: sp.TrustTier}, WidgetPackages: sp.WidgetPackages}
+				if p.ComponentContractVersion == 1 {
+					componentCatalog, err = plugins.LoadComponentBundles(dir)
+					if err != nil {
+						return err
+					}
+					preview, err := plugins.PreviewComponentInstall(dir, componentRoot, componentCatalog)
+					if err != nil {
+						return err
+					}
+					printComponentInstallPreview(cmd.OutOrStdout(), preview)
+				}
 
 				fmt.Fprintf(cmd.OutOrStdout(), "\n=== Plugin Review Before Installing ===\n")
 				fmt.Fprintf(cmd.OutOrStdout(), "Name     : %s (%s)\n", sp.Name, sp.Slug)
@@ -366,11 +406,17 @@ func newPluginInstallCommand() *cobra.Command {
 				}
 
 				destPath := filepath.Join(dir, p.ID+".yaml")
-				if err := plugins.InstallWidgetPackageAssets(dir, p, sp.WidgetPackages); err != nil {
-					return err
-				}
-				if err := plugins.SaveFile(destPath, p); err != nil {
-					return err
+				if p.ComponentContractVersion == 1 {
+					if _, err := plugins.InstallComponentBundle(dir, componentRoot, componentCatalog); err != nil {
+						return err
+					}
+				} else {
+					if err := plugins.InstallWidgetPackageAssets(dir, p, sp.WidgetPackages); err != nil {
+						return err
+					}
+					if err := plugins.SaveFile(destPath, p); err != nil {
+						return err
+					}
 				}
 				// Record unique install on server (best-effort).
 				recReq, _ := http.NewRequestWithContext(cmd.Context(), http.MethodPost, serverURL+"/v1/plugins/store/"+url.PathEscape(sp.Slug)+"/install", nil)
@@ -409,6 +455,34 @@ func newPluginInstallCommand() *cobra.Command {
 			if err := p.Validate(); err != nil {
 				return fmt.Errorf("invalid plugin: %w", err)
 			}
+			if p.ComponentContractVersion == 1 {
+				catalog, err := plugins.LoadComponentBundles(dir)
+				if err != nil {
+					return err
+				}
+				root := plugins.ComponentBundle{Candidate: plugins.PackageCandidate{Plugin: p, Origin: "local", Trust: "local"}}
+				preview, err := plugins.PreviewComponentInstall(dir, root, catalog)
+				if err != nil {
+					return err
+				}
+				printComponentInstallPreview(cmd.OutOrStdout(), preview)
+				if !autoYes {
+					reader := bufio.NewReader(cmd.InOrStdin())
+					answer, err := promptLine(cmd.Context(), reader, cmd.OutOrStdout(), "Install this component dependency plan? [y/N]: ")
+					if err != nil {
+						return err
+					}
+					if !strings.EqualFold(strings.TrimSpace(answer), "y") && !strings.EqualFold(strings.TrimSpace(answer), "yes") {
+						fmt.Fprintln(cmd.OutOrStdout(), "Install canceled.")
+						return nil
+					}
+				}
+				if _, err := plugins.InstallComponentBundle(dir, root, catalog); err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Installed plugin %q with component lock %s.\n", p.ID, preview.Lock.SHA256)
+				return nil
+			}
 			skipDepCheck, _ := cmd.Flags().GetBool("skip-dep-check")
 			if !skipDepCheck {
 				if missing := plugins.CheckDependencies(p); len(missing) > 0 {
@@ -433,6 +507,25 @@ func newPluginInstallCommand() *cobra.Command {
 	cmd.Flags().String("server", "", "LMA server URL override")
 	cmd.Flags().String("profile", "", "named server profile")
 	return cmd
+}
+
+func printComponentInstallPreview(w io.Writer, preview plugins.ComponentInstallPreview) {
+	fmt.Fprintf(w, "\n=== Component Dependency Plan ===\nLock SHA-256: %s\n", preview.Lock.SHA256)
+	for _, entry := range preview.Lock.Entries {
+		fmt.Fprintf(w, "  %s %s@%s · %s · %s · %s\n", entry.Kind, entry.ID, entry.Version, entry.Origin, entry.Trust, entry.Digest)
+		if len(entry.Permissions) > 0 {
+			fmt.Fprintf(w, "    permissions: %s\n", strings.Join(entry.Permissions, ", "))
+		}
+		if len(entry.RequiredBy) > 0 {
+			fmt.Fprintf(w, "    required by: %s\n", strings.Join(entry.RequiredBy, ", "))
+		}
+	}
+	if len(preview.Changed) > 0 {
+		fmt.Fprintf(w, "Changed: %s\n", strings.Join(preview.Changed, ", "))
+	}
+	if len(preview.NewPermissions) > 0 {
+		fmt.Fprintf(w, "New permissions: %s\n", strings.Join(preview.NewPermissions, ", "))
+	}
 }
 
 func newPluginInitCommand() *cobra.Command {
@@ -529,6 +622,36 @@ func newPluginToggleCommand(use string, enable bool) *cobra.Command {
 				return fmt.Errorf("load plugin %q: %w", id, err)
 			}
 			p.Enabled = enable
+			if p.ComponentContractVersion == 1 {
+				catalog, err := plugins.LoadComponentBundles(dir)
+				if err != nil {
+					return err
+				}
+				var root plugins.ComponentBundle
+				found := false
+				installed := make([]plugins.ComponentBundle, 0, len(catalog))
+				for _, bundle := range catalog {
+					if bundle.Candidate.Origin != "installed" {
+						continue
+					}
+					if bundle.Candidate.Plugin.ID == p.ID {
+						root = bundle
+						found = true
+					}
+					installed = append(installed, bundle)
+				}
+				if !found {
+					return fmt.Errorf("component package %q is not installed", p.ID)
+				}
+				root.Candidate.Plugin = p
+				root.Candidate.Manifest = nil
+				root.Candidate.ManifestSHA256 = ""
+				if _, err := plugins.InstallComponentBundle(dir, root, installed); err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Plugin %q is now %sd (%s).\n", p.ID, use, path)
+				return nil
+			}
 			if err := plugins.SaveFile(path, p); err != nil {
 				return err
 			}
@@ -551,6 +674,18 @@ func newPluginRemoveCommand() *cobra.Command {
 				return err
 			}
 			id := strings.TrimSpace(args[0])
+			if err := plugins.CheckComponentRemoval(dir, id); err != nil {
+				return err
+			}
+			if _, err := plugins.ReadComponentLock(dir, id); err == nil {
+				if err := plugins.UninstallComponentBundle(dir, id); err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Removed plugin %q and its component lock.\n", id)
+				return nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 			for _, ext := range []string{".yaml", ".yml"} {
 				p := filepath.Join(dir, id+ext)
 				if err := os.Remove(p); err == nil {

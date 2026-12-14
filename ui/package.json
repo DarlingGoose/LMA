@@ -9,6 +9,7 @@
     "preview": "nuxt preview",
     "test:visual": "node tests/browser/local-visual-playwright.mjs",
     "test:widget-browser": "node tests/browser/widget-browser.mjs",
+    "test:component-browser": "node tests/browser/component-browser.mjs",
     "postinstall": "nuxt prepare",
     "typecheck": "nuxt typecheck"
   },

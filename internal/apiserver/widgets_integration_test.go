@@ -41,6 +41,7 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 			{Name: "search", Description: "Read sample search", Command: "/bin/echo", Args: []string{`{"query":"{{query}}"}`}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"query": {Type: "string", Required: true, MaxLength: 20}}},
 			{Name: "summary", Description: "Read sample summary", Command: "/bin/echo", Args: []string{"{{query}}"}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"query": {Type: "string", Required: true, MaxLength: 20}}},
 			{Name: "choose", Description: "Choose one", Command: "/bin/echo", Args: []string{"{{output}}"}, Parameters: map[string]plugins.ParamSpec{"output": {Type: "string", Required: true, Enum: []string{"one"}}}},
+			{Name: "inspect", Description: "Inspect one", Command: "/bin/echo", Args: []string{"{{item_id}}"}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"item_id": {Type: "string", Required: true}}},
 		},
 		Widgets: []plugins.WidgetDefinition{{
 			ID: "picker", Name: "Picker", Revision: 1,
@@ -55,6 +56,11 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 				{ID: "summary", Tool: "summary", Decoder: "text", Arguments: map[string]any{"query": "$sources.results.query"}, When: "$state.query"},
 			},
 			Root: plugins.WidgetNode{Type: "column", Children: []plugins.WidgetNode{{Type: "input", ID: "query", Label: "Search"}, {Type: "text", Value: "$sources.summary"}}},
+		}, {
+			ID: "collection", Name: "Collection", Revision: 1,
+			Sources: []plugins.WidgetSource{{ID: "choices", Tool: "choices", Decoder: "json"}},
+			Actions: []plugins.WidgetAction{{ID: "open", Tool: "inspect", Arguments: map[string]any{"item_id": "$event.value"}}},
+			Root:    plugins.WidgetNode{Type: "list", Items: "$sources.choices.items", ItemKey: "id", ActionID: "open"},
 		}},
 	}
 	largeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +164,15 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, body := request(http.MethodPost, base+"/sources/choices/snapshot", cookies, widgetReq)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(`"id":"one"`)) {
 		t.Fatalf("snapshot: %d %s", status, body)
+	}
+	collectionBase := "/v1/widgets/" + connectorID + "/widget-fixture/collection"
+	status, body = request(http.MethodPost, collectionBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "one"})
+	if status != http.StatusOK {
+		t.Fatalf("collection selection: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, collectionBase+"/actions/open/invoke", cookies, map[string]any{"revision": 1, "event": "forged"})
+	if status != http.StatusBadRequest {
+		t.Fatalf("forged collection selection status = %d", status)
 	}
 	searchBase := "/v1/widgets/" + connectorID + "/widget-fixture/search"
 	status, body = request(http.MethodPost, searchBase+"/sources/summary/snapshot", cookies, map[string]any{"revision": 1})

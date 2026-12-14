@@ -16,16 +16,17 @@ import (
 // WidgetDefinition is a versioned, declarative view owned by one plugin.
 // Data and actions always resolve to tools already registered by that plugin.
 type WidgetDefinition struct {
-	ID          string               `yaml:"id" json:"id"`
-	Name        string               `yaml:"name" json:"name"`
-	Description string               `yaml:"description,omitempty" json:"description,omitempty"`
-	Revision    int                  `yaml:"revision" json:"revision"`
-	Parameters  map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
-	State       map[string]ParamSpec `yaml:"state,omitempty" json:"state,omitempty"`
-	Sources     []WidgetSource       `yaml:"sources,omitempty" json:"sources,omitempty"`
-	Actions     []WidgetAction       `yaml:"actions,omitempty" json:"actions,omitempty"`
-	Root        WidgetNode           `yaml:"root" json:"root"`
-	View        *WidgetView          `yaml:"view,omitempty" json:"view,omitempty"`
+	ID                    string               `yaml:"id" json:"id"`
+	Name                  string               `yaml:"name" json:"name"`
+	Description           string               `yaml:"description,omitempty" json:"description,omitempty"`
+	Revision              int                  `yaml:"revision" json:"revision"`
+	ComponentDependencies []PackageDependency  `yaml:"component_dependencies,omitempty" json:"component_dependencies,omitempty"`
+	Parameters            map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
+	State                 map[string]ParamSpec `yaml:"state,omitempty" json:"state,omitempty"`
+	Sources               []WidgetSource       `yaml:"sources,omitempty" json:"sources,omitempty"`
+	Actions               []WidgetAction       `yaml:"actions,omitempty" json:"actions,omitempty"`
+	Root                  WidgetNode           `yaml:"root" json:"root"`
+	View                  *WidgetView          `yaml:"view,omitempty" json:"view,omitempty"`
 }
 
 // WidgetView refers to one immutable, self-contained HTML entry stored under
@@ -86,37 +87,51 @@ type WidgetAction struct {
 
 // WidgetNode has a bounded component vocabulary and data bindings only.
 type WidgetNode struct {
-	ID          string       `yaml:"id,omitempty" json:"id,omitempty"`
-	Type        string       `yaml:"type" json:"type"`
-	Label       string       `yaml:"label,omitempty" json:"label,omitempty"`
-	Text        string       `yaml:"text,omitempty" json:"text,omitempty"`
-	Value       string       `yaml:"value,omitempty" json:"value,omitempty"`
-	Items       string       `yaml:"items,omitempty" json:"items,omitempty"`
-	Options     string       `yaml:"options,omitempty" json:"options,omitempty"`
-	OptionLabel string       `yaml:"option_label,omitempty" json:"option_label,omitempty"`
-	OptionValue string       `yaml:"option_value,omitempty" json:"option_value,omitempty"`
-	Placeholder string       `yaml:"placeholder,omitempty" json:"placeholder,omitempty"`
-	Visible     string       `yaml:"visible,omitempty" json:"visible,omitempty"`
-	ActionID    string       `yaml:"action_id,omitempty" json:"action_id,omitempty"`
-	Format      string       `yaml:"format,omitempty" json:"format,omitempty"`
-	Unit        string       `yaml:"unit,omitempty" json:"unit,omitempty"`
-	Min         *float64     `yaml:"min,omitempty" json:"min,omitempty"`
-	Max         *float64     `yaml:"max,omitempty" json:"max,omitempty"`
-	MaxValue    string       `yaml:"max_value,omitempty" json:"max_value,omitempty"`
-	Running     string       `yaml:"running,omitempty" json:"running,omitempty"`
-	MaxScale    *float64     `yaml:"max_scale,omitempty" json:"max_scale,omitempty"`
-	ImageSize   string       `yaml:"image_size,omitempty" json:"image_size,omitempty"`
-	Variant     string       `yaml:"variant,omitempty" json:"variant,omitempty"`
-	Children    []WidgetNode `yaml:"children,omitempty" json:"children,omitempty"`
+	ID               string                  `yaml:"id,omitempty" json:"id,omitempty"`
+	Type             string                  `yaml:"type" json:"type"`
+	ComponentID      string                  `yaml:"component_id,omitempty" json:"component_id,omitempty"`
+	ComponentVersion string                  `yaml:"component_version,omitempty" json:"component_version,omitempty"`
+	Props            map[string]string       `yaml:"props,omitempty" json:"props,omitempty"`
+	Slots            map[string][]WidgetNode `yaml:"slots,omitempty" json:"slots,omitempty"`
+	Slot             string                  `yaml:"slot,omitempty" json:"slot,omitempty"`
+	Events           map[string]string       `yaml:"events,omitempty" json:"events,omitempty"`
+	Label            string                  `yaml:"label,omitempty" json:"label,omitempty"`
+	Text             string                  `yaml:"text,omitempty" json:"text,omitempty"`
+	Value            string                  `yaml:"value,omitempty" json:"value,omitempty"`
+	Items            string                  `yaml:"items,omitempty" json:"items,omitempty"`
+	Options          string                  `yaml:"options,omitempty" json:"options,omitempty"`
+	OptionLabel      string                  `yaml:"option_label,omitempty" json:"option_label,omitempty"`
+	OptionValue      string                  `yaml:"option_value,omitempty" json:"option_value,omitempty"`
+	ItemKey          string                  `yaml:"item_key,omitempty" json:"item_key,omitempty"`
+	PageSize         int                     `yaml:"page_size,omitempty" json:"page_size,omitempty"`
+	SortFields       []string                `yaml:"sort_fields,omitempty" json:"sort_fields,omitempty"`
+	FilterFields     []string                `yaml:"filter_fields,omitempty" json:"filter_fields,omitempty"`
+	NextCursor       string                  `yaml:"next_cursor,omitempty" json:"next_cursor,omitempty"`
+	Selectable       bool                    `yaml:"selectable,omitempty" json:"selectable,omitempty"`
+	Placeholder      string                  `yaml:"placeholder,omitempty" json:"placeholder,omitempty"`
+	Visible          string                  `yaml:"visible,omitempty" json:"visible,omitempty"`
+	ActionID         string                  `yaml:"action_id,omitempty" json:"action_id,omitempty"`
+	Format           string                  `yaml:"format,omitempty" json:"format,omitempty"`
+	Unit             string                  `yaml:"unit,omitempty" json:"unit,omitempty"`
+	Min              *float64                `yaml:"min,omitempty" json:"min,omitempty"`
+	Max              *float64                `yaml:"max,omitempty" json:"max,omitempty"`
+	MaxValue         string                  `yaml:"max_value,omitempty" json:"max_value,omitempty"`
+	Running          string                  `yaml:"running,omitempty" json:"running,omitempty"`
+	MaxScale         *float64                `yaml:"max_scale,omitempty" json:"max_scale,omitempty"`
+	ImageSize        string                  `yaml:"image_size,omitempty" json:"image_size,omitempty"`
+	Variant          string                  `yaml:"variant,omitempty" json:"variant,omitempty"`
+	Detail           *WidgetNode             `yaml:"detail,omitempty" json:"detail,omitempty"`
+	Children         []WidgetNode            `yaml:"children,omitempty" json:"children,omitempty"`
 }
 
 var widgetBinding = regexp.MustCompile(`^\$(sources|params|item|event|state)(\.[A-Za-z_][A-Za-z0-9_]*)+$`)
+var reWidgetField = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 
 var widgetTypes = map[string]bool{
 	"row": true, "column": true, "grid": true, "card": true, "tabs": true,
 	"text": true, "markdown": true, "image": true, "badge": true, "statistic": true,
 	"progress": true, "gauge": true, "timer": true, "chart": true, "table": true, "list": true,
-	"logs": true, "button": true, "slider": true, "toggle": true, "select": true, "choice": true, "input": true,
+	"logs": true, "button": true, "slider": true, "toggle": true, "select": true, "choice": true, "input": true, "date": true, "form": true,
 }
 
 func validatePluginWidgets(p Plugin) error {
@@ -303,6 +318,9 @@ func validatePluginWidgets(p Plugin) error {
 		}
 		count := 0
 		if err := validateWidgetNode(w.Root, sources, w.Parameters, state, actions, 0, &count); err != nil {
+			return fmt.Errorf("widget %q: %w", w.ID, err)
+		}
+		if err := validateWidgetComponentRefs(w); err != nil {
 			return fmt.Errorf("widget %q: %w", w.ID, err)
 		}
 	}
@@ -508,7 +526,7 @@ func validateWidgetBinding(path string, sources map[string]bool, params map[stri
 }
 
 func collectWidgetState(node WidgetNode, state map[string]bool) error {
-	if (node.Type == "input" || node.Type == "choice") && node.ID != "" {
+	if (node.Type == "input" || node.Type == "choice" || node.Type == "date" || ((node.Type == "list" || node.Type == "table") && node.NextCursor != "")) && node.ID != "" {
 		if state[node.ID] {
 			return fmt.Errorf("duplicate input id %q", node.ID)
 		}
@@ -517,6 +535,18 @@ func collectWidgetState(node WidgetNode, state map[string]bool) error {
 	for _, child := range node.Children {
 		if err := collectWidgetState(child, state); err != nil {
 			return err
+		}
+	}
+	if node.Detail != nil {
+		if err := collectWidgetState(*node.Detail, state); err != nil {
+			return err
+		}
+	}
+	for _, children := range node.Slots {
+		for _, child := range children {
+			if err := collectWidgetState(child, state); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -585,8 +615,70 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 	if depth > 8 || *count > 128 {
 		return fmt.Errorf("component tree exceeds depth or node limit")
 	}
+	if node.Type == "component" {
+		if !componentIDRE.MatchString(node.ComponentID) || node.ComponentVersion == "" || len(node.Props) > 16 || len(node.Slots) > 8 || len(node.Events) > 16 {
+			return fmt.Errorf("invalid component reference")
+		}
+		if _, err := versionMatches("0.0.0", node.ComponentVersion); err != nil {
+			return err
+		}
+		for name, value := range node.Props {
+			if !reToolName.MatchString(name) || len(value) > 512 {
+				return fmt.Errorf("invalid component prop %q", name)
+			}
+		}
+		for event, action := range node.Events {
+			if !reToolName.MatchString(event) || !actions[action] {
+				return fmt.Errorf("component event %q has unknown action", event)
+			}
+		}
+		for name, children := range node.Slots {
+			if !reToolName.MatchString(name) || len(children) > 16 {
+				return fmt.Errorf("invalid component slot %q", name)
+			}
+			for _, child := range children {
+				if err := validateWidgetNode(child, sources, params, state, actions, depth+1, count); err != nil {
+					return err
+				}
+			}
+		}
+		if len(node.Children) != 0 {
+			return fmt.Errorf("component children must use slots")
+		}
+		return nil
+	}
 	if !widgetTypes[node.Type] {
 		return fmt.Errorf("unknown component type %q", node.Type)
+	}
+	if node.Type == "list" || node.Type == "table" {
+		if node.PageSize < 0 || node.PageSize > 100 {
+			return fmt.Errorf("collection page_size must be 1..100")
+		}
+		if (node.Selectable || node.ActionID != "" || node.Detail != nil) && node.ItemKey == "" {
+			return fmt.Errorf("selectable collection requires item_key")
+		}
+		if node.ActionID != "" && !strings.HasPrefix(node.Items, "$sources.") {
+			return fmt.Errorf("action collection requires source items binding")
+		}
+		if node.NextCursor != "" && node.ID == "" {
+			return fmt.Errorf("cursor collection requires state id")
+		}
+		if len(node.SortFields) > 8 || len(node.FilterFields) > 8 {
+			return fmt.Errorf("collection field limit exceeded")
+		}
+		for _, field := range append(append([]string{}, node.SortFields...), node.FilterFields...) {
+			if !reWidgetField.MatchString(field) {
+				return fmt.Errorf("invalid collection field %q", field)
+			}
+		}
+		if node.ItemKey != "" && !reWidgetField.MatchString(node.ItemKey) {
+			return fmt.Errorf("invalid item_key %q", node.ItemKey)
+		}
+		if node.NextCursor != "" {
+			if err := validateWidgetBinding(node.NextCursor, sources, params, false); err != nil {
+				return err
+			}
+		}
 	}
 	if len(node.Label) > 256 || len(node.Text) > 2000 {
 		return fmt.Errorf("component label or text is too long")
@@ -631,7 +723,7 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 	if node.ID != "" && !reToolName.MatchString(node.ID) {
 		return fmt.Errorf("invalid component id %q", node.ID)
 	}
-	if (node.Type == "input" || node.Type == "choice") && node.ID == "" {
+	if (node.Type == "input" || node.Type == "choice" || node.Type == "date") && node.ID == "" {
 		return fmt.Errorf("input or choice requires id for state binding")
 	}
 	if node.Type == "select" || node.Type == "choice" {
@@ -651,13 +743,21 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 		return fmt.Errorf("component references unknown action %q", node.ActionID)
 	}
 	switch node.Type {
-	case "button", "slider", "toggle", "select":
+	case "button", "slider", "toggle", "select", "form":
 		if node.ActionID == "" {
 			return fmt.Errorf("control %q requires action_id", node.Type)
 		}
 	}
 	for _, child := range node.Children {
 		if err := validateWidgetNode(child, sources, params, state, actions, depth+1, count); err != nil {
+			return err
+		}
+	}
+	if node.Detail != nil {
+		if node.Type != "list" && node.Type != "table" {
+			return fmt.Errorf("detail template requires list or table")
+		}
+		if err := validateWidgetNode(*node.Detail, sources, params, state, actions, depth+1, count); err != nil {
 			return err
 		}
 	}

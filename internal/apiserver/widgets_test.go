@@ -79,6 +79,9 @@ func TestWidgetActionEventTypes(t *testing.T) {
 		{Type: "slider", ActionID: "volume"},
 		{Type: "toggle", ActionID: "enabled"},
 		{Type: "button", ActionID: "refresh"},
+		{Type: "list", ActionID: "open", ItemKey: "id", Detail: &plugins.WidgetNode{Type: "button", ActionID: "detail"}},
+		{Type: "form", ActionID: "submit"},
+		{Type: "date", ActionID: "day"},
 	}}
 	for _, tc := range []struct {
 		id    string
@@ -89,6 +92,10 @@ func TestWidgetActionEventTypes(t *testing.T) {
 		{"volume", float64(50), true}, {"volume", float64(101), false},
 		{"enabled", true, true}, {"enabled", "true", false},
 		{"refresh", nil, true}, {"refresh", "forged", false},
+		{"open", "book-1", true}, {"open", map[string]any{"id": "book-1"}, false},
+		{"detail", nil, true}, {"detail", "book-1", false},
+		{"submit", nil, true}, {"submit", "forged", false},
+		{"day", "2026-12-14", true}, {"day", "2026-99-99", false}, {"day", "bad", false},
 		{"missing", nil, false},
 	} {
 		if got := actionEventAllowed(root, tc.id, tc.event); got != tc.valid {

@@ -15,3 +15,11 @@ Test two unrelated catalog fixtures, keyboard-only navigation, screen-reader sem
 - Enforce server-side authorization, bounded execution, untrusted-data handling, audit and accessible errors. Never log secrets.
 - Add unit/integration tests and relevant browser tests; run Go tests, UI typecheck/build and report actual results. Update documentation and examples. Do not claim unrun tests passed.
 - Keep changes scoped to this task; document decisions, remaining limitations and dependencies. Do not push to main.
+
+## Completion (2026-12-14)
+
+- Added bounded `list` and `table` collection fields for stable row keys, local paging, sorting/filtering, selection, item-scoped detail templates, and reactive source cursors. Added native `form` and `date` controls, accessible chart data labels, and distinct collection loading, empty, stale, and error states. The renderer caps loaded rows at 1,000 and each visible page at 100.
+- Collection actions carry the selected key as `$event.value`. The server verifies that exactly one row with that key exists in a fresh authorized source snapshot before the existing grant, approval, schema, and audit path can invoke the tool. Definition validation bounds fields, page size, cursor binding, and tree size.
+- Added the [collection contract and example](../docs/WIDGET_COLLECTIONS_PLT06.md), browser fixtures for two unrelated catalogs and cursors, unit validation/event tests, and an API integration test for valid and forged selections.
+- Verified `go test ./internal/plugins ./internal/apiserver ./internal/connector ./cmd -count=1` (before the final focused integration addition), `go test ./internal/plugins ./internal/apiserver -run 'TestCollectionAndFormVocabularyValidation|TestWidgetActionEventTypes|TestWidgetRoutesThroughMCPAndAudit' -count=1`, `npm --prefix ui run test:widget-browser` at desktop and mobile widths, `npm run typecheck`, and `npm run build`. Typecheck exits successfully but prints a pre-existing Vue language plugin load warning.
+- Large remote catalogs should expose source cursors because the artifact API intentionally returns only a small inline preview above 32 KiB. File/PDF previews and media controls remain with WGT-11 and PLT-07; PLT-06 reuses the existing safe image node.

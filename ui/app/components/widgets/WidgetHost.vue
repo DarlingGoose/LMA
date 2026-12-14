@@ -47,7 +47,7 @@ const params = computed(() => {
   const defaults = Object.fromEntries(Object.entries(props.definition.parameters ?? {}).map(([name, spec]) => [name, spec.default ?? '']))
   return { ...defaults, ...(props.parameters ?? {}) }
 })
-const context = computed<WidgetContext>(() => ({ sources: data, state, params: params.value, updated: lastUpdated, now: now.value }))
+const context = computed<WidgetContext>(() => ({ sources: data, state, params: params.value, status: sourceStatus, errors: sourceErrors, updated: lastUpdated, now: now.value }))
 const releases = new Map<string, () => void>()
 const inFlight = new Set<string>()
 const controllers = new Map<string, AbortController>()

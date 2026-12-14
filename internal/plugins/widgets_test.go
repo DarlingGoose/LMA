@@ -99,6 +99,35 @@ func TestReactiveWidgetSourceValidation(t *testing.T) {
 	}
 }
 
+func TestCollectionAndFormVocabularyValidation(t *testing.T) {
+	sources := map[string]bool{"catalog": true}
+	state := map[string]bool{"cursor": true, "day": true}
+	actions := map[string]bool{"open": true, "submit": true}
+	valid := WidgetNode{Type: "column", Children: []WidgetNode{
+		{Type: "list", Label: "Books", Items: "$sources.catalog.rows", ItemKey: "id", PageSize: 25, SortFields: []string{"title"}, FilterFields: []string{"author"}, Selectable: true, ActionID: "open", ID: "cursor", NextCursor: "$sources.catalog.next_cursor", Detail: &WidgetNode{Type: "text", Value: "$item.title"}},
+		{Type: "form", ActionID: "submit", Children: []WidgetNode{{Type: "date", ID: "day"}}},
+	}}
+	count := 0
+	if err := validateWidgetNode(valid, sources, nil, state, actions, 0, &count); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []WidgetNode{
+		{Type: "list", Items: "$sources.catalog.rows", Selectable: true},
+		{Type: "table", Items: "$sources.catalog.rows", PageSize: 101},
+		{Type: "list", Items: "$item.rows", ItemKey: "id", ActionID: "open"},
+		{Type: "list", Items: "$sources.catalog.rows", SortFields: []string{"bad.field"}},
+		{Type: "list", Items: "$sources.catalog.rows", NextCursor: "$sources.catalog.next_cursor"},
+		{Type: "text", Detail: &WidgetNode{Type: "text"}},
+		{Type: "form"},
+		{Type: "date"},
+	} {
+		count = 0
+		if err := validateWidgetNode(tc, sources, nil, state, actions, 0, &count); err == nil {
+			t.Errorf("accepted invalid %s node: %+v", tc.Type, tc)
+		}
+	}
+}
+
 func TestReactiveSearchExampleManifest(t *testing.T) {
 	data, err := os.ReadFile("../../configs/plugins/reactive-search-widget.example.yaml")
 	if err != nil {

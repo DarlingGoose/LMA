@@ -8,7 +8,7 @@ interface StorePluginItem {
   summary?: string
   preview_url?: string
   widgets?: StoreWidgetPreview[]
-  kind: 'mcp' | 'command' | 'skill'
+  kind: 'mcp' | 'command' | 'http' | 'skill' | 'component'
   tags: string[]
   yaml_manifest?: string
   widget_packages?: Record<string, string>
@@ -72,6 +72,13 @@ const remoteCapableConnectors = computed(() =>
 )
 const targetConnectorId = ref('')
 const managingRemote = ref(false)
+interface ComponentInstallReview {
+  key: string
+  lock: { root: string; sha256: string; entries: Array<{ kind: string; id: string; version: string; origin: string; trust: string; permissions?: string[]; requires?: string[]; required_by?: string[] }> }
+  changed: string[]
+  new_permissions?: string[]
+}
+const componentInstallReview = ref<ComponentInstallReview | null>(null)
 
 watch(
   remoteCapableConnectors,
@@ -123,6 +130,17 @@ async function manageOnConnector(action: 'install' | 'enable' | 'disable' | 'uni
   if (!targetConnectorId.value) return
   managingRemote.value = true
   try {
+    const reviewKey = `${targetConnectorId.value}:${slug}:${inspectedPlugin.value?.manifest_sha256 || ''}`
+    if (action === 'install' && componentInstallReview.value?.key !== reviewKey) {
+      const preview = await api.request<{ component_preview?: Omit<ComponentInstallReview, 'key'> | null }>(
+        `/v1/connectors/${encodeURIComponent(targetConnectorId.value)}/plugins/manage`,
+        { method: 'POST', body: { action: 'preview_install', slug, plugin_id: slug } },
+      )
+      if (preview.component_preview) {
+        componentInstallReview.value = { ...preview.component_preview, key: reviewKey }
+        return
+      }
+    }
     const res = await api.request<{ ok: boolean; install_count?: number }>(
       `/v1/connectors/${encodeURIComponent(targetConnectorId.value)}/plugins/manage`,
       {
@@ -131,10 +149,12 @@ async function manageOnConnector(action: 'install' | 'enable' | 'disable' | 'uni
           action,
           slug,
           plugin_id: action === 'install' ? slug : (inspectedPlugin.value?.plugin_id || slug),
+          approved_lock_sha256: action === 'install' && componentInstallReview.value?.key === reviewKey ? componentInstallReview.value.lock.sha256 : undefined,
         },
       },
     )
     if (action === 'install' && typeof res.install_count === 'number' && inspectedPlugin.value?.slug === slug) {
+      componentInstallReview.value = null
       inspectedPlugin.value = { ...inspectedPlugin.value, install_count: res.install_count }
       const idx = plugins.value.findIndex(x => x.slug === slug)
       if (idx >= 0 && plugins.value[idx]) {
@@ -294,6 +314,15 @@ async function saveEditPluginYAML() {
 const inspectOpen = ref(false)
 const inspectLoading = ref(false)
 const inspectedPlugin = ref<StorePluginItem | null>(null)
+const componentInspection = ref<ComponentInstallReview['lock'] | null>(null)
+watch([targetConnectorId, inspectedPlugin], async ([connectorId, plugin]) => {
+  componentInspection.value = null
+  if (!connectorId || !plugin || !getInstalledOnTarget(plugin.plugin_id || plugin.slug)) return
+  try {
+    const reply = await api.request<{ component_lock?: ComponentInstallReview['lock'] }>(`/v1/connectors/${encodeURIComponent(connectorId)}/plugins/manage`, { method: 'POST', body: { action: 'inspect_components', plugin_id: plugin.plugin_id || plugin.slug } })
+    if (targetConnectorId.value === connectorId && inspectedPlugin.value?.slug === plugin.slug) componentInspection.value = reply.component_lock ?? null
+  } catch { /* Legacy installs have no component lock. */ }
+})
 const inspectedWidgetId = ref('')
 const selectedWidget = computed(() => inspectedPlugin.value?.widgets?.find(widget => widget.id === inspectedWidgetId.value) ?? null)
 const previewContext = computed(() => ({ sources: selectedWidget.value?.sample ?? {}, params: {}, state: {} }))
@@ -1173,7 +1202,7 @@ onMounted(() => {
           <div class="flex flex-wrap gap-1">
             <UBadge v-if="p.entry_type === 'widget'" color="primary" variant="soft" size="xs">Widget</UBadge>
             <UBadge color="neutral" variant="subtle" size="xs">
-              {{ p.kind === 'mcp' ? 'MCP' : p.kind === 'skill' ? 'Skill' : 'Command' }}
+              {{ p.kind === 'mcp' ? 'MCP' : p.kind === 'skill' ? 'Skill' : p.kind === 'component' ? 'Component' : p.kind === 'http' ? 'HTTP' : 'Command' }}
             </UBadge>
             <UBadge
               v-if="p.tags.includes('dangerous')"
@@ -1257,6 +1286,7 @@ onMounted(() => {
               <div class="flex flex-wrap gap-1"><UButton v-for="widget in inspectedPlugin.widgets" :key="widget.id" size="xs" :color="inspectedWidgetId === widget.id ? 'primary' : 'neutral'" :variant="inspectedWidgetId === widget.id ? 'soft' : 'outline'" @click="inspectedWidgetId = widget.id">{{ widget.name }}</UButton></div>
               <template v-if="selectedWidget">
                 <p class="text-muted">{{ selectedWidget.description || 'Declarative widget' }} · Revision {{ selectedWidget.revision }}</p>
+                <p v-if="selectedWidget.definition.component_dependencies?.length" class="text-xs">Component dependencies: {{ selectedWidget.definition.component_dependencies.map(dependency => `${dependency.id} ${dependency.version}`).join(', ') }}</p>
                 <div class="flex flex-wrap gap-1"><UBadge v-for="capability in selectedWidget.capabilities" :key="capability" color="info" variant="soft" size="xs">{{ capability }}</UBadge></div>
                 <div v-if="selectedWidget.definition.view" class="rounded-lg border border-warning bg-warning/5 p-3 text-xs">
                   <p class="font-semibold">Optional custom widget code</p>
@@ -1455,12 +1485,14 @@ onMounted(() => {
                   size="sm"
                   color="primary"
                   icon="i-lucide-download"
-                  :label="`Install & start on ${selectedTargetConnector?.device_name || 'connector'}`"
+                  :label="componentInstallReview?.key === `${targetConnectorId}:${inspectedPlugin.slug}:${inspectedPlugin.manifest_sha256}` ? 'Confirm dependency plan and install' : `Review dependencies for ${selectedTargetConnector?.device_name || 'connector'}`"
                   :disabled="!reviewedConfirmed"
                   :loading="managingRemote"
                   @click="manageOnConnector('install', inspectedPlugin.slug)"
                 />
               </div>
+              <PluginsComponentDependencyReview v-if="componentInstallReview?.key === `${targetConnectorId}:${inspectedPlugin.slug}:${inspectedPlugin.manifest_sha256}`" title="Component dependency install preview" :lock="componentInstallReview.lock" :changed="componentInstallReview.changed" :new-permissions="componentInstallReview.new_permissions" />
+              <PluginsComponentDependencyReview v-if="componentInspection" title="Installed component dependencies" :lock="componentInspection" />
             </div>
             <p v-else class="text-[11px] text-muted flex flex-wrap items-center justify-between gap-2">
               <span>Want 1-click install/disable/uninstall from this page? Run <code class="font-mono text-default">lma connect --allow-remote-plugin-install</code> on your machine, or use the CLI/YAML options below.</span>

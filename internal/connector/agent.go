@@ -426,6 +426,7 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		if a.cfg.MCPManager != nil && strings.TrimSpace(a.cfg.PluginsDir) != "" {
 			pluginsCap.Widgets = append(pluginsCap.Widgets, plugins.MCPWidgetSummaries(plugins.LoadDir(a.cfg.PluginsDir, nil).Plugins, mcpCap)...)
 		}
+		pluginsCap.Widgets = plugins.ExpandWidgetSummaries(a.cfg.PluginsDir, pluginsCap.Widgets)
 	}
 
 	var hw *tunnel.HardwareSummary
@@ -1125,11 +1126,13 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 	var targetID string
 	var respYAML string
 	var respConfigKind, respConfigName string
+	var componentPreview *plugins.ComponentInstallPreview
+	var componentLock *plugins.ComponentLock
 	var opErr error
 	reloadPlugins := false
 
 	switch action {
-	case "install":
+	case "install", "preview_install":
 		if strings.TrimSpace(req.ExpectedSHA256) != "" {
 			if actual := plugins.ManifestSHA256(req.YAMLManifest); !strings.EqualFold(actual, strings.TrimSpace(req.ExpectedSHA256)) {
 				opErr = errors.New("manifest SHA-256 mismatch")
@@ -1147,6 +1150,48 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		}
 		targetID = p.ID
 		destPath := filepath.Join(dir, p.ID+".yaml")
+		if p.ComponentContractVersion == 1 {
+			catalog, err := plugins.LoadComponentBundles(dir)
+			if err != nil {
+				opErr = err
+				break
+			}
+			for _, remote := range req.ComponentBundles {
+				if remote.ManifestSHA256 == "" || plugins.ManifestSHA256(remote.YAMLManifest) != remote.ManifestSHA256 {
+					opErr = errors.New("component dependency manifest hash mismatch")
+					break
+				}
+				dep, err := plugins.ParseYAML(remote.YAMLManifest)
+				if err != nil {
+					opErr = err
+					break
+				}
+				catalog = append(catalog, plugins.ComponentBundle{Candidate: plugins.PackageCandidate{Plugin: dep, Manifest: []byte(remote.YAMLManifest), ManifestSHA256: remote.ManifestSHA256, Origin: remote.Origin, Trust: remote.Trust}, WidgetPackages: remote.WidgetPackages})
+			}
+			if opErr != nil {
+				break
+			}
+			root := plugins.ComponentBundle{Candidate: plugins.PackageCandidate{Plugin: p, Manifest: []byte(req.YAMLManifest), ManifestSHA256: req.ExpectedSHA256, Origin: req.Origin, Trust: req.Trust}, WidgetPackages: req.WidgetPackages}
+			preview, err := plugins.PreviewComponentInstall(dir, root, catalog)
+			if err != nil {
+				opErr = err
+				break
+			}
+			componentPreview = &preview
+			if action == "preview_install" {
+				break
+			}
+			if req.ApprovedLockSHA256 == "" || req.ApprovedLockSHA256 != preview.Lock.SHA256 {
+				opErr = errors.New("component dependency plan changed or was not approved; preview again")
+				break
+			}
+			_, opErr = plugins.InstallComponentBundle(dir, root, catalog)
+			reloadPlugins = opErr == nil
+			break
+		}
+		if action == "preview_install" {
+			break
+		}
 		if err := plugins.InstallWidgetPackageAssets(dir, p, req.WidgetPackages); err != nil {
 			opErr = err
 			break
@@ -1171,10 +1216,26 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		}
 		respYAML = string(rawBytes)
 
+	case "inspect_components":
+		targetID = strings.TrimSpace(req.ID)
+		lock, err := plugins.ReadComponentLock(dir, targetID)
+		if err != nil {
+			opErr = err
+			break
+		}
+		componentLock = &lock
+
 	case "save_plugin":
 		targetID = strings.TrimSpace(req.ID)
 		if targetID == "" || strings.ContainsAny(targetID, "/\\..") {
 			opErr = errors.New("invalid plugin id")
+			break
+		}
+		if _, err := plugins.ReadComponentLock(dir, targetID); err == nil {
+			opErr = errors.New("component plugin changes require a reviewed install plan")
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			opErr = err
 			break
 		}
 		val := plugins.ValidateRemoteYAML("plugin", targetID, req.YAMLManifest)
@@ -1185,6 +1246,10 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		p, err := plugins.ParseYAML(req.YAMLManifest)
 		if err != nil {
 			opErr = err
+			break
+		}
+		if p.ComponentContractVersion == 1 {
+			opErr = errors.New("component plugin changes require a reviewed install plan")
 			break
 		}
 		if missing := plugins.CheckDependencies(p); len(missing) > 0 {
@@ -1329,6 +1394,36 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 			break
 		}
 		p.Enabled = action == "enable"
+		if p.ComponentContractVersion == 1 {
+			catalog, err := plugins.LoadComponentBundles(dir)
+			if err != nil {
+				opErr = err
+				break
+			}
+			var root plugins.ComponentBundle
+			found := false
+			installed := make([]plugins.ComponentBundle, 0, len(catalog))
+			for _, bundle := range catalog {
+				if bundle.Candidate.Origin != "installed" {
+					continue
+				}
+				if bundle.Candidate.Plugin.ID == p.ID {
+					root = bundle
+					found = true
+				}
+				installed = append(installed, bundle)
+			}
+			if !found {
+				opErr = fmt.Errorf("component package %q is not installed", p.ID)
+				break
+			}
+			root.Candidate.Plugin = p
+			root.Candidate.Manifest = nil
+			root.Candidate.ManifestSHA256 = ""
+			_, opErr = plugins.InstallComponentBundle(dir, root, installed)
+			reloadPlugins = opErr == nil
+			break
+		}
 		opErr = plugins.SaveFile(path, p)
 		reloadPlugins = opErr == nil
 
@@ -1336,6 +1431,18 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		targetID = strings.TrimSpace(req.ID)
 		if targetID == "" || strings.ContainsAny(targetID, "/\\..") {
 			opErr = errors.New("invalid plugin id")
+			break
+		}
+		if err := plugins.CheckComponentRemoval(dir, targetID); err != nil {
+			opErr = err
+			break
+		}
+		if _, err := plugins.ReadComponentLock(dir, targetID); err == nil {
+			opErr = plugins.UninstallComponentBundle(dir, targetID)
+			reloadPlugins = opErr == nil
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			opErr = err
 			break
 		}
 		removed := false
@@ -1368,13 +1475,15 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 	}
 
 	respPayload := plugins.RemoteManageResponse{
-		OK:           true,
-		PluginID:     targetID,
-		ConfigKind:   respConfigKind,
-		ConfigName:   respConfigName,
-		YAMLManifest: respYAML,
-		Action:       action,
-		Installed:    plugins.ListInstalledSummaries(dir),
+		OK:               true,
+		PluginID:         targetID,
+		ConfigKind:       respConfigKind,
+		ConfigName:       respConfigName,
+		YAMLManifest:     respYAML,
+		Action:           action,
+		Installed:        plugins.ListInstalledSummaries(dir),
+		ComponentPreview: componentPreview,
+		ComponentLock:    componentLock,
 	}
 	raw, _ := json.Marshal(respPayload)
 	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamPluginManage, tunnel.StreamEnvelope{

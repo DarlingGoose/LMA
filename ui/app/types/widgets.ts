@@ -1,6 +1,12 @@
 export interface WidgetNode {
   id?: string
   type: string
+  component_id?: string
+  component_version?: string
+  props?: Record<string, string>
+  slots?: Record<string, WidgetNode[]>
+  slot?: string
+  events?: Record<string, string>
   label?: string
   text?: string
   value?: string
@@ -8,6 +14,13 @@ export interface WidgetNode {
   options?: string
   option_label?: string
   option_value?: string
+  item_key?: string
+  page_size?: number
+  sort_fields?: string[]
+  filter_fields?: string[]
+  next_cursor?: string
+  selectable?: boolean
+  detail?: WidgetNode
   placeholder?: string
   visible?: string
   action_id?: string
@@ -48,6 +61,7 @@ export interface WidgetDefinition {
   name: string
   description?: string
   revision: number
+  component_dependencies?: Array<{ id: string; version: string }>
   parameters?: Record<string, { type: string; default?: string; required?: boolean; description?: string; enum?: string[]; minimum?: number; maximum?: number; max_length?: number }>
   state?: Record<string, { type: string; enum?: string[]; minimum?: number; maximum?: number; max_length?: number }>
   sources?: WidgetSource[]
@@ -81,6 +95,8 @@ export interface WidgetContext {
   item?: unknown
   event?: unknown
   updated?: Record<string, string>
+  status?: Record<string, string>
+  errors?: Record<string, string>
   now?: number
 }
 

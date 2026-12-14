@@ -118,12 +118,16 @@ type MissingDependency struct {
 }
 
 type Plugin struct {
-	Version     int    `yaml:"version" json:"version"`
-	ID          string `yaml:"id" json:"id"`
-	Name        string `yaml:"name" json:"name"`
-	Description string `yaml:"description,omitempty" json:"description,omitempty"`
-	Kind        string `yaml:"kind" json:"kind"` // mcp | command | http | skill
-	Enabled     bool   `yaml:"enabled" json:"enabled"`
+	Version                  int                   `yaml:"version" json:"version"`
+	ID                       string                `yaml:"id" json:"id"`
+	Name                     string                `yaml:"name" json:"name"`
+	Description              string                `yaml:"description,omitempty" json:"description,omitempty"`
+	Kind                     string                `yaml:"kind" json:"kind"` // mcp | command | http | skill | component
+	Enabled                  bool                  `yaml:"enabled" json:"enabled"`
+	ComponentContractVersion int                   `yaml:"component_contract_version,omitempty" json:"component_contract_version,omitempty"`
+	PackageVersion           string                `yaml:"package_version,omitempty" json:"package_version,omitempty"`
+	PluginDependencies       []PackageDependency   `yaml:"plugin_dependencies,omitempty" json:"plugin_dependencies,omitempty"`
+	Components               []ComponentDefinition `yaml:"components,omitempty" json:"components,omitempty"`
 
 	// Required system binaries checked before installing the plugin.
 	Dependencies []DependencySpec `yaml:"dependencies,omitempty" json:"dependencies,omitempty"`
@@ -314,8 +318,15 @@ func (p Plugin) Validate() error {
 		if len(inst) > MaxSkillInstructionsBytes {
 			return fmt.Errorf("skill instructions exceed %d bytes", MaxSkillInstructionsBytes)
 		}
+	case "component":
+		if p.ComponentContractVersion != 1 || len(p.Components) == 0 || len(p.Tools) != 0 || len(p.Widgets) != 0 {
+			return errors.New("component plugin requires component contract v1 and metadata-only components")
+		}
 	default:
-		return fmt.Errorf("invalid plugin kind %q (must be mcp, command, http, or skill)", p.Kind)
+		return fmt.Errorf("invalid plugin kind %q (must be mcp, command, http, skill, or component)", p.Kind)
+	}
+	if err := validateComponentContract(p); err != nil {
+		return err
 	}
 	return validatePluginWidgets(p)
 }
@@ -493,23 +504,37 @@ func LoadDir(dir string, logger *slog.Logger) LoadResult {
 // RemoteManageRequest is sent over StreamPluginManage (0x09) for owner-only
 // remote plugin & config management.
 type RemoteManageRequest struct {
-	Action         string            `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
-	ID             string            `json:"id"`
-	ConfigKind     string            `json:"config_kind,omitempty"` // web | files | opencode
-	YAMLManifest   string            `json:"yaml_manifest,omitempty"`
-	ExpectedSHA256 string            `json:"expected_sha256,omitempty"`
+	Action             string                  `json:"action"` // install | enable | disable | uninstall | get_plugin | save_plugin | get_config | save_config
+	ID                 string                  `json:"id"`
+	ConfigKind         string                  `json:"config_kind,omitempty"` // web | files | opencode
+	YAMLManifest       string                  `json:"yaml_manifest,omitempty"`
+	ExpectedSHA256     string                  `json:"expected_sha256,omitempty"`
+	WidgetPackages     map[string]string       `json:"widget_packages,omitempty"`
+	ApprovedLockSHA256 string                  `json:"approved_lock_sha256,omitempty"`
+	Origin             string                  `json:"origin,omitempty"`
+	Trust              string                  `json:"trust,omitempty"`
+	ComponentBundles   []RemoteComponentBundle `json:"component_bundles,omitempty"`
+}
+
+type RemoteComponentBundle struct {
+	YAMLManifest   string            `json:"yaml_manifest"`
+	ManifestSHA256 string            `json:"manifest_sha256"`
 	WidgetPackages map[string]string `json:"widget_packages,omitempty"`
+	Origin         string            `json:"origin"`
+	Trust          string            `json:"trust"`
 }
 
 type RemoteManageResponse struct {
-	OK           bool                            `json:"ok"`
-	Error        string                          `json:"error,omitempty"`
-	PluginID     string                          `json:"plugin_id,omitempty"`
-	ConfigKind   string                          `json:"config_kind,omitempty"`
-	ConfigName   string                          `json:"config_name,omitempty"`
-	YAMLManifest string                          `json:"yaml_manifest,omitempty"`
-	Action       string                          `json:"action,omitempty"`
-	Installed    []tunnel.InstalledPluginSummary `json:"installed,omitempty"`
+	OK               bool                            `json:"ok"`
+	Error            string                          `json:"error,omitempty"`
+	PluginID         string                          `json:"plugin_id,omitempty"`
+	ConfigKind       string                          `json:"config_kind,omitempty"`
+	ConfigName       string                          `json:"config_name,omitempty"`
+	YAMLManifest     string                          `json:"yaml_manifest,omitempty"`
+	Action           string                          `json:"action,omitempty"`
+	Installed        []tunnel.InstalledPluginSummary `json:"installed,omitempty"`
+	ComponentPreview *ComponentInstallPreview        `json:"component_preview,omitempty"`
+	ComponentLock    *ComponentLock                  `json:"component_lock,omitempty"`
 }
 
 // ListInstalledSummaries inspects dir and returns all valid plugin files (enabled & disabled).
