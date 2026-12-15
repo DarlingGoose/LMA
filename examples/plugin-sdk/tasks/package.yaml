@@ -1,0 +1,4 @@
+version: 1
+plugin: tasks.yaml
+fixtures: [fixtures/inbox.json]
+requires: [widgets.v1, actions.v1]
