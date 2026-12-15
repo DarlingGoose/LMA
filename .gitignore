@@ -4,5 +4,5 @@ bin/
 ui/node_modules/
 ui/.nuxt/
 ui/.output/
-tasks/
-completed/
+/tasks/
+/completed/

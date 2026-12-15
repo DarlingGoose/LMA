@@ -1,0 +1,42 @@
+version: 1
+id: sdk-tasks
+name: Account tasks example
+description: List and create tasks with an account API
+kind: http
+enabled: false
+base_url: https://tasks.example.invalid/api
+headers:
+  Authorization: "Bearer ${TASKS_API_TOKEN}"
+tools:
+  - name: list_tasks
+    description: Read the signed-in account's tasks
+    method: GET
+    path: /tasks
+    read_only: true
+  - name: add_task
+    description: Create a task in the signed-in account
+    method: POST
+    path: /tasks
+    read_only: false
+    body: {title: "{{title}}"}
+    parameters:
+      title: {type: string, required: true, max_length: 160}
+widgets:
+  - id: inbox
+    name: Task inbox
+    revision: 1
+    sources:
+      - {id: tasks, tool: list_tasks, decoder: json, refresh: manual}
+    actions:
+      - id: create
+        tool: add_task
+        confirm: true
+        arguments: {title: $state.title}
+        refresh_sources: [tasks]
+    state:
+      title: {type: string, max_length: 160}
+    root:
+      type: column
+      children:
+        - {type: input, id: title, label: New task, action_id: create}
+        - {type: list, label: Tasks, items: $sources.tasks.items, children: [{type: text, value: $item.title}]}
