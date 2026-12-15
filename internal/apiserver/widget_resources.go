@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +31,33 @@ type widgetResourceCacheEntry struct {
 
 type widgetIPLookup func(context.Context, string) ([]net.IPAddr, error)
 type widgetDial func(context.Context, string, string) (net.Conn, error)
+
+var widgetVideoRange = regexp.MustCompile(`^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$`)
+var widgetVideoContentRange = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
+
+func widgetVideoResource(resource plugins.WidgetResource) bool {
+	if resource.Kind == "connector_file" || len(resource.MIMETypes) == 0 {
+		return false
+	}
+	for _, mediaType := range resource.MIMETypes {
+		if !strings.HasPrefix(mediaType, "video/") {
+			return false
+		}
+	}
+	return true
+}
+
+func widgetHLSResource(resource plugins.WidgetResource) bool {
+	if resource.Kind == "connector_file" || len(resource.MIMETypes) == 0 {
+		return false
+	}
+	for _, mediaType := range resource.MIMETypes {
+		if mediaType != "application/vnd.apple.mpegurl" && mediaType != "application/x-mpegurl" {
+			return false
+		}
+	}
+	return true
+}
 
 func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 	req, ok := decodeWidgetRequest(w, r)
@@ -55,6 +83,14 @@ func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 		widgetError(w, http.StatusNotFound, "resource not found")
 		return
 	}
+	if widgetVideoResource(*resource) {
+		widgetError(w, http.StatusMethodNotAllowed, "video requires the stream endpoint")
+		return
+	}
+	if widgetHLSResource(*resource) {
+		widgetError(w, http.StatusMethodNotAllowed, "HLS requires the playlist endpoint")
+		return
+	}
 	session, err := s.mcp.SessionUser(r)
 	if err != nil || session == nil {
 		widgetError(w, http.StatusUnauthorized, "authentication required")
@@ -71,6 +107,24 @@ func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 	rawURL, err := s.resolveWidgetResourceURL(r, req, *resource)
 	if err != nil {
 		widgetError(w, http.StatusNotFound, "resource unavailable")
+		return
+	}
+	if resource.Kind == "connector_file" {
+		if s.files == nil {
+			widgetError(w, http.StatusServiceUnavailable, "file service unavailable")
+			return
+		}
+		limit := resource.MaxBytes
+		if limit <= 0 {
+			limit = 4 << 20
+		}
+		data, err := s.files.ReadWidgetPDF(r, rawURL, limit)
+		if err != nil {
+			widgetError(w, http.StatusNotFound, "PDF unavailable")
+			return
+		}
+		outcome = "allowed"
+		writeWidgetResource(w, "application/pdf", data)
 		return
 	}
 	if _, err := plugins.ValidateWidgetResourceURL(rawURL, resource.Origin); err != nil {
@@ -106,6 +160,136 @@ func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 	writeWidgetResource(w, contentType, data)
 }
 
+// HandleVideoStream resolves each request against the current authorized source.
+// Only parameter-free sources are supported, so source arguments never enter a URL.
+func (s *widgetRuntime) HandleVideoStream(w http.ResponseWriter, r *http.Request) {
+	revision, err := strconv.Atoi(r.URL.Query().Get("revision"))
+	if err != nil || revision < 1 {
+		widgetError(w, http.StatusBadRequest, "revision required")
+		return
+	}
+	req := widgetRequest{Revision: revision}
+	if itemID := r.URL.Query().Get("item_id"); itemID != "" {
+		req.Event = itemID
+	}
+	if len(r.URL.Query().Get("item_id")) > 128 {
+		widgetError(w, http.StatusBadRequest, "invalid item ID")
+		return
+	}
+	definition, connectorID, status, err := s.resolve(r, req)
+	if err != nil {
+		widgetError(w, status, err.Error())
+		return
+	}
+	if len(definition.Parameters) != 0 {
+		widgetError(w, http.StatusBadRequest, "video source requires a parameter-free widget")
+		return
+	}
+	if !normalizeWidgetRequest(w, definition, &req) {
+		return
+	}
+	var resource *plugins.WidgetResource
+	for i := range definition.Resources {
+		if definition.Resources[i].ID == mux.Vars(r)["resourceId"] {
+			resource = &definition.Resources[i]
+			break
+		}
+	}
+	if resource == nil || !widgetVideoResource(*resource) {
+		widgetError(w, http.StatusNotFound, "video resource unavailable")
+		return
+	}
+	for _, source := range definition.Sources {
+		if source.ID == resource.Source && (len(source.Arguments) != 0 || source.When != "") {
+			widgetError(w, http.StatusBadRequest, "video source must be parameter-free")
+			return
+		}
+	}
+	session, err := s.mcp.SessionUser(r)
+	if err != nil || session == nil {
+		widgetError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	outcome := "denied"
+	defer func() {
+		if s.mcp.OnAudit != nil {
+			s.mcp.OnAudit(r.Context(), session.UserID, "widget.resource.read", string(authz.UserScope), session.UserID, outcome, map[string]any{"connector_id": connectorID, "plugin_id": mux.Vars(r)["pluginId"], "widget_id": definition.ID, "revision": definition.Revision, "resource_id": resource.ID})
+		}
+	}()
+	rawURL, err := s.resolveWidgetResourceURL(r, req, *resource)
+	if err != nil {
+		widgetError(w, http.StatusNotFound, "video unavailable")
+		return
+	}
+	rangeHeader := r.Header.Get("Range")
+	if rangeHeader != "" && !widgetVideoRange.MatchString(rangeHeader) {
+		widgetError(w, http.StatusBadRequest, "invalid video range")
+		return
+	}
+	response, closeTransport, err := openWidgetResource(r.Context(), *resource, rawURL, rangeHeader, nil, nil, nil)
+	if err != nil {
+		widgetError(w, http.StatusBadGateway, "video fetch failed")
+		return
+	}
+	defer closeTransport()
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+		widgetError(w, http.StatusBadGateway, "video source unavailable")
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil {
+		widgetError(w, http.StatusBadGateway, "video content type unavailable")
+		return
+	}
+	allowed := false
+	for _, item := range resource.MIMETypes {
+		if item == mediaType {
+			allowed = true
+		}
+	}
+	if !allowed {
+		widgetError(w, http.StatusBadGateway, "video content type not approved")
+		return
+	}
+	limit := resource.MaxBytes
+	if limit <= 0 {
+		limit = 128 << 20
+	}
+	if response.ContentLength < 0 || response.ContentLength > int64(limit) {
+		widgetError(w, http.StatusBadGateway, "video exceeds size limit")
+		return
+	}
+	if response.StatusCode == http.StatusPartialContent {
+		contentRange := response.Header.Get("Content-Range")
+		parts := widgetVideoContentRange.FindStringSubmatch(contentRange)
+		if parts == nil {
+			widgetError(w, http.StatusBadGateway, "invalid video range response")
+			return
+		}
+		start, startErr := strconv.ParseInt(parts[1], 10, 64)
+		end, endErr := strconv.ParseInt(parts[2], 10, 64)
+		total, totalErr := strconv.ParseInt(parts[3], 10, 64)
+		if startErr != nil || endErr != nil || totalErr != nil || total < 1 || total > int64(limit) || start > end || end >= total || end-start+1 != response.ContentLength {
+			widgetError(w, http.StatusBadGateway, "video exceeds size limit")
+			return
+		}
+		w.Header().Set("Content-Range", contentRange)
+	}
+	w.Header().Set("Content-Type", mediaType)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if response.ContentLength >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(response.ContentLength, 10))
+	}
+	w.WriteHeader(response.StatusCode)
+	n, copyErr := io.Copy(w, io.LimitReader(response.Body, int64(limit)+1))
+	if copyErr == nil && n == response.ContentLength {
+		outcome = "allowed"
+	}
+}
+
 func writeWidgetResource(w http.ResponseWriter, contentType string, data []byte) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
@@ -125,7 +309,11 @@ func (s *widgetRuntime) resolveWidgetResourceURL(r *http.Request, req widgetRequ
 	if err != nil {
 		return "", err
 	}
-	check := mux.SetURLVars(r.Clone(r.Context()), vars)
+	ctx := r.Context()
+	if resource.Kind == "connector_file" {
+		ctx = context.WithValue(ctx, widgetInternalResourceKey{}, true)
+	}
+	check := mux.SetURLVars(r.Clone(ctx), vars)
 	check.Body = io.NopCloser(bytes.NewReader(encoded))
 	w := httptest.NewRecorder()
 	s.HandleSnapshot(w, check)
@@ -196,54 +384,16 @@ func widgetResourceScalar(value any) string {
 }
 
 func fetchWidgetResource(ctx context.Context, resource plugins.WidgetResource, rawURL string, lookup widgetIPLookup, dial widgetDial, tlsConfig *tls.Config) ([]byte, string, error) {
-	u, err := plugins.ValidateWidgetResourceURL(rawURL, resource.Origin)
+	response, closeTransport, err := openWidgetResource(ctx, resource, rawURL, "", lookup, dial, tlsConfig)
 	if err != nil {
 		return nil, "", err
 	}
-	if lookup == nil {
-		lookup = net.DefaultResolver.LookupIPAddr
-	}
-	if dial == nil {
-		dial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
-	}
+	defer closeTransport()
+	defer response.Body.Close()
 	limit := resource.MaxBytes
 	if limit <= 0 {
 		limit = 4 << 20
 	}
-	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, TLSClientConfig: tlsConfig, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil || port != "443" {
-			return nil, errors.New("invalid resource destination")
-		}
-		ips, err := lookup(ctx, host)
-		if err != nil || len(ips) == 0 {
-			return nil, errors.New("resource DNS unavailable")
-		}
-		for _, ip := range ips {
-			if !plugins.WidgetPublicIP(ip.IP) {
-				return nil, errors.New("resource DNS resolved to private address")
-			}
-		}
-		return dial(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-	}}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(next *http.Request, via []*http.Request) error {
-		if len(via) >= 3 {
-			return errors.New("resource redirect limit exceeded")
-		}
-		_, err := plugins.ValidateWidgetResourceURL(next.URL.String(), resource.Origin)
-		return err
-	}}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, "", err
-	}
-	request.Header.Set("Accept", strings.Join(resource.MIMETypes, ", "))
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, "", err
-	}
-	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return nil, "", errors.New("resource returned non-200 status")
 	}
@@ -273,4 +423,55 @@ func fetchWidgetResource(ctx context.Context, resource plugins.WidgetResource, r
 		return nil, "", errors.New("resource content type does not match bytes")
 	}
 	return body, declared, nil
+}
+
+func openWidgetResource(ctx context.Context, resource plugins.WidgetResource, rawURL, rangeHeader string, lookup widgetIPLookup, dial widgetDial, tlsConfig *tls.Config) (*http.Response, func(), error) {
+	u, err := plugins.ValidateWidgetResourceURL(rawURL, resource.Origin)
+	if err != nil {
+		return nil, nil, err
+	}
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	}
+	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DisableCompression: true, ResponseHeaderTimeout: 10 * time.Second, TLSClientConfig: tlsConfig, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil || port != "443" {
+			return nil, errors.New("invalid resource destination")
+		}
+		ips, err := lookup(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, errors.New("resource DNS unavailable")
+		}
+		for _, ip := range ips {
+			if !plugins.WidgetPublicIP(ip.IP) {
+				return nil, errors.New("resource DNS resolved to private address")
+			}
+		}
+		return dial(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	}}
+	client := &http.Client{Transport: transport, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return errors.New("resource redirect limit exceeded")
+		}
+		_, err := plugins.ValidateWidgetResourceURL(next.URL.String(), resource.Origin)
+		return err
+	}}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, nil, err
+	}
+	request.Header.Set("Accept", strings.Join(resource.MIMETypes, ", "))
+	if rangeHeader != "" {
+		request.Header.Set("Range", rangeHeader)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		transport.CloseIdleConnections()
+		return nil, nil, err
+	}
+	return response, transport.CloseIdleConnections, nil
 }

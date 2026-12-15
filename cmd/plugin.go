@@ -44,6 +44,10 @@ func newPluginCommand() *cobra.Command {
 		newPluginToggleCommand("disable", false),
 		newPluginRemoveCommand(),
 		newPluginValidateCommand(),
+		newPluginTestCommand(),
+		newPluginPreviewCommand(),
+		newPluginDoctorCommand(),
+		newPluginRollbackCommand(),
 		newPluginComponentRevocationCommand("revoke-component", true),
 		newPluginComponentRevocationCommand("restore-component", false),
 		newPluginAuthCommand(),
@@ -170,6 +174,9 @@ func newPluginSearchCommand() *cobra.Command {
 			if tag, _ := cmd.Flags().GetString("tag"); tag != "" {
 				q.Set("tag", tag)
 			}
+			if capability, _ := cmd.Flags().GetString("capability"); capability != "" {
+				q.Set("capability", capability)
+			}
 			if kind, _ := cmd.Flags().GetString("kind"); kind != "" {
 				q.Set("kind", kind)
 			}
@@ -202,15 +209,16 @@ func newPluginSearchCommand() *cobra.Command {
 				return nil
 			}
 			for _, p := range out.Plugins {
-				fmt.Fprintf(cmd.OutOrStdout(), "%-18s [%s] (%s, %d installs) by @%s\n  %s\n  tags: %s  |  install: lma plugin install store:%s\n",
+				fmt.Fprintf(cmd.OutOrStdout(), "%-18s [%s] (%s, %d installs) by @%s\n  %s\n  tags: %s · capabilities: %s  |  install: lma plugin install store:%s\n",
 					p.Slug, strings.ToUpper(p.TrustTier), p.Kind, p.InstallCount, p.AuthorUsername,
-					p.Description, strings.Join(p.Tags, ", "), p.Slug)
+					p.Description, strings.Join(p.Tags, ", "), strings.Join(p.Capabilities, ", "), p.Slug)
 			}
 			return nil
 		},
 	}
 	cmd.Flags().String("sort", "popular", "sort order: popular|new")
 	cmd.Flags().String("tag", "", "filter by tag")
+	cmd.Flags().String("capability", "", "filter by derived capability")
 	cmd.Flags().String("kind", "", "filter by kind: mcp|command")
 	cmd.Flags().String("server", "", "LMA server URL override")
 	cmd.Flags().String("profile", "", "named server profile")
@@ -219,17 +227,28 @@ func newPluginSearchCommand() *cobra.Command {
 
 func newPluginPublishCommand() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "publish <yaml-file>",
-		Short: "Publish a local plugin YAML to the LMA Plugin Store",
+		Use:   "publish <yaml-file|package-directory>",
+		Short: "Publish a local plugin or modular package to the LMA Plugin Store",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			absFile, err := expandUserPath(args[0])
 			if err != nil {
 				return err
 			}
-			rawBytes, err := os.ReadFile(absFile)
-			if err != nil {
-				return err
+			var rawBytes []byte
+			var packageBundle *plugins.SDKPackage
+			if info, statErr := os.Stat(absFile); statErr == nil && info.IsDir() {
+				pkg, err := plugins.LoadSDKPackage(absFile)
+				if err != nil {
+					return err
+				}
+				packageBundle = &pkg
+				rawBytes = pkg.Root.Candidate.Manifest
+			} else {
+				rawBytes, err = os.ReadFile(absFile)
+				if err != nil {
+					return err
+				}
 			}
 			p, err := plugins.ParseYAML(string(rawBytes))
 			if err != nil {
@@ -244,8 +263,18 @@ func newPluginPublishCommand() *cobra.Command {
 			}
 			tags, _ := cmd.Flags().GetStringSlice("tag")
 			packages := map[string]string{}
+			var dependencies []plugins.StoreDependencyBundle
+			if packageBundle != nil {
+				packages = packageBundle.Root.WidgetPackages
+				for _, bundle := range packageBundle.Dependencies {
+					dependencies = append(dependencies, plugins.StoreDependencyBundle{YAMLManifest: string(bundle.Candidate.Manifest), ManifestSHA256: bundle.Candidate.ManifestSHA256, WidgetPackages: bundle.WidgetPackages})
+				}
+			}
 			for _, widget := range p.Widgets {
 				if widget.View == nil {
+					continue
+				}
+				if packageBundle != nil {
 					continue
 				}
 				view := widget.View
@@ -259,17 +288,23 @@ func newPluginPublishCommand() *cobra.Command {
 			if _, err := plugins.ValidateWidgetPackageAssets(p, packages); err != nil {
 				return err
 			}
+			if len(dependencies) > 0 {
+				if err := plugins.ValidateStoreDependencyBundles(p, string(rawBytes), dependencies); err != nil {
+					return err
+				}
+			}
 			serverURL, token, err := resolvePluginStoreAuth(cmd)
 			if err != nil {
 				return err
 			}
 			body, _ := json.Marshal(map[string]any{
-				"slug":            slug,
-				"name":            p.DisplayName(),
-				"description":     p.Description,
-				"tags":            tags,
-				"yaml_manifest":   string(rawBytes),
-				"widget_packages": packages,
+				"slug":               slug,
+				"name":               p.DisplayName(),
+				"description":        p.Description,
+				"tags":               tags,
+				"yaml_manifest":      string(rawBytes),
+				"widget_packages":    packages,
+				"dependency_bundles": dependencies,
 			})
 			req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, serverURL+"/v1/plugins/store", bytes.NewReader(body))
 			if err != nil {
@@ -313,6 +348,11 @@ func newPluginInstallCommand() *cobra.Command {
 			}
 			target := strings.TrimSpace(args[0])
 			autoYes, _ := cmd.Flags().GetBool("yes")
+			if packagePath, pathErr := expandUserPath(target); pathErr == nil {
+				if info, statErr := os.Stat(packagePath); statErr == nil && info.IsDir() {
+					return installLocalSDKPackage(cmd, dir, packagePath, autoYes)
+				}
+			}
 
 			// Store install: explicit `store:<slug>` or fallback if not a preset and not an existing file.
 			isStore := strings.HasPrefix(strings.ToLower(target), "store:")
@@ -368,6 +408,18 @@ func newPluginInstallCommand() *cobra.Command {
 					if err != nil {
 						return err
 					}
+					if len(sp.DependencyBundles) > 0 {
+						if err := plugins.ValidateStoreDependencyBundles(p, sp.YAMLManifest, sp.DependencyBundles); err != nil {
+							return err
+						}
+						for _, dependency := range sp.DependencyBundles {
+							parsed, err := plugins.ParseYAML(dependency.YAMLManifest)
+							if err != nil {
+								return err
+							}
+							componentCatalog = append(componentCatalog, plugins.ComponentBundle{Candidate: plugins.PackageCandidate{Plugin: parsed, Manifest: []byte(dependency.YAMLManifest), ManifestSHA256: dependency.ManifestSHA256, Origin: "store:" + sp.Slug, Trust: sp.TrustTier}, WidgetPackages: dependency.WidgetPackages})
+						}
+					}
 					preview, err := plugins.PreviewComponentInstall(dir, componentRoot, componentCatalog)
 					if err != nil {
 						return err
@@ -406,6 +458,9 @@ func newPluginInstallCommand() *cobra.Command {
 				}
 
 				destPath := filepath.Join(dir, p.ID+".yaml")
+				if _, err := plugins.SnapshotPluginInstall(dir, p.ID); err != nil {
+					return fmt.Errorf("save previous plugin version: %w", err)
+				}
 				if p.ComponentContractVersion == 1 {
 					if _, err := plugins.InstallComponentBundle(dir, componentRoot, componentCatalog); err != nil {
 						return err
@@ -704,9 +759,13 @@ func newPluginRemoveCommand() *cobra.Command {
 
 func newPluginValidateCommand() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "validate",
-		Short: "Validate all YAML plugins in ~/.config/lma/plugins/",
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Use:   "validate [yaml-file|package-directory]",
+		Short: "Validate installed plugins, a YAML manifest, or a modular package offline",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 {
+				return validateLocalSDKTarget(cmd, args[0])
+			}
 			dir, err := resolvePluginsDirFlag(cmd)
 			if err != nil {
 				return err

@@ -40,7 +40,8 @@ function publish(entry: Entry, envelope: WidgetEnvelope) {
 }
 function schedule(entry: Entry, delay: number) {
   if (entry.closed) return
-  entry.timer = setTimeout(() => { void tick(entry) }, delay)
+  if (entry.timer) clearTimeout(entry.timer)
+  entry.timer = setTimeout(() => { entry.timer = undefined; void tick(entry) }, delay)
 }
 function openStream(entry: Entry) {
   if (!entry.id || entry.stream || entry.streamFailed || typeof EventSource === 'undefined') return

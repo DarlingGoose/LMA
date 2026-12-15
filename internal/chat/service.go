@@ -54,6 +54,7 @@ type Service struct {
 	ReliabilityPrefs         *ReliabilityPreferencesStore
 	ReliabilityServerCaps    *reliability.ServerConstraints
 	Hub                      *tunnel.Hub
+	PeerURL                  string
 	Policy                   authz.Policy
 	SessionUser              func(*http.Request) (*session.UserSessionData, error)
 	Speed                    *SpeedTracker
@@ -1648,8 +1649,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		}
 		s.activeStreams[conv.ID] = activeStream
 		s.mu.Unlock()
+		s.registerActiveTurnOwner(conv.ID, turnID, userID)
 		defer func() {
 			activeStream.Finish()
+			s.unregisterActiveTurnOwner(conv.ID, turnID)
 			if !queued && s.FollowUps.DB != nil {
 				if turnCompleted && assistantPersisted {
 					go s.dispatchFollowUps(conv.ID, userID)
@@ -2337,6 +2340,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					}
 					approvalArgs = cloned
 				}
+				// Register before emitting the prompt: a fast browser response must never
+				// race the approval waiter and receive a spurious 404.
+				approvalWaiter := s.registerToolApproval(userID, callID)
+				s.setActiveApproval(conv.ID, turnID, callID)
 				sendEvent("status", map[string]any{"state": "awaiting_approval", "tool_name": spec.ToolName, "server_id": spec.ServerID})
 				approvalReason := spec.ApprovalReason
 				if approvalReason == "" {
@@ -2350,7 +2357,8 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					"allow_chat_available": !spec.AlwaysConfirm && !isPullModel,
 					"arguments":            approvalArgs,
 				})
-				decision, waitErr := s.waitForToolApproval(turnCtx, userID, callID)
+				decision, waitErr := s.waitForToolApproval(turnCtx, callID, approvalWaiter)
+				s.setActiveApproval(conv.ID, turnID, "")
 				if waitErr != nil || (decision != "allow_once" && decision != "allow_chat") {
 					approvalDenied = true
 				} else if decision == "allow_chat" && !isPullModel && !spec.AlwaysConfirm {
@@ -3154,6 +3162,10 @@ func (s *Service) HandleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	turnID := pathVar(r, "turnId")
 	cancelled := s.cancelTurn(turnID, userID)
+	if !cancelled && s.forwardActiveTurnRequest(w, r,
+		s.lookupActiveTurnPeer(r.Context(), "turn_id", turnID)) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"turn_id":   turnID,
 		"cancelled": cancelled,

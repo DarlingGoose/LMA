@@ -82,6 +82,12 @@ func (s *widgetRuntime) registerInstance(ctx context.Context, owner string, bloc
 	if _, err := uuid.Parse(block.InstanceID); err != nil {
 		return errors.New("invalid widget instance ID")
 	}
+	if block.Placement != "" && block.Placement != "chat" && block.Placement != "canvas" && block.Placement != "side_panel" && block.Placement != "dashboard" {
+		return errors.New("invalid widget placement")
+	}
+	if block.PreferredSize != "" && block.PreferredSize != "compact" && block.PreferredSize != "normal" && block.PreferredSize != "wide" {
+		return errors.New("invalid widget preferred size")
+	}
 	encoded, err := json.Marshal(block)
 	if err != nil || len(encoded) > 40<<10 {
 		return errors.New("widget instance exceeds limit")
@@ -185,7 +191,7 @@ func widgetInstanceSummary(record widgetInstanceRecord, definition plugins.Widge
 	for _, source := range definition.Sources {
 		sources = append(sources, map[string]any{"id": source.ID})
 	}
-	return map[string]any{"instance_id": record.Block.InstanceID, "name": definition.Name, "mode": record.Block.Mode, "snapshot": record.Block.Snapshot,
+	return map[string]any{"instance_id": record.Block.InstanceID, "name": definition.Name, "mode": record.Block.Mode, "snapshot": record.Block.Snapshot, "placement": record.Block.Placement, "preferred_size": record.Block.PreferredSize,
 		"connector_id": record.Block.ConnectorID, "plugin_id": record.Block.PluginID, "widget_id": record.Block.WidgetID,
 		"revision": definition.Revision, "state_version": record.Version, "state": record.State,
 		"parameters": record.Block.Parameters, "parameter_schema": definition.Parameters, "state_schema": definition.State,
@@ -279,6 +285,7 @@ type widgetInstanceMutation struct {
 	IdempotencyKey  string         `json:"idempotency_key"`
 	State           map[string]any `json:"state,omitempty"`
 	Event           any            `json:"event,omitempty"`
+	Document        map[string]any `json:"document,omitempty"`
 	ApprovalID      string         `json:"approval_id,omitempty"`
 	SourceID        string         `json:"source_id,omitempty"`
 }
@@ -422,7 +429,7 @@ func (s *widgetRuntime) HandleInstanceSource(w http.ResponseWriter, r *http.Requ
 	sourceID := mux.Vars(r)["sourceId"]
 	found := false
 	for _, source := range definition.Sources {
-		if source.ID == sourceID {
+		if source.ID == sourceID && !source.Internal {
 			found = true
 			break
 		}
@@ -471,6 +478,9 @@ func (s *widgetRuntime) HandleInstanceRefresh(w http.ResponseWriter, r *http.Req
 	}
 	sourceIDs := make([]string, 0, len(definition.Sources))
 	for _, source := range definition.Sources {
+		if source.Internal {
+			continue
+		}
 		if input.SourceID == "" || input.SourceID == source.ID {
 			sourceIDs = append(sourceIDs, source.ID)
 		}
@@ -570,7 +580,7 @@ func (s *widgetRuntime) HandleInstanceAction(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	vars := map[string]string{"connectorId": record.Block.ConnectorID, "pluginId": record.Block.PluginID, "widgetId": record.Block.WidgetID, "actionId": actionID}
-	body, _ := json.Marshal(widgetRequest{Revision: record.Block.Revision, Parameters: record.Block.Parameters, State: record.State, Event: input.Event, ApprovalID: input.ApprovalID})
+	body, _ := json.Marshal(widgetRequest{Revision: record.Block.Revision, Parameters: record.Block.Parameters, State: record.State, Event: input.Event, Document: input.Document, ApprovalID: input.ApprovalID})
 	check := mux.SetURLVars(r.Clone(r.Context()), vars)
 	check.Body = io.NopCloser(bytes.NewReader(body))
 	response := httptest.NewRecorder()

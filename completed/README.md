@@ -12,6 +12,9 @@ Move a task file here only after its acceptance criteria pass. Add a `Completion
 - [PLT-06 — Generic collections and accessible component vocabulary](PLT-06.md)
 - [PLT-07 — Unified actions and secure resources](PLT-07.md)
 - [PLT-08 — Human and agent widget interaction parity](PLT-08.md)
+- [PLT-09 — Events and background execution](PLT-09.md)
+- [PLT-10 — Bounded orchestration and transformations](PLT-10.md)
+- [PLT-11 — Plugin SDK, packaging and conformance](PLT-11.md)
 
 ## Chat activity
 
@@ -29,7 +32,11 @@ Move a task file here only after its acceptance criteria pass. Add a `Completion
 - [WGT-07 — user dashboards](WGT-07-user-dashboards.md)
 - [WGT-08 — sandboxed component packages](WGT-08-sandboxed-component-packages.md)
 
-WGT-09–11 remain in the [active widget board](../tasks/lma-widget-tasks/README.md).
+- [WGT-09 — event and stream widget sources](WGT-09-event-stream-sources.md)
+- [WGT-10 — Canvas placement and contextual widget actions](WGT-10-canvas-placement-actions.md)
+- [WGT-11 — video and PDF widgets with media discovery](WGT-11-media-viewers-discovery.md)
+
+WGT-01–11 are recorded complete on the [widget board](../tasks/lma-widget-tasks/README.md).
 
 ## Foundation and core features
 

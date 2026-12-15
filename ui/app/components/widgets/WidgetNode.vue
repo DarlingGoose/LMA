@@ -3,6 +3,9 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { WidgetContext, WidgetNode as Node } from '~/types/widgets'
 import { chartBars, clockTime, formatWidgetValue, playbackPosition, resolveWidgetPath, safeWidgetImageUrl, widgetRows, widgetText } from '~/types/widgets'
 import WidgetCollection from './WidgetCollection.vue'
+import WidgetVideo from './WidgetVideo.vue'
+import WidgetPdf from './WidgetPdf.vue'
+import WidgetGallery from './WidgetGallery.vue'
 import { renderSafeMarkdown } from '~/utils/markdown'
 
 defineOptions({ name: 'WidgetNode' })
@@ -25,7 +28,7 @@ let resourceGeneration = 0
 function releaseResource() { if (resourceUrl.value) URL.revokeObjectURL(resourceUrl.value); resourceUrl.value = '' }
 async function loadNodeResource() {
   const generation = ++resourceGeneration
-  if (!mounted.value || !props.node.resource_id || !props.context.resourceLoader) return
+  if (!mounted.value || !props.node.resource_id || props.node.type === 'pdf' || props.node.type === 'video' || !props.context.resourceLoader) return
   resourceError.value = ''
   releaseResource()
   try {
@@ -112,6 +115,9 @@ function moveTab(event: KeyboardEvent) {
       <img v-if="node.resource_id ? resourceUrl : imageUrl" :src="node.resource_id ? resourceUrl : imageUrl || undefined" :alt="node.label || 'Widget image'" loading="lazy" referrerpolicy="no-referrer" class="rounded-xl object-cover" :class="node.image_size === 'small' ? 'h-16 w-16' : node.image_size === 'medium' ? 'h-28 w-28' : node.image_size === 'large' ? 'h-40 w-40' : 'max-h-64 max-w-full object-contain'">
       <p v-else role="status" class="text-sm text-muted">{{ resourceError || 'Image unavailable' }}</p>
     </template>
+    <WidgetGallery v-else-if="node.type === 'gallery'" :node="node" :context="context" />
+    <WidgetVideo v-else-if="node.type === 'video'" :video-id="value" :provider="node.provider" :resource-id="node.resource_id" :stream-url="context.videoStreamUrl" :label="node.label" />
+    <WidgetPdf v-else-if="node.type === 'pdf'" :resource-id="node.resource_id" :label="node.label" :allow-download="node.allow_download" :load-resource="context.resourceLoader" />
     <template v-else-if="node.type === 'file'"><a v-if="resourceUrl" :href="resourceUrl" :download="node.label || 'widget-resource'" class="text-primary underline">{{ node.label || 'Download file' }}</a><p v-else role="status" class="text-sm text-muted">{{ resourceError || 'File unavailable' }}</p></template>
     <figure v-else-if="node.type === 'chart'">
       <figcaption class="block text-xs text-muted">{{ node.label || 'Bar chart' }}</figcaption>

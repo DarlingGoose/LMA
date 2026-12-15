@@ -14,6 +14,8 @@ var widgetResourcePath = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}(\.[A-Z
 var widgetResourceMIME = map[string]bool{
 	"image/png": true, "image/jpeg": true, "image/webp": true, "image/gif": true,
 	"application/pdf": true, "text/plain": true,
+	"video/mp4": true, "video/webm": true, "video/ogg": true, "video/quicktime": true,
+	"application/vnd.apple.mpegurl": true, "application/x-mpegurl": true,
 }
 var widgetBlockedIPs = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),
@@ -78,8 +80,17 @@ func ValidateWidgetResourceURL(raw, origin string) (*url.URL, error) {
 }
 
 func validateWidgetResource(resource WidgetResource, sources map[string]bool) error {
-	if _, err := ValidateWidgetResourceURL(resource.Origin, resource.Origin); err != nil {
-		return err
+	if resource.Kind == "connector_file" {
+		if resource.Origin != "" || len(resource.MIMETypes) != 1 || resource.MIMETypes[0] != "application/pdf" {
+			return errors.New("connector file resource requires a PDF-only MIME type and no HTTPS origin")
+		}
+	} else {
+		if resource.Kind != "" && resource.Kind != "https" {
+			return errors.New("unknown resource kind")
+		}
+		if _, err := ValidateWidgetResourceURL(resource.Origin, resource.Origin); err != nil {
+			return err
+		}
 	}
 	if !sources[resource.Source] || !widgetResourcePath.MatchString(resource.Path) {
 		return errors.New("resource requires declared source and simple path")
@@ -100,15 +111,25 @@ func validateWidgetResource(resource WidgetResource, sources map[string]bool) er
 		}
 		seen[mime] = true
 	}
-	if resource.MaxBytes < 0 || resource.MaxBytes > 8<<20 {
-		return errors.New("resource max_bytes exceeds 8 MiB")
+	videoOnly := true
+	for _, mediaType := range resource.MIMETypes {
+		if !strings.HasPrefix(mediaType, "video/") {
+			videoOnly = false
+		}
+	}
+	maxBytes := 8 << 20
+	if videoOnly && resource.Kind != "connector_file" {
+		maxBytes = 512 << 20
+	}
+	if resource.MaxBytes < 0 || resource.MaxBytes > maxBytes {
+		return fmt.Errorf("resource max_bytes exceeds %d MiB", maxBytes>>20)
 	}
 	return nil
 }
 
 func validateWidgetResourceRefs(node WidgetNode, resources map[string]bool) error {
 	if node.ResourceID != "" {
-		if !resources[node.ResourceID] || (node.Type != "image" && node.Type != "file") {
+		if !resources[node.ResourceID] || (node.Type != "image" && node.Type != "gallery" && node.Type != "file" && node.Type != "pdf" && node.Type != "video") {
 			return fmt.Errorf("invalid resource reference %q", node.ResourceID)
 		}
 	}
@@ -125,6 +146,91 @@ func validateWidgetResourceRefs(node WidgetNode, resources map[string]bool) erro
 	for _, children := range node.Slots {
 		for _, child := range children {
 			if err := validateWidgetResourceRefs(child, resources); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateWidgetMediaResources(node WidgetNode, resources []WidgetResource) error {
+	if node.Type == "gallery" {
+		valid := false
+		binding := strings.TrimPrefix(node.Items, "$sources.")
+		sourceID, resourcePath, found := strings.Cut(binding, ".")
+		for _, resource := range resources {
+			if !found || resource.ID != node.ResourceID || resource.Source != sourceID || resource.Path != resourcePath || resource.ItemKey != node.ItemKey || resource.Kind == "connector_file" || len(resource.MIMETypes) == 0 {
+				continue
+			}
+			valid = true
+			for _, mediaType := range resource.MIMETypes {
+				if !map[string]bool{"image/png": true, "image/jpeg": true, "image/webp": true, "image/gif": true}[mediaType] {
+					valid = false
+				}
+			}
+		}
+		if !valid {
+			return errors.New("gallery requires a keyed image-only resource for its source items")
+		}
+	}
+	if node.Type == "video" && node.Provider == "file" {
+		valid := false
+		for _, resource := range resources {
+			if resource.ID == node.ResourceID && resource.Kind != "connector_file" && len(resource.MIMETypes) > 0 {
+				valid = true
+				for _, mediaType := range resource.MIMETypes {
+					if !map[string]bool{"video/mp4": true, "video/webm": true, "video/ogg": true, "video/quicktime": true}[mediaType] {
+						valid = false
+					}
+				}
+			}
+		}
+		if !valid {
+			return errors.New("file video requires a video-only resource")
+		}
+	}
+	if node.Type == "video" && node.Provider == "hls" {
+		valid := false
+		for _, resource := range resources {
+			if resource.ID != node.ResourceID || resource.Kind == "connector_file" || len(resource.MIMETypes) == 0 {
+				continue
+			}
+			valid = true
+			for _, mediaType := range resource.MIMETypes {
+				if mediaType != "application/vnd.apple.mpegurl" && mediaType != "application/x-mpegurl" {
+					valid = false
+				}
+			}
+		}
+		if !valid {
+			return errors.New("HLS video requires a playlist-only resource")
+		}
+	}
+	if node.Type == "pdf" {
+		valid := false
+		for _, resource := range resources {
+			if resource.ID == node.ResourceID && len(resource.MIMETypes) == 1 && resource.MIMETypes[0] == "application/pdf" {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return errors.New("pdf node requires an application/pdf-only resource")
+		}
+	}
+	for _, child := range node.Children {
+		if err := validateWidgetMediaResources(child, resources); err != nil {
+			return err
+		}
+	}
+	if node.Detail != nil {
+		if err := validateWidgetMediaResources(*node.Detail, resources); err != nil {
+			return err
+		}
+	}
+	for _, children := range node.Slots {
+		for _, child := range children {
+			if err := validateWidgetMediaResources(child, resources); err != nil {
 				return err
 			}
 		}

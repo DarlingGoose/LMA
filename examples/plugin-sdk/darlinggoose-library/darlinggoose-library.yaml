@@ -1,0 +1,104 @@
+version: 1
+id: darlinggoose-library
+name: DarlingGoose Library
+description: Browse your books and videos, view your jobs, and open video watch links through your library account.
+kind: mcp
+enabled: true
+transport: streamable_http
+url: https://lib-api.darlinggoose.com/mcp
+component_contract_version: 1
+package_version: 1.0.0
+auth:
+  version: 1
+  type: oauth2
+  credential_scope: caller
+  provider: darlinggoose-library
+  credential_key: darlinggoose-library
+  inject: bearer_header
+  resource_url: https://lib-api.darlinggoose.com/mcp
+  client_id: 55a482e8-dc0d-5b11-8c31-dc46dff87db6
+  scopes: [library.read, jobs.create]
+instructions: >-
+  Use the signed-in person's library data. Search or read books and videos before
+  recommending items. Give the watch_url when the person asks to watch a video.
+  Create an import job only when explicitly requested; explain the target URL first.
+example_prompts:
+  - Find books tagged fantasy and sort by popularity.
+  - What videos have I watched recently? Include links to watch them.
+  - Show the status of my latest import jobs.
+tools:
+  - name: get_book
+    description: Read one accessible book by its book ID.
+    read_only: true
+    parameters:
+      id: {type: string, required: true, max_length: 128}
+  - name: get_video
+    description: Read one accessible video by its video ID, including a watch link.
+    read_only: true
+    parameters:
+      id: {type: string, required: true, max_length: 128}
+  - name: get_job_status
+    description: Read one job owned by the connected user.
+    read_only: true
+    parameters:
+      id: {type: string, required: true, max_length: 128}
+widgets:
+  - id: book
+    name: Book details
+    description: Show an accessible book and its popularity.
+    revision: 1
+    parameters:
+      id: {type: string, required: true, max_length: 128}
+    sources:
+      - id: details
+        tool: get_book
+        arguments: {id: "$params.id"}
+        decoder: json
+        refresh: manual
+    root:
+      type: column
+      children:
+        - {type: text, value: "$sources.details.book.book_name"}
+        - {type: text, label: Description, value: "$sources.details.book.description"}
+        - {type: statistic, label: Pages, value: "$sources.details.book.total_pages"}
+        - {type: statistic, label: Views, value: "$sources.details.book.views"}
+        - {type: statistic, label: Likes, value: "$sources.details.book.likes"}
+  - id: video
+    name: Video details
+    description: Show a video and its library watch link.
+    revision: 1
+    parameters:
+      id: {type: string, required: true, max_length: 128}
+    sources:
+      - id: details
+        tool: get_video
+        arguments: {id: "$params.id"}
+        decoder: json
+        refresh: manual
+    root:
+      type: column
+      children:
+        - {type: text, value: "$sources.details.name"}
+        - {type: text, label: Description, value: "$sources.details.description"}
+        - {type: statistic, label: Length in seconds, value: "$sources.details.length"}
+        - {type: statistic, label: Views, value: "$sources.details.views"}
+        - {type: text, label: Watch URL, value: "$sources.details.watch_url"}
+  - id: job
+    name: Import job status
+    description: Show the current status of one of your import jobs.
+    revision: 1
+    parameters:
+      id: {type: string, required: true, max_length: 128}
+    sources:
+      - id: details
+        tool: get_job_status
+        arguments: {id: "$params.id"}
+        decoder: json
+        refresh: polling
+        interval_seconds: 30
+    root:
+      type: column
+      children:
+        - {type: text, label: Name, value: "$sources.details.name"}
+        - {type: text, label: Status, value: "$sources.details.status"}
+        - {type: text, label: Job ID, value: "$sources.details.id"}

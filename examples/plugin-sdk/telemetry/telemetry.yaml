@@ -1,0 +1,33 @@
+version: 1
+id: sdk-telemetry
+name: Telemetry example
+description: Show sample device telemetry
+kind: command
+enabled: false
+component_contract_version: 1
+package_version: 1.0.0
+plugin_dependencies: [{id: sdk-shared, version: 1.0.0}]
+tools:
+  - name: metrics
+    description: Return bounded sample device metrics
+    command: python3
+    args: [-c, 'import json; print(json.dumps({"cpu":0.24,"memory":0.61}))']
+    read_only: true
+widgets:
+  - id: metrics
+    name: Device telemetry
+    revision: 1
+    component_dependencies: [{id: sdk-shared/card, version: 1.0.0}]
+    sources:
+      - {id: sample, tool: metrics, decoder: json, refresh: polling, interval_seconds: 10}
+    root:
+      type: component
+      component_id: sdk-shared/card
+      component_version: 1.0.0
+      props: {title: Device telemetry}
+      slots:
+        body:
+          - type: row
+            children:
+              - {type: statistic, label: CPU, value: $sources.sample.cpu, format: percent}
+              - {type: statistic, label: Memory, value: $sources.sample.memory, format: percent}

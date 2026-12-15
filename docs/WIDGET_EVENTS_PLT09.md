@@ -14,9 +14,10 @@ The API permits eight jobs per user, using unique database slots so concurrent r
 
 The scheduler's current queue is specific to model requests, and workflow subscriptions are specific to repository events. The background checker therefore uses the same durable MySQL lease and conditional claim pattern without inserting widget work into those unrelated queues. This is a dedicated recurring source scheduler, not a general workflow job executor. Checks run at most once per configured interval under normal operation; an expired lease may repeat a read-only check. Notifications are visible on the widgets page when it is opened or refreshed; push delivery is not implemented. The UI starts checks with default widget parameters. Sources needing custom parameter values can be configured through the API.
 
-## Follow-on work
+## WGT-09 extension
 
-- Add a connector-native Socket.IO/WebSocket adapter and metric sampler for WGT-09. The v1 adapter supports HTTP SSE and connector-local credentials; OAuth-backed event streams need a credential broker path that never exposes tokens to the browser or API stream payload.
-- Extend the API-to-connector SSE fixture with credential rotation and longer-running outage recovery when adding WGT-09 adapters. The current fixture exercises the combined route, connector reconnection, and cancellation; focused tests cover stale data, event ordering, and manifest validation.
+WGT-09 adds connector-side `socketio`, `websocket_json`, and `metric_sampler` adapters to this contract. The Cider v1 example uses `API:Playback` as a snapshot invalidation signal; the connector reads the authorized source tool after an event so the widget receives its normal bounded shape. The system and GPU examples sample local metrics directly. The API-to-connector fixture exercises a Socket.IO event, authorized snapshot refresh, and cancellation. Focused tests cover WebSocket frame limits, event ordering, event storms, and manifest validation.
+
+HTTP event adapters support connector-local credentials. Hosted OAuth-backed event streams still need a credential broker path that keeps tokens out of the browser and API stream payload. Live Cider compatibility and longer-running outage recovery need validation on each installation; the examples do not establish support for every Cider version.
 
 The v1 widget manifest schema is unchanged for existing sources; only an optional versioned `event` object is added. Background jobs are an API-side capability and need no new manifest field.

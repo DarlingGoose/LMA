@@ -20,6 +20,30 @@ lma plugin validate
 
 Run `lma connect` with plugins enabled. MCP widgets also require the connector's MCP manager, which `lma connect` starts for `kind: mcp` plugins. The connector reloads changed local plugin manifests; installed binary changes require a connector restart. Use the Widgets catalog to place a live or snapshot instance, or ask chat to show one and pin it to Overview.
 
+## Author a packaged widget
+
+For a new widget, keep its tools, sources, actions, and declarative `root` in an ordinary version 1 plugin YAML. Add a `package.yaml` in the same directory to group the manifest, local component dependencies, and JSON fixture data. This wrapper is optional; the standalone YAML examples above continue to work. A minimal package looks like this:
+
+```yaml
+version: 1
+plugin: catalog.yaml
+dependencies: [dependencies/card.yaml]
+fixtures: [fixtures/search.json]
+requires: [widgets.v1, components.v1]
+```
+
+The [catalog example](../examples/plugin-sdk/catalog/package.yaml) shows a search widget using a reusable card component. The [telemetry example](../examples/plugin-sdk/telemetry/package.yaml) uses the same component, and the [task example](../examples/plugin-sdk/tasks/package.yaml) shows an account-backed HTTP widget with an environment variable token placeholder. Each fixture supplies sample values for declared widget sources; it does not call an external service.
+
+```sh
+lma plugin validate examples/plugin-sdk/catalog
+lma plugin test examples/plugin-sdk/catalog
+lma plugin preview examples/plugin-sdk/catalog
+lma plugin install examples/plugin-sdk/catalog
+lma plugin doctor
+```
+
+Validation and fixture testing work offline. The install preview lists pinned dependencies, changes, and new permissions before confirmation. Upgrade keeps a rollback snapshot; restore it with `lma plugin rollback sdk-catalog`. Use `lma plugin publish <package-directory>` to publish the root and its dependencies to the Plugin Store. The [Plugin SDK guide](PLUGIN_SDK.md) covers the package schema, capability requirements, Store search, migration from one YAML file, and the authoring skill. The [widget manifest contract](WIDGET_MANIFESTS.md) covers the node and data bindings inside the YAML.
+
 | Manifest | Platform and requirements | Data |
 | --- | --- | --- |
 | `system-widgets` | Linux, `/proc/stat`, `/proc/meminfo`, `df` | CPU usage sampled over 200 ms, memory and root disk bytes/fractions |
@@ -48,8 +72,8 @@ For MCP-backed widgets, the manifest declares the tool contract and the connecto
 - If Cider returns 404, check whether that installation exposes `/api/v1` or `/api/v2` and install the matching example. A 403 from Cider usually means its `apptoken` header is missing or invalid; set `CIDER_TOKEN` for the connector process.
 - If MPRIS controls are absent, check that the player exports `CanPlay`, `CanPause`, `CanGoNext`, or `CanGoPrevious`. The widget hides unsupported buttons, and the helper refuses unsupported calls.
 - If audio routing fails, read sink volume and confirm the destination is still present. The guard intentionally aborts when volume is unknown.
-- A polling subscription can be observed as an authenticated SSE stream at `GET /v1/widgets/subscriptions/{subscriptionId}/events`. It sends the current snapshot, then new sequenced snapshots from the same shared polling loop. Each watcher holds at most one pending update; slow readers receive the newest sample. The stream checks access again on each heartbeat and closes after revocation. Close the stream and delete the subscription when leaving the widget. This is a bounded stream of polled data, not a connector event adapter.
-- `event` and `stream` source refresh modes are not implemented yet. Native Cider Socket.IO events and system metric streams are tracked in WGT-09; these examples use polling and bounded snapshots.
+- Widget subscriptions can be observed as an authenticated SSE stream at `GET /v1/widgets/subscriptions/{subscriptionId}/events`. It sends the current snapshot, then sequenced updates from the shared polling or connector event loop. Each watcher holds at most one pending update; slow readers receive the newest sample. The stream checks access again on each heartbeat and closes after revocation. Close the stream and delete the subscription when leaving the widget.
+- The Cider v1 example uses `API:Playback` Socket.IO events to refresh its normal read-only song and state snapshots. Its installed connector must expose a compatible Socket.IO endpoint; set `engine_io: 3` on the event if that installation uses Engine.IO 3. The v2 example still polls. The system and GPU examples use connector-local metric streams at five-second intervals. All event sources retain bounded snapshot fallback.
 
 ## Verification record
 
@@ -65,7 +89,7 @@ On 2026-12-12, these checks passed in the development workspace:
 
 Read-only local smoke calls to `/tmp/lma-widget-reference widget-data` returned structured responses for `system`, `gpu`, `containers`, `mpris`, and `audio-outputs`. This machine reported one AMD GPU, three Docker containers, six audio outputs, and a paused MPRIS player; these observations depend on the local environment. No playback or audio routing was changed during smoke testing. The MCP fixture was started through the actual MCP manager, advertised in its live catalog, and answered a tool call.
 
-Tests exercise manifest validation, local install/discovery, CPU and GPU parsing, bounded output, MCP catalog/protocol behavior, the 15% audio guard, source subscriptions, action approval, chat placement, dashboard persistence, cross-user isolation, stale data, revocation, malformed and oversized responses, and legacy plugin paths. Browser rendering is covered by component tests and the generic renderer; a full browser session against each hardware plugin was not run. `event` and `stream` refresh modes remain unavailable, so these examples rely on polling and snapshots. Hardware-dependent smoke checks must be repeated on each target connector; a local result does not establish support on another device.
+Tests exercise manifest validation, local install/discovery, CPU and GPU parsing, bounded output, MCP catalog/protocol behavior, the 15% audio guard, source subscriptions, action approval, chat placement, dashboard persistence, cross-user isolation, stale data, revocation, malformed and oversized responses, and legacy plugin paths. Browser rendering is covered by component tests and the generic renderer; a full browser session against each hardware plugin was not run. On 2026-12-15, focused WGT-09 tests passed for Socket.IO, JSON WebSocket, metric sampling, event ordering, and the API-to-connector subscription route. Hardware-dependent smoke checks must be repeated on each target connector; a local result does not establish support on another device.
 
 The widget route integration fixture also opens the polling subscription's SSE endpoint, verifies two ordered samples, and rejects another user's attempt to open that stream. The stream shares the existing bounded subscription group and introduces no additional connector reads.
 

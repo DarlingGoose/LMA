@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lma.darlinggoose.com/schemas/plugin-package-v1.schema.json",
+  "title": "LMA plugin SDK package v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "plugin"],
+  "properties": {
+    "version": {"const": 1},
+    "plugin": {"$ref": "#/$defs/path"},
+    "dependencies": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "fixtures": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"$ref": "#/$defs/path"}},
+    "requires": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"enum": ["widgets.v1", "components.v1", "sandbox_views.v1", "resources.v1", "actions.v1", "artifacts.v1"]}}
+  },
+  "$defs": {
+    "path": {"type": "string", "minLength": 1, "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*\\\\)[^\\u0000]+$"}
+  }
+}

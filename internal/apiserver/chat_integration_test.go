@@ -512,10 +512,25 @@ func TestChatEngineTwoPodStreamingToolsCompactionMemoryRetentionAndOfflineUnsave
 		cResp.Body.Close()
 		doneStream <- string(b)
 	}()
-	time.Sleep(350 * time.Millisecond)
-	status, _ = doJSON(http.MethodPost, urlB+"/v1/chat/turns/"+cancelTurnID+"/cancel", aliceCookies, nil)
+	// A browser reconnect can land on the other API pod. It must still see the
+	// live turn and be able to stop it there.
+	activeDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(activeDeadline) {
+		status, body = doJSON(http.MethodGet, urlA+"/v1/chat/conversations/"+convID+"/active", aliceCookies, nil)
+		if status == http.StatusOK && strings.Contains(string(body), `"running":true`) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if status != http.StatusOK || !strings.Contains(string(body), `"running":true`) {
+		t.Fatalf("other pod cannot see active turn: status=%d body=%s", status, body)
+	}
+	status, body = doJSON(http.MethodPost, urlA+"/v1/chat/turns/"+cancelTurnID+"/cancel", aliceCookies, nil)
 	if status != http.StatusOK {
 		t.Fatalf("cancel turn status=%d, want 200", status)
+	}
+	if !strings.Contains(string(body), `"cancelled":true`) {
+		t.Fatalf("other pod did not cancel active turn: %s", body)
 	}
 	select {
 	case <-upstreamCancel:

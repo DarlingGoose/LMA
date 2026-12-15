@@ -6,10 +6,12 @@ const calls: string[] = []
 const aborted: string[] = []
 const observedStates: Array<{ query?: string; region?: string }> = []
 let pageCalls = 0
+const eventURLs: string[] = []
 Object.assign(globalThis, {
-  useRuntimeConfig: () => ({ public: { apiBase: '' } }),
+  useRuntimeConfig: () => ({ public: { apiBase: 'https://api.example.test' } }),
   $fetch: (_path: string, options: { body?: { state?: { query?: string; region?: string } }; signal?: AbortSignal }) => new Promise((resolve, reject) => {
     if (_path.includes('/artifacts/')) { pageCalls++; resolve({ content: '{"items":[{"id":"item-0000"}]}', next_offset: 32, has_more: true }); return }
+    if (_path.endsWith('/subscriptions')) { resolve({ subscription_id: 'live-fixture', snapshot: { status: 'ready', data: { value: 1 }, timestamp: new Date().toISOString() } }); return }
     if (!_path.endsWith('/snapshot')) { reject(new Error('Unexpected non-snapshot request')); return }
     const query = options.body?.state?.query ?? ''
     calls.push(query)
@@ -27,6 +29,11 @@ Object.assign(globalThis, {
     observe(target: Element) { this.callback([{ isIntersecting: true, target } as IntersectionObserverEntry], this as unknown as IntersectionObserver) }
     disconnect() {}
   },
+  EventSource: class {
+    constructor(url: string) { eventURLs.push(url) }
+    addEventListener() {}
+    close() {}
+  },
 })
 
 const definition = {
@@ -37,6 +44,10 @@ const definition = {
 }
 createApp({ render: () => h(WidgetHost, { connectorId: 'fixture', pluginId: 'fixture', definition }) })
   .component('WidgetsWidgetNode', WidgetNode).mount('#app')
+const live = document.createElement('div')
+document.body.append(live)
+createApp({ render: () => h(WidgetHost, { connectorId: 'fixture', pluginId: 'fixture', definition: { id: 'live', name: 'Live', revision: 1, sources: [{ id: 'current', tool: 'current', refresh: 'polling', interval_seconds: 5 }], root: { type: 'text', value: '$sources.current.value' } } }) })
+  .component('WidgetsWidgetNode', WidgetNode).mount(live)
 const saved = document.createElement('div')
 saved.id = 'saved'
 document.body.append(saved)
@@ -58,7 +69,7 @@ setTimeout(() => {
       inspect?.click()
       setTimeout(() => {
         const text = document.querySelector('#app')?.textContent ?? ''
-        document.body.dataset.reactiveResult = text.includes('ab') && text.includes('item-0000') && !text.includes('Unavailable') && calls.join(',') === ',a,ab' && observedStates.at(-1)?.region === 'jp' && aborted.includes('a') && pageCalls === 1 && saved.textContent?.includes('saved') ? 'pass' : 'fail'
+        document.body.dataset.reactiveResult = text.includes('ab') && text.includes('item-0000') && !text.includes('Unavailable') && calls.join(',') === ',a,ab' && observedStates.at(-1)?.region === 'jp' && aborted.includes('a') && pageCalls === 1 && saved.textContent?.includes('saved') && eventURLs.includes('https://api.example.test/v1/widgets/subscriptions/live-fixture/events') ? 'pass' : 'fail'
       }, 420)
     }, 750)
   }, 360)

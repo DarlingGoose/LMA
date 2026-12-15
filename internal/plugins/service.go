@@ -91,7 +91,7 @@ func (s StoreService) HandleList(w http.ResponseWriter, r *http.Request) {
 			writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid browse offset"})
 			return
 		}
-		entries, more, err := s.Store.Browse(r.Context(), StoreBrowseFilter{StoreListFilter: StoreListFilter{Query: q.Get("q"), Tag: q.Get("tag"), Kind: q.Get("kind"), Trust: q.Get("trust"), Sort: q.Get("sort"), Limit: limit}, View: view, Offset: offset})
+		entries, more, err := s.Store.Browse(r.Context(), StoreBrowseFilter{StoreListFilter: StoreListFilter{Query: q.Get("q"), Tag: q.Get("tag"), Capability: q.Get("capability"), Kind: q.Get("kind"), Trust: q.Get("trust"), Sort: q.Get("sort"), Limit: limit}, View: view, Offset: offset})
 		if err != nil {
 			writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -105,12 +105,13 @@ func (s StoreService) HandleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items, tags, err := s.Store.List(r.Context(), StoreListFilter{
-		Query: q.Get("q"),
-		Tag:   q.Get("tag"),
-		Kind:  q.Get("kind"),
-		Trust: q.Get("trust"),
-		Sort:  q.Get("sort"),
-		Limit: limit,
+		Query:      q.Get("q"),
+		Tag:        q.Get("tag"),
+		Capability: q.Get("capability"),
+		Kind:       q.Get("kind"),
+		Trust:      q.Get("trust"),
+		Sort:       q.Get("sort"),
+		Limit:      limit,
 	})
 	if err != nil {
 		writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -176,15 +177,16 @@ func (s StoreService) HandleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Slug           string                    `json:"slug"`
-		Description    string                    `json:"description"`
-		YAMLManifest   string                    `json:"yaml_manifest"`
-		Summary        string                    `json:"summary"`
-		PreviewImage   string                    `json:"preview_image"`
-		WidgetPreviews map[string]map[string]any `json:"widget_previews"`
-		WidgetPackages map[string]string         `json:"widget_packages"`
+		Slug              string                    `json:"slug"`
+		Description       string                    `json:"description"`
+		YAMLManifest      string                    `json:"yaml_manifest"`
+		Summary           string                    `json:"summary"`
+		PreviewImage      string                    `json:"preview_image"`
+		WidgetPreviews    map[string]map[string]any `json:"widget_previews"`
+		WidgetPackages    map[string]string         `json:"widget_packages"`
+		DependencyBundles []StoreDependencyBundle   `json:"dependency_bundles"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&req); err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
@@ -197,6 +199,15 @@ func (s StoreService) HandleVerify(w http.ResponseWriter, r *http.Request) {
 			report.OK = false
 		}
 		report.Checks = append(report.Checks, packageCheck)
+		if len(req.DependencyBundles) > 0 {
+			dependencyErr := ValidateStoreDependencyBundles(parsed, req.YAMLManifest, req.DependencyBundles)
+			dependencyCheck := VerifyCheck{Name: "Dependency bundles", Passed: dependencyErr == nil, Message: "Pinned dependency graph is valid"}
+			if dependencyErr != nil {
+				dependencyCheck.Message = dependencyErr.Error()
+				report.OK = false
+			}
+			report.Checks = append(report.Checks, dependencyCheck)
+		}
 		_, _, err = ValidateStorePreview(parsed, req.Summary, req.PreviewImage, req.WidgetPreviews)
 		check := VerifyCheck{Name: "Store previews", Passed: err == nil, Message: "Preview metadata is valid"}
 		if err != nil {
@@ -216,19 +227,20 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Slug           string                    `json:"slug"`
-		Name           string                    `json:"name"`
-		Description    string                    `json:"description"`
-		Tags           []string                  `json:"tags"`
-		YAMLManifest   string                    `json:"yaml_manifest"`
-		TrustTier      string                    `json:"trust_tier"`
-		VerifiedSHA256 string                    `json:"verified_sha256"`
-		Summary        string                    `json:"summary"`
-		PreviewImage   string                    `json:"preview_image"`
-		WidgetPreviews map[string]map[string]any `json:"widget_previews"`
-		WidgetPackages map[string]string         `json:"widget_packages"`
+		Slug              string                    `json:"slug"`
+		Name              string                    `json:"name"`
+		Description       string                    `json:"description"`
+		Tags              []string                  `json:"tags"`
+		YAMLManifest      string                    `json:"yaml_manifest"`
+		TrustTier         string                    `json:"trust_tier"`
+		VerifiedSHA256    string                    `json:"verified_sha256"`
+		Summary           string                    `json:"summary"`
+		PreviewImage      string                    `json:"preview_image"`
+		WidgetPreviews    map[string]map[string]any `json:"widget_previews"`
+		WidgetPackages    map[string]string         `json:"widget_packages"`
+		DependencyBundles []StoreDependencyBundle   `json:"dependency_bundles"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&req); err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
@@ -262,6 +274,12 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if len(req.DependencyBundles) > 0 {
+		if err := ValidateStoreDependencyBundles(parsed, req.YAMLManifest, req.DependencyBundles); err != nil {
+			writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	}
 	mime, imageData, err := ValidateStorePreview(parsed, req.Summary, req.PreviewImage, req.WidgetPreviews)
 	if err != nil {
 		writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -280,6 +298,10 @@ func (s StoreService) HandlePublish(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.Store.SaveWidgetPackages(r.Context(), published.ID, packageAssets); err != nil {
 		writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save widget package"})
+		return
+	}
+	if err := s.Store.SaveDependencyBundles(r.Context(), published.ID, req.DependencyBundles); err != nil {
+		writePluginJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save dependency bundles"})
 		return
 	}
 	if err := s.Store.SavePreview(r.Context(), published.ID, req.Summary, mime, imageData, req.WidgetPreviews); err != nil {
@@ -478,7 +500,17 @@ func (s StoreService) HandleRemoteManage(w http.ResponseWriter, r *http.Request)
 		wireReq.Origin = "store:" + sp.Slug
 		wireReq.Trust = sp.TrustTier
 		if parsed, err := ParseYAML(sp.YAMLManifest); err == nil && parsed.ComponentContractVersion == 1 {
-			wireReq.ComponentBundles, err = s.Store.ComponentDependencyBundles(r.Context(), parsed)
+			if len(sp.DependencyBundles) > 0 {
+				if err := ValidateStoreDependencyBundles(parsed, sp.YAMLManifest, sp.DependencyBundles); err != nil {
+					writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+				for _, dependency := range sp.DependencyBundles {
+					wireReq.ComponentBundles = append(wireReq.ComponentBundles, RemoteComponentBundle{YAMLManifest: dependency.YAMLManifest, ManifestSHA256: dependency.ManifestSHA256, WidgetPackages: dependency.WidgetPackages, Origin: "store:" + sp.Slug, Trust: sp.TrustTier})
+				}
+			} else {
+				wireReq.ComponentBundles, err = s.Store.ComponentDependencyBundles(r.Context(), parsed)
+			}
 			if err != nil {
 				writePluginJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return

@@ -3,6 +3,18 @@ import assert from 'node:assert/strict'
 import { chartBars, clockTime, formatWidgetValue, playbackPosition, resolveWidgetPath, safeWidgetImageUrl, widgetColumns, widgetRows } from '../app/types/widgets.ts'
 import { renderSafeMarkdown } from '../app/utils/markdown.ts'
 import { acquireWidgetSubscription, widgetRetryDelay, widgetSubscriptionCount } from '../app/utils/widgetSubscriptions.ts'
+import { parseWidgetLayout, widgetLayoutKey } from '../app/utils/widgetLayout.ts'
+
+describe('widget placement references', () => {
+  it('restores only bounded instance IDs within the chosen project', () => {
+    const id = '3c03dfa7-6d52-4517-af29-f54094a64b2f'
+    assert.notEqual(widgetLayoutKey('project-a'), widgetLayoutKey('project-b'))
+    assert.deepEqual(parseWidgetLayout(JSON.stringify({ canvas: id, side_panel: '<script>' })), { canvas: id })
+    assert.deepEqual(parseWidgetLayout(JSON.stringify({ canvas: id, canvas_conversation: id })), { canvas: id, canvas_conversation: id })
+    assert.deepEqual(parseWidgetLayout('{bad'), {})
+    assert.deepEqual(parseWidgetLayout('x'.repeat(300)), {})
+  })
+})
 
 describe('generic widget content', () => {
   it('resolves scoped bindings, formats values, and bounds collections', () => {

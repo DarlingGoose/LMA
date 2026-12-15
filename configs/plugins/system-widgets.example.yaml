@@ -24,13 +24,17 @@ widgets:
   - id: machine
     name: System
     description: CPU, memory and disk on this device
-    revision: 1
+    revision: 2
     sources:
       - id: metrics
         tool: system_metrics
         decoder: json
-        refresh: polling
+        refresh: stream
         interval_seconds: 5
+        event:
+          version: 1
+          adapter: metric_sampler
+          metric: system
     root:
       type: column
       children:
@@ -61,13 +65,17 @@ widgets:
   - id: graphics
     name: GPUs
     description: Available NVIDIA and AMD graphics devices
-    revision: 1
+    revision: 2
     sources:
       - id: metrics
         tool: gpu_metrics
         decoder: json
-        refresh: polling
+        refresh: stream
         interval_seconds: 5
+        event:
+          version: 1
+          adapter: metric_sampler
+          metric: gpu
     root:
       type: column
       children:

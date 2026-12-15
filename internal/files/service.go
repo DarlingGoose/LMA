@@ -476,6 +476,39 @@ func (s Service) HandleDownload(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(payload)
 }
 
+// ReadWidgetPDF applies the same connector and file-share checks as a file
+// download, but returns only a bounded PDF to the widget resource proxy.
+func (s Service) ReadWidgetPDF(r *http.Request, relPath string, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 || maxBytes > 8<<20 {
+		return nil, errors.New("invalid PDF size limit")
+	}
+	check := &widgetFileStatusWriter{header: make(http.Header)}
+	actor, connID, ok := s.requireActor(check, r, authz.FilesRead)
+	if !ok {
+		return nil, errors.New("file access denied")
+	}
+	if _, err := SanitizeRelPath(relPath); err != nil {
+		return nil, err
+	}
+	resp, payload, err := s.invokeFileOp(r.Context(), actor, authz.FilesRead, connID, FileStreamEnvelope{
+		Op: "read", Path: relPath, MaxBytes: int64(maxBytes),
+		Actor: ActorContext{UserID: actor.UserID, ConnectorID: connID},
+	}, nil)
+	if err != nil || !resp.OK || resp.Entry == nil || resp.Truncated || len(payload) == 0 || len(payload) > maxBytes {
+		return nil, errors.New("PDF unavailable or oversized")
+	}
+	if resp.Entry.ContentType != "application/pdf" || http.DetectContentType(payload) != "application/pdf" {
+		return nil, errors.New("file is not a PDF")
+	}
+	return payload, nil
+}
+
+type widgetFileStatusWriter struct{ header http.Header }
+
+func (w *widgetFileStatusWriter) Header() http.Header         { return w.header }
+func (w *widgetFileStatusWriter) WriteHeader(int)             {}
+func (w *widgetFileStatusWriter) Write(p []byte) (int, error) { return len(p), nil }
+
 // HandleUpload serves POST /v1/connectors/{connectorId}/files/upload?path=...
 func (s Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	actor, connID, ok := s.requireActor(w, r, authz.FilesWrite)

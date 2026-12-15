@@ -1,0 +1,5 @@
+version: 1
+plugin: catalog.yaml
+dependencies: [dependencies/card.yaml]
+fixtures: [fixtures/search.json]
+requires: [widgets.v1, components.v1]

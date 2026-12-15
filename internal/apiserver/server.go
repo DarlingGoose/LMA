@@ -709,6 +709,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		FollowUps:        followUpStore,
 		ReliabilityPrefs: &chat.ReliabilityPreferencesStore{DB: db},
 		Hub:              hub,
+		PeerURL:          peerURL,
 		Policy:           policy,
 		SessionUser: func(r *http.Request) (*session.UserSessionData, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
@@ -786,7 +787,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		},
 	}
 
-	widgetSvc := &widgetRuntime{db: db, connectors: tunnel.Store{DB: db}, mcp: mcpSvc}
+	widgetSvc := &widgetRuntime{db: db, connectors: tunnel.Store{DB: db}, mcp: mcpSvc, files: &filesSvc, hlsKey: []byte(cfg.SessionSecret)}
 	widgetSvc.actionGuards = make(map[widgetActionGuardKey]widgetActionGuard)
 	for _, toolName := range []string{"set_default_output", "move_stream", "unmute_output", "start_playback"} {
 		widgetSvc.actionGuards[widgetActionGuardKey{pluginID: "audio", toolName: toolName}] = widgetSvc.guardAudioDestination
@@ -945,6 +946,8 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleInferenceStream},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/snapshot", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSnapshot},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleResource},
+		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}/stream", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleVideoStream},
+		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}/hls", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleHLSStream},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/artifacts/{artifactId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleArtifact},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/assets/{digest}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleAsset},
 		&mserve.Endpoint{Path: "/v1/widgets/dashboard", Methods: []string{http.MethodGet, http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.Handle},
@@ -1251,6 +1254,7 @@ func (a chatPluginStoreAdapter) SearchPlugins(ctx context.Context, query, kind, 
 			Description:    it.Description,
 			Kind:           it.Kind,
 			Tags:           it.Tags,
+			Capabilities:   it.Capabilities,
 			YAMLManifest:   it.YAMLManifest,
 			ManifestSHA256: it.ManifestSHA256,
 			AuthorUsername: it.AuthorUsername,

@@ -123,6 +123,34 @@ func TestAudioVolumeSafetyParsing(t *testing.T) {
 	}
 }
 
+func TestWidgetDocumentActionSnapshotValidation(t *testing.T) {
+	action := plugins.WidgetAction{ID: "inspect", HostButton: true, DocumentInput: true}
+	document := map[string]any{"content": "before edit", "language": "go", "title": "main.go"}
+	if err := validateWidgetDocument(action, document); err != nil {
+		t.Fatal(err)
+	}
+	value, err := resolveWidgetValue("$document.content", widgetRequest{Document: document})
+	if err != nil || value != "before edit" {
+		t.Fatalf("resolved document = %v, %v", value, err)
+	}
+	for _, invalid := range []map[string]any{
+		{"content": "x", "language": "go"},
+		{"content": 1, "language": "go", "title": "main.go"},
+		{"content": strings.Repeat("x", 12001), "language": "go", "title": "main.go"},
+		{"content": "x", "language": "go", "title": "main.go", "secret": "oops"},
+	} {
+		if err := validateWidgetDocument(action, invalid); err == nil {
+			t.Errorf("accepted invalid document: %#v", invalid)
+		}
+	}
+	if err := validateWidgetDocument(action, nil); err == nil {
+		t.Fatal("accepted missing document")
+	}
+	if err := validateWidgetDocument(plugins.WidgetAction{ID: "other"}, document); err == nil {
+		t.Fatal("accepted context on undeclared action")
+	}
+}
+
 func TestWidgetSourceRejectsMalformedAndOversizedOutput(t *testing.T) {
 	source := plugins.WidgetSource{Decoder: "json", OutputSchema: map[string]any{"type": "object", "required": []any{"items"}}}
 	for _, tc := range []struct {
@@ -293,6 +321,22 @@ func TestWidgetEventOrderingAndCancellation(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("event provider did not cancel")
+	}
+}
+
+func TestWidgetEventStormKeepsBoundedLatestSample(t *testing.T) {
+	s := &widgetRuntime{}
+	group := &widgetPollGroup{historyLimit: 5, watchers: map[chan widgetEnvelope]struct{}{make(chan widgetEnvelope, 1): {}}}
+	for i := 0; i < 1000; i++ {
+		s.publishWidgetSampleLocked(group, widgetEnvelope{Sequence: uint64(i + 1), Status: "ready", Data: map[string]any{"value": i}})
+	}
+	if len(group.history) != 5 || group.latest.Sequence != 1000 || group.dropped != 995 || group.historyBytes > 128<<10 {
+		t.Fatalf("unbounded event storm: history=%d latest=%d dropped=%d bytes=%d", len(group.history), group.latest.Sequence, group.dropped, group.historyBytes)
+	}
+	for watcher := range group.watchers {
+		if len(watcher) != 1 || (<-watcher).Sequence != 1000 {
+			t.Fatal("slow watcher did not receive newest sample")
+		}
 	}
 }
 

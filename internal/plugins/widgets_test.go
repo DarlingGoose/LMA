@@ -127,6 +127,36 @@ func TestWidgetEventSourceContract(t *testing.T) {
 	}
 }
 
+func TestWidgetSocketIOAndMetricSamplerContracts(t *testing.T) {
+	p, err := ParseYAML(musicWidgetYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &p.Widgets[0].Sources[0]
+	s.Refresh, s.IntervalSeconds = "event", 5
+	s.Event = &WidgetEvent{Version: 1, Adapter: "socketio", Path: "/socket.io/", Types: []string{"API:Playback"}, Delivery: "snapshot", ReconnectMinSeconds: 2, ReconnectMaxSeconds: 30}
+	if err := validatePluginWidgets(p); err != nil {
+		t.Fatalf("Socket.IO source: %v", err)
+	}
+	s.Event.Path = "/../private"
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("unsafe Socket.IO path accepted")
+	}
+	s.Event.Path = "/socket.io/"
+	s.Event.ReconnectMinSeconds = 31
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("unbounded reconnect policy accepted")
+	}
+
+	data, err := os.ReadFile("../../configs/plugins/system-widgets.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseYAML(string(data)); err != nil {
+		t.Fatalf("metric sampler example: %v", err)
+	}
+}
+
 func TestWidgetSSEExampleManifest(t *testing.T) {
 	p, err := LoadFile("../../configs/plugins/widget-sse.example.yaml")
 	if err != nil {
@@ -163,6 +193,37 @@ func TestCollectionAndFormVocabularyValidation(t *testing.T) {
 		if err := validateWidgetNode(tc, sources, nil, state, actions, 0, &count); err == nil {
 			t.Errorf("accepted invalid %s node: %+v", tc.Type, tc)
 		}
+	}
+}
+
+func TestGalleryRequiresMatchingApprovedImageResource(t *testing.T) {
+	base, err := ParseYAML(musicWidgetYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &base.Widgets[0]
+	w.Root = WidgetNode{Type: "gallery", Items: "$sources.current.pages", ItemKey: "id", CaptionField: "title", ResourceID: "page", Variant: "reader"}
+	w.Resources = []WidgetResource{{ID: "page", Origin: "https://images.example.com", Source: "current", Path: "pages", ItemKey: "id", URLField: "image_url", MIMETypes: []string{"image/png", "image/jpeg"}}}
+	if err := validatePluginWidgets(base); err != nil {
+		t.Fatalf("valid gallery: %v", err)
+	}
+	for name, change := range map[string]func(*WidgetDefinition){
+		"wrong source path":    func(w *WidgetDefinition) { w.Resources[0].Path = "covers" },
+		"wrong item key":       func(w *WidgetDefinition) { w.Resources[0].ItemKey = "other" },
+		"non-image resource":   func(w *WidgetDefinition) { w.Resources[0].MIMETypes = []string{"application/pdf"} },
+		"unbounded page size":  func(w *WidgetDefinition) { w.Root.PageSize = 100 },
+		"unsafe caption field": func(w *WidgetDefinition) { w.Root.CaptionField = "title.secret" },
+		"invalid layout":       func(w *WidgetDefinition) { w.Root.Variant = "title" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			copy := base
+			copy.Widgets = append([]WidgetDefinition(nil), base.Widgets...)
+			copy.Widgets[0].Resources = append([]WidgetResource(nil), base.Widgets[0].Resources...)
+			change(&copy.Widgets[0])
+			if err := validatePluginWidgets(copy); err == nil {
+				t.Fatal("invalid gallery accepted")
+			}
+		})
 	}
 }
 

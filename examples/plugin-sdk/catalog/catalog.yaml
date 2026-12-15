@@ -1,0 +1,40 @@
+version: 1
+id: sdk-catalog
+name: Catalog search example
+description: Search a local demonstration catalog
+kind: command
+enabled: false
+component_contract_version: 1
+package_version: 1.0.0
+plugin_dependencies: [{id: sdk-shared, version: 1.0.0}]
+tools:
+  - name: search
+    description: Search a fixed sample catalog
+    command: python3
+    args: [-c, 'import json,sys; print(json.dumps({"items":[{"name":x} for x in ["Blue Train","Kind of Blue","Time Out"] if sys.argv[1].lower() in x.lower()]}))', '{{query}}']
+    read_only: true
+    parameters:
+      query: {type: string, required: true, max_length: 80}
+widgets:
+  - id: search
+    name: Catalog
+    revision: 1
+    component_dependencies: [{id: sdk-shared/card, version: 1.0.0}]
+    state:
+      query: {type: string, max_length: 80}
+    sources:
+      - id: results
+        tool: search
+        decoder: json
+        refresh: manual
+        arguments: {query: $state.query}
+        when: $state.query
+    root:
+      type: component
+      component_id: sdk-shared/card
+      component_version: 1.0.0
+      props: {title: Catalog search}
+      slots:
+        body:
+          - {type: input, id: query, label: Search titles}
+          - {type: list, label: Matches, items: $sources.results.items, children: [{type: text, value: $item.name}]}

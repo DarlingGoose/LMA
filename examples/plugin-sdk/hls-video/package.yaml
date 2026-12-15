@@ -1,0 +1,4 @@
+version: 1
+plugin: hls-video.yaml
+fixtures: [fixtures/stream.json]
+requires: [widgets.v1, resources.v1]

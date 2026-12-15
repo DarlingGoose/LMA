@@ -1,0 +1,36 @@
+# Replace the example URL and origin with your HLS provider's values.
+# Playlist entries, variant playlists, keys, and segments must stay on this origin.
+version: 1
+id: hls-video
+name: HLS video example
+description: Native video widget for an approved HLS playlist
+kind: command
+enabled: false
+tools:
+  - name: stream_ref
+    description: Return the approved HLS playlist URL
+    command: /bin/echo
+    args: ['{"url":"https://media.example.com/live/master.m3u8"}']
+    read_only: true
+widgets:
+  - id: player
+    name: Live stream
+    revision: 1
+    sources:
+      - id: stream
+        tool: stream_ref
+        decoder: json
+        refresh: manual
+    resources:
+      - id: hls_playlist
+        origin: https://media.example.com
+        source: stream
+        path: url
+        mime_types: [application/vnd.apple.mpegurl]
+        max_bytes: 524288
+    root:
+      type: video
+      media_version: 1
+      provider: hls
+      resource_id: hls_playlist
+      label: Live stream

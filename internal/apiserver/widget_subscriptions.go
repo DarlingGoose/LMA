@@ -88,12 +88,16 @@ func (p widgetTunnelEventProvider) Subscribe(ctx context.Context, sub *widgetSub
 				return fmt.Errorf("event type not allowed")
 			}
 		}
-		if len(sub.source.OutputSchema) > 0 {
+		if len(sub.source.OutputSchema) > 0 && sub.source.Event.Delivery != "snapshot" {
 			schema, _ := json.Marshal(sub.source.OutputSchema)
 			check, err := reliability.ValidateJSONAgainstSchema(schema, frame.Data, reliability.SchemaOptions{MaxPayloadBytes: 16 << 10})
 			if err != nil || check.Status != reliability.StatusPassed {
 				return fmt.Errorf("event failed output schema")
 			}
+		}
+		if sub.source.Event.Delivery == "snapshot" {
+			emit(widgetEnvelope{Status: "ready", Data: map[string]any{}, Timestamp: time.Now().UTC(), EventID: frame.ID})
+			return nil
 		}
 		var data any
 		if json.Unmarshal(frame.Data, &data) != nil {
@@ -408,12 +412,28 @@ func (s *widgetRuntime) streamWidgetEvents(ctx context.Context, key string) {
 		if sub == nil {
 			return
 		}
+		minBackoff, maxBackoff := 2*time.Second, time.Minute
+		if sub.source.Event != nil {
+			if sub.source.Event.ReconnectMinSeconds > 0 {
+				minBackoff = time.Duration(sub.source.Event.ReconnectMinSeconds) * time.Second
+			}
+			if sub.source.Event.ReconnectMaxSeconds > 0 {
+				maxBackoff = time.Duration(sub.source.Event.ReconnectMaxSeconds) * time.Second
+			}
+			if maxBackoff < minBackoff {
+				maxBackoff = minBackoff
+			}
+		}
+		if backoff < minBackoff {
+			backoff = minBackoff
+		}
 		provider, ok := s.provider.(widgetEventProvider)
 		if !ok {
 			provider = widgetTunnelEventProvider{runtime: s}
 		}
 		connectedAt := time.Now()
 		sawEvent := false
+		lastEmitAt := time.Time{}
 		streamCtx, stop := context.WithCancel(ctx)
 		var lastEventAt atomic.Int64
 		lastEventAt.Store(time.Now().UnixNano())
@@ -486,6 +506,9 @@ func (s *widgetRuntime) streamWidgetEvents(ctx context.Context, key string) {
 			if envelope.Status != "ready" {
 				return
 			}
+			if sub.source.Event != nil && sub.source.Event.Delivery == "snapshot" && time.Since(lastEmitAt) < time.Second {
+				return
+			}
 			if envelope.EventID != "" && envelope.EventID == lastEventID {
 				return
 			}
@@ -497,7 +520,18 @@ func (s *widgetRuntime) streamWidgetEvents(ctx context.Context, key string) {
 			if envelope.EventID != "" {
 				lastEventID = envelope.EventID
 			}
+			if sub.source.Event != nil && sub.source.Event.Delivery == "snapshot" {
+				fallback := s.provider
+				if fallback == nil {
+					fallback = widgetSnapshotFunc(s.fetchWidget)
+				}
+				envelope = fallback.Snapshot(streamCtx, sub)
+				if envelope.Status != "ready" {
+					return
+				}
+			}
 			sawEvent = true
+			lastEmitAt = time.Now()
 			lastEventAt.Store(time.Now().UnixNano())
 			envelope.Sequence = s.sequence.Add(1)
 			if envelope.Timestamp.IsZero() {
@@ -549,9 +583,12 @@ func (s *widgetRuntime) streamWidgetEvents(ctx context.Context, key string) {
 		}
 		s.mu.Unlock()
 		if time.Since(connectedAt) > 45*time.Second {
-			backoff = 2 * time.Second
-		} else if backoff < time.Minute {
+			backoff = minBackoff
+		} else if backoff < maxBackoff {
 			backoff *= 2
+		}
+		if backoff > maxBackoff {
+			backoff = maxBackoff
 		}
 		select {
 		case <-ctx.Done():

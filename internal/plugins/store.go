@@ -34,34 +34,120 @@ var (
 )
 
 type StorePlugin struct {
-	ID             string               `json:"id"`
-	Slug           string               `json:"slug"`
-	PluginID       string               `json:"plugin_id,omitempty"`
-	Name           string               `json:"name"`
-	Description    string               `json:"description"`
-	Summary        string               `json:"summary,omitempty"`
-	PreviewURL     string               `json:"preview_url,omitempty"`
-	Widgets        []StoreWidgetPreview `json:"widgets,omitempty"`
-	Kind           string               `json:"kind"` // mcp | command
-	Tags           []string             `json:"tags"`
-	YAMLManifest   string               `json:"yaml_manifest,omitempty"`
-	WidgetPackages map[string]string    `json:"widget_packages,omitempty"`
-	ManifestSHA256 string               `json:"manifest_sha256"`
-	AuthorUserID   string               `json:"author_user_id"`
-	AuthorUsername string               `json:"author_username"`
-	TrustTier      string               `json:"trust_tier"` // official | verified | community
-	InstallCount   int                  `json:"install_count"`
-	CreatedAt      time.Time            `json:"created_at"`
-	UpdatedAt      time.Time            `json:"updated_at"`
+	ID                string                  `json:"id"`
+	Slug              string                  `json:"slug"`
+	PluginID          string                  `json:"plugin_id,omitempty"`
+	Name              string                  `json:"name"`
+	Description       string                  `json:"description"`
+	Summary           string                  `json:"summary,omitempty"`
+	PreviewURL        string                  `json:"preview_url,omitempty"`
+	Widgets           []StoreWidgetPreview    `json:"widgets,omitempty"`
+	Kind              string                  `json:"kind"` // mcp | command
+	Tags              []string                `json:"tags"`
+	Capabilities      []string                `json:"capabilities,omitempty"`
+	YAMLManifest      string                  `json:"yaml_manifest,omitempty"`
+	WidgetPackages    map[string]string       `json:"widget_packages,omitempty"`
+	DependencyBundles []StoreDependencyBundle `json:"dependency_bundles,omitempty"`
+	ManifestSHA256    string                  `json:"manifest_sha256"`
+	AuthorUserID      string                  `json:"author_user_id"`
+	AuthorUsername    string                  `json:"author_username"`
+	TrustTier         string                  `json:"trust_tier"` // official | verified | community
+	InstallCount      int                     `json:"install_count"`
+	CreatedAt         time.Time               `json:"created_at"`
+	UpdatedAt         time.Time               `json:"updated_at"`
+}
+
+type StoreDependencyBundle struct {
+	YAMLManifest   string            `json:"yaml_manifest"`
+	ManifestSHA256 string            `json:"manifest_sha256"`
+	WidgetPackages map[string]string `json:"widget_packages,omitempty"`
+}
+
+// ValidateStoreDependencyBundles proves that a published graph is complete and
+// each pinned manifest and view asset is valid before it reaches an installer.
+func ValidateStoreDependencyBundles(root Plugin, rootManifest string, bundles []StoreDependencyBundle) error {
+	if len(bundles) > 16 || (len(bundles) > 0 && root.ComponentContractVersion != 1) {
+		return errors.New("dependency bundles require a versioned root and at most 16 entries")
+	}
+	candidates := make([]PackageCandidate, 0, len(bundles))
+	seen := map[string]bool{root.ID: true}
+	totalBytes := 0
+	for _, item := range bundles {
+		totalBytes += len(item.YAMLManifest)
+		for key, value := range item.WidgetPackages {
+			totalBytes += len(key) + len(value)
+		}
+		if totalBytes > 3<<20 {
+			return errors.New("dependency bundle payload exceeds 3 MiB")
+		}
+		if len(item.YAMLManifest) > 256<<10 || item.ManifestSHA256 != ManifestSHA256(item.YAMLManifest) {
+			return errors.New("dependency manifest digest or size is invalid")
+		}
+		p, err := ParseYAML(item.YAMLManifest)
+		if err != nil {
+			return err
+		}
+		if seen[p.ID] || p.ComponentContractVersion != 1 {
+			return errors.New("duplicate or unversioned dependency")
+		}
+		seen[p.ID] = true
+		if err := CheckNoEmbeddedSecrets(p); err != nil {
+			return err
+		}
+		if _, err := ValidateWidgetPackageAssets(p, item.WidgetPackages); err != nil {
+			return err
+		}
+		candidates = append(candidates, PackageCandidate{Plugin: p, Manifest: []byte(item.YAMLManifest), ManifestSHA256: item.ManifestSHA256})
+	}
+	if root.ComponentContractVersion == 1 {
+		_, err := ResolveComponentLock(PackageCandidate{Plugin: root, Manifest: []byte(rootManifest), ManifestSHA256: ManifestSHA256(rootManifest)}, candidates)
+		return err
+	}
+	return nil
 }
 
 type StoreListFilter struct {
-	Query string
-	Tag   string
-	Kind  string
-	Trust string
-	Sort  string // popular | new
-	Limit int
+	Query      string
+	Tag        string
+	Capability string
+	Kind       string
+	Trust      string
+	Sort       string // popular | new
+	Limit      int
+}
+
+// PluginCapabilities is a compact, derived index of callable and visual features.
+// It is intentionally computed from the validated manifest instead of trusting
+// publisher-supplied labels.
+func PluginCapabilities(p Plugin) []string {
+	set := map[string]bool{}
+	if len(p.Tools) > 0 {
+		set["tools"] = true
+	}
+	if len(p.Components) > 0 {
+		set["components"] = true
+	}
+	for _, widget := range p.Widgets {
+		set["widgets"] = true
+		if len(widget.Sources) > 0 {
+			set["sources"] = true
+		}
+		if len(widget.Actions) > 0 {
+			set["actions"] = true
+		}
+		if widget.View != nil {
+			set["custom-view"] = true
+		}
+	}
+	if p.ComponentContractVersion == 1 {
+		set["versioned-package"] = true
+	}
+	out := make([]string, 0, len(set))
+	for key := range set {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
 }
 
 type TagCount struct {
@@ -113,6 +199,14 @@ func MigrateStore(ctx context.Context, db *sql.DB) error {
 			asset_key VARCHAR(255) NOT NULL,
 			content MEDIUMBLOB NOT NULL,
 			PRIMARY KEY (plugin_id, asset_key)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS lma_plugin_store_dependencies (
+			plugin_id CHAR(36) NOT NULL,
+			dependency_id VARCHAR(128) NOT NULL,
+			manifest MEDIUMTEXT NOT NULL,
+			manifest_sha256 CHAR(64) NOT NULL,
+			widget_packages_json MEDIUMTEXT NOT NULL,
+			PRIMARY KEY (plugin_id, dependency_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	for _, stmt := range stmts {
@@ -344,13 +438,67 @@ func (s Store) GetBySlug(ctx context.Context, slug string) (StorePlugin, error) 
 	if out.Tags == nil {
 		out.Tags = []string{}
 	}
+	if parsed, err := ParseYAML(out.YAMLManifest); err == nil {
+		out.Capabilities = PluginCapabilities(parsed)
+	}
 	if err := s.attachPreview(ctx, &out); err != nil {
 		return StorePlugin{}, err
 	}
 	if err := s.attachWidgetPackages(ctx, &out); err != nil {
 		return StorePlugin{}, err
 	}
+	if err := s.attachDependencyBundles(ctx, &out); err != nil {
+		return StorePlugin{}, err
+	}
 	return out, nil
+}
+
+func (s Store) attachDependencyBundles(ctx context.Context, out *StorePlugin) error {
+	rows, err := s.DB.QueryContext(ctx, `SELECT manifest, manifest_sha256, widget_packages_json FROM lma_plugin_store_dependencies WHERE plugin_id = ? ORDER BY dependency_id`, out.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item StoreDependencyBundle
+		var packages string
+		if err := rows.Scan(&item.YAMLManifest, &item.ManifestSHA256, &packages); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(packages), &item.WidgetPackages); err != nil {
+			return err
+		}
+		out.DependencyBundles = append(out.DependencyBundles, item)
+	}
+	return rows.Err()
+}
+
+func (s Store) SaveDependencyBundles(ctx context.Context, pluginID string, bundles []StoreDependencyBundle) error {
+	if len(bundles) > 16 {
+		return errors.New("too many dependency bundles")
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM lma_plugin_store_dependencies WHERE plugin_id = ?`, pluginID); err != nil {
+		return err
+	}
+	for _, item := range bundles {
+		p, err := ParseYAML(item.YAMLManifest)
+		if err != nil {
+			return err
+		}
+		packages, err := json.Marshal(item.WidgetPackages)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO lma_plugin_store_dependencies (plugin_id, dependency_id, manifest, manifest_sha256, widget_packages_json) VALUES (?, ?, ?, ?, ?)`, pluginID, p.ID, item.YAMLManifest, item.ManifestSHA256, string(packages)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s Store) attachWidgetPackages(ctx context.Context, out *StorePlugin) error {
@@ -404,7 +552,7 @@ func (s Store) List(ctx context.Context, f StoreListFilter) ([]StorePlugin, []Ta
 	}
 
 	rows, err := s.DB.QueryContext(ctx, `
-		SELECT id, slug, name, description, kind, tags_json, manifest_sha256, author_user_id, author_username, trust_tier, install_count, created_at, updated_at
+		SELECT id, slug, name, description, kind, tags_json, yaml_manifest, manifest_sha256, author_user_id, author_username, trust_tier, install_count, created_at, updated_at
 		FROM lma_plugin_store
 		ORDER BY `+orderBy+`
 		LIMIT ?
@@ -416,6 +564,7 @@ func (s Store) List(ctx context.Context, f StoreListFilter) ([]StorePlugin, []Ta
 
 	needle := strings.ToLower(strings.TrimSpace(f.Query))
 	wantTag := strings.ToLower(strings.TrimSpace(f.Tag))
+	wantCapability := strings.ToLower(strings.TrimSpace(f.Capability))
 	wantKind := strings.ToLower(strings.TrimSpace(f.Kind))
 	wantTrust := strings.ToLower(strings.TrimSpace(f.Trust))
 
@@ -425,7 +574,7 @@ func (s Store) List(ctx context.Context, f StoreListFilter) ([]StorePlugin, []Ta
 		var p StorePlugin
 		var tagsJSON string
 		if err := rows.Scan(
-			&p.ID, &p.Slug, &p.Name, &p.Description, &p.Kind, &tagsJSON,
+			&p.ID, &p.Slug, &p.Name, &p.Description, &p.Kind, &tagsJSON, &p.YAMLManifest,
 			&p.ManifestSHA256, &p.AuthorUserID, &p.AuthorUsername,
 			&p.TrustTier, &p.InstallCount, &p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
@@ -435,6 +584,10 @@ func (s Store) List(ctx context.Context, f StoreListFilter) ([]StorePlugin, []Ta
 		if p.Tags == nil {
 			p.Tags = []string{}
 		}
+		if parsed, err := ParseYAML(p.YAMLManifest); err == nil {
+			p.Capabilities = PluginCapabilities(parsed)
+		}
+		p.YAMLManifest = ""
 		for _, t := range p.Tags {
 			tagCounts[t]++
 		}
@@ -443,6 +596,18 @@ func (s Store) List(ctx context.Context, f StoreListFilter) ([]StorePlugin, []Ta
 		}
 		if wantTrust != "" && !strings.EqualFold(p.TrustTier, wantTrust) {
 			continue
+		}
+		if wantCapability != "" {
+			found := false
+			for _, capability := range p.Capabilities {
+				if capability == wantCapability {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
 		}
 		if wantTag != "" {
 			hasTag := false
@@ -457,7 +622,7 @@ func (s Store) List(ctx context.Context, f StoreListFilter) ([]StorePlugin, []Ta
 			}
 		}
 		if needle != "" {
-			hay := strings.ToLower(p.Slug + " " + p.Name + " " + p.Description + " " + p.AuthorUsername + " " + strings.Join(p.Tags, " "))
+			hay := strings.ToLower(p.Slug + " " + p.Name + " " + p.Description + " " + p.AuthorUsername + " " + strings.Join(p.Tags, " ") + " " + strings.Join(p.Capabilities, " "))
 			if !strings.Contains(hay, needle) {
 				continue
 			}
@@ -515,6 +680,7 @@ func (s Store) Delete(ctx context.Context, slug, actorUserID string, isAdmin boo
 	_, _ = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_installs WHERE plugin_id = ?`, p.ID)
 	_, _ = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_store_previews WHERE plugin_id = ?`, p.ID)
 	_, _ = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_store_packages WHERE plugin_id = ?`, p.ID)
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_store_dependencies WHERE plugin_id = ?`, p.ID)
 	_, err = s.DB.ExecContext(ctx, `DELETE FROM lma_plugin_store WHERE id = ?`, p.ID)
 	return err
 }

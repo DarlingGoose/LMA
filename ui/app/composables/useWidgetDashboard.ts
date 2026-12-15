@@ -36,7 +36,7 @@ export function useWidgetDashboard() {
     await load(projectId)
     if (error.value) throw new Error(error.value)
     if (dashboard.value.project_id !== projectId) throw new Error('The active project changed. Choose a dashboard again.')
-    const instance: WidgetBlock = { ...block, instance_id: crypto.randomUUID(), snapshot: undefined }
+    const instance: WidgetBlock = { ...block, instance_id: crypto.randomUUID(), placement: 'dashboard', preferred_size: 'normal', snapshot: undefined }
     await save([...dashboard.value.widgets, { block: instance, size: 'normal' }])
   }
   return { dashboard, loading, error, load, save, pin }

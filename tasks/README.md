@@ -4,9 +4,9 @@ Status triaged against this checkout on 2026-12-13. A task belongs in [`complete
 
 | Workstream | Status | Next open work |
 | --- | --- | --- |
-| [Platform, PLT-01–11](#generic-plugin-and-widget-platform) | 9 complete, 2 planned | PLT-09 event adapter and explicit background checks are complete. |
+| [Platform, PLT-01–11](#generic-plugin-and-widget-platform) | 11 complete | PLT-11 plugin SDK, packaging and conformance is recorded complete. |
 | [Activity, ACT-01–06](lma-activity-tasks/README.md) | 2 complete, 4 planned | ACT-01 durable activity events and ACT-02 compact panel complete; progress terminal and inspector remain. |
-| [Widgets, WGT-01–11](lma-widget-tasks/README.md) | 8 complete, 3 planned | WGT-09 covers connector-native events; WGT-10/11 cover Canvas placement/actions and media viewers. |
+| [Widgets, WGT-01–11](lma-widget-tasks/README.md) | 11 complete | WGT-11 video/PDF viewers and provider search are complete. |
 | [Onboarding, ONB-01–08](lma-onboarding-tasks/README.md) | 7 recorded complete, 1 verification pending | ONB-08 rendered-browser and screen-reader checks. |
 | [Kubernetes connector, K8S-01–09](lma-k8s-connector-tasks/README.md) | 0 complete, 9 planned | K8S-01 capability contract. |
 | [Workflow fixes, WFX-01–04](lma-workflow-fix-tasks/README.md) | 0 complete, 4 planned | WFX-01 durable approvals and mutations. |
@@ -18,17 +18,17 @@ Status triaged against this checkout on 2026-12-13. A task belongs in [`complete
 
 Goal: independently installable plugins and components, with human/agent interaction parity. Steam is only a motivating example; no Steam integration is requested. These PLT tasks were added as a proposed backlog, not a completed code audit. WGT covers the nearer-term widget implementation; reconcile overlapping contracts before coding either stream.
 
-PLT-01–09 are complete. Follow the remaining dependency declarations. PLT-10 is a follow-up capability. PLT-11 begins with schemas and fixtures early and finishes after its dependencies. Reusable declarative components are available; executable component exports require a separate security review.
+PLT-01–11 are recorded complete. Reusable declarative components are available; executable component exports require a separate security review.
 
 ### Sequence with the remaining widget tasks
 
-Implement PLT foundations alongside WGT-09–11 rather than waiting until every widget task is complete:
+Implement PLT foundations alongside the remaining widget tasks:
 
 1. PLT-01 (credentials), PLT-02 (structured results and artifacts), and PLT-04 (component registry) are complete. Their contracts were reconciled with the existing widget implementation.
-2. Build WGT-09's connector-native event and metric adapters on PLT-09's completed subscription and event contract. Keep explicit background checks separate from visible-widget subscriptions.
-3. WGT-10 can proceed after the completed widget foundations and dashboards. Coordinate its host actions and placement references with PLT-07 and PLT-08, but the full PLT backlog is not a prerequisite for Canvas placement.
-4. Complete PLT-03 and PLT-07 before finishing WGT-11. Reactive source state, structured results, and secure resource loading should underpin media search and PDF access. This is a recommended implementation order, not an existing formal dependency in WGT-11. Use PLT-06's collection and accessibility contracts where WGT-11 result lists need them.
-5. Continue PLT-08, PLT-10, and PLT-11 according to their own dependency declarations. WGT-08 supplies an isolated single-widget package path; PLT-05 supplies reusable declarative components across plugins.
+2. WGT-09's connector-native event and metric adapters use PLT-09's completed subscription and event contract. Explicit background checks remain separate from visible-widget subscriptions.
+3. WGT-10 is complete. Its host actions and placement references build on the widget foundations and dashboards, with PLT-07 and PLT-08 contracts retained.
+4. WGT-11 is complete. It uses PLT-03 reactive state, PLT-07 secure resources, and PLT-06 collection controls for media search and PDF access.
+5. PLT-10 adds deterministic row transformations through the existing workflow engine. PLT-11 adds modular package authoring, fixtures, Store bundles, and compatibility checks. WGT-08 supplies an isolated single-widget package path; PLT-05 supplies reusable declarative components across plugins.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
@@ -41,8 +41,8 @@ Implement PLT foundations alongside WGT-09–11 rather than waiting until every 
 | [PLT-07: Unified actions and secure resources](../completed/PLT-07.md) | Complete | PLT-02, PLT-03, PLT-04 |
 | [PLT-08: Human and agent widget interaction parity](../completed/PLT-08.md) | Complete | PLT-02, PLT-03, PLT-04, PLT-06, PLT-07 |
 | [PLT-09: Events and background execution](../completed/PLT-09.md) | Complete | PLT-02, PLT-03, PLT-07 |
-| [PLT-10: Bounded orchestration and transformations](PLT-10.md) | Planned | PLT-02, PLT-07 |
-| [PLT-11: Plugin SDK, packaging and conformance](PLT-11.md) | Planned | PLT-04–08 |
+| [PLT-10: Bounded orchestration and transformations](../completed/PLT-10.md) | Complete | PLT-02, PLT-07 |
+| [PLT-11: Plugin SDK, packaging and conformance](../completed/PLT-11.md) | Complete | PLT-04–08 |
 
 Repository starting points: `docs/WIDGET_MANIFESTS.md`, `docs/WIDGET_REFERENCE_GUIDE.md`, `docs/PLUGIN_OAUTH.md`, `internal/plugins`, `internal/pluginoauth`, `internal/chat/widget_tools.go`, `internal/apiserver/widgets.go`, `ui/app/components/widgets`, and `ui/app/types/widgets.ts`.
 

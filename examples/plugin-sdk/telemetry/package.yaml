@@ -1,0 +1,5 @@
+version: 1
+plugin: telemetry.yaml
+dependencies: [dependencies/card.yaml]
+fixtures: [fixtures/metrics.json]
+requires: [widgets.v1, components.v1]
