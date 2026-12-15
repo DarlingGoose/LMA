@@ -162,6 +162,19 @@ func (q FollowUpQueueStore) EnsureSchema(ctx context.Context) error {
 		UNIQUE INDEX idx_fu_turn (turn_id),
 		INDEX idx_fu_conv (conversation_id, status, position)
 	)`)
+	if err != nil {
+		return err
+	}
+	_, err = q.DB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS lma_chat_active_turns (
+		conversation_id VARCHAR(64) PRIMARY KEY,
+		turn_id VARCHAR(64) NOT NULL,
+		owner_user_id VARCHAR(64) NOT NULL,
+		owner_peer_url VARCHAR(512) NOT NULL,
+		approval_call_id VARCHAR(128) NOT NULL DEFAULT '',
+		expires_at DATETIME(6) NOT NULL,
+		UNIQUE INDEX idx_chat_active_turn (turn_id),
+		INDEX idx_chat_active_approval (approval_call_id)
+	)`)
 	return err
 }
 
@@ -674,11 +687,21 @@ func (s *Service) HandleActiveTurnStatus(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	s.mu.Unlock()
+	localRunning := false
+	if stream != nil {
+		stream.mu.Lock()
+		localRunning = stream.Running
+		stream.mu.Unlock()
+	}
+	if !localRunning && s.forwardActiveTurnRequest(w, r,
+		s.lookupActiveTurnPeer(r.Context(), "conversation_id", convID)) {
+		return
+	}
 
 	pending, _ := s.FollowUps.List(r.Context(), convID, userID)
 
 	if r.URL.Query().Get("stream") != "1" {
-		running := stream != nil && stream.Running
+		running := localRunning
 		turnID := ""
 		if stream != nil {
 			turnID = stream.TurnID
@@ -707,9 +730,17 @@ func (s *Service) HandleActiveTurnStatus(w http.ResponseWriter, r *http.Request)
 	}
 	snapshot, ch, alive := stream.Subscribe()
 	defer stream.Unsubscribe(ch)
-	for _, ev := range snapshot {
+	writeReplay := func(ev ReplayEvent) {
+		// Approval arguments and decisions belong to the turn owner, even when
+		// another member may watch the shared conversation's live reply.
+		if ev.Event == "tool_approval_required" && userID != stream.UserID {
+			return
+		}
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, ev.Payload)
 		flusher.Flush()
+	}
+	for _, ev := range snapshot {
+		writeReplay(ev)
 	}
 	if !alive || ch == nil {
 		return
@@ -722,8 +753,7 @@ func (s *Service) HandleActiveTurnStatus(w http.ResponseWriter, r *http.Request)
 			if !more {
 				return
 			}
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, ev.Payload)
-			flusher.Flush()
+			writeReplay(ev)
 		}
 	}
 }

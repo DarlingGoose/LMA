@@ -32,6 +32,7 @@ type PluginStoreItem struct {
 	Description    string   `json:"description"`
 	Kind           string   `json:"kind"` // skill | command | mcp
 	Tags           []string `json:"tags"`
+	Capabilities   []string `json:"capabilities,omitempty"`
 	YAMLManifest   string   `json:"yaml_manifest,omitempty"`
 	ManifestSHA256 string   `json:"manifest_sha256,omitempty"`
 	AuthorUsername string   `json:"author_username,omitempty"`
@@ -83,21 +84,21 @@ type PluginDraftToolPreview struct {
 // PluginDraftPayload is emitted via SSE (`plugin_draft`) so the UI can render an
 // interactive Draft Card with validation results, download, and ephemeral testing.
 type PluginDraftPayload struct {
-	Slug            string                   `json:"slug"`
-	Name            string                   `json:"name"`
-	Description     string                   `json:"description"`
-	Kind            string                   `json:"kind"` // skill | command | mcp
-	Tags            []string                 `json:"tags,omitempty"`
-	YAMLManifest    string                   `json:"yaml_manifest"`
-	Verification    plugins.VerifyReport     `json:"verification"`
-	RiskLevel       string                   `json:"risk_level"` // low | medium | high
-	TestMode        string                   `json:"test_mode"`  // ephemeral_skill | sandbox_command | download_only
-	Warnings        []string                 `json:"warnings,omitempty"`
-	Instructions    string                   `json:"instructions,omitempty"`
-	Tools           []PluginDraftToolPreview `json:"tools,omitempty"`
-	ExamplePrompts  []string                 `json:"example_prompts,omitempty"`
-	TestToolName    string                   `json:"test_tool_name,omitempty"`
-	TestArgs        map[string]any           `json:"test_args,omitempty"`
+	Slug           string                   `json:"slug"`
+	Name           string                   `json:"name"`
+	Description    string                   `json:"description"`
+	Kind           string                   `json:"kind"` // skill | command | mcp
+	Tags           []string                 `json:"tags,omitempty"`
+	YAMLManifest   string                   `json:"yaml_manifest"`
+	Verification   plugins.VerifyReport     `json:"verification"`
+	RiskLevel      string                   `json:"risk_level"` // low | medium | high
+	TestMode       string                   `json:"test_mode"`  // ephemeral_skill | sandbox_command | download_only
+	Warnings       []string                 `json:"warnings,omitempty"`
+	Instructions   string                   `json:"instructions,omitempty"`
+	Tools          []PluginDraftToolPreview `json:"tools,omitempty"`
+	ExamplePrompts []string                 `json:"example_prompts,omitempty"`
+	TestToolName   string                   `json:"test_tool_name,omitempty"`
+	TestArgs       map[string]any           `json:"test_args,omitempty"`
 }
 
 // pluginToolEvent is an optional structured SSE event emitted after a plugin tool runs.

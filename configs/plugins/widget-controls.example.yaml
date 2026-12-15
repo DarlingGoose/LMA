@@ -28,11 +28,20 @@ tools:
         type: string
         required: true
         max_length: 100
+  - name: inspect_document
+    description: Read a bounded Canvas document snapshot for demonstration
+    command: python3
+    args: [-c, 'import json,sys; print(json.dumps({"title":sys.argv[1],"language":sys.argv[2],"characters":len(sys.argv[3])}))', '{{title}}', '{{language}}', '{{content}}']
+    read_only: true
+    parameters:
+      title: {type: string, required: true, max_length: 120}
+      language: {type: string, required: true, max_length: 120}
+      content: {type: string, required: true, max_length: 12000}
 widgets:
   - id: controls
     name: Output picker and search
     description: Demonstrates dynamic options and search results
-    revision: 1
+    revision: 2
     sources:
       - id: outputs
         tool: outputs
@@ -49,6 +58,16 @@ widgets:
         arguments:
           query: $state.query
         result_source: results
+      - id: inspect_canvas
+        tool: inspect_document
+        host_button: true
+        label: Inspect Canvas document
+        document_input: true
+        arguments:
+          title: $document.title
+          language: $document.language
+          content: $document.content
+        result_source: document
     root:
       type: column
       children:
@@ -73,3 +92,6 @@ widgets:
           children:
             - type: text
               value: $item.name
+        - type: text
+          label: Canvas document
+          value: $sources.document.title

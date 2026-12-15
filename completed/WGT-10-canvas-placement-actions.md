@@ -1,5 +1,7 @@
 # WGT-10 — Canvas placement and contextual widget actions
 
+**Status: complete (2026-12-15).** See [placement and host action contract](../docs/WIDGET_MANIFESTS.md#canvas-placement-and-host-actions).
+
 ## Goal
 Let a user open an authorized widget in Live Canvas, pin it to the right side panel, or keep it inline in chat. Give each host a consistent action bar driven by validated widget capabilities.
 
@@ -16,3 +18,12 @@ A user can open one chat widget in Canvas, pin another to the right side, and in
 
 ## Dependencies
 WGT-01 through WGT-04; coordinate dashboard placement with WGT-07.
+
+## Completion record
+
+- Chat widgets now have Open in Canvas, Pin right, Return to chat, and dashboard pin controls. Canvas and side widgets can coexist on wide screens; a slideover lets mobile users switch between them. Placement stores only project-scoped instance/conversation references in browser storage and restores them through the authorized instance API. Existing blocks remain valid; new blocks record origin placement and preferred size.
+- Host buttons are explicit widget tool actions with labels, optional confirmation text, and optional bounded Canvas document bindings. The host captures document bytes before confirmation. The API accepts those fields only on declared host actions and invokes tools through normal MCP permissions. Confirmed read-only widget actions now advertise MCP confirmation, so changing the document after approval cannot reuse the token.
+- The direct Canvas sandbox run remains the built-in reference action. The disabled controls fixture adds a harmless `inspect_canvas` host button; it cannot execute a raw host command from browser arguments.
+- `go test ./internal/plugins ./internal/chat ./internal/apiserver -count=1`, `node --experimental-strip-types --test tests/widgets.test.ts`, `npm run typecheck`, `npm run build`, and `node tests/browser/widget-browser.mjs` passed on 2026-12-15. The API fixture checks exact approval arguments, owner isolation, and document bounds; the browser fixture checks the captured document stays unchanged during confirmation and calls only widget endpoints.
+
+Placement layout is local to the current browser and project. A separate account-synced layout store can be added if cross-device placement is needed.

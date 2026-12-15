@@ -110,7 +110,7 @@ widgets:
   - id: player
     name: Cider player
     description: Current song and playback controls
-    revision: 1
+    revision: 2
     view:
       package_id: cider
       entry: player.html
@@ -121,13 +121,25 @@ widgets:
       - id: current
         tool: now_playing
         decoder: json
-        refresh: polling
+        refresh: event
         interval_seconds: 5
+        event:
+          version: 1
+          adapter: socketio
+          path: /socket.io/
+          types: ["API:Playback"]
+          delivery: snapshot
       - id: state
         tool: player_state
         decoder: json
-        refresh: polling
+        refresh: event
         interval_seconds: 5
+        event:
+          version: 1
+          adapter: socketio
+          path: /socket.io/
+          types: ["API:Playback"]
+          delivery: snapshot
     actions:
       - id: previous
         tool: playback

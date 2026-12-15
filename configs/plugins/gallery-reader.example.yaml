@@ -1,0 +1,41 @@
+# Replace the example host, source path, and image origin with your own service.
+# The read-only source returns {"pages":[{"id":"p1","title":"Page 1","image_url":"https://images.example.com/p1.jpg"}]}.
+version: 1
+id: gallery-reader
+name: Image reader example
+description: Native page reader backed by approved images
+kind: http
+enabled: false
+base_url: https://api.example.com
+tools:
+  - name: chapter_pages
+    description: List pages in a chapter
+    method: GET
+    path: /chapters/one/pages
+    read_only: true
+widgets:
+  - id: chapter
+    name: Chapter reader
+    revision: 1
+    sources:
+      - id: pages
+        tool: chapter_pages
+        decoder: json
+        refresh: manual
+    resources:
+      - id: page_image
+        origin: https://images.example.com
+        source: pages
+        path: pages
+        item_key: id
+        url_field: image_url
+        mime_types: [image/jpeg, image/png, image/webp]
+        max_bytes: 4194304
+    root:
+      type: gallery
+      label: Chapter one
+      variant: reader
+      items: $sources.pages.pages
+      item_key: id
+      caption_field: title
+      resource_id: page_image

@@ -149,6 +149,9 @@ func validateHTTPPlugin(p Plugin) error {
 			if spec.Path != "" && !httpPath.MatchString(spec.Path) {
 				return fmt.Errorf("http tool %q has invalid response path", tool.Name)
 			}
+			if spec.CursorPath != "" && !httpPath.MatchString(spec.CursorPath) {
+				return fmt.Errorf("http tool %q has invalid response cursor path", tool.Name)
+			}
 			if spec.Limit < 0 || spec.Limit > 100 {
 				return fmt.Errorf("http tool %q response limit must be 1-100", tool.Name)
 			}
@@ -541,7 +544,15 @@ func projectHTTPResponse(raw []byte, spec HTTPResponseSpec) (map[string]any, err
 			}
 			out = append(out, selected)
 		}
-		return map[string]any{"items": out}, nil
+		result := map[string]any{"items": out}
+		if spec.CursorPath != "" {
+			if cursor, err := httpValueAt(root, spec.CursorPath); err == nil {
+				if next, ok := cursor.(string); ok && len(next) <= 256 {
+					result["next_cursor"] = next
+				}
+			}
+		}
+		return result, nil
 	}
 	selected, err := project(value)
 	if err != nil {

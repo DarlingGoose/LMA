@@ -55,6 +55,50 @@ func TestWidgetResourceOriginAndActionContract(t *testing.T) {
 	}
 }
 
+func TestWidgetHostDocumentActionContract(t *testing.T) {
+	manifest := `
+version: 1
+id: document_fixture
+kind: command
+enabled: true
+tools:
+  - name: inspect
+    command: /bin/echo
+    args: ['{{content}}']
+    read_only: true
+    parameters:
+      content: {type: string, required: true, max_length: 12000}
+widgets:
+  - id: document
+    name: Document
+    revision: 1
+    actions:
+      - id: inspect_canvas
+        tool: inspect
+        host_button: true
+        label: Inspect document
+        document_input: true
+        arguments: {content: '$document.content'}
+    root: {type: text, text: Document}
+`
+	p, err := ParseYAML(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Widgets[0].Actions[0].DocumentInput {
+		t.Fatal("document input lost")
+	}
+	p.Widgets[0].Actions[0].HostButton = false
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("accepted document binding without host button")
+	}
+	p.Widgets[0].Actions[0].HostButton = true
+	p.Widgets[0].Actions[0].Arguments["content"] = "$document.secret"
+	if err := validatePluginWidgets(p); err == nil {
+		t.Fatal("accepted undeclared document field")
+	}
+}
+
 func TestWidgetLocalActionsAndResourcesManifestRoundTrip(t *testing.T) {
 	manifest := `
 version: 1
@@ -101,10 +145,10 @@ widgets:
 		t.Fatal("resource reference lost in catalog round trip")
 	}
 	for _, raw := range []string{"$item.name", "$item.url"} {
-		if err := validateWidgetActionBindings(raw, map[string]bool{"catalog": true}, nil, nil, false); err == nil {
+		if err := validateWidgetActionBindings(raw, map[string]bool{"catalog": true}, nil, nil, false, false); err == nil {
 			t.Errorf("accepted item binding without collection selection: %s", raw)
 		}
-		if err := validateWidgetActionBindings(raw, map[string]bool{"catalog": true}, nil, nil, true); err != nil {
+		if err := validateWidgetActionBindings(raw, map[string]bool{"catalog": true}, nil, nil, true, false); err != nil {
 			t.Errorf("rejected item binding for keyed collection: %v", err)
 		}
 	}

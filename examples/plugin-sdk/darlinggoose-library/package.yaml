@@ -1,0 +1,7 @@
+version: 1
+plugin: darlinggoose-library.yaml
+fixtures:
+  - fixtures/book.json
+  - fixtures/video.json
+  - fixtures/job.json
+requires: [widgets.v1]

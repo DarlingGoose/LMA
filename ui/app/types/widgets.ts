@@ -15,6 +15,7 @@ export interface WidgetNode {
   option_label?: string
   option_value?: string
   item_key?: string
+  caption_field?: string
   page_size?: number
   sort_fields?: string[]
   filter_fields?: string[]
@@ -33,17 +34,21 @@ export interface WidgetNode {
   running?: string
   max_scale?: number
   image_size?: 'small' | 'medium' | 'large' | 'full'
-  variant?: 'default' | 'title' | 'muted'
+  media_version?: 1
+  provider?: 'youtube' | 'file' | 'hls'
+  allow_download?: boolean
+  variant?: 'default' | 'title' | 'muted' | 'reader' | 'carousel' | 'grid'
   children?: WidgetNode[]
 }
 
 export interface WidgetSource {
   id: string
+  internal?: boolean
   tool: string
   arguments?: Record<string, unknown>
   decoder?: 'json' | 'text'
   refresh?: 'manual' | 'polling' | 'event' | 'stream'
-  event?: { version: 1; adapter: 'http_sse'; path: string; types?: string[] }
+  event?: { version: 1; adapter: 'http_sse' | 'websocket_json' | 'socketio' | 'metric_sampler'; path?: string; types?: string[]; delivery?: 'payload' | 'snapshot'; metric?: 'system' | 'gpu'; engine_io?: 3 | 4 }
   interval_seconds?: number
   when?: string
   debounce_ms?: number
@@ -51,6 +56,10 @@ export interface WidgetSource {
 
 export interface WidgetAction {
   id: string
+  host_button?: boolean
+  label?: string
+  confirm_text?: string
+  document_input?: boolean
   kind?: 'tool' | 'refresh' | 'state' | 'navigate' | 'dialog' | 'copy' | 'download' | 'link' | 'auth' | 'send_to_chat'
   tool?: string
   arguments?: Record<string, unknown>
@@ -63,6 +72,7 @@ export interface WidgetAction {
 
 export interface WidgetResource {
   id: string
+  kind?: 'https' | 'connector_file'
   origin: string
   source: string
   path: string
@@ -95,6 +105,8 @@ export interface WidgetDefinition {
 
 export interface WidgetBlock {
   instance_id: string
+  placement?: 'chat' | 'canvas' | 'side_panel' | 'dashboard'
+  preferred_size?: 'compact' | 'normal' | 'wide'
   connector_id: string
   plugin_id: string
   widget_id: string
@@ -115,6 +127,7 @@ export interface WidgetContext {
   status?: Record<string, string>
   errors?: Record<string, string>
   resourceLoader?: (id: string, itemId?: string) => Promise<{ url: string; mime: string }>
+  videoStreamUrl?: (id: string, itemId?: string) => string
   now?: number
 }
 

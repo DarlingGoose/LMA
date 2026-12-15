@@ -35,7 +35,7 @@ export function useNamedWidgetDashboards() {
   }
   async function pin(block: WidgetBlock, projectId: string, destinationId: string) {
     const target = await get(projectId, destinationId)
-    const copy: WidgetBlock = { ...block, instance_id: crypto.randomUUID(), snapshot: undefined }
+    const copy: WidgetBlock = { ...block, instance_id: crypto.randomUUID(), placement: 'dashboard', preferred_size: 'normal', snapshot: undefined }
     await save({ ...target, widgets: [...target.widgets, { block: copy, size: 'normal' }] })
   }
   return { items, listProject, list, create, get, save, remove, pin }

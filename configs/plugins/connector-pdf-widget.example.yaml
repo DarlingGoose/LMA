@@ -1,0 +1,35 @@
+version: 1
+id: connector-pdf
+name: Connector PDF viewer
+description: Example PDF viewer for a file on the connected machine
+kind: command
+enabled: false
+tools:
+  - name: document_ref
+    description: Return a connector-relative PDF path for the resource proxy
+    command: python3
+    args: [-c, 'import json; print(json.dumps({"path":"docs/manual.pdf"}))']
+    read_only: true
+widgets:
+  - id: manual
+    name: Manual
+    revision: 1
+    sources:
+      - id: private_ref
+        tool: document_ref
+        decoder: json
+        refresh: manual
+        internal: true
+    resources:
+      - id: manual_pdf
+        kind: connector_file
+        source: private_ref
+        path: path
+        mime_types: [application/pdf]
+        max_bytes: 8388608
+    root:
+      type: pdf
+      media_version: 1
+      resource_id: manual_pdf
+      label: Manual
+      allow_download: true

@@ -14,6 +14,8 @@ const props = defineProps<{
   mode?: 'live' | 'snapshot'
   size?: 'compact' | 'normal' | 'wide'
   snapshot?: Record<string, { data: unknown; timestamp: string }>
+  canvasDocument?: { content: string; language: string; title: string } | null
+  hostActionsOnly?: boolean
 }>()
 const api = useApi()
 const root = ref<HTMLElement | null>(null)
@@ -33,6 +35,8 @@ const actionError = ref('')
 const actionNotice = ref('')
 const dialogText = ref('')
 const dialogRef = ref<HTMLDialogElement | null>(null)
+const hostConfirmRef = ref<HTMLDialogElement | null>(null)
+const pendingHostAction = ref<{ id: string; label: string; text: string; document?: { content: string; language: string; title: string } } | null>(null)
 const instanceVersion = ref(0)
 let persistedState = '{}'
 let applyingRemote = false
@@ -57,7 +61,7 @@ const params = computed(() => {
   const defaults = Object.fromEntries(Object.entries(props.definition.parameters ?? {}).map(([name, spec]) => [name, spec.default ?? '']))
   return { ...defaults, ...(props.parameters ?? {}) }
 })
-const context = computed<WidgetContext>(() => ({ sources: data, state, params: params.value, status: sourceStatus, errors: sourceErrors, updated: lastUpdated, now: now.value, resourceLoader: loadResource }))
+const context = computed<WidgetContext>(() => ({ sources: data, state, params: params.value, status: sourceStatus, errors: sourceErrors, updated: lastUpdated, now: now.value, resourceLoader: loadResource, videoStreamUrl }))
 const releases = new Map<string, () => void>()
 const inFlight = new Set<string>()
 const controllers = new Map<string, AbortController>()
@@ -128,6 +132,16 @@ async function loadResource(id: string, itemId?: string): Promise<{ url: string;
   if (!mime || blob.size > 8 * 1024 * 1024) throw new Error('Resource is invalid or too large')
   return { url: URL.createObjectURL(blob), mime }
 }
+function videoStreamUrl(id: string, itemId?: string): string {
+  const resource = props.definition.resources?.find(resource => resource.id === id)
+  if (!resource || !resource.mime_types?.length || typeof window === 'undefined') return ''
+  const hls = resource.mime_types.every(mime => mime === 'application/vnd.apple.mpegurl' || mime === 'application/x-mpegurl')
+  if (!hls && resource.mime_types.some(mime => !mime.startsWith('video/'))) return ''
+  const url = new URL(api.resolveUrl(`${widgetPath.value}/resources/${encodeURIComponent(id)}/${hls ? 'hls' : 'stream'}`), window.location.origin)
+  url.searchParams.set('revision', String(props.definition.revision))
+  if (itemId) url.searchParams.set('item_id', itemId)
+  return url.toString()
+}
 function acceptEnvelope(source: WidgetSource, envelope: WidgetEnvelope) {
   if (!active) return
   const previous = JSON.stringify(data[source.id])
@@ -181,6 +195,7 @@ async function readArtifactPage(sourceId: string) {
 }
 async function refreshAll() {
   if (props.snapshot || props.mode === 'snapshot') return
+  actionError.value = ''
   try {
     if (props.instanceId) {
       await persistState()
@@ -191,7 +206,7 @@ async function refreshAll() {
         return
       }
     }
-    await Promise.all((props.definition.sources ?? []).map(source => refreshSource(source, true)))
+    await Promise.all((props.definition.sources ?? []).filter(source => !source.internal).map(source => refreshSource(source, true)))
   } catch (error) { actionError.value = widgetErrorMessage(error) }
 }
 function stopPolling() { for (const release of releases.values()) release(); releases.clear() }
@@ -199,7 +214,7 @@ function startPolling(source: WidgetSource) {
   if (!active || !visible.value || document.hidden || releases.has(source.id) || props.mode === 'snapshot') return
   const path = `${widgetPath.value}/sources/${encodeURIComponent(source.id)}/subscriptions`
   const body = { ...widgetRequest.value, state: { ...state } }
-  releases.set(source.id, acquireWidgetSubscription(JSON.stringify([path, body]), api.request, path, body, source.interval_seconds || 2, envelope => acceptEnvelope(source, { ...envelope, error: envelope.error ? widgetErrorMessage({ message: envelope.error }) : undefined })))
+  releases.set(source.id, acquireWidgetSubscription(JSON.stringify([path, body]), api.request, api.resolveUrl(path), body, source.interval_seconds || 2, envelope => acceptEnvelope(source, { ...envelope, error: envelope.error ? widgetErrorMessage({ message: envelope.error }) : undefined })))
 }
 function onDocumentVisibility() {
   if (props.snapshot) return
@@ -214,7 +229,7 @@ function sourceReferences(source: WidgetSource, id: string): boolean {
   return bindings.includes(`$sources.${id}.`) || bindings.includes(`"$sources.${id}"`)
 }
 function reactiveSources(): WidgetSource[] {
-  const sources = props.definition.sources ?? []
+  const sources = (props.definition.sources ?? []).filter(source => !source.internal)
   const marked = new Set<string>()
   let changed = true
   while (changed) {
@@ -242,7 +257,26 @@ watch(state, () => {
   if (pollRebind) clearTimeout(pollRebind)
   pollRebind = setTimeout(() => { pollRebind = null; stopPolling(); for (const source of props.definition.sources ?? []) if (['polling', 'event', 'stream'].includes(source.refresh || '')) startPolling(source) }, 350)
 }, { deep: true })
-async function invoke(actionId: string, eventValue?: unknown, item?: unknown) {
+function requestHostAction(actionId: string) {
+  const action = props.definition.actions?.find(item => item.id === actionId && item.host_button)
+  if (!action || busy.value) return
+  const documentSnapshot = action.document_input && props.canvasDocument ? { ...props.canvasDocument } : undefined
+  if (action.document_input && (!documentSnapshot || documentSnapshot.content.length > 12000)) {
+    actionError.value = 'Open a Canvas document of at most 12 KB to use this action.'
+    return
+  }
+  if (action.confirm) {
+    pendingHostAction.value = { id: action.id, label: action.label || action.id, text: action.confirm_text || `Run ${action.label || action.id}?`, document: documentSnapshot }
+    void nextTick(() => hostConfirmRef.value?.showModal())
+  } else void invoke(action.id, undefined, undefined, documentSnapshot)
+}
+function confirmHostAction() {
+  const pending = pendingHostAction.value
+  pendingHostAction.value = null
+  hostConfirmRef.value?.close()
+  if (pending) void invoke(pending.id, undefined, undefined, pending.document)
+}
+async function invoke(actionId: string, eventValue?: unknown, item?: unknown, documentSnapshot?: { content: string; language: string; title: string }) {
   if (props.mode === 'snapshot' || props.snapshot) { actionError.value = 'Saved snapshots are read-only.'; return }
   const action = props.definition.actions?.find(item => item.id === actionId)
   if (!action || busy.value) return
@@ -256,8 +290,8 @@ async function invoke(actionId: string, eventValue?: unknown, item?: unknown) {
       const value = typeof resolved === 'string' ? resolved.slice(0, 2000) : String(resolved ?? '')
       switch (action.kind) {
         case 'refresh': {
-          const ids = action.refresh_sources?.length ? action.refresh_sources : (props.definition.sources ?? []).map(source => source.id)
-          if (props.instanceId && ids.length === (props.definition.sources ?? []).length) await refreshAll()
+          const ids = action.refresh_sources?.length ? action.refresh_sources : (props.definition.sources ?? []).filter(source => !source.internal).map(source => source.id)
+          if (props.instanceId && ids.length === (props.definition.sources ?? []).filter(source => !source.internal).length) await refreshAll()
           else await Promise.all(ids.map(id => { const source = props.definition.sources?.find(source => source.id === id); return source ? refreshSource(source, true) : Promise.resolve() }))
           break
         }
@@ -287,19 +321,19 @@ async function invoke(actionId: string, eventValue?: unknown, item?: unknown) {
     }
     let approvalId: string | undefined
     if (action.confirm) {
-      const approval = await api.request<{ approval_id: string }>(`${widgetPath.value}/actions/${encodeURIComponent(actionId)}/approve`, { method: 'POST', body: { ...widgetRequest.value, state, event: eventValue } })
+      const approval = await api.request<{ approval_id: string }>(`${widgetPath.value}/actions/${encodeURIComponent(actionId)}/approve`, { method: 'POST', body: { ...widgetRequest.value, state, event: eventValue, document: documentSnapshot } })
       approvalId = approval.approval_id
     }
     let reply: ToolCallResponse
     if (props.instanceId && instanceVersion.value) {
-      const instanceReply = await api.request<{ state_version: number; result: ToolCallResponse }>(`${instancePath.value}/actions/${encodeURIComponent(actionId)}`, { method: 'POST', body: { expected_version: instanceVersion.value, idempotency_key: crypto.randomUUID(), event: eventValue, approval_id: approvalId } })
+      const instanceReply = await api.request<{ state_version: number; result: ToolCallResponse }>(`${instancePath.value}/actions/${encodeURIComponent(actionId)}`, { method: 'POST', body: { expected_version: instanceVersion.value, idempotency_key: crypto.randomUUID(), event: eventValue, document: documentSnapshot, approval_id: approvalId } })
       instanceVersion.value = instanceReply.state_version
       reply = instanceReply.result
-    } else reply = await api.request<ToolCallResponse>(`${widgetPath.value}/actions/${encodeURIComponent(actionId)}/invoke`, { method: 'POST', body: { ...widgetRequest.value, state, event: eventValue, approval_id: approvalId } })
+    } else reply = await api.request<ToolCallResponse>(`${widgetPath.value}/actions/${encodeURIComponent(actionId)}/invoke`, { method: 'POST', body: { ...widgetRequest.value, state, event: eventValue, document: documentSnapshot, approval_id: approvalId } })
     if (reply.result?.isError) throw new Error(reply.result.content?.[0]?.text || 'Tool returned an error')
     if (props.snapshot) { actionNotice.value = 'Action completed. Saved snapshot is unchanged.'; return }
     if (action.result_source) { data[action.result_source] = decodeResult(reply); lastUpdated[action.result_source] = new Date().toISOString() }
-    const refreshIds = action.refresh_sources?.length ? action.refresh_sources : (props.definition.sources ?? []).map(source => source.id)
+    const refreshIds = action.refresh_sources?.length ? action.refresh_sources : (props.definition.sources ?? []).filter(source => !source.internal).map(source => source.id)
     await Promise.all(refreshIds.map(id => {
       const source = props.definition.sources?.find(item => item.id === id)
       return source ? refreshSource(source) : Promise.resolve()
@@ -321,7 +355,7 @@ onMounted(() => {
   observer = new IntersectionObserver(entries => {
     const wasVisible = visible.value
     visible.value = Boolean(entries[0]?.isIntersecting)
-    if (visible.value && !wasVisible) for (const source of props.definition.sources ?? []) {
+    if (visible.value && !wasVisible && !props.hostActionsOnly) for (const source of props.definition.sources ?? []) {
       if (props.snapshot) continue
       if (['polling', 'event', 'stream'].includes(source.refresh || '') && props.mode !== 'snapshot') startPolling(source)
       else void refreshSource(source)
@@ -334,23 +368,27 @@ onUnmounted(() => { active = false; if (persistTimer) clearTimeout(persistTimer)
 </script>
 
 <template>
-  <section ref="root" class="lma-panel p-4 space-y-3 min-w-0" :class="size === 'compact' ? 'max-w-sm' : size === 'wide' ? 'w-full' : 'max-w-2xl'" :aria-label="definition.name">
-    <div class="flex items-start justify-between gap-3">
+  <section ref="root" class="lma-panel p-4 space-y-3 min-w-0" :class="size === 'compact' ? 'max-w-sm' : size === 'wide' ? 'w-full' : 'max-w-2xl'" :aria-label="hostActionsOnly ? `${definition.name} actions` : definition.name">
+    <div v-if="!hostActionsOnly" class="flex items-start justify-between gap-3">
       <div><h2 class="font-semibold text-highlighted">{{ definition.name }}</h2><p v-if="definition.description" class="text-sm text-muted">{{ definition.description }}</p></div>
       <button v-if="!snapshot && mode !== 'snapshot'" type="button" class="text-xs text-muted hover:text-highlighted" @click="refreshAll">Refresh</button>
     </div>
-    <WidgetsWidgetNode :node="definition.root" :context="context" :busy="busy || mode === 'snapshot' || !!snapshot" @action="invoke" @input="(id, value) => { state[id] = value }" />
+    <WidgetsWidgetNode v-if="!hostActionsOnly" :node="definition.root" :context="context" :busy="busy || mode === 'snapshot' || !!snapshot" @action="invoke" @input="(id, value) => { state[id] = value }" />
+    <div v-if="definition.actions?.some(action => action.host_button)" class="flex flex-wrap gap-2 border-t border-default pt-2" aria-label="Widget actions">
+      <button v-for="action in definition.actions.filter(item => item.host_button)" :key="action.id" type="button" class="rounded border border-default px-2 py-1 text-xs hover:bg-elevated disabled:opacity-50" :disabled="busy || mode === 'snapshot' || !!snapshot || !!action.document_input && !canvasDocument" @click="requestHostAction(action.id)">{{ action.label || action.id }}</button>
+    </div>
     <p v-if="busy" role="status" class="text-xs text-muted">Working…</p>
     <p v-if="actionNotice" role="status" class="text-xs text-muted">{{ actionNotice }}</p>
     <p v-if="actionError" role="alert" class="text-sm text-error">{{ actionError }}</p>
     <dialog ref="dialogRef" class="max-w-lg rounded-xl border border-default bg-default p-4 text-highlighted shadow-xl"><p class="whitespace-pre-wrap break-words">{{ dialogText }}</p><form method="dialog" class="mt-4 text-right"><button type="submit" class="rounded border border-default px-3 py-1.5">Close</button></form></dialog>
-    <div v-for="(status, id) in sourceStatus" :key="id" role="status" class="text-xs" :class="status === 'permission_denied' || status === 'error' ? 'text-error' : 'text-muted'">{{ id }}: {{ status.replaceAll('_', ' ') }}<template v-if="sourceErrors[id]"> — {{ sourceErrors[id] }}</template></div>
-    <div v-for="(artifact, id) in sourceArtifacts" :key="`artifact-${id}`" class="text-xs space-y-1">
+    <dialog ref="hostConfirmRef" class="max-w-lg rounded-xl border border-default bg-default p-4 text-highlighted shadow-xl" @close="pendingHostAction = null"><h3 class="font-semibold">{{ pendingHostAction?.label }}</h3><p class="mt-2 text-sm">{{ pendingHostAction?.text }}</p><p v-if="pendingHostAction?.document" class="mt-2 text-xs text-muted">Document snapshot: {{ pendingHostAction.document.title }} ({{ pendingHostAction.document.content.length }} characters)</p><div class="mt-4 flex justify-end gap-2"><button type="button" class="rounded border border-default px-3 py-1.5" @click="hostConfirmRef?.close()">Cancel</button><button type="button" class="rounded bg-primary px-3 py-1.5 text-inverted" @click="confirmHostAction">Confirm</button></div></dialog>
+    <div v-for="(status, id) in hostActionsOnly ? {} : sourceStatus" :key="id" role="status" class="text-xs" :class="status === 'permission_denied' || status === 'error' ? 'text-error' : 'text-muted'">{{ id }}: {{ status.replaceAll('_', ' ') }}<template v-if="sourceErrors[id]"> — {{ sourceErrors[id] }}</template></div>
+    <div v-for="(artifact, id) in hostActionsOnly ? {} : sourceArtifacts" :key="`artifact-${id}`" class="text-xs space-y-1">
       <p>Showing a preview of {{ id }} ({{ artifact.total_bytes.toLocaleString() }} bytes).</p>
       <button type="button" class="text-primary underline" @click="readArtifactPage(id)">{{ artifactPages[id]?.has_more ? 'Next result page' : artifactPages[id] ? 'Read from start' : 'Inspect stored result' }}</button>
       <pre v-if="artifactPages[id]" class="max-h-64 overflow-auto whitespace-pre-wrap break-all">{{ artifactPages[id].content }}</pre>
       <p v-if="artifactErrors[id]" role="alert" class="text-error">{{ artifactErrors[id] }}</p>
     </div>
-    <p v-if="Object.keys(lastUpdated).length" class="text-xs text-muted">Updated {{ new Date(Object.values(lastUpdated).sort().at(-1) || '').toLocaleTimeString() }}</p>
+    <p v-if="!hostActionsOnly && Object.keys(lastUpdated).length" class="text-xs text-muted">Updated {{ new Date(Object.values(lastUpdated).sort().at(-1) || '').toLocaleTimeString() }}</p>
   </section>
 </template>

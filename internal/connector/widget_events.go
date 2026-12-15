@@ -10,11 +10,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/tunnel"
+	"github.com/DarlingGoose/lma/internal/widgetdata"
+	"github.com/gorilla/websocket"
 	"github.com/hashicorp/yamux"
 )
 
@@ -44,7 +47,7 @@ func (a *Agent) handleWidgetEventStream(ctx context.Context, stream *yamux.Strea
 	}
 	var plugin *plugins.Plugin
 	for _, candidate := range plugins.LoadDir(a.cfg.PluginsDir, nil).Plugins {
-		if candidate.ID == req.PluginID && candidate.Enabled && candidate.Kind == "http" {
+		if candidate.ID == req.PluginID && candidate.Enabled && (candidate.Kind == "http" || candidate.Kind == "command") {
 			copy := candidate
 			plugin = &copy
 			break
@@ -66,7 +69,26 @@ func (a *Agent) handleWidgetEventStream(ctx context.Context, stream *yamux.Strea
 			}
 		}
 	}
-	if source == nil || (source.Refresh != "event" && source.Refresh != "stream") || source.Event == nil || source.Event.Adapter != "http_sse" {
+	if source == nil || (source.Refresh != "event" && source.Refresh != "stream") || source.Event == nil {
+		fail(tunnel.ErrCodeNotFound, "event source unavailable")
+		return
+	}
+	writeHeader := func() error {
+		return tunnel.WriteStreamHeader(stream, tunnel.StreamWidgetEvent, tunnel.StreamEnvelope{RequestID: env.RequestID, ConnectorGeneration: gen, StatusCode: http.StatusOK, Service: "widget_event", ContentType: "application/x-ndjson"})
+	}
+	runCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if source.Event.Adapter == "metric_sampler" {
+		if err := writeHeader(); err != nil {
+			return
+		}
+		_ = streamWidgetMetrics(runCtx, source.Event.Metric, time.Duration(source.IntervalSeconds)*time.Second, func(frame widgetEventFrame) error {
+			encoded, _ := json.Marshal(frame)
+			return tunnel.WriteChunk(stream, encoded)
+		})
+		return
+	}
+	if plugin.Kind != "http" {
 		fail(tunnel.ErrCodeNotFound, "event source unavailable")
 		return
 	}
@@ -75,21 +97,14 @@ func (a *Agent) handleWidgetEventStream(ctx context.Context, stream *yamux.Strea
 		fail(tunnel.ErrCodeForbidden, "event endpoint unavailable")
 		return
 	}
-	endpoint, err := url.Parse(base.String() + source.Event.Path)
+	endpoint, err := base.Parse(source.Event.Path)
 	if err != nil || endpoint.Scheme != base.Scheme || endpoint.Host != base.Host {
 		fail(tunnel.ErrCodeForbidden, "event endpoint unavailable")
 		return
 	}
 	// Reopen periodically so manifest changes and local credential revocation
 	// take effect even when the upstream emits no events.
-	runCtx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	request, err := http.NewRequestWithContext(runCtx, http.MethodGet, endpoint.String(), nil)
-	if err != nil {
-		fail(tunnel.ErrCodeUpstreamError, "event endpoint unavailable")
-		return
-	}
-	request.Header.Set("Accept", "text/event-stream")
+	headers := http.Header{}
 	secrets := []string{}
 	for name, raw := range plugin.Headers {
 		if strings.Contains(raw, "${") {
@@ -107,7 +122,7 @@ func (a *Agent) handleWidgetEventStream(ctx context.Context, stream *yamux.Strea
 			fail(tunnel.ErrCodeForbidden, "invalid event header")
 			return
 		}
-		request.Header.Set(name, raw)
+		headers.Set(name, raw)
 	}
 	if plugin.Auth != nil && plugin.Auth.Type == "local_ref" {
 		secret := os.Getenv(plugin.Auth.LocalRef)
@@ -116,14 +131,67 @@ func (a *Agent) handleWidgetEventStream(ctx context.Context, stream *yamux.Strea
 			return
 		}
 		if plugin.Auth.Inject == "header" {
-			request.Header.Set(plugin.Auth.Header, secret)
+			headers.Set(plugin.Auth.Header, secret)
 		} else {
-			request.Header.Set("Authorization", "Bearer "+secret)
+			headers.Set("Authorization", "Bearer "+secret)
 		}
 		if len(secret) >= 4 {
 			secrets = append(secrets, secret)
 		}
 	}
+	forward := func(frame widgetEventFrame) error {
+		encoded, _ := json.Marshal(frame)
+		for _, secret := range secrets {
+			if bytes.Contains(encoded, []byte(secret)) {
+				return errors.New("event contains credential")
+			}
+		}
+		return tunnel.WriteChunk(stream, encoded)
+	}
+	if source.Event.Adapter == "websocket_json" || source.Event.Adapter == "socketio" {
+		wsURL := *endpoint
+		if wsURL.Scheme == "https" {
+			wsURL.Scheme = "wss"
+		} else {
+			wsURL.Scheme = "ws"
+		}
+		if source.Event.Adapter == "socketio" {
+			version := source.Event.EngineIO
+			if version == 0 {
+				version = 4
+			}
+			query := wsURL.Query()
+			query.Set("EIO", strconv.Itoa(version))
+			query.Set("transport", "websocket")
+			wsURL.RawQuery = query.Encode()
+		}
+		dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+		conn, response, err := dialer.DialContext(runCtx, wsURL.String(), headers)
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+		if err != nil {
+			fail(tunnel.ErrCodeUpstreamError, "event websocket unavailable")
+			return
+		}
+		defer conn.Close()
+		if err := writeHeader(); err != nil {
+			return
+		}
+		_ = readWidgetWebSocket(runCtx, conn, source.Event.Adapter, source.Event.Types, forward)
+		return
+	}
+	if source.Event.Adapter != "http_sse" {
+		fail(tunnel.ErrCodeNotFound, "event adapter unavailable")
+		return
+	}
+	request, err := http.NewRequestWithContext(runCtx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		fail(tunnel.ErrCodeUpstreamError, "event endpoint unavailable")
+		return
+	}
+	request.Header = headers
+	request.Header.Set("Accept", "text/event-stream")
 	client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 10 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(request)
 	if err != nil {
@@ -135,18 +203,10 @@ func (a *Agent) handleWidgetEventStream(ctx context.Context, stream *yamux.Strea
 		fail(tunnel.ErrCodeUpstreamError, "event endpoint returned an invalid response")
 		return
 	}
-	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamWidgetEvent, tunnel.StreamEnvelope{RequestID: env.RequestID, ConnectorGeneration: gen, StatusCode: http.StatusOK, Service: "widget_event", ContentType: "application/x-ndjson"}); err != nil {
+	if err := writeHeader(); err != nil {
 		return
 	}
-	_ = readWidgetSSE(runCtx, response.Body, source.Event.Types, func(frame widgetEventFrame) error {
-		for _, secret := range secrets {
-			if bytes.Contains(frame.Data, []byte(secret)) {
-				return errors.New("event contains credential")
-			}
-		}
-		encoded, _ := json.Marshal(frame)
-		return tunnel.WriteChunk(stream, encoded)
-	})
+	_ = readWidgetSSE(runCtx, response.Body, source.Event.Types, forward)
 }
 
 func readWidgetSSE(ctx context.Context, input io.Reader, types []string, emit func(widgetEventFrame) error) error {
@@ -202,6 +262,101 @@ func readWidgetSSE(ctx context.Context, input io.Reader, types []string, emit fu
 		}
 		if errors.Is(err, io.EOF) {
 			return nil
+		}
+	}
+}
+
+// readWidgetWebSocket accepts only bounded JSON messages or Socket.IO event
+// packets. Socket.IO control packets are handled locally and never reach LMA.
+func readWidgetWebSocket(ctx context.Context, conn *websocket.Conn, adapter string, types []string, emit func(widgetEventFrame) error) error {
+	allowed := map[string]bool{}
+	for _, name := range types {
+		allowed[name] = true
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stop:
+		}
+	}()
+	conn.SetReadLimit(20 << 10)
+	for {
+		if err := conn.SetReadDeadline(time.Now().Add(65 * time.Second)); err != nil {
+			return err
+		}
+		kind, raw, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		if kind != websocket.TextMessage || len(raw) > 20<<10 {
+			return errors.New("invalid websocket event")
+		}
+		var frame widgetEventFrame
+		if adapter == "socketio" {
+			message := string(raw)
+			switch {
+			case strings.HasPrefix(message, "0"):
+				if err := conn.WriteMessage(websocket.TextMessage, []byte("40")); err != nil {
+					return err
+				}
+				continue
+			case message == "2":
+				if err := conn.WriteMessage(websocket.TextMessage, []byte("3")); err != nil {
+					return err
+				}
+				continue
+			case strings.HasPrefix(message, "40") || message == "3":
+				continue
+			case strings.HasPrefix(message, "42"):
+				var parts []json.RawMessage
+				if json.Unmarshal(raw[2:], &parts) != nil || len(parts) < 2 || json.Unmarshal(parts[0], &frame.Type) != nil {
+					return errors.New("invalid Socket.IO event")
+				}
+				frame.Data = parts[1]
+			default:
+				continue
+			}
+		} else if json.Unmarshal(raw, &frame) != nil {
+			return errors.New("invalid websocket JSON event")
+		}
+		if len(frame.Type) > 64 || len(frame.ID) > 128 || len(frame.Data) == 0 || len(frame.Data) > 16<<10 || !json.Valid(frame.Data) {
+			return errors.New("invalid websocket event")
+		}
+		if len(allowed) > 0 && !allowed[frame.Type] {
+			continue
+		}
+		if err := emit(frame); err != nil {
+			return err
+		}
+	}
+}
+
+func streamWidgetMetrics(ctx context.Context, kind string, interval time.Duration, emit func(widgetEventFrame) error) error {
+	if (kind != "system" && kind != "gpu") || interval < 2*time.Second || interval > time.Hour {
+		return errors.New("invalid metric sampler")
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var id uint64
+	for {
+		data, err := widgetdata.Collect(ctx, kind)
+		if err != nil {
+			return err
+		}
+		if len(data) > 16<<10 {
+			return errors.New("metric sample exceeds limit")
+		}
+		id++
+		if err := emit(widgetEventFrame{ID: strconv.FormatUint(id, 10), Type: kind, Data: data}); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
 		}
 	}
 }

@@ -223,15 +223,17 @@ type Message struct {
 
 // WidgetBlock is a server-created display reference. Live samples are never stored.
 type WidgetBlock struct {
-	InstanceID  string                          `json:"instance_id"`
-	ConnectorID string                          `json:"connector_id"`
-	PluginID    string                          `json:"plugin_id"`
-	WidgetID    string                          `json:"widget_id"`
-	Revision    int                             `json:"revision"`
-	Parameters  map[string]any                  `json:"parameters,omitempty"`
-	Mode        string                          `json:"mode"`
-	Label       string                          `json:"label"`
-	Snapshot    map[string]WidgetSourceSnapshot `json:"snapshot,omitempty"`
+	InstanceID    string                          `json:"instance_id"`
+	Placement     string                          `json:"placement,omitempty"`
+	PreferredSize string                          `json:"preferred_size,omitempty"`
+	ConnectorID   string                          `json:"connector_id"`
+	PluginID      string                          `json:"plugin_id"`
+	WidgetID      string                          `json:"widget_id"`
+	Revision      int                             `json:"revision"`
+	Parameters    map[string]any                  `json:"parameters,omitempty"`
+	Mode          string                          `json:"mode"`
+	Label         string                          `json:"label"`
+	Snapshot      map[string]WidgetSourceSnapshot `json:"snapshot,omitempty"`
 }
 
 type WidgetSourceSnapshot struct {

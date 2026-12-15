@@ -27,6 +27,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 )
 
 func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
@@ -50,6 +51,8 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 			{Name: "choose", Description: "Choose one", Command: "/bin/echo", Args: []string{"{{output}}"}, Parameters: map[string]plugins.ParamSpec{"output": {Type: "string", Required: true, Enum: []string{"one"}}}},
 			{Name: "inspect", Description: "Inspect one", Command: "/bin/echo", Args: []string{"{{item_id}}", "{{item_name}}"}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"item_id": {Type: "string", Required: true}, "item_name": {Type: "string", Required: true}}},
 			{Name: "resource_catalog", Description: "Read resource catalog", Command: "/bin/cat", Args: []string{resourceCatalog}, ReadOnly: true},
+			{Name: "private_pdf_ref", Description: "Read a private file reference", Command: "/bin/echo", Args: []string{`{"path":"docs/private.pdf"}`}, ReadOnly: true},
+			{Name: "document_info", Description: "Inspect a bounded document", Command: "/bin/echo", Args: []string{"{{content}}"}, ReadOnly: true, Parameters: map[string]plugins.ParamSpec{"content": {Type: "string", Required: true, MaxLength: 100}}},
 		},
 		Widgets: []plugins.WidgetDefinition{{
 			ID: "picker", Name: "Picker", Revision: 1,
@@ -78,14 +81,50 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 				{ID: "download", Kind: "download", Target: "cover", Value: "$item.id"},
 			},
 			Root: plugins.WidgetNode{Type: "list", Items: "$sources.catalog.items", ItemKey: "id", ActionID: "open", Children: []plugins.WidgetNode{{Type: "image", ResourceID: "cover", Value: "$item.id"}}},
+		}, {
+			ID: "private-pdf", Name: "Private PDF", Revision: 1,
+			Sources:   []plugins.WidgetSource{{ID: "reference", Tool: "private_pdf_ref", Decoder: "json", Internal: true}},
+			Resources: []plugins.WidgetResource{{ID: "pdf", Kind: "connector_file", Source: "reference", Path: "path", MIMETypes: []string{"application/pdf"}, MaxBytes: 1 << 20}},
+			Root:      plugins.WidgetNode{Type: "pdf", MediaVersion: 1, ResourceID: "pdf"},
+		}, {
+			ID: "document", Name: "Document", Revision: 1,
+			Actions: []plugins.WidgetAction{{ID: "inspect_canvas", Tool: "document_info", HostButton: true, Label: "Inspect Canvas", DocumentInput: true, Confirm: true, ConfirmText: "Inspect this document?", Arguments: map[string]any{"content": "$document.content"}}},
+			Root:    plugins.WidgetNode{Type: "text", Text: "Document action"},
 		}},
 	}
 	var upstreamEvents atomic.Int64
+	var socketEvents atomic.Int64
+	var sampleReads atomic.Int64
+	upgrader := websocket.Upgrader{}
 	largeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/sample" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"value":1}`))
+			_, _ = fmt.Fprintf(w, `{"value":%d}`, sampleReads.Add(1))
 			return
+		}
+		if r.URL.Path == "/socket.io/" {
+			if r.URL.Query().Get("EIO") != "4" || r.URL.Query().Get("transport") != "websocket" {
+				http.Error(w, "bad Socket.IO request", http.StatusBadRequest)
+				return
+			}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`0{"sid":"fixture","pingInterval":25000,"pingTimeout":20000}`))
+			_, connect, err := conn.ReadMessage()
+			if err != nil || string(connect) != "40" {
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`40`))
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`42["API:Playback",{"type":"playerStatus.playbackTimeDidChange"}]`))
+			socketEvents.Add(1)
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
 		}
 		if r.URL.Path == "/events" {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -108,6 +147,9 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 			Root:    plugins.WidgetNode{Type: "list", Items: "$sources.items.items", Children: []plugins.WidgetNode{{Type: "text", Value: "$item.name"}}},
 		}, {ID: "live", Name: "Live", Revision: 1,
 			Sources: []plugins.WidgetSource{{ID: "sample", Tool: "sample", Decoder: "json", Refresh: "event", IntervalSeconds: 2, Event: &plugins.WidgetEvent{Version: 1, Adapter: "http_sse", Path: "/events", Types: []string{"sample"}}, OutputSchema: map[string]any{"type": "object", "required": []string{"value"}, "properties": map[string]any{"value": map[string]any{"type": "number"}}}}},
+			Root:    plugins.WidgetNode{Type: "statistic", Value: "$sources.sample.value"},
+		}, {ID: "socket", Name: "Socket live", Revision: 1,
+			Sources: []plugins.WidgetSource{{ID: "sample", Tool: "sample", Decoder: "json", Refresh: "event", IntervalSeconds: 2, Event: &plugins.WidgetEvent{Version: 1, Adapter: "socketio", Path: "/socket.io/", Types: []string{"API:Playback"}, Delivery: "snapshot"}}},
 			Root:    plugins.WidgetNode{Type: "statistic", Value: "$sources.sample.value"},
 		}},
 	}
@@ -196,6 +238,11 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	if status != http.StatusOK || !bytes.Contains(body, []byte(`"id":"one"`)) {
 		t.Fatalf("snapshot: %d %s", status, body)
 	}
+	privateBase := "/v1/widgets/" + connectorID + "/widget-fixture/private-pdf"
+	status, body = request(http.MethodPost, privateBase+"/sources/reference/snapshot", cookies, widgetReq)
+	if status != http.StatusNotFound || bytes.Contains(body, []byte("docs/private.pdf")) {
+		t.Fatalf("private file source leaked: %d %s", status, body)
+	}
 	eventBase := "/v1/widgets/" + connectorID + "/large-fixture/live"
 	status, body = request(http.MethodPost, eventBase+"/sources/sample/subscriptions", cookies, map[string]any{"revision": 1})
 	var eventSubscription struct {
@@ -218,6 +265,26 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, _ = request(http.MethodDelete, "/v1/widgets/subscriptions/"+eventSubscription.ID, cookies, nil)
 	if status != http.StatusNoContent {
 		t.Fatalf("event cancellation status = %d", status)
+	}
+	socketBaseline := sampleReads.Load()
+	socketBase := "/v1/widgets/" + connectorID + "/large-fixture/socket"
+	status, body = request(http.MethodPost, socketBase+"/sources/sample/subscriptions", cookies, map[string]any{"revision": 1})
+	var socketSubscription struct {
+		ID string `json:"subscription_id"`
+	}
+	if status != http.StatusCreated || json.Unmarshal(body, &socketSubscription) != nil || socketSubscription.ID == "" {
+		t.Fatalf("Socket.IO subscribe: %d %s", status, body)
+	}
+	socketDeadline := time.Now().Add(5 * time.Second)
+	for (socketEvents.Load() == 0 || sampleReads.Load() < socketBaseline+2) && time.Now().Before(socketDeadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if socketEvents.Load() == 0 || sampleReads.Load() < socketBaseline+2 {
+		t.Fatalf("Socket.IO event did not refresh the authorized source: events=%d reads=%d", socketEvents.Load(), sampleReads.Load()-socketBaseline)
+	}
+	status, _ = request(http.MethodDelete, "/v1/widgets/subscriptions/"+socketSubscription.ID, cookies, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("Socket.IO cancellation status = %d", status)
 	}
 	jobInput := map[string]any{"connector_id": connectorID, "plugin_id": "widget-fixture", "widget_id": "picker", "source_id": "choices", "revision": 1, "interval_seconds": 60}
 	status, body = request(http.MethodGet, "/v1/widgets/background-jobs", cookies, nil)
@@ -709,6 +776,29 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, _ = request(http.MethodPost, base+"/actions/choose/invoke", cookies, actionReq)
 	if status != http.StatusConflict {
 		t.Fatalf("reused approval status = %d", status)
+	}
+	documentBase := "/v1/widgets/" + connectorID + "/widget-fixture/document/actions/inspect_canvas"
+	documentBefore := map[string]any{"content": "before edit", "language": "go", "title": "main.go"}
+	status, _ = request(http.MethodPost, documentBase+"/approve", cookies, map[string]any{"revision": 1})
+	if status != http.StatusBadRequest {
+		t.Fatalf("missing Canvas document status = %d", status)
+	}
+	status, body = request(http.MethodPost, documentBase+"/approve", cookies, map[string]any{"revision": 1, "document": documentBefore})
+	var documentApproval mcp.ToolApproval
+	if status != http.StatusCreated || json.Unmarshal(body, &documentApproval) != nil || documentApproval.ID == "" {
+		t.Fatalf("document approval: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, documentBase+"/invoke", cookies, map[string]any{"revision": 1, "document": map[string]any{"content": "after edit", "language": "go", "title": "main.go"}, "approval_id": documentApproval.ID})
+	if status == http.StatusOK {
+		t.Fatal("document edit reused an approval for different bytes")
+	}
+	status, body = request(http.MethodPost, documentBase+"/invoke", cookies, map[string]any{"revision": 1, "document": documentBefore, "approval_id": documentApproval.ID})
+	if status != http.StatusOK || !bytes.Contains(body, []byte("before edit")) {
+		t.Fatalf("exact document action: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPost, documentBase+"/invoke", otherCookies, map[string]any{"revision": 1, "document": documentBefore, "approval_id": documentApproval.ID})
+	if status != http.StatusNotFound {
+		t.Fatalf("other owner document action status = %d", status)
 	}
 
 	status, body = request(http.MethodPost, base+"/sources/choices/subscriptions", cookies, widgetReq)

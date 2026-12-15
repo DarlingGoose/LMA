@@ -36,8 +36,7 @@ func (s *Service) unregisterToolApproval(callID string) {
 	s.mu.Unlock()
 }
 
-func (s *Service) waitForToolApproval(ctx context.Context, userID, callID string) (string, error) {
-	w := s.registerToolApproval(userID, callID)
+func (s *Service) waitForToolApproval(ctx context.Context, callID string, w *toolApprovalWaiter) (string, error) {
 	defer s.unregisterToolApproval(callID)
 
 	timer := time.NewTimer(toolApprovalTimeout)
@@ -64,6 +63,21 @@ func (s *Service) HandleRespondToolApproval(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, "invalid_request", "call_id is required")
 		return
 	}
+	s.mu.Lock()
+	waiter := s.pendingApprovals[callID]
+	s.mu.Unlock()
+	if waiter == nil {
+		if s.forwardActiveTurnRequest(w, r,
+			s.lookupActiveTurnPeer(r.Context(), "approval_call_id", callID)) {
+			return
+		}
+		writeErr(w, http.StatusNotFound, "not_found", "no pending tool approval for this call")
+		return
+	}
+	if waiter.userID != userID {
+		writeErr(w, http.StatusForbidden, "forbidden", "forbidden")
+		return
+	}
 	var req struct {
 		Decision string `json:"decision"` // allow_once | allow_chat | deny
 	}
@@ -74,18 +88,6 @@ func (s *Service) HandleRespondToolApproval(w http.ResponseWriter, r *http.Reque
 	decision := strings.ToLower(strings.TrimSpace(req.Decision))
 	if decision != "allow_once" && decision != "allow_chat" && decision != "deny" {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "decision must be allow_once, allow_chat, or deny")
-		return
-	}
-
-	s.mu.Lock()
-	waiter := s.pendingApprovals[callID]
-	s.mu.Unlock()
-	if waiter == nil {
-		writeErr(w, http.StatusNotFound, "not_found", "no pending tool approval for this call")
-		return
-	}
-	if waiter.userID != userID {
-		writeErr(w, http.StatusForbidden, "forbidden", "forbidden")
 		return
 	}
 	select {

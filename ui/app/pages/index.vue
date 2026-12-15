@@ -6,6 +6,7 @@ import type { SlashCommandItem } from '~/components/ChatComposer.vue'
 import type { ChatPluginSuggestion } from '~/components/PluginSuggestionCard.vue'
 import type { ChatPluginDraft, EphemeralSkillPayload } from '~/components/PluginDraftCard.vue'
 import type { WidgetBlock } from '~/types/widgets'
+import { parseWidgetLayout, widgetLayoutKey, type WidgetPlacement } from '~/utils/widgetLayout'
 import type {
   ActivityEventItem,
   ActivityEventV1,
@@ -512,6 +513,93 @@ const chatOptionsOpen = ref(false)
 const conversations = ref<ConversationSummary[]>([])
 const activeConversationId = ref<string>('')
 const messages = ref<ChatMessage[]>([])
+const canvasWidgetId = ref('')
+const sideWidgetId = ref('')
+const canvasWidgetConversation = ref('')
+const sideWidgetConversation = ref('')
+const canvasWidget = ref<WidgetBlock | null>(null)
+const sideWidget = ref<WidgetBlock | null>(null)
+const mobileWidgetView = ref<'canvas' | 'side_panel'>('canvas')
+let widgetFocusReturn: HTMLElement | null = null
+const canvasArtifactProjectId = ref('')
+watch(() => activeArtifact.value?.id, id => { if (id) canvasArtifactProjectId.value = activeProjectId.value }, { immediate: true })
+const canvasWidgetDocument = computed(() => canvasArtifactProjectId.value === activeProjectId.value && activeArtifact.value && activeArtifact.value.kind !== 'url'
+  ? { content: activeArtifact.value.content, language: activeArtifact.value.language || activeArtifact.value.kind, title: activeArtifact.value.title }
+  : null)
+
+async function authorizedWidgetBlock(id: string): Promise<WidgetBlock | null> {
+  try {
+    const result = await api.request<{ instance_id: string; connector_id: string; plugin_id: string; widget_id: string; revision: number; parameters?: Record<string, unknown>; mode: 'live' | 'snapshot'; name: string; placement?: WidgetBlock['placement']; preferred_size?: WidgetBlock['preferred_size']; snapshot?: WidgetBlock['snapshot'] }>(`/v1/widget-instances/${encodeURIComponent(id)}`)
+    if (result.instance_id !== id) return null
+    return { instance_id: id, connector_id: result.connector_id, plugin_id: result.plugin_id, widget_id: result.widget_id, revision: result.revision, parameters: result.parameters, mode: result.mode, label: result.name, placement: result.placement, preferred_size: result.preferred_size, snapshot: result.snapshot }
+  } catch { return null }
+}
+
+async function restoreWidgetLayout(projectId: string) {
+  canvasWidget.value = null
+  sideWidget.value = null
+  const layout = import.meta.client && projectId ? parseWidgetLayout(localStorage.getItem(widgetLayoutKey(projectId))) : {}
+  canvasWidgetId.value = layout.canvas || ''
+  sideWidgetId.value = layout.side_panel || ''
+  canvasWidgetConversation.value = layout.canvas_conversation || ''
+  sideWidgetConversation.value = layout.side_conversation || ''
+  const [canvas, side] = await Promise.all([
+    canvasWidgetId.value ? authorizedWidgetBlock(canvasWidgetId.value) : Promise.resolve(null),
+    sideWidgetId.value ? authorizedWidgetBlock(sideWidgetId.value) : Promise.resolve(null),
+  ])
+  if (activeProjectId.value !== projectId) return
+  canvasWidget.value = canvas
+  sideWidget.value = side
+  mobileWidgetView.value = canvasWidgetId.value ? 'canvas' : 'side_panel'
+}
+
+function saveWidgetLayout() {
+  if (!import.meta.client || !activeProjectId.value) return
+  localStorage.setItem(widgetLayoutKey(activeProjectId.value), JSON.stringify({ canvas: canvasWidgetId.value, side_panel: sideWidgetId.value, canvas_conversation: canvasWidgetConversation.value, side_conversation: sideWidgetConversation.value }))
+}
+
+function clearPlacedWidget(placement: 'canvas' | 'side_panel') {
+  if (placement === 'canvas') { canvasWidgetId.value = ''; canvasWidget.value = null; canvasWidgetConversation.value = '' }
+  else { sideWidgetId.value = ''; sideWidget.value = null; sideWidgetConversation.value = '' }
+  saveWidgetLayout()
+  void nextTick(() => { if (widgetFocusReturn?.isConnected) widgetFocusReturn.focus() })
+}
+
+async function placeWidget(block: WidgetBlock, placement: WidgetPlacement, sourceConversationId = '') {
+  if (!activeProjectId.value) { toast.add({ title: 'Choose a project first', color: 'warning' }); return }
+  if (placement === 'dashboard') { await pinChatWidget(block); return }
+  if (placement === 'chat') {
+    const conversationId = canvasWidgetId.value === block.instance_id ? canvasWidgetConversation.value : sideWidgetConversation.value
+    if (canvasWidgetId.value === block.instance_id) clearPlacedWidget('canvas')
+    if (sideWidgetId.value === block.instance_id) clearPlacedWidget('side_panel')
+    saveWidgetLayout()
+    if (conversationId && conversationId !== activeConversationId.value) await openConversation(conversationId)
+    await nextTick()
+    document.getElementById(`widget-chat-${block.instance_id}`)?.focus()
+    return
+  }
+  const authorized = await authorizedWidgetBlock(block.instance_id)
+  if (!authorized) { toast.add({ title: 'Widget unavailable', description: 'The saved instance or connector cannot be reached.', color: 'error' }); return }
+  if (document.activeElement instanceof HTMLElement) widgetFocusReturn = document.activeElement
+  const originConversation = sourceConversationId || (canvasWidgetId.value === block.instance_id ? canvasWidgetConversation.value : sideWidgetConversation.value)
+  if (placement === 'canvas') {
+    mobileWidgetView.value = 'canvas'
+    canvasWidgetId.value = block.instance_id
+    canvasWidgetConversation.value = originConversation
+    canvasWidget.value = authorized
+    if (sideWidgetId.value === block.instance_id) { sideWidgetId.value = ''; sideWidget.value = null; sideWidgetConversation.value = '' }
+    if (artifactPanelOpen.value) closeArtifactPanel()
+  } else {
+    mobileWidgetView.value = 'side_panel'
+    sideWidgetId.value = block.instance_id
+    sideWidgetConversation.value = originConversation
+    sideWidget.value = authorized
+    if (canvasWidgetId.value === block.instance_id) { canvasWidgetId.value = ''; canvasWidget.value = null; canvasWidgetConversation.value = '' }
+  }
+  saveWidgetLayout()
+}
+watch(activeProjectId, id => { void restoreWidgetLayout(id) }, { immediate: true })
+onMounted(() => { if (activeProjectId.value) void restoreWidgetLayout(activeProjectId.value) })
 const checkpoints = ref<CompactionCheckpoint[]>([])
 function compactionSourceLabel(id: string): string {
   const message = messages.value.find(item => item.id === id)
@@ -631,7 +719,38 @@ interface PendingToolApproval {
   arguments?: Record<string, unknown>
 }
 const pendingToolApproval = ref<PendingToolApproval | null>(null)
+const approvalPrompts = reactive<Record<string, PendingToolApproval>>({})
 const respondingApproval = ref(false)
+
+function showApproval(conversationId: string, payload: Record<string, unknown>) {
+  const prompt: PendingToolApproval = {
+    call_id: String(payload.call_id || ''),
+    server_id: String(payload.server_id || ''),
+    tool_name: String(payload.tool_name || ''),
+    reason: payload.reason ? String(payload.reason) : undefined,
+    allow_chat_available: payload.allow_chat_available !== false,
+    arguments: payload.arguments && typeof payload.arguments === 'object' && !Array.isArray(payload.arguments)
+      ? payload.arguments as Record<string, unknown> : undefined,
+  }
+  if (!prompt.call_id || !conversationId) return
+  approvalPrompts[conversationId] = prompt
+  if (activeConversationId.value === conversationId) pendingToolApproval.value = prompt
+  registerPendingApproval({
+    call_id: prompt.call_id,
+    conversation_id: conversationId,
+    conversation_title: conversations.value.find(c => c.id === conversationId)?.title,
+    server_id: prompt.server_id,
+    tool_name: prompt.tool_name,
+    created_at: new Date().toISOString(),
+  }, activeConversationId.value === conversationId)
+}
+
+function clearApproval(callId: string, conversationId?: string) {
+  if (!callId) return
+  clearPendingApproval(callId)
+  if (conversationId && approvalPrompts[conversationId]?.call_id === callId) delete approvalPrompts[conversationId]
+  if (pendingToolApproval.value?.call_id === callId) pendingToolApproval.value = null
+}
 
 function setBuiltinToolPolicy(key: string, mode: ToolPolicyMode) {
   builtinToolPolicies.value = { ...builtinToolPolicies.value, [key]: mode }
@@ -714,14 +833,12 @@ async function respondToolApproval(decision: 'allow_once' | 'allow_chat' | 'deny
     if (decision === 'allow_chat') {
       chatSessionApprovedTools.value[`${current.server_id}::${current.tool_name}`] = true
     }
-    clearPendingApproval(current.call_id)
-    pendingToolApproval.value = null
+    clearApproval(current.call_id, activeConversationId.value)
   } catch (e) {
     const msg = String(e)
     // If the approval already expired or was resolved elsewhere, clear the stale prompt/badge.
     if (/404|409|410|not found|already|expired/i.test(msg)) {
-      clearPendingApproval(current.call_id)
-      pendingToolApproval.value = null
+      clearApproval(current.call_id, activeConversationId.value)
     } else {
       toast.add({ title: 'Could not submit tool decision', description: msg, color: 'error' })
     }
@@ -837,20 +954,58 @@ async function watchSharedConversation(conversationId: string, skipOpen = false)
   if (!conversationId) return
   if (!skipOpen) {
     await openConversation(conversationId)
+    return
   }
   // Reattach to live SSE stream if a background or teammate turn is active on the server.
+  const controller = new AbortController()
+  const stopWatchingConversation = watch(activeConversationId, id => {
+    if (id !== conversationId) controller.abort()
+  })
   try {
     const resp = await fetch(
       api.resolveUrl(`/v1/chat/conversations/${encodeURIComponent(conversationId)}/active?stream=1`),
-      { credentials: 'include' },
+      { credentials: 'include', signal: controller.signal },
     )
     if (!resp.ok || !resp.body) return
     streaming.value = true
     const reader = resp.body.getReader()
     const decoder = new TextDecoder()
     let buf = ''
+    let eventName = ''
+    let eventData: string[] = []
     let liveMsg: ChatMessage | null = null
     let sawFinal = false
+    const dispatch = () => {
+      if (!eventData.length) { eventName = ''; return }
+      try {
+        const payload = JSON.parse(eventData.join('\n')) as Record<string, any>
+        if (eventName === 'text_delta') {
+          if (!liveMsg) {
+            liveMsg = { id: `watch-${Date.now()}`, role: 'assistant', content: '' }
+            messages.value.push(liveMsg)
+          }
+          liveMsg.content += String(payload.delta ?? '')
+          scrollToBottom()
+        } else if (eventName === 'activity_event') {
+          if (!liveMsg) {
+            liveMsg = { id: `watch-${Date.now()}`, role: 'assistant', content: '' }
+            messages.value.push(liveMsg)
+          }
+          appendActivityEvent(liveMsg, payload)
+        } else if (eventName === 'tool_approval_required') {
+          showApproval(conversationId, payload)
+        } else if (eventName === 'tool_started' || eventName === 'tool_finished' || eventName === 'tool_failed') {
+          clearApproval(String(payload.call_id || ''), conversationId)
+        } else if (eventName === 'final') {
+          sawFinal = true
+          if (approvalPrompts[conversationId]) clearApproval(approvalPrompts[conversationId].call_id, conversationId)
+        }
+      } catch {
+        // Ignore malformed or non-JSON events; continue reading the stream.
+      }
+      eventName = ''
+      eventData = []
+    }
     while (true) {
       const { value, done } = await reader.read()
       if (done) break
@@ -858,42 +1013,23 @@ async function watchSharedConversation(conversationId: string, skipOpen = false)
       buf += decoder.decode(value, { stream: true })
       const lines = buf.split(/\r?\n/)
       buf = lines.pop() ?? ''
-      let curEv = ''
       for (const line of lines) {
-        if (line.startsWith('event:')) curEv = line.slice(6).trim()
-        else if (line.startsWith('data:')) {
-          try {
-            const payload = JSON.parse(line.slice(5).trim())
-            if (curEv === 'text_delta') {
-              if (!liveMsg) {
-                liveMsg = { id: `watch-${Date.now()}`, role: 'assistant', content: '' }
-                messages.value.push(liveMsg)
-              }
-              liveMsg.content += String(payload.delta ?? '')
-              scrollToBottom()
-            } else if (curEv === 'activity_event') {
-              if (!liveMsg) {
-                liveMsg = { id: `watch-${Date.now()}`, role: 'assistant', content: '' }
-                messages.value.push(liveMsg)
-              }
-              appendActivityEvent(liveMsg, payload)
-            } else if (curEv === 'final') {
-              sawFinal = true
-            }
-          } catch {
-            // ignore
-          }
-        }
+        if (line === '') dispatch()
+        else if (line.startsWith('event:')) eventName = line.slice(6).trim()
+        else if (line.startsWith('data:')) eventData.push(line.slice(5).trimStart())
       }
     }
-    streaming.value = false
+    void reader.cancel().catch(() => {})
+    if (activeConversationId.value === conversationId) streaming.value = false
     if (activeConversationId.value === conversationId) {
       // Sync the server-owned queue after the turn finishes.
       await openConversation(conversationId)
       if (sawFinal) await loadPersistedQueue(conversationId)
     }
   } catch {
-    streaming.value = false
+    if (activeConversationId.value === conversationId) streaming.value = false
+  } finally {
+    stopWatchingConversation()
   }
 }
 
@@ -2189,6 +2325,7 @@ async function loadPersistedQueue(conversationId: string) {
 
 async function openConversation(conversationId: string) {
   activeConversationId.value = conversationId
+  pendingToolApproval.value = approvalPrompts[conversationId] ?? null
   saveLastConversationId(conversationId)
   mobileHistoryOpen.value = false
   unsavedSession.value = false
@@ -2247,6 +2384,7 @@ async function openConversation(conversationId: string) {
         void watchSharedConversation(conversationId, true)
       } else if (!act.running && activeConversationId.value === conversationId) {
         clearConversationApprovals(conversationId)
+        delete approvalPrompts[conversationId]
         pendingToolApproval.value = null
       }
     } catch {
@@ -2264,6 +2402,7 @@ async function openConversation(conversationId: string) {
 function startNewChat() {
   draftKey.value = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
   activeConversationId.value = ''
+  pendingToolApproval.value = null
   conversationCompaction.value = {}
   saveLastConversationId('')
   messages.value = []
@@ -2816,6 +2955,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     }
   }
 
+  let resumeServerTurn = false
   try {
     let sawFinal = false
     await api.streamSSE(
@@ -2878,32 +3018,13 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           const finStatus = payload.outcome === 'rejected' || payload.outcome === 'error' ? 'failed' : 'completed'
           pushRunActivity('verification', `Verification ${payload.outcome || 'finished'}`, payload.error_code ? String(payload.error_code) : undefined, finStatus)
         } else if (ev.event === 'tool_approval_required') {
-          const callId = String(payload.call_id || '')
-          const serverId = String(payload.server_id || '')
-          const toolName = String(payload.tool_name || '')
-          pendingToolApproval.value = {
-            call_id: callId,
-            server_id: serverId,
-            tool_name: toolName,
-            reason: payload.reason ? String(payload.reason) : undefined,
-            allow_chat_available: payload.allow_chat_available !== false,
-            arguments: payload.arguments && typeof payload.arguments === 'object' ? payload.arguments : undefined,
-          }
           const convId = String(
             payload.conversation_id
             || (run.convKey && !run.convKey.startsWith('draft-') ? run.convKey : '')
             || activeConversationId.value
             || '',
           )
-          const convTitle = conversations.value.find(c => c.id === convId)?.title
-          registerPendingApproval({
-            call_id: callId,
-            conversation_id: convId,
-            conversation_title: convTitle,
-            server_id: serverId,
-            tool_name: toolName,
-            created_at: new Date().toISOString(),
-          }, isViewingRun())
+          showApproval(convId, payload)
           pushRunActivity('status', `Waiting for approval: ${payload.tool_name}`, undefined, 'running')
         } else if (ev.event === 'sandbox_run') {
           const callId = String(payload.call_id || '')
@@ -2940,10 +3061,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             }
           }
         } else if (ev.event === 'tool_started') {
-          clearPendingApproval(String(payload.call_id || ''))
-          if (pendingToolApproval.value?.call_id === payload.call_id) {
-            pendingToolApproval.value = null
-          }
+          clearApproval(String(payload.call_id || ''), run.convKey)
           const callId = String(payload.call_id || '')
           if (!assistantMsg.tool_calls?.some(tc => tc.call_id === callId)) {
             assistantMsg.tool_calls?.push({
@@ -3104,6 +3222,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
           rekeyRunIfNeeded(payload.conversation_id, Boolean(payload.unsaved))
           const doneConvId = String(payload.conversation_id || activeConversationId.value || '')
           clearConversationApprovals(doneConvId)
+          delete approvalPrompts[doneConvId]
           const doneTitle = conversations.value.find(c => c.id === doneConvId)?.title
           notifyReplyFinished(doneConvId, doneTitle)
           if (payload.unsaved && isViewingRun()) {
@@ -3164,12 +3283,24 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     )
 
     if (!sawFinal) {
-      assistantMsg.interrupted = true
-      assistantMsg.interrupt_reason = 'stream_disconnected'
-      const errText = 'The connection closed before the response finished. Retry the message.'
-      pushRunActivity('error', 'Stream disconnected', errText, 'failed')
-      if (!assistantMsg.content) {
-        failedTurnPrompts[assistantMsg.id] = { prompt: content, error: errText }
+      if (run.conversationId && !unsavedSession.value) {
+        try {
+          const act = await api.request<{ running?: boolean }>(
+            `/v1/chat/conversations/${encodeURIComponent(run.conversationId)}/active`,
+          )
+          resumeServerTurn = Boolean(act.running)
+        } catch {
+          // Status can be checked again when the page becomes visible.
+        }
+      }
+      if (resumeServerTurn) {
+        if (isViewingRun()) setTimeout(() => void watchSharedConversation(run.conversationId, true), 0)
+      } else {
+        assistantMsg.interrupted = true
+        assistantMsg.interrupt_reason = 'stream_disconnected'
+        const errText = 'The connection closed before the response finished. Retry the message.'
+        pushRunActivity('error', 'Stream disconnected', errText, 'failed')
+        if (!assistantMsg.content) failedTurnPrompts[assistantMsg.id] = { prompt: content, error: errText }
       }
     } else if (assistantMsg.interrupted && !assistantMsg.content && !failedTurnPrompts[assistantMsg.id]) {
       failedTurnPrompts[assistantMsg.id] = { prompt: content, error: 'The model did not return an answer. Retry the message.' }
@@ -3186,25 +3317,22 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
       && (document.visibilityState === 'hidden'
         || /network|failed to fetch|load failed|input stream|body stream|stream|connection|reset|closed|timeout/i.test(errMsg))
 
-    if (isNetworkDrop && activeConversationId.value && !unsavedSession.value) {
+    if (isNetworkDrop && run.conversationId && !unsavedSession.value) {
       // Phone locked or tab backgrounded dropped the SSE socket, while the server turn continues in the background.
       // Quietly re-check server status instead of pausing the queue or showing a false error!
-      const convId = activeConversationId.value
-      void (async () => {
-        try {
-          const act = await api.request<{ running?: boolean }>(
-            `/v1/chat/conversations/${encodeURIComponent(convId)}/active`,
-          )
-          if (activeConversationId.value !== convId) return
-          if (act.running) {
-            void watchSharedConversation(convId, true)
-          } else {
-            await openConversation(convId)
-          }
-        } catch {
-          // Will resync automatically on visibilitychange when user returns.
+      const convId = run.conversationId
+      try {
+        const act = await api.request<{ running?: boolean }>(
+          `/v1/chat/conversations/${encodeURIComponent(convId)}/active`,
+        )
+        resumeServerTurn = Boolean(act.running)
+        if (activeConversationId.value === convId) {
+          if (resumeServerTurn) setTimeout(() => void watchSharedConversation(convId, true), 0)
+          else await openConversation(convId)
         }
-      })()
+      } catch {
+        // Will resync automatically on visibilitychange when user returns.
+      }
     } else {
       if (isViewingRun() && activeConversationId.value) void loadPersistedQueue(activeConversationId.value)
       if (errName !== 'AbortError') {
@@ -3222,8 +3350,9 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     }
   } finally {
     run.streaming = false
-    if (run.convKey) {
+    if (run.convKey && !resumeServerTurn) {
       clearConversationApprovals(run.convKey)
+      delete approvalPrompts[run.convKey]
     }
     if (activeRuns[run.convKey] === run) {
       delete activeRuns[run.convKey]
@@ -3232,7 +3361,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
       streaming.value = false
       abortController.value = null
       activeTurnId.value = ''
-      pendingToolApproval.value = null
+      if (!resumeServerTurn) pendingToolApproval.value = null
     }
   }
 }
@@ -4851,9 +4980,9 @@ onMounted(async () => {
                 <p v-if="run.state === 'error'" class="text-error">{{ run.stderr || 'Sandbox run failed.' }}</p>
               </div>
             </div>
-            <div v-for="block in (msg.widget_blocks || [])" :key="block.instance_id" class="space-y-1">
+            <div v-for="block in (msg.widget_blocks || [])" :id="`widget-chat-${block.instance_id}`" :key="block.instance_id" tabindex="-1" class="space-y-1">
               <WidgetsWidgetInstance :block="block" size="normal" />
-              <div class="flex flex-wrap items-center gap-2 text-xs"><label>Pin to <select v-model="widgetDestination" class="rounded border border-default bg-default p-1"><option value="overview">Overview</option><option v-for="target in widgetDashboards" :key="target.id" :value="target.id">{{ target.name }}</option></select></label><UButton size="xs" variant="ghost" icon="i-lucide-pin" @click="pinChatWidget(block)">Pin widget</UButton></div>
+              <WidgetsWidgetPlacementBar placement="chat" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(block, $event, activeConversationId)" @pin-dashboard="pinChatWidget(block)" />
             </div>
             <ReliabilityReportCard
               v-if="msg.role === 'assistant' && msg.reliability"
@@ -5241,6 +5370,29 @@ onMounted(async () => {
         </div>
       </div>
     </section>
+
+    <!-- Project-scoped widget Canvas and pinned right-side widget. Instance IDs are
+         restored through the authorized API before any widget data is mounted. -->
+    <aside v-if="canvasWidgetId && !artifactPanelOpen" class="hidden xl:flex w-[38%] min-w-[360px] max-w-[680px] shrink-0 flex-col min-h-0 overflow-hidden border-l border-muted bg-elevated/60" aria-label="Widget Canvas" @keydown.esc="clearPlacedWidget('canvas')">
+      <div class="flex items-center justify-between gap-2 border-b border-muted px-3 py-2">
+        <h2 class="font-semibold text-sm">Canvas · {{ canvasWidget?.label || 'Widget unavailable' }}</h2>
+        <UButton size="xs" variant="ghost" icon="i-lucide-x" aria-label="Close widget Canvas" @click="clearPlacedWidget('canvas')" />
+      </div>
+      <div class="min-h-0 flex-1 overflow-y-auto p-3 space-y-3">
+        <div v-if="canvasWidgetDocument" class="rounded border border-default p-2 space-y-2">
+          <div class="flex items-center justify-between gap-2"><h3 class="text-xs font-medium">Current document · {{ canvasWidgetDocument.title }}</h3><UButton size="xs" variant="ghost" label="Open document" @click="toggleArtifactPanel" /></div>
+          <textarea :value="canvasWidgetDocument.content" :aria-label="`Edit ${canvasWidgetDocument.title}`" rows="6" class="w-full rounded border border-default bg-default p-2 font-mono text-xs" @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value)" />
+        </div>
+        <template v-if="canvasWidget"><WidgetsWidgetInstance :block="canvasWidget" size="wide" :canvas-document="canvasWidgetDocument" /><WidgetsWidgetPlacementBar placement="canvas" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(canvasWidget, $event)" @pin-dashboard="pinChatWidget(canvasWidget)" /></template>
+        <div v-else role="status" class="text-sm text-muted">This widget is unavailable. Reconnect its device and retry.<UButton size="xs" variant="ghost" label="Retry" @click="restoreWidgetLayout(activeProjectId)" /></div>
+      </div>
+    </aside>
+    <aside v-if="sideWidgetId" class="hidden xl:flex w-[25%] min-w-[300px] max-w-[420px] shrink-0 flex-col min-h-0 overflow-hidden border-l border-muted bg-elevated/60" aria-label="Pinned widget side panel" @keydown.esc="clearPlacedWidget('side_panel')">
+      <div class="flex items-center justify-between gap-2 border-b border-muted px-3 py-2"><h2 class="font-semibold text-sm">Pinned · {{ sideWidget?.label || 'Widget unavailable' }}</h2><UButton size="xs" variant="ghost" icon="i-lucide-x" aria-label="Unpin right-side widget" @click="clearPlacedWidget('side_panel')" /></div>
+      <div class="min-h-0 flex-1 overflow-y-auto p-3 space-y-3"><template v-if="sideWidget"><WidgetsWidgetInstance :block="sideWidget" size="wide" /><WidgetsWidgetPlacementBar placement="side_panel" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(sideWidget, $event)" @pin-dashboard="pinChatWidget(sideWidget)" /></template><div v-else role="status" class="text-sm text-muted">This widget is unavailable. Reconnect its device and retry.<UButton size="xs" variant="ghost" label="Retry" @click="restoreWidgetLayout(activeProjectId)" /></div></div>
+    </aside>
+    <USlideover v-if="canvasWidgetId && !isWideScreen && !artifactPanelOpen && mobileWidgetView === 'canvas'" :open="true" side="right" title="Widget Canvas" @update:open="(v) => { if (!v) clearPlacedWidget('canvas') }"><template #body><div class="space-y-3 overflow-y-auto p-2"><UButton v-if="sideWidgetId" size="xs" variant="soft" label="Show pinned widget" @click="mobileWidgetView = 'side_panel'" /><div v-if="canvasWidgetDocument" class="space-y-2"><h3 class="text-xs font-medium">Current document · {{ canvasWidgetDocument.title }}</h3><textarea :value="canvasWidgetDocument.content" rows="6" :aria-label="`Edit ${canvasWidgetDocument.title}`" class="w-full rounded border border-default bg-default p-2 font-mono text-xs" @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value)" /></div><template v-if="canvasWidget"><WidgetsWidgetInstance :block="canvasWidget" size="wide" :canvas-document="canvasWidgetDocument" /><WidgetsWidgetPlacementBar placement="canvas" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(canvasWidget, $event)" @pin-dashboard="pinChatWidget(canvasWidget)" /></template><div v-else role="status">Widget unavailable. <UButton size="xs" label="Retry" @click="restoreWidgetLayout(activeProjectId)" /></div></div></template></USlideover>
+    <USlideover v-if="sideWidgetId && !isWideScreen && !artifactPanelOpen && (mobileWidgetView === 'side_panel' || !canvasWidgetId)" :open="true" side="right" title="Pinned widget" @update:open="(v) => { if (!v) clearPlacedWidget('side_panel') }"><template #body><div class="space-y-3 overflow-y-auto p-2"><UButton v-if="canvasWidgetId" size="xs" variant="soft" label="Show Widget Canvas" @click="mobileWidgetView = 'canvas'" /><template v-if="sideWidget"><WidgetsWidgetInstance :block="sideWidget" size="wide" /><WidgetsWidgetPlacementBar placement="side_panel" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(sideWidget, $event)" @pin-dashboard="pinChatWidget(sideWidget)" /></template><div v-else role="status">Widget unavailable. <UButton size="xs" label="Retry" @click="restoreWidgetLayout(activeProjectId)" /></div></div></template></USlideover>
 
     <!-- Docked Right-Hand Coding Workspace Panel (wide screens: xl+) -->
     <aside

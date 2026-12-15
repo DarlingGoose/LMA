@@ -265,16 +265,29 @@ func (s Store) Browse(ctx context.Context, f StoreBrowseFilter) ([]StoreBrowseEn
 				continue
 			}
 		}
+		if f.Capability != "" {
+			found := false
+			for _, capability := range p.Capabilities {
+				if strings.EqualFold(capability, f.Capability) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
 		base := p
 		base.YAMLManifest = ""
+		base.DependencyBundles = nil
 		base.Widgets = nil
 		candidates := []StoreBrowseEntry{}
-		if f.View != "widgets" && (needle == "" || strings.Contains(strings.ToLower(p.Slug+" "+p.Name+" "+p.Description+" "+p.AuthorUsername+" "+strings.Join(p.Tags, " ")), needle)) {
+		if f.View != "widgets" && (needle == "" || strings.Contains(strings.ToLower(p.Slug+" "+p.Name+" "+p.Description+" "+p.AuthorUsername+" "+strings.Join(p.Tags, " ")+" "+strings.Join(p.Capabilities, " ")), needle)) {
 			candidates = append(candidates, StoreBrowseEntry{StorePlugin: base, EntryType: "plugin"})
 		}
 		if f.View != "plugins" {
 			for _, widget := range p.Widgets {
-				if needle != "" && !strings.Contains(strings.ToLower(widget.Name+" "+widget.Description+" "+p.Name+" "+p.Slug+" "+p.AuthorUsername+" "+strings.Join(p.Tags, " ")), needle) {
+				if needle != "" && !strings.Contains(strings.ToLower(widget.Name+" "+widget.Description+" "+p.Name+" "+p.Slug+" "+p.AuthorUsername+" "+strings.Join(p.Tags, " ")+" "+strings.Join(p.Capabilities, " ")), needle) {
 					continue
 				}
 				item := base

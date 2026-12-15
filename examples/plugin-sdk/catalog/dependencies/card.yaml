@@ -1,0 +1,20 @@
+version: 1
+id: sdk-shared
+name: Shared SDK components
+kind: component
+enabled: true
+component_contract_version: 1
+package_version: 1.0.0
+components:
+  - id: sdk-shared/card
+    version: 1.0.0
+    accessibility: {role: group, keyboard: true}
+    runtime: {kind: declarative}
+    props:
+      title: {type: string, required: true, max_length: 80}
+    slots: [body]
+    root:
+      type: card
+      children:
+        - {type: text, text: "{{props.title}}"}
+        - {type: slot, slot: body}

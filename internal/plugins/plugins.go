@@ -57,6 +57,7 @@ type ParamSpec struct {
 
 type HTTPResponseSpec struct {
 	Path           string            `yaml:"path,omitempty" json:"path,omitempty"`
+	CursorPath     string            `yaml:"cursor_path,omitempty" json:"cursor_path,omitempty"`
 	Fields         map[string]string `yaml:"fields,omitempty" json:"fields,omitempty"`
 	Limit          int               `yaml:"limit,omitempty" json:"limit,omitempty"`
 	EmptyIfMissing bool              `yaml:"empty_if_missing,omitempty" json:"empty_if_missing,omitempty"`
@@ -560,9 +561,13 @@ func ListInstalledSummaries(dir string) []tunnel.InstalledPluginSummary {
 			continue
 		}
 		widgetMutations := make(map[string]bool)
+		widgetConfirmations := make(map[string]bool)
 		for _, widget := range p.Widgets {
 			for _, action := range widget.Actions {
 				widgetMutations[action.Tool] = true
+				if action.Confirm {
+					widgetConfirmations[action.Tool] = true
+				}
 			}
 		}
 		tools := make([]tunnel.InstalledPluginToolSummary, 0, len(p.Tools))
@@ -571,7 +576,7 @@ func ListInstalledSummaries(dir string) []tunnel.InstalledPluginSummary {
 				Name:                tool.Name,
 				Description:         tool.Description,
 				ReadOnly:            tool.ReadOnly && !tool.Dangerous,
-				RequireConfirmation: tool.RequireConfirmation || tool.Dangerous || (!tool.ReadOnly && (p.Kind == "http" || widgetMutations[tool.Name])),
+				RequireConfirmation: tool.RequireConfirmation || tool.Dangerous || widgetConfirmations[tool.Name] || (!tool.ReadOnly && (p.Kind == "http" || widgetMutations[tool.Name])),
 			})
 		}
 		out = append(out, tunnel.InstalledPluginSummary{
@@ -758,9 +763,13 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 	for _, id := range r.order {
 		p := r.plugins[id]
 		widgetMutations := map[string]bool{}
+		widgetConfirmations := map[string]bool{}
 		for _, widget := range p.Widgets {
 			for _, action := range widget.Actions {
 				widgetMutations[action.Tool] = true
+				if action.Confirm {
+					widgetConfirmations[action.Tool] = true
+				}
 			}
 		}
 		tools := make([]tunnel.MCPToolSummary, 0, len(p.Tools))
@@ -822,7 +831,7 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 				InputSchema:         schemaRaw,
 				ReadOnlyHint:        t.ReadOnly && !t.Dangerous,
 				DestructiveHint:     t.Dangerous,
-				RequireConfirmation: t.RequireConfirmation || t.Dangerous || (!t.ReadOnly && (p.Kind == "http" || widgetMutations[t.Name])),
+				RequireConfirmation: t.RequireConfirmation || t.Dangerous || widgetConfirmations[t.Name] || (!t.ReadOnly && (p.Kind == "http" || widgetMutations[t.Name])),
 			})
 		}
 		transport := "plugin-command"

@@ -235,6 +235,10 @@ func (w *workRuntime) execute(projectID, runID string) {
 		}
 	}
 	registry := capability.NewRegistry(capability.RegistryOptions{AllowExternalMutations: true})
+	if err := capability.RegisterTransform(registry); err != nil {
+		w.fail(ctx, run, workflow.ErrCodeInternal, err.Error())
+		return
+	}
 	if err := w.registerMCP(ctx, run, registry); err != nil {
 		w.fail(ctx, run, workflow.ErrCodeInternal, err.Error())
 		return

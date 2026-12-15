@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/DarlingGoose/lma/internal/files"
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/reliability"
@@ -31,6 +32,7 @@ type widgetRuntime struct {
 	db            *sql.DB
 	connectors    tunnel.Store
 	mcp           mcp.Service
+	files         *files.Service
 	sequence      atomic.Uint64
 	mu            sync.Mutex
 	groups        map[string]*widgetPollGroup
@@ -38,6 +40,7 @@ type widgetRuntime struct {
 	pollSlots     chan struct{}
 	provider      widgetSourceProvider
 	resourceCache map[string]widgetResourceCacheEntry
+	hlsKey        []byte
 	actionGuards  map[widgetActionGuardKey]widgetActionGuard
 }
 
@@ -49,6 +52,7 @@ type widgetRequest struct {
 	Parameters map[string]any `json:"parameters,omitempty"`
 	State      map[string]any `json:"state,omitempty"`
 	Event      any            `json:"event,omitempty"`
+	Document   map[string]any `json:"document,omitempty"`
 	ApprovalID string         `json:"approval_id,omitempty"`
 	Sources    map[string]any `json:"-"`
 	Item       map[string]any `json:"-"`
@@ -129,6 +133,7 @@ func normalizeWidgetRequest(w http.ResponseWriter, definition plugins.WidgetDefi
 
 type widgetDepthKey struct{}
 type widgetBudgetKey struct{}
+type widgetInternalResourceKey struct{}
 
 func (s *widgetRuntime) hydrateSourceDependencies(r *http.Request, req *widgetRequest, source plugins.WidgetSource) error {
 	names := map[string]struct{}{}
@@ -389,6 +394,8 @@ func resolveWidgetValue(value any, req widgetRequest) (any, error) {
 			current = map[string]any{"value": req.Event}
 		case "item":
 			current = req.Item
+		case "document":
+			current = req.Document
 		default:
 			return nil, fmt.Errorf("widget binding %q is not supported for server actions", parts[0])
 		}
@@ -575,6 +582,10 @@ func (s *widgetRuntime) HandleSnapshot(w http.ResponseWriter, r *http.Request) {
 		widgetError(w, http.StatusNotFound, "source not found")
 		return
 	}
+	if source.Internal && r.Context().Value(widgetInternalResourceKey{}) != true {
+		widgetError(w, http.StatusNotFound, "source not found")
+		return
+	}
 	if source.When != "" && !strings.HasPrefix(source.When, "$sources.") {
 		condition, err := resolveWidgetValue(source.When, req)
 		if err != nil || !widgetCondition(condition) {
@@ -728,6 +739,29 @@ func (s *widgetRuntime) HandleAction(w http.ResponseWriter, r *http.Request) {
 	s.handleAction(w, r, false)
 }
 
+func validateWidgetDocument(action plugins.WidgetAction, document map[string]any) error {
+	if document == nil {
+		if action.DocumentInput {
+			return errors.New("document context is required")
+		}
+		return nil
+	}
+	if !action.HostButton || !action.DocumentInput || len(document) != 3 {
+		return errors.New("document context is unavailable")
+	}
+	for _, key := range []string{"content", "language", "title"} {
+		value, ok := document[key].(string)
+		limit := 12000
+		if key != "content" {
+			limit = 120
+		}
+		if !ok || len(value) > limit {
+			return errors.New("invalid document context")
+		}
+	}
+	return nil
+}
+
 func (s *widgetRuntime) handleAction(w http.ResponseWriter, r *http.Request, approve bool) {
 	req, ok := decodeWidgetRequest(w, r)
 	if !ok {
@@ -757,7 +791,11 @@ func (s *widgetRuntime) handleAction(w http.ResponseWriter, r *http.Request, app
 		widgetError(w, http.StatusBadRequest, "local action cannot invoke a tool")
 		return
 	}
-	if !actionEventAllowed(definition.Root, actionID, req.Event) {
+	if err := validateWidgetDocument(*action, req.Document); err != nil {
+		widgetError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if (action.HostButton && req.Event != nil) || (!action.HostButton && !actionEventAllowed(definition.Root, actionID, req.Event)) {
 		widgetError(w, http.StatusBadRequest, "invalid action event")
 		return
 	}

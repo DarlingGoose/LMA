@@ -77,6 +77,33 @@ try {
     child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
   })
   assert.match(resourceOutput, /data-resource-result="pass"/, 'resource image and file nodes failed in Chrome')
+  const mediaOutput = await new Promise((resolveOutput, reject) => {
+    const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--virtual-time-budget=3000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/widget-media.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
+  })
+  assert.match(mediaOutput, /data-media-result="pass"/, 'video and PDF nodes failed in Chrome')
+  const galleryOutput = await new Promise((resolveOutput, reject) => {
+    const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--virtual-time-budget=3000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/widget-gallery.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
+  })
+  assert.match(galleryOutput, /data-gallery-result="pass"/, 'gallery reader and collection failed in Chrome')
+  const mobileMediaOutput = await new Promise((resolveOutput, reject) => {
+    const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--window-size=390,844', '--virtual-time-budget=3000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/widget-media.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
+  })
+  assert.match(mobileMediaOutput, /data-media-result="pass"/, 'media nodes failed at mobile width')
   const instanceOutput = await new Promise((resolveOutput, reject) => {
     const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--virtual-time-budget=4000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/widget-instance.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = '', stderr = ''
@@ -95,6 +122,15 @@ try {
     child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
   })
   assert.match(eventOutput, /data-event-result="pass"/, 'event stream ordering and cleanup failed in Chrome')
+  const placementOutput = await new Promise((resolveOutput, reject) => {
+    const child = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--virtual-time-budget=3000', '--dump-dom', `http://127.0.0.1:${address.port}/tests/browser/widget-placement.fixture.html`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)))
+  })
+  assert.match(placementOutput, /data-placement-result="pass"/, 'widget placement or exact document approval failed in Chrome')
   await checkPackageAccessibility(chrome, `http://127.0.0.1:${address.port}/tests/browser/package.fixture.html`)
   process.stdout.write('Widget renderer browser fixture passed\n')
 } finally {

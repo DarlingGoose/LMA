@@ -175,13 +175,16 @@ func (s *Service) runWidgetToolWithCandidates(ctx context.Context, request *http
 		if err != nil {
 			return "", nil, err
 		}
-		block := datastore.WidgetBlock{InstanceID: uuid.NewString(), ConnectorID: chosen.ConnectorID, PluginID: chosen.PluginID, WidgetID: chosen.Definition.ID, Revision: chosen.Definition.Revision, Parameters: normalized, Mode: mode, Label: chosen.Definition.Name}
+		block := datastore.WidgetBlock{InstanceID: uuid.NewString(), Placement: "chat", PreferredSize: "normal", ConnectorID: chosen.ConnectorID, PluginID: chosen.PluginID, WidgetID: chosen.Definition.ID, Revision: chosen.Definition.Revision, Parameters: normalized, Mode: mode, Label: chosen.Definition.Name}
 		if mode == "snapshot" {
 			if s.WidgetSnapshot == nil {
 				return "", nil, errors.New("widget snapshot is unavailable")
 			}
 			block.Snapshot = make(map[string]datastore.WidgetSourceSnapshot)
 			for _, source := range chosen.Definition.Sources {
+				if source.Internal {
+					continue
+				}
 				data, timestamp, err := s.WidgetSnapshot(ctx, request, block, source.ID)
 				if err != nil {
 					return "", nil, fmt.Errorf("widget snapshot failed: %w", err)

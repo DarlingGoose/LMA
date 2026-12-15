@@ -1,0 +1,96 @@
+version: 1
+id: youtube-search
+name: YouTube video search
+description: Search embeddable videos and play a selected result
+kind: http
+enabled: false
+base_url: https://youtube.googleapis.com/youtube/v3
+headers:
+  X-Goog-Api-Key: "${YOUTUBE_API_KEY}"
+tools:
+  - name: search_videos
+    description: Search public embeddable YouTube videos
+    method: GET
+    path: /search
+    read_only: true
+    timeout_seconds: 10
+    query:
+      part: snippet
+      type: video
+      videoEmbeddable: "true"
+      maxResults: "8"
+      q: "{{query}}"
+    response:
+      path: items
+      cursor_path: nextPageToken
+      limit: 8
+      empty_if_missing: true
+      fields:
+        id: id.videoId
+        title: snippet.title
+        channel: snippet.channelTitle
+    parameters:
+      query: {type: string, required: true, max_length: 80}
+  - name: more_videos
+    description: Fetch the next page for a video search
+    method: GET
+    path: /search
+    read_only: true
+    timeout_seconds: 10
+    query:
+      part: snippet
+      type: video
+      videoEmbeddable: "true"
+      maxResults: "8"
+      q: "{{query}}"
+      pageToken: "{{page_token}}"
+    response:
+      path: items
+      cursor_path: nextPageToken
+      limit: 8
+      empty_if_missing: true
+      fields:
+        id: id.videoId
+        title: snippet.title
+        channel: snippet.channelTitle
+    parameters:
+      query: {type: string, required: true, max_length: 80}
+      page_token: {type: string, required: true, max_length: 256}
+widgets:
+  - id: videos
+    name: Find and play videos
+    revision: 1
+    state:
+      query: {type: string, max_length: 80}
+      selected: {type: string, max_length: 11}
+    actions:
+      - id: search
+        tool: search_videos
+        arguments: {query: "$state.query"}
+        result_source: results
+      - id: more
+        tool: more_videos
+        arguments: {query: "$state.query", page_token: "$sources.results.next_cursor"}
+        result_source: results
+      - id: select
+        kind: state
+        target: selected
+        value: "$item.id"
+    root:
+      type: column
+      children:
+        - {type: input, id: query, label: Search videos, placeholder: Search YouTube, action_id: search}
+        - {type: button, label: Search, action_id: search}
+        - {type: choice, id: selected, label: Selected video, options: "$sources.results.items", option_label: title, option_value: id}
+        - {type: video, media_version: 1, provider: youtube, label: Selected YouTube video, value: "$state.selected"}
+        - type: list
+          label: Results
+          items: "$sources.results.items"
+          item_key: id
+          children:
+            - type: row
+              children:
+                - {type: text, value: "$item.title"}
+                - {type: text, value: "$item.channel", variant: muted}
+                - {type: button, label: Play, action_id: select}
+        - {type: button, label: Next results, action_id: more, visible: "$sources.results.next_cursor"}

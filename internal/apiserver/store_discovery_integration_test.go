@@ -7,12 +7,69 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/DarlingGoose/credentials/session"
 	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/gorilla/mux"
 )
+
+func TestStoreModularPackageRoundTrip(t *testing.T) {
+	db, err := sql.Open("mysql", startTempMariaDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if err := plugins.MigrateStore(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := plugins.LoadSDKPackage(filepath.Join("..", "..", "examples", "plugin-sdk", "catalog"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := plugins.Store{DB: db}
+	published, err := store.Publish(ctx, "sdk-catalog", "Catalog", "SDK catalog", nil, string(pkg.Root.Candidate.Manifest), "author", "author", plugins.TrustCommunity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundles := []plugins.StoreDependencyBundle{}
+	for _, dependency := range pkg.Dependencies {
+		bundles = append(bundles, plugins.StoreDependencyBundle{YAMLManifest: string(dependency.Candidate.Manifest), ManifestSHA256: dependency.Candidate.ManifestSHA256, WidgetPackages: dependency.WidgetPackages})
+	}
+	if err := store.SaveDependencyBundles(ctx, published.ID, bundles); err != nil {
+		t.Fatal(err)
+	}
+	fetched, err := store.GetBySlug(ctx, "sdk-catalog")
+	if err != nil || len(fetched.DependencyBundles) != 1 {
+		t.Fatalf("store dependency round trip: %+v %v", fetched, err)
+	}
+	listed, _, err := store.List(ctx, plugins.StoreListFilter{Capability: "components", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 0 {
+		t.Fatalf("root incorrectly indexed as component: %+v", listed)
+	}
+	listed, _, err = store.List(ctx, plugins.StoreListFilter{Capability: "widgets", Limit: 10})
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("capability search: %+v %v", listed, err)
+	}
+	parsed, err := plugins.ParseYAML(fetched.DependencyBundles[0].YAMLManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := plugins.ComponentBundle{Candidate: plugins.PackageCandidate{Plugin: pkg.Root.Candidate.Plugin, Manifest: []byte(fetched.YAMLManifest), ManifestSHA256: fetched.ManifestSHA256}, WidgetPackages: fetched.WidgetPackages}
+	dep := plugins.ComponentBundle{Candidate: plugins.PackageCandidate{Plugin: parsed, Manifest: []byte(fetched.DependencyBundles[0].YAMLManifest), ManifestSHA256: fetched.DependencyBundles[0].ManifestSHA256}, WidgetPackages: fetched.DependencyBundles[0].WidgetPackages}
+	dir := t.TempDir()
+	if _, err := plugins.InstallComponentBundle(dir, root, []plugins.ComponentBundle{dep}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugins.ReadComponentLock(dir, "sdk-catalog"); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestStoreWidgetDiscoveryPaginationAndLegacy(t *testing.T) {
 	db, err := sql.Open("mysql", startTempMariaDB(t))
