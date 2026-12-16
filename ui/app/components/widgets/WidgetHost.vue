@@ -194,6 +194,7 @@ async function loadParameterOptions(
                 query,
             },
             signal,
+            retry: false,
         },
     );
 }
