@@ -92,6 +92,36 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 			Root:    plugins.WidgetNode{Type: "text", Text: "Document action"},
 		}},
 	}
+
+	fixture.Widgets = append(
+		fixture.Widgets,
+		plugins.WidgetDefinition{
+			ID:       "parameter-picker",
+			Name:     "Parameter picker",
+			Revision: 1,
+			Parameters: map[string]plugins.ParamSpec{
+				"id": {
+					Type:      "string",
+					Required:  true,
+					MaxLength: 128,
+				},
+			},
+			ParameterSelectors: map[string]plugins.WidgetParameterSelector{
+				"id": {
+					Label:      "Item",
+					Tool:       "choices",
+					Items:      "$result.items",
+					Value:      "$item.id",
+					LabelField: "$item.name",
+				},
+			},
+			Root: plugins.WidgetNode{
+				Type:  "text",
+				Value: "$params.id",
+			},
+		},
+	)
+
 	var upstreamEvents atomic.Int64
 	var socketEvents atomic.Int64
 	var sampleReads atomic.Int64
@@ -232,6 +262,150 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 		payload, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, payload
 	}
+
+	selectorPath := fmt.Sprintf(
+		"/v1/widgets/%s/widget-fixture/parameter-picker/parameters/id/options",
+		connectorID,
+	)
+
+	t.Run("selector discovers required parameter", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			selectorPath,
+			cookies,
+			map[string]any{
+				"revision": 1,
+				"query":    "",
+			},
+		)
+
+		if status != http.StatusOK {
+			t.Fatalf("selector status=%d body=%s", status, body)
+		}
+
+		var result widgetSelectorResponse
+
+		if err := json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+
+		if len(result.Options) != 1 ||
+			result.Options[0].Value != "one" ||
+			result.Options[0].Label != "One" {
+			t.Fatalf("unexpected options: %+v", result)
+		}
+	})
+
+	t.Run("selector rejects other user", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			selectorPath,
+			otherCookies,
+			map[string]any{
+				"revision": 1,
+				"query":    "",
+			},
+		)
+
+		if status != http.StatusNotFound {
+			t.Fatalf("selector status=%d body=%s", status, body)
+		}
+	})
+
+	t.Run("selector rejects unauthenticated request", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			selectorPath,
+			nil,
+			map[string]any{
+				"revision": 1,
+				"query":    "",
+			},
+		)
+
+		if status != http.StatusUnauthorized {
+			t.Fatalf("selector status=%d body=%s", status, body)
+		}
+	})
+
+	t.Run("selector rejects unknown revision", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			selectorPath,
+			cookies,
+			map[string]any{
+				"revision": 999,
+				"query":    "",
+			},
+		)
+
+		if status != http.StatusNotFound {
+			t.Fatalf("selector status=%d body=%s", status, body)
+		}
+	})
+
+	t.Run("selector rejects tool injection", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			selectorPath,
+			cookies,
+			map[string]any{
+				"revision": 1,
+				"query":    "",
+				"tool":     "choose",
+				"arguments": map[string]any{
+					"output": "one",
+				},
+			},
+		)
+
+		if status != http.StatusBadRequest {
+			t.Fatalf("selector status=%d body=%s", status, body)
+		}
+	})
+
+	t.Run("selector rejects oversized query", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			selectorPath,
+			cookies,
+			map[string]any{
+				"revision": 1,
+				"query":    strings.Repeat("x", 257),
+			},
+		)
+
+		if status != http.StatusBadRequest {
+			t.Fatalf("selector status=%d body=%s", status, body)
+		}
+	})
+
+	t.Run("selector filters available options", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			selectorPath,
+			cookies,
+			map[string]any{
+				"revision": 1,
+				"query":    "does-not-exist",
+			},
+		)
+
+		if status != http.StatusOK {
+			t.Fatalf("selector status=%d body=%s", status, body)
+		}
+
+		var result widgetSelectorResponse
+
+		if err := json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+
+		if len(result.Options) != 0 {
+			t.Fatalf("unexpected options: %+v", result)
+		}
+	})
+
 	base := "/v1/widgets/" + connectorID + "/widget-fixture/picker"
 	widgetReq := map[string]any{"revision": 1}
 	status, body := request(http.MethodPost, base+"/sources/choices/snapshot", cookies, widgetReq)

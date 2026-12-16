@@ -517,6 +517,9 @@ func (s *widgetRuntime) forward(w http.ResponseWriter, r *http.Request, handler 
 	if sourceID := originVars["sourceId"]; sourceID != "" {
 		origin += "/source/" + sourceID
 	}
+	if parameterID := originVars["parameterId"]; parameterID != "" {
+		origin += "/selector/" + parameterID
+	}
 	forwarded = forwarded.WithContext(mcp.WithCallOrigin(forwarded.Context(), origin))
 	forwarded.Body = io.NopCloser(bytes.NewReader(encoded))
 	forwarded.ContentLength = int64(len(encoded))
