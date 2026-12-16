@@ -129,7 +129,7 @@ type Plugin struct {
 	PackageVersion           string                `yaml:"package_version,omitempty" json:"package_version,omitempty"`
 	PluginDependencies       []PackageDependency   `yaml:"plugin_dependencies,omitempty" json:"plugin_dependencies,omitempty"`
 	Components               []ComponentDefinition `yaml:"components,omitempty" json:"components,omitempty"`
-
+	MaxOutputBytes           int                   `yaml:"max_output_bytes,omitempty" json:"max_output_bytes,omitempty"`
 	// Required system binaries checked before installing the plugin.
 	Dependencies []DependencySpec `yaml:"dependencies,omitempty" json:"dependencies,omitempty"`
 
@@ -243,6 +243,19 @@ func DefaultPluginsDir() (string, error) {
 }
 
 func (p Plugin) Validate() error {
+	if p.MaxOutputBytes < 0 ||
+		p.MaxOutputBytes > mcp.HardMaxOutputBytes {
+		return fmt.Errorf(
+			"max_output_bytes must be between 0 and %d",
+			mcp.HardMaxOutputBytes,
+		)
+	}
+
+	if p.MaxOutputBytes != 0 && p.Kind != "mcp" {
+		return fmt.Errorf(
+			"max_output_bytes is only supported for MCP plugins",
+		)
+	}
 	if p.Version != 0 && p.Version != SchemaVersion {
 		return fmt.Errorf("unsupported plugin version %d (expected %d)", p.Version, SchemaVersion)
 	}
@@ -456,6 +469,7 @@ func (p Plugin) ToMCPServerConfig() mcp.ServerConfig {
 		Headers:         p.Headers,
 		Auth:            p.Auth,
 		DeclaredTools:   p.declaredMCPTools(),
+		MaxOutputBytes:  p.MaxOutputBytes,
 		Enabled:         &enabled,
 	}
 }
