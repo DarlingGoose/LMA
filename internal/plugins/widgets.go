@@ -16,18 +16,19 @@ import (
 // WidgetDefinition is a versioned, declarative view owned by one plugin.
 // Data and actions always resolve to tools already registered by that plugin.
 type WidgetDefinition struct {
-	ID                    string               `yaml:"id" json:"id"`
-	Name                  string               `yaml:"name" json:"name"`
-	Description           string               `yaml:"description,omitempty" json:"description,omitempty"`
-	Revision              int                  `yaml:"revision" json:"revision"`
-	ComponentDependencies []PackageDependency  `yaml:"component_dependencies,omitempty" json:"component_dependencies,omitempty"`
-	Parameters            map[string]ParamSpec `yaml:"parameters,omitempty" json:"parameters,omitempty"`
-	State                 map[string]ParamSpec `yaml:"state,omitempty" json:"state,omitempty"`
-	Sources               []WidgetSource       `yaml:"sources,omitempty" json:"sources,omitempty"`
-	Resources             []WidgetResource     `yaml:"resources,omitempty" json:"resources,omitempty"`
-	Actions               []WidgetAction       `yaml:"actions,omitempty" json:"actions,omitempty"`
-	Root                  WidgetNode           `yaml:"root" json:"root"`
-	View                  *WidgetView          `yaml:"view,omitempty" json:"view,omitempty"`
+	ID                    string                             `yaml:"id" json:"id"`
+	Name                  string                             `yaml:"name" json:"name"`
+	Description           string                             `yaml:"description,omitempty" json:"description,omitempty"`
+	Revision              int                                `yaml:"revision" json:"revision"`
+	ComponentDependencies []PackageDependency                `yaml:"component_dependencies,omitempty" json:"component_dependencies,omitempty"`
+	Parameters            map[string]ParamSpec               `yaml:"parameters,omitempty" json:"parameters,omitempty"`
+	State                 map[string]ParamSpec               `yaml:"state,omitempty" json:"state,omitempty"`
+	Sources               []WidgetSource                     `yaml:"sources,omitempty" json:"sources,omitempty"`
+	Resources             []WidgetResource                   `yaml:"resources,omitempty" json:"resources,omitempty"`
+	Actions               []WidgetAction                     `yaml:"actions,omitempty" json:"actions,omitempty"`
+	Root                  WidgetNode                         `yaml:"root" json:"root"`
+	View                  *WidgetView                        `yaml:"view,omitempty" json:"view,omitempty"`
+	ParameterSelectors    map[string]WidgetParameterSelector `yaml:"parameter_selectors,omitempty" json:"parameter_selectors,omitempty"`
 }
 
 // WidgetView refers to one immutable, self-contained HTML entry stored under
@@ -226,6 +227,11 @@ func validatePluginWidgets(p Plugin) error {
 			if err := validateParamSpec(spec); err != nil {
 				return fmt.Errorf("widget %q parameter %q: %w", w.ID, name, err)
 			}
+		}
+		if err := validateWidgetParameterSelectors(
+			p, tools, w,
+		); err != nil {
+			return fmt.Errorf("widget %q: %w", w.ID, err)
 		}
 		state := map[string]bool{}
 		if err := collectWidgetState(w.Root, state); err != nil {
