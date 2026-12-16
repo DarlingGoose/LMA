@@ -16,6 +16,10 @@ import {
     widgetParameterDefaults,
     widgetParameterErrors,
 } from "~/utils/widgetParameters";
+import type {
+    WidgetParameterSelector,
+    WidgetSelectorResponse,
+} from "~/types/widgets";
 import { extractApiError, useApi } from "~/composables/useApi";
 import type {
     WidgetContext,
@@ -175,6 +179,23 @@ interface ToolCallResponse {
         content?: Array<{ type?: string; text?: string }>;
         isError?: boolean;
     };
+}
+async function loadParameterOptions(
+    parameterId: string,
+    query: string,
+    signal: AbortSignal,
+): Promise<WidgetSelectorResponse> {
+    return api.request<WidgetSelectorResponse>(
+        `${widgetPath.value}/parameters/${encodeURIComponent(parameterId)}/options`,
+        {
+            method: "POST",
+            body: {
+                revision: props.definition.revision,
+                query,
+            },
+            signal,
+        },
+    );
 }
 function decodeResult(reply: ToolCallResponse): unknown {
     if (reply.result?.structuredContent) return reply.result.structuredContent;
@@ -990,6 +1011,8 @@ onUnmounted(() => {
                     :parameters="definition.parameters"
                     :values="params"
                     :busy="busy"
+                    :selectors="definition.parameter_selectors"
+                    :load-options="loadParameterOptions"
                     @submit="configureWidget"
                 />
 
