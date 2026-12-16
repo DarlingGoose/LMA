@@ -91,6 +91,12 @@ func (s *widgetRuntime) HandleParameterOptions(
 			"parameter selector not found")
 		return
 	}
+	if selector.MaxQueryLength > 0 &&
+		utf8.RuneCountInString(req.Query) > selector.MaxQueryLength {
+		widgetError(w, http.StatusBadRequest,
+			"selector query exceeds configured limit")
+		return
+	}
 
 	if spec.Type != "" && spec.Type != "string" {
 		widgetError(w, http.StatusBadRequest,

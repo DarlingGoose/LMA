@@ -22,6 +22,7 @@ type WidgetParameterSelector struct {
 	DescriptionField string         `yaml:"description_field,omitempty" json:"description_field,omitempty"`
 	DebounceMS       int            `yaml:"debounce_ms,omitempty" json:"debounce_ms,omitempty"`
 	MinQueryLength   int            `yaml:"min_query_length,omitempty" json:"min_query_length,omitempty"`
+	MaxQueryLength   int            `yaml:"max_query_length,omitempty" json:"max_query_length,omitempty"`
 }
 
 var widgetSelectorFieldPath = regexp.MustCompile(
@@ -181,6 +182,14 @@ func validateWidgetParameterSelector(
 		selector.MinQueryLength > MaxWidgetSelectorQueryLength {
 		return fmt.Errorf("invalid minimum query length")
 	}
+	if selector.MaxQueryLength < 0 ||
+		selector.MaxQueryLength > MaxWidgetSelectorQueryLength {
+		return fmt.Errorf("invalid maximum query length")
+	}
 
+	if selector.MaxQueryLength > 0 &&
+		selector.MinQueryLength > selector.MaxQueryLength {
+		return fmt.Errorf("minimum query length exceeds maximum")
+	}
 	return nil
 }

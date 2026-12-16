@@ -218,6 +218,7 @@ onBeforeUnmount(cancelSearch);
             :loading="loading"
             :disabled="disabled"
             :ignore-filter="true"
+            :maxlength="selector.max_query_length ?? 256"
             value-key="value"
             label-key="label"
             icon="i-lucide-search"

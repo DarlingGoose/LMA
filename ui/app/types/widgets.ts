@@ -50,6 +50,7 @@ export interface WidgetParameterSelector {
   description_field?: string;
   debounce_ms?: number;
   min_query_length?: number;
+  max_query_length?: number;
 }
 
 export interface WidgetSelectorOption {
