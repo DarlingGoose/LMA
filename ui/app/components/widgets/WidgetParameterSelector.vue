@@ -34,24 +34,47 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 let generation = 0;
 let requestedKey: string | undefined;
 let completedKey: string | undefined;
-
+let retryRequired = false;
 const selectorKey = computed(() => JSON.stringify(props.selector));
+
+const remoteSearch = computed(() =>
+    Object.values(props.selector.arguments ?? {}).some(
+        (value) => value === "$query",
+    ),
+);
 
 const normalizedQuery = computed(() => query.value.trim());
 
-const requestKey = computed(() =>
-    JSON.stringify([selectorKey.value, normalizedQuery.value]),
+const effectiveQuery = computed(() =>
+    remoteSearch.value ? normalizedQuery.value : "",
 );
+
+const requestKey = computed(() =>
+    JSON.stringify([selectorKey.value, effectiveQuery.value]),
+);
+
 const minimumQueryLength = computed(() => props.selector.min_query_length ?? 0);
 
 const debounce = computed(() => props.selector.debounce_ms ?? 300);
 
 const queryReady = computed(
-    () => Array.from(query.value.trim()).length >= minimumQueryLength.value,
+    () =>
+        !remoteSearch.value ||
+        Array.from(normalizedQuery.value).length >= minimumQueryLength.value,
 );
 
 const items = computed(() => {
-    const result = [...options.value];
+    const searchText = normalizedQuery.value.toLowerCase();
+
+    const result =
+        remoteSearch.value || !searchText
+            ? [...options.value]
+            : options.value.filter((item) =>
+                  [item.label, item.description ?? "", item.value]
+                      .join(" ")
+                      .toLowerCase()
+                      .includes(searchText),
+              );
 
     if (
         selectedOption.value &&
@@ -86,22 +109,26 @@ function cancelSearch() {
     loading.value = false;
 }
 
-async function search(force = false) {
-    if (!opened.value || props.disabled || !queryReady.value) {
+async function search() {
+    if (!opened.value || props.disabled || !queryReady.value || retryRequired) {
         return;
     }
 
     const key = requestKey.value;
 
-    if (!force && (requestedKey === key || completedKey === key)) {
+    if (requestedKey === key) {
         return;
     }
 
     cancelSearch();
 
+    if (completedKey === key) {
+        return;
+    }
+
     const currentGeneration = generation;
     const currentController = new AbortController();
-    const currentQuery = normalizedQuery.value;
+    const currentQuery = effectiveQuery.value;
 
     controller = currentController;
     requestedKey = key;
@@ -116,7 +143,8 @@ async function search(force = false) {
 
         if (
             currentController.signal.aborted ||
-            currentGeneration !== generation
+            currentGeneration !== generation ||
+            key !== requestKey.value
         ) {
             return;
         }
@@ -132,20 +160,41 @@ async function search(force = false) {
         if (selected) {
             selectedOption.value = selected;
         }
-    } catch {
+    } catch (err) {
         if (
             currentController.signal.aborted ||
-            currentGeneration !== generation
+            currentGeneration !== generation ||
+            key !== requestKey.value
         ) {
             return;
         }
 
-        error.value = "Unable to load available options.";
+        const apiError = err as {
+            statusCode?: number;
+            status?: number;
+            response?: { status?: number };
+        };
+
+        const status =
+            apiError.statusCode ?? apiError.status ?? apiError.response?.status;
+
+        retryRequired = true;
+        completedKey = undefined;
         options.value = [];
         truncated.value = false;
 
-        // Do not repeatedly retry the same failed query.
-        completedKey = key;
+        if (status === 429) {
+            error.value = "Too many requests. Wait a moment before retrying.";
+        } else if (status === 401 || status === 403) {
+            error.value = "Authorization required to load options.";
+        } else if (status === 404) {
+            error.value =
+                "Selector unavailable. Refresh your connected devices.";
+        } else if (status === 502 || status === 503 || status === 504) {
+            error.value = "The plugin is temporarily unavailable.";
+        } else {
+            error.value = "Unable to load available options.";
+        }
     } finally {
         if (currentGeneration === generation) {
             loading.value = false;
@@ -156,54 +205,75 @@ async function search(force = false) {
 }
 
 function scheduleSearch(immediate = false) {
-    if (!opened.value || props.disabled || !queryReady.value) {
+    if (!opened.value || props.disabled || !queryReady.value || retryRequired) {
         cancelSearch();
         return;
     }
 
     const key = requestKey.value;
 
-    if (requestedKey === key || completedKey === key) {
+    if (requestedKey === key) {
         return;
     }
 
+    // Cancel obsolete requests before checking cached results.
     cancelSearch();
 
-    requestedKey = key;
-    loading.value = true;
+    if (completedKey === key) {
+        return;
+    }
+
+    options.value = [];
+    truncated.value = false;
+    completedKey = undefined;
     error.value = "";
+    loading.value = true;
 
     if (immediate) {
-        requestedKey = undefined;
         void search();
         return;
     }
+
+    requestedKey = key;
 
     timer = setTimeout(() => {
         timer = undefined;
         requestedKey = undefined;
-        void search();
+
+        if (key === requestKey.value) {
+            void search();
+        }
     }, debounce.value);
 }
 
 function retrySearch() {
     cancelSearch();
+
+    retryRequired = false;
     completedKey = undefined;
+    error.value = "";
+
     opened.value = true;
     scheduleSearch(true);
 }
 
 watch(
-    [opened, normalizedQuery, selectorKey, () => props.disabled],
+    [opened, effectiveQuery, selectorKey, () => props.disabled],
     (
         [isOpen, currentQuery, currentSelector, disabled],
         [wasOpen, previousQuery, previousSelector, wasDisabled],
     ) => {
-        if (currentSelector !== previousSelector) {
+        const selectorChanged = currentSelector !== previousSelector;
+
+        if (selectorChanged) {
             cancelSearch();
+
             completedKey = undefined;
+            retryRequired = false;
+
             options.value = [];
             truncated.value = false;
+            error.value = "";
 
             selectedOption.value = props.modelValue
                 ? {
@@ -218,7 +288,7 @@ watch(
             return;
         }
 
-        if (!wasOpen || wasDisabled || currentSelector !== previousSelector) {
+        if (!wasOpen || wasDisabled || selectorChanged) {
             scheduleSearch(true);
             return;
         }
@@ -229,6 +299,7 @@ watch(
     },
     { flush: "post" },
 );
+
 watch(
     () => props.modelValue,
     (value) => {
@@ -315,7 +386,13 @@ onBeforeUnmount(cancelSearch);
         </div>
 
         <p v-if="truncated" class="text-xs text-muted">
-            More results may be available. Refine your search.
+            <template v-if="remoteSearch">
+                More results may be available. Refine your search.
+            </template>
+
+            <template v-else>
+                Only the returned options are searchable.
+            </template>
         </p>
     </div>
 </template>
