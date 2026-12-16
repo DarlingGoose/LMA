@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -657,7 +658,10 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 	if s.RateLimiter != nil {
 		rlKey := principal.UserID + "|" + srv.ConnectorID + "|" + srv.ServerID + "|" + tool.Name
 		if ok, retryAfter := s.RateLimiter.Allow(rlKey, time.Now()); !ok {
-			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+			w.Header().Set(
+				"Retry-After",
+				strconv.Itoa(max(1, int(math.Ceil(retryAfter.Seconds())))),
+			)
 			recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", "rate_limited")
 			writeErrReq(w, http.StatusTooManyRequests, "rate_limited", "tool call rate limit exceeded", reqID)
 			return
