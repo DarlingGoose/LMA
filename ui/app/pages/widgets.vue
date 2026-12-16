@@ -30,7 +30,7 @@ type ToolCall = {
 const api = useApi();
 const toast = useToast();
 const { connectors, refresh } = useConnectors();
-const view = ref<"all" | "plugins" | "widgets">("all");
+const view = ref<"all" | "plugins" | "widgets">("widgets");
 const query = ref("");
 const servers = ref<MCPServerRecord[]>([]);
 const loading = ref(false);
@@ -331,11 +331,10 @@ onMounted(() => {
         <div class="flex flex-wrap items-start justify-between gap-3">
             <div>
                 <h1 class="text-2xl font-semibold text-highlighted">
-                    Installed plugins &amp; widgets
+                    Widgets &amp; plugins
                 </h1>
                 <p class="mt-1 text-sm text-muted">
-                    Review installed plugins, their tool calls, and the widgets
-                    they provide on each device.
+                    Use your connected tools and manage installed plugins.
                 </p>
             </div>
             <UButton
@@ -354,7 +353,7 @@ onMounted(() => {
                 aria-label="Inventory view"
             >
                 <UButton
-                    v-for="option in ['all', 'plugins', 'widgets'] as const"
+                    v-for="option in ['widgets', 'plugins', 'all'] as const"
                     :key="option"
                     size="xs"
                     :color="view === option ? 'primary' : 'neutral'"
@@ -633,211 +632,207 @@ onMounted(() => {
 
         <section
             v-if="visibleWidgets.length"
-            class="space-y-3"
+            class="space-y-4"
             aria-label="Installed widgets"
         >
-            <h2 class="text-base font-semibold text-highlighted">
-                Widgets
-                <span class="text-sm font-normal text-muted"
-                    >({{ visibleWidgets.length }})</span
-                >
-            </h2>
-            <div class="grid gap-4 lg:grid-cols-2">
-                <UCard
+            <div class="flex items-center justify-between gap-3">
+                <h2 class="text-base font-semibold text-highlighted">
+                    Widgets
+                    <span class="ml-1 text-sm font-normal text-muted">
+                        {{ visibleWidgets.length }}
+                    </span>
+                </h2>
+            </div>
+
+            <div class="grid items-start gap-4 lg:grid-cols-2">
+                <div
                     v-for="item in visibleWidgets"
                     :key="`${item.parent.connectorId}:${item.parent.plugin.id}:${item.definition.id}:${item.definition.revision}`"
-                    class="min-w-0"
+                    class="min-w-0 space-y-2"
                 >
-                    <div class="space-y-3">
+                    <div
+                        class="flex min-w-0 items-center justify-between gap-2 px-1"
+                    >
                         <div
-                            class="flex flex-wrap items-start justify-between gap-2"
+                            class="flex min-w-0 items-center gap-2 text-xs text-muted"
                         >
-                            <div class="min-w-0">
-                                <h3 class="font-semibold text-highlighted">
-                                    {{ item.definition.name }}
-                                </h3>
-                                <p class="text-xs text-muted">
-                                    {{
-                                        item.parent.plugin.name ||
-                                        item.parent.plugin.id
-                                    }}
-                                    · {{ item.parent.connectorName }}
-                                </p>
-                            </div>
-                            <UBadge
-                                :color="
-                                    item.parent.online &&
-                                    item.parent.plugin.enabled
-                                        ? 'success'
-                                        : 'warning'
-                                "
-                                variant="soft"
-                                size="xs"
-                                >{{
-                                    !item.parent.online
-                                        ? "Offline"
-                                        : item.parent.plugin.enabled
-                                          ? "Live"
-                                          : "Disabled"
-                                }}</UBadge
-                            >
+                            <UIcon
+                                name="i-lucide-monitor"
+                                class="size-3.5 shrink-0"
+                            />
+
+                            <span class="truncate">
+                                {{ item.parent.connectorName }}
+                            </span>
+
+                            <span aria-hidden="true">·</span>
+
+                            <span class="truncate">
+                                {{
+                                    item.parent.plugin.name ||
+                                    item.parent.plugin.id
+                                }}
+                            </span>
                         </div>
-                        <p
-                            v-if="item.definition.description"
-                            class="text-sm text-default"
-                        >
-                            {{ item.definition.description }}
-                        </p>
-                        <p
-                            v-if="item.definition.view"
-                            class="text-xs text-muted"
-                        >
-                            Optional custom package:
-                            {{ item.definition.view.package_id }}
-                            {{ item.definition.view.version }} ·
-                            {{
-                                item.definition.view.capabilities?.join(", ") ||
-                                "parameters only"
-                            }}. Enable it from a dashboard widget header.
-                        </p>
-                        <details class="rounded-lg border border-muted p-3">
-                            <summary class="cursor-pointer text-sm font-medium">
-                                Widget tool calls
-                            </summary>
-                            <ul class="mt-2 space-y-1 text-xs text-muted">
-                                <li
-                                    v-for="source in item.definition.sources ??
-                                    []"
-                                    :key="`source:${source.id}`"
-                                >
-                                    Read:
-                                    <code class="break-all text-default">{{
-                                        source.tool
-                                    }}</code>
-                                </li>
-                                <li
-                                    v-for="action in item.definition.actions ??
-                                    []"
-                                    :key="`action:${action.id}`"
-                                >
-                                    Action:
-                                    <code class="break-all text-default">{{
-                                        action.tool
-                                    }}</code
-                                    >{{
-                                        action.confirm ? " · confirmation" : ""
-                                    }}
-                                </li>
-                            </ul>
-                            <p
-                                v-if="
-                                    !item.definition.sources?.length &&
-                                    !item.definition.actions?.length
-                                "
-                                class="mt-2 text-xs text-muted"
-                            >
-                                No tool calls declared by this widget.
-                            </p>
-                        </details>
-                        <WidgetsWidgetHost
-                            v-if="
-                                item.parent.online && item.parent.plugin.enabled
-                            "
-                            :connector-id="item.parent.connectorId"
-                            :plugin-id="item.parent.plugin.id"
-                            :definition="item.definition"
-                        />
-                        <p
-                            v-else
-                            class="rounded-lg border border-muted p-3 text-sm text-muted"
-                        >
-                            This widget is unavailable while its parent plugin
-                            is offline or disabled.
-                        </p>
+
                         <details
                             v-if="
                                 item.parent.owned &&
                                 item.definition.sources?.length
                             "
-                            class="rounded-lg border border-muted p-3"
+                            class="relative shrink-0"
                         >
-                            <summary class="cursor-pointer text-sm font-medium">
-                                Background monitoring
-                            </summary>
-                            <p class="mt-2 text-xs text-muted">
-                                Explicitly check a read-only source every
-                                minute. Changes and access failures appear
-                                below. Monitoring continues while this page is
-                                closed.
-                            </p>
-                            <div
-                                v-for="source in item.definition.sources"
-                                :key="source.id"
-                                class="mt-2 flex items-center justify-between gap-2 text-xs"
+                            <summary
+                                class="flex cursor-pointer list-none items-center gap-1 rounded-md px-2 py-1 text-xs text-muted hover:bg-elevated hover:text-default"
+                                aria-label="Background monitoring settings"
                             >
-                                <span class="break-all"
-                                    >{{ source.id }}
-                                    <span
-                                        v-if="monitoringJob(item, source.id)"
-                                        class="text-muted"
-                                        >·
+                                <UIcon name="i-lucide-clock" class="size-3.5" />
+                                <span class="hidden sm:inline">
+                                    Monitoring
+                                </span>
+                            </summary>
+
+                            <div
+                                class="absolute right-0 z-20 mt-2 w-64 space-y-3 rounded-xl border border-default bg-default p-3 shadow-lg"
+                            >
+                                <p class="text-sm font-medium">
+                                    Background monitoring
+                                </p>
+
+                                <p class="text-xs text-muted">
+                                    Check a source every minute, even when this
+                                    page is closed.
+                                </p>
+
+                                <div
+                                    v-for="source in item.definition.sources"
+                                    :key="source.id"
+                                    class="flex items-center justify-between gap-2"
+                                >
+                                    <div class="min-w-0">
+                                        <p class="break-all text-xs">
+                                            {{ source.id }}
+                                        </p>
+
+                                        <p
+                                            v-if="
+                                                monitoringJob(item, source.id)
+                                            "
+                                            class="text-xs text-muted"
+                                        >
+                                            {{
+                                                monitoringJob(item, source.id)
+                                                    ?.status
+                                            }}
+                                        </p>
+                                    </div>
+
+                                    <UButton
+                                        size="xs"
+                                        :color="
+                                            monitoringJob(item, source.id)
+                                                ? 'warning'
+                                                : 'neutral'
+                                        "
+                                        variant="soft"
+                                        :disabled="
+                                            !!backgroundBusy ||
+                                            (!monitoringJob(item, source.id) &&
+                                                !canStartMonitoring(item))
+                                        "
+                                        :loading="
+                                            backgroundBusy ===
+                                            `${item.parent.connectorId}:${item.parent.plugin.id}:${item.definition.id}:${source.id}`
+                                        "
+                                        @click="
+                                            toggleMonitoring(item, source.id)
+                                        "
+                                    >
                                         {{
                                             monitoringJob(item, source.id)
-                                                ?.status
-                                        }}</span
-                                    ></span
-                                >
-                                <UButton
-                                    size="xs"
-                                    :color="
-                                        monitoringJob(item, source.id)
-                                            ? 'warning'
-                                            : 'primary'
-                                    "
-                                    variant="soft"
-                                    :disabled="
-                                        !monitoringJob(item, source.id) &&
-                                        !canStartMonitoring(item)
-                                    "
-                                    :loading="
-                                        backgroundBusy ===
-                                        `${item.parent.connectorId}:${item.parent.plugin.id}:${item.definition.id}:${source.id}`
-                                    "
-                                    @click="toggleMonitoring(item, source.id)"
-                                    >{{
-                                        monitoringJob(item, source.id)
-                                            ? "Stop"
-                                            : "Enable"
-                                    }}</UButton
-                                >
+                                                ? "Stop"
+                                                : "Enable"
+                                        }}
+                                    </UButton>
+                                </div>
+
                                 <p
                                     v-if="!canStartMonitoring(item)"
-                                    class="mt-2 text-xs text-muted"
+                                    class="text-xs text-muted"
                                 >
                                     Monitoring requires an available widget with
-                                    valid parameters.
+                                    valid default parameters.
                                 </p>
                             </div>
                         </details>
-                        <div
-                            class="border-t border-muted pt-3 text-xs text-muted"
-                        >
-                            Widgets belong to their parent plugin. Uninstalling
-                            it removes its tools and all its widgets from this
-                            device.
-                            <UButton
-                                v-if="item.parent.manageable"
-                                class="mt-2"
-                                size="xs"
-                                color="error"
-                                variant="outline"
-                                icon="i-lucide-trash-2"
-                                @click="confirmUninstall(item.parent)"
-                                >Uninstall parent plugin</UButton
-                            >
-                        </div>
                     </div>
-                </UCard>
+
+                    <WidgetsWidgetHost
+                        v-if="item.parent.online && item.parent.plugin.enabled"
+                        :connector-id="item.parent.connectorId"
+                        :plugin-id="item.parent.plugin.id"
+                        :definition="item.definition"
+                        size="wide"
+                    />
+
+                    <WidgetsWidgetShell
+                        v-else
+                        :title="item.definition.name"
+                        :description="item.definition.description"
+                        :refreshable="false"
+                        size="wide"
+                    >
+                        <div
+                            class="flex flex-col items-center gap-2 py-8 text-center"
+                        >
+                            <UIcon
+                                :name="
+                                    !item.parent.online
+                                        ? 'i-lucide-wifi-off'
+                                        : 'i-lucide-power-off'
+                                "
+                                class="size-6 text-muted"
+                            />
+
+                            <p class="text-sm font-medium">
+                                {{
+                                    !item.parent.online
+                                        ? "Device offline"
+                                        : "Plugin disabled"
+                                }}
+                            </p>
+
+                            <p class="max-w-xs text-xs text-muted">
+                                {{
+                                    !item.parent.online
+                                        ? "Reconnect the device to use this widget."
+                                        : "Enable the parent plugin to use this widget."
+                                }}
+                            </p>
+
+                            <UButton
+                                v-if="!item.parent.online"
+                                size="xs"
+                                color="neutral"
+                                variant="soft"
+                                :loading="loading"
+                                @click="refreshInventory"
+                            >
+                                Refresh devices
+                            </UButton>
+
+                            <UButton
+                                v-else-if="item.parent.manageable"
+                                size="xs"
+                                variant="soft"
+                                :disabled="!!managing"
+                                @click="managePlugin(item.parent, 'enable')"
+                            >
+                                Enable plugin
+                            </UButton>
+                        </div>
+                    </WidgetsWidgetShell>
+                </div>
             </div>
         </section>
 
