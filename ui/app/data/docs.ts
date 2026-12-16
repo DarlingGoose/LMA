@@ -517,6 +517,10 @@ auth:
 
 If \`auth_url\` and \`token_url\` are omitted on a \`streamable_http\` server, LMA automatically discovers them via **RFC 9728** (\`/.well-known/oauth-protected-resource\`) and **RFC 8414** (\`/.well-known/oauth-authorization-server\`).
 
+### Catalog bootstrap for caller-scoped servers
+
+A \`credential_scope: caller\` server rejects \`initialize\`/\`tools/list\` until someone signs in, so the connector cannot discover its catalog on its own. In that case LMA advertises the tools declared in the manifest (\`tools:\`) as the server catalog, marks the server available, and runs each \`tools/call\` with the calling user's token using a short-lived client (caller sessions are never reused or persisted). Keep \`tools:\` in sync with the real server: widgets, grants, and store verification all rely on it. For \`mcp.yaml\` servers the equivalent opt-in is \`declared_tools:\`.
+
 ### Command Plugin (ephemeral env injection)
 
 \`\`\`yaml

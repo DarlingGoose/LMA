@@ -2,9 +2,14 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/DarlingGoose/lma/internal/tunnel"
@@ -55,6 +60,9 @@ type managedServer struct {
 	tools    []tunnel.MCPToolSummary
 	prompts  []tunnel.MCPPromptSummary
 	byName   map[string]tunnel.MCPToolSummary
+	// declared is set when the catalog came from manifest-declared tools because
+	// the live catalog requires end-user credentials.
+	declared bool
 }
 
 // Manager supervises locally configured MCP servers on the CLI machine.
@@ -63,8 +71,13 @@ type Manager struct {
 	clientVersion string
 	log           *slog.Logger
 
+	// syncMu serializes catalog reconciliation (start/stop of servers) so a
+	// hot reload cannot race the initial Start.
+	syncMu sync.Mutex
+
 	mu               sync.RWMutex
 	servers          map[string]*managedServer
+	dynamicIDs       map[string]string // runtime-added server id -> config fingerprint
 	onCatalogUpdated func(*tunnel.MCPCapability)
 	tokenProvider    func(ctx context.Context, serverID, provider string) (CallAuth, error)
 	staticProvider   func(ctx context.Context, serverID, key, kind, origin string) (CallAuth, error)
@@ -123,6 +136,7 @@ func NewManager(cfg Config, clientVersion string, logger *slog.Logger) (*Manager
 		clientVersion: clientVersion,
 		log:           logger,
 		servers:       map[string]*managedServer{},
+		dynamicIDs:    map[string]string{},
 	}, nil
 }
 
@@ -137,61 +151,264 @@ func (m *Manager) SetOnCatalogUpdated(fn func(*tunnel.MCPCapability)) {
 // Start initializes all enabled configured MCP servers and discovers their initial tool catalogs.
 // Individual server failures are logged and reported as unhealthy rather than crashing other servers.
 func (m *Manager) Start(ctx context.Context) error {
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+
 	for _, sc := range m.cfg.Servers {
 		if !sc.IsEnabled() {
 			continue
 		}
-		client := NewClient(sc, m.clientVersion, m.log, func(serverID string) {
-			_ = m.RefreshServer(context.Background(), serverID)
-		})
-		m.mu.RLock()
-		tp := m.tokenProvider
-		sp := m.staticProvider
-		m.mu.RUnlock()
-		if sc.Auth != nil && sc.Auth.Type == "oauth2" && tp != nil {
-			serverID := sc.ID
-			provider := sc.Auth.Provider
-			if sc.Auth.CredentialKey != "" {
-				provider = sc.Auth.CredentialKey
-			}
-			if provider == "" {
-				provider = serverID
-			}
-			client.SetTokenProvider(func(ctx context.Context) (CallAuth, error) {
-				return tp(ctx, serverID, provider)
-			})
-		}
-		if sc.Auth != nil && isStaticAuthType(sc.Auth.Type) && sp != nil {
-			serverID, key, kind, origin := sc.ID, sc.Auth.CredentialKey, sc.Auth.Type, sc.URL
-			client.SetTokenProvider(func(ctx context.Context) (CallAuth, error) { return sp(ctx, serverID, key, kind, origin) })
-		}
-		ms := &managedServer{
-			cfg:    sc,
-			client: client,
-			byName: map[string]tunnel.MCPToolSummary{},
-		}
-		if err := client.Start(ctx); err != nil {
-			m.log.Warn("failed to start local MCP server", "server_id", sc.ID, "error", SanitizeText(RedactSecrets(err.Error(), sc.SecretValues()), 256))
-		} else {
-			tools, err := client.ListTools(ctx)
-			if err != nil {
-				m.log.Warn("failed initial MCP tools/list", "server_id", sc.ID, "error", SanitizeText(RedactSecrets(err.Error(), sc.SecretValues()), 256))
-			} else {
-				ms.revision = 1
-				ms.tools = tools
-				for _, t := range tools {
-					ms.byName[t.Name] = t
-				}
-			}
-			if prompts, perr := client.ListPrompts(ctx); perr == nil && len(prompts) > 0 {
-				ms.prompts = prompts
-			}
-		}
+		ms := m.startManagedServer(ctx, sc)
 		m.mu.Lock()
 		m.servers[sc.ID] = ms
 		m.mu.Unlock()
 	}
 	return nil
+}
+
+// startManagedServer creates the client for one server, wires local token
+// providers, performs initialize/tools/list, and returns the managed entry.
+func (m *Manager) startManagedServer(ctx context.Context, sc ServerConfig) *managedServer {
+	client := m.newClient(sc)
+	ms := &managedServer{
+		cfg:    sc,
+		client: client,
+		byName: map[string]tunnel.MCPToolSummary{},
+	}
+	if err := client.Start(ctx); err != nil {
+		m.log.Warn("failed to start local MCP server", "server_id", sc.ID, "error", SanitizeText(RedactSecrets(err.Error(), sc.SecretValues()), 256))
+		// An OAuth2 server cannot be listed before the caller signs in. Advertise
+		// the manifest-declared catalog instead of an empty server so tools and
+		// widgets are discoverable and grants can be approved.
+		if tunnel.IsCode(err, tunnel.ErrCodeAuthRequired) || hasOAuthAuth(sc) {
+			m.applyDeclaredTools(ms)
+		}
+		return ms
+	}
+	tools, err := client.ListTools(ctx)
+	if err != nil {
+		m.log.Warn("failed initial MCP tools/list", "server_id", sc.ID, "error", SanitizeText(RedactSecrets(err.Error(), sc.SecretValues()), 256))
+	} else {
+		ms.revision = 1
+		ms.tools = tools
+		for _, t := range tools {
+			ms.byName[t.Name] = t
+		}
+	}
+	if prompts, perr := client.ListPrompts(ctx); perr == nil && len(prompts) > 0 {
+		ms.prompts = prompts
+	}
+	if len(ms.tools) == 0 && hasOAuthAuth(sc) {
+		m.applyDeclaredTools(ms)
+	}
+	return ms
+}
+
+func hasOAuthAuth(sc ServerConfig) bool {
+	return sc.Auth != nil && sc.Auth.Type == "oauth2"
+}
+
+// newClient builds an MCP client for a server and wires the manager's local
+// credential providers so offline `lma data` tokens can be used.
+func (m *Manager) newClient(sc ServerConfig) *Client {
+	client := NewClient(sc, m.clientVersion, m.log, func(serverID string) {
+		_ = m.RefreshServer(context.Background(), serverID)
+	})
+	m.mu.RLock()
+	tp := m.tokenProvider
+	sp := m.staticProvider
+	m.mu.RUnlock()
+	if sc.Auth != nil && sc.Auth.Type == "oauth2" && tp != nil {
+		serverID := sc.ID
+		provider := sc.Auth.Provider
+		if sc.Auth.CredentialKey != "" {
+			provider = sc.Auth.CredentialKey
+		}
+		if provider == "" {
+			provider = serverID
+		}
+		client.SetTokenProvider(func(ctx context.Context) (CallAuth, error) {
+			return tp(ctx, serverID, provider)
+		})
+	}
+	if sc.Auth != nil && isStaticAuthType(sc.Auth.Type) && sp != nil {
+		serverID, key, kind, origin := sc.ID, sc.Auth.CredentialKey, sc.Auth.Type, sc.URL
+		client.SetTokenProvider(func(ctx context.Context) (CallAuth, error) { return sp(ctx, serverID, key, kind, origin) })
+	}
+	return client
+}
+
+// applyDeclaredTools advertises manifest-declared tools when the live catalog is
+// unavailable (typically because the server requires per-caller OAuth2).
+func (m *Manager) applyDeclaredTools(ms *managedServer) {
+	sc := ms.cfg
+	if len(sc.DeclaredTools) == 0 {
+		return
+	}
+	ms.declared = true
+	ms.revision = 1
+	ms.tools = nil
+	ms.byName = map[string]tunnel.MCPToolSummary{}
+	for _, dt := range sc.DeclaredTools {
+		if !sc.ToolAllowed(dt.Name) {
+			continue
+		}
+		schema := dt.InputSchema
+		if len(strings.TrimSpace(string(schema))) == 0 {
+			schema = json.RawMessage(`{"type":"object"}`)
+		}
+		summary := tunnel.MCPToolSummary{
+			Name:                SanitizeText(dt.Name, MaxToolNameBytes),
+			Description:         SanitizeText(dt.Description, MaxToolDescBytes),
+			InputSchema:         schema,
+			SchemaHash:          ComputeSchemaHash(schema, nil),
+			ReadOnlyHint:        dt.ReadOnlyHint && !dt.DestructiveHint,
+			DestructiveHint:     dt.DestructiveHint,
+			RequireConfirmation: dt.RequireConfirmation || dt.DestructiveHint || declaresConfirmation(sc.RequireConfirmation, dt.Name),
+		}
+		if summary.Name == "" {
+			continue
+		}
+		ms.tools = append(ms.tools, summary)
+		ms.byName[summary.Name] = summary
+	}
+	m.log.Info("advertising manifest-declared mcp tools", "server_id", sc.ID, "tools", len(ms.tools))
+}
+
+func declaresConfirmation(patterns []string, tool string) bool {
+	for _, pattern := range patterns {
+		if pattern == "*" || pattern == tool {
+			return true
+		}
+	}
+	return false
+}
+
+// SyncDynamicServers reconciles servers supplied at runtime (for example the
+// MCP servers declared by installed plugin manifests) with the manager.
+// Servers declared in the local CLI config are never replaced or removed.
+// Removed or disabled entries are closed; new or changed entries are started.
+// Invalid entries are skipped with a warning instead of failing the catalog.
+func (m *Manager) SyncDynamicServers(ctx context.Context, cfgs []ServerConfig) error {
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+
+	static := make(map[string]bool, len(m.cfg.Servers))
+	for _, sc := range m.cfg.Servers {
+		static[strings.ToLower(sc.ID)] = true
+	}
+
+	desired := make(map[string]ServerConfig, len(cfgs))
+	for i := range cfgs {
+		sc := cfgs[i]
+		if err := sc.NormalizeAndValidate(); err != nil {
+			m.log.Warn("skipping invalid runtime mcp server", "server_id", SanitizeText(sc.ID, 64), "error", SanitizeText(err.Error(), 256))
+			continue
+		}
+		if static[strings.ToLower(sc.ID)] {
+			m.log.Warn("mcp server from a plugin collides with an mcp.yaml server; skipping", "server_id", sc.ID)
+			continue
+		}
+		if !sc.IsEnabled() {
+			continue
+		}
+		desired[sc.ID] = sc
+	}
+
+	var closing []*managedServer
+	var starting []ServerConfig
+
+	m.mu.Lock()
+	for id := range m.dynamicIDs {
+		if _, keep := desired[id]; keep {
+			continue
+		}
+		if ms := m.servers[id]; ms != nil {
+			closing = append(closing, ms)
+			delete(m.servers, id)
+		}
+		delete(m.dynamicIDs, id)
+	}
+	for id, sc := range desired {
+		fingerprint := serverFingerprint(sc)
+		if prev, ok := m.dynamicIDs[id]; ok && prev == fingerprint {
+			if ms := m.servers[id]; ms != nil {
+				continue
+			}
+		}
+		if ms := m.servers[id]; ms != nil {
+			closing = append(closing, ms)
+			delete(m.servers, id)
+		}
+		m.dynamicIDs[id] = fingerprint
+		starting = append(starting, sc)
+	}
+	m.mu.Unlock()
+
+	for _, ms := range closing {
+		_ = ms.client.Close()
+	}
+	for _, sc := range starting {
+		ms := m.startManagedServer(ctx, sc)
+		m.mu.Lock()
+		m.servers[sc.ID] = ms
+		m.mu.Unlock()
+	}
+
+	if len(closing) > 0 || len(starting) > 0 {
+		m.mu.RLock()
+		cb := m.onCatalogUpdated
+		m.mu.RUnlock()
+		if cb != nil {
+			if snap, _ := m.Snapshot(); snap != nil {
+				cb(snap)
+			}
+		}
+	}
+	return nil
+}
+
+// serverFingerprint is a deterministic hash of the config fields that require a
+// restart when changed. Map fields are sorted so repeated syncs are stable.
+func serverFingerprint(sc ServerConfig) string {
+	h := sha256.New()
+	write := func(parts ...string) {
+		for _, part := range parts {
+			_, _ = h.Write([]byte(part))
+			_, _ = h.Write([]byte{0})
+		}
+	}
+	write(sc.ID, sc.Name, sc.Transport, sc.Command, sc.URL, sc.OwnerScope)
+	write(strconv.FormatBool(sc.AllowRemoteHTTP), strconv.FormatBool(sc.IsEnabled()))
+	write(strconv.FormatInt(int64(sc.Timeout), 10), strconv.Itoa(sc.MaxOutputBytes))
+	write(strings.Join(sc.Args, "\x00"))
+	write(strings.Join(sc.AllowTools, "\x00"))
+	write(strings.Join(sc.DenyTools, "\x00"))
+	write(strings.Join(sc.RequireConfirmation, "\x00"))
+	for _, key := range sortedKeys(sc.Env) {
+		write("env", key, sc.Env[key])
+	}
+	for _, key := range sortedKeys(sc.Headers) {
+		write("header", key, sc.Headers[key])
+	}
+	if sc.Auth != nil {
+		a := sc.Auth
+		write("auth", strconv.Itoa(a.Version), a.Type, a.CredentialScope, a.CredentialKey, a.Provider, a.Inject, a.Header, a.EnvVar, a.LocalRef, a.AuthURL, a.TokenURL, a.ResourceURL, a.ClientID, a.ClientSecret)
+		write(strings.Join(a.Scopes, "\x00"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func sortedKeys(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // Close shuts down all managed MCP server clients cleanly.
@@ -235,6 +452,8 @@ func (m *Manager) RefreshServer(ctx context.Context, serverID string) error {
 	ms.tools = tools
 	ms.prompts = prompts
 	ms.byName = byName
+	// A live catalog supersedes any manifest-declared bootstrap catalog.
+	ms.declared = false
 	cb := m.onCatalogUpdated
 	m.mu.Unlock()
 
@@ -262,6 +481,12 @@ func (m *Manager) Snapshot() (*tunnel.MCPCapability, bool) {
 	for _, id := range ids {
 		ms := m.servers[id]
 		healthy := ms.client.Healthy()
+		// A manifest-declared catalog is servable as soon as the caller supplies
+		// credentials, so do not report the server as broken just because the
+		// unauthenticated catalog probe failed.
+		if !healthy && ms.declared && len(ms.tools) > 0 {
+			healthy = true
+		}
 		if healthy {
 			anyHealthy = true
 		}
@@ -306,6 +531,8 @@ func (m *Manager) Call(ctx context.Context, req CallRequest) (CallResponse, erro
 	tool, ok := ms.byName[req.ToolName]
 	rev := ms.revision
 	client := ms.client
+	declared := ms.declared
+	cfg := ms.cfg
 	m.mu.RUnlock()
 
 	if !ok {
@@ -315,10 +542,28 @@ func (m *Manager) Call(ctx context.Context, req CallRequest) (CallResponse, erro
 		}
 	}
 	if !client.Healthy() {
-		return CallResponse{}, &tunnel.TunnelError{
-			Code:    tunnel.ErrCodeConnectionLost,
-			Message: fmt.Sprintf("mcp server %q is not healthy", ms.cfg.ID),
+		if !declared || len(cfg.DeclaredTools) == 0 {
+			return CallResponse{}, &tunnel.TunnelError{
+				Code:    tunnel.ErrCodeConnectionLost,
+				Message: fmt.Sprintf("mcp server %q is not healthy", ms.cfg.ID),
+			}
 		}
+		if req.Auth == nil || strings.TrimSpace(req.Auth.AccessToken) == "" {
+			return CallResponse{}, &tunnel.TunnelError{
+				Code:    tunnel.ErrCodeAuthRequired,
+				Message: fmt.Sprintf("mcp server %q requires per-caller authentication before tools can be called", ms.cfg.ID),
+			}
+		}
+		// The live catalog could not be listed without credentials, so use a
+		// short-lived client that initializes with this caller's token. The token
+		// (and any session) is never reused across callers.
+		ephemeral := m.newClient(cfg)
+		if err := ephemeral.Start(withCallAuth(ctx, req.Auth)); err != nil {
+			_ = ephemeral.Close()
+			return CallResponse{}, err
+		}
+		defer ephemeral.Close()
+		client = ephemeral
 	}
 	if req.ExpectedSchemaHash != "" && req.ExpectedSchemaHash != tool.SchemaHash {
 		return CallResponse{}, &tunnel.TunnelError{

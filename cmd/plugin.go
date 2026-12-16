@@ -264,8 +264,10 @@ func newPluginPublishCommand() *cobra.Command {
 			tags, _ := cmd.Flags().GetStringSlice("tag")
 			packages := map[string]string{}
 			var dependencies []plugins.StoreDependencyBundle
+			var widgetPreviews map[string]map[string]any
 			if packageBundle != nil {
 				packages = packageBundle.Root.WidgetPackages
+				widgetPreviews = packageBundle.WidgetFixtures()
 				for _, bundle := range packageBundle.Dependencies {
 					dependencies = append(dependencies, plugins.StoreDependencyBundle{YAMLManifest: string(bundle.Candidate.Manifest), ManifestSHA256: bundle.Candidate.ManifestSHA256, WidgetPackages: bundle.WidgetPackages})
 				}
@@ -304,6 +306,7 @@ func newPluginPublishCommand() *cobra.Command {
 				"tags":               tags,
 				"yaml_manifest":      string(rawBytes),
 				"widget_packages":    packages,
+				"widget_previews":    widgetPreviews,
 				"dependency_bundles": dependencies,
 			})
 			req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, serverURL+"/v1/plugins/store", bytes.NewReader(body))

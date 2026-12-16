@@ -248,8 +248,15 @@ func (s *widgetRuntime) HandleSubscribe(w http.ResponseWriter, r *http.Request) 
 		if limit < 1 {
 			limit = 20
 		}
-		group = &widgetPollGroup{members: map[string]struct{}{}, interval: time.Duration(source.IntervalSeconds) * time.Second, historyLimit: limit, cancel: cancel, latest: initial, history: []widgetEnvelope{initial}}
-		group.historyBytes = check.Body.Len()
+		group = &widgetPollGroup{
+			members:      map[string]struct{}{},
+			interval:     time.Duration(source.IntervalSeconds) * time.Second,
+			historyLimit: limit,
+			cancel:       cancel,
+			latest:       initial,
+		}
+
+		appendWidgetHistory(group, initial)
 		s.groups[key] = group
 		created = true
 	}
@@ -342,15 +349,7 @@ func (s *widgetRuntime) pollWidget(ctx context.Context, key string) {
 					watcher <- envelope
 				}
 			}
-			current.history = append(current.history, envelope)
-			encoded, _ := json.Marshal(envelope)
-			current.historyBytes += len(encoded)
-			for len(current.history) > current.historyLimit || current.historyBytes > 128<<10 {
-				old, _ := json.Marshal(current.history[0])
-				current.historyBytes -= len(old)
-				current.history = current.history[1:]
-				current.dropped++
-			}
+			appendWidgetHistory(current, envelope)
 		}
 		s.mu.Unlock()
 		if envelope.Status == "ready" {
@@ -611,15 +610,7 @@ func (s *widgetRuntime) publishWidgetSampleLocked(group *widgetPollGroup, envelo
 			watcher <- envelope
 		}
 	}
-	group.history = append(group.history, envelope)
-	encoded, _ := json.Marshal(envelope)
-	group.historyBytes += len(encoded)
-	for len(group.history) > group.historyLimit || group.historyBytes > 128<<10 {
-		old, _ := json.Marshal(group.history[0])
-		group.historyBytes -= len(old)
-		group.history = group.history[1:]
-		group.dropped++
-	}
+	appendWidgetHistory(group, envelope)
 }
 
 // HandleSubscriptionEvents streams the already-authorized polling group. It
@@ -679,13 +670,20 @@ func (s *widgetRuntime) HandleSubscriptionEvents(w http.ResponseWriter, r *http.
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	write := func(envelope widgetEnvelope) bool {
-		payload, err := json.Marshal(envelope)
-		if err != nil || len(payload) > 32<<10 {
+		payload, err := encodeWidgetEnvelope(envelope)
+		if err != nil {
 			return false
 		}
-		if _, err = fmt.Fprintf(w, "id: %d\nevent: snapshot\ndata: %s\n\n", envelope.Sequence, payload); err != nil {
+
+		if _, err = fmt.Fprintf(
+			w,
+			"id: %d\nevent: snapshot\ndata: %s\n\n",
+			envelope.Sequence,
+			payload,
+		); err != nil {
 			return false
 		}
+
 		flusher.Flush()
 		return true
 	}
@@ -725,6 +723,47 @@ func (s *widgetRuntime) HandleSubscriptionEvents(w http.ResponseWriter, r *http.
 	}
 }
 
+func appendWidgetHistory(
+	group *widgetPollGroup,
+	envelope widgetEnvelope,
+) {
+	encoded, err := encodeWidgetEnvelope(envelope)
+	if err != nil {
+		return
+	}
+
+	group.history = append(group.history, envelope)
+	group.historyBytes += len(encoded)
+
+	for len(group.history) > 0 &&
+		(len(group.history) > group.historyLimit ||
+			group.historyBytes > widgetMaxHistoryBytes) {
+
+		old, _ := json.Marshal(group.history[0])
+		group.historyBytes -= len(old)
+
+		// Release references to evicted data.
+		group.history[0] = widgetEnvelope{}
+		group.history = group.history[1:]
+		group.dropped++
+	}
+}
+
+func encodeWidgetEnvelope(envelope widgetEnvelope) ([]byte, error) {
+	payload, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, fmt.Errorf("encode widget envelope: %w", err)
+	}
+
+	if len(payload) > widgetMaxEnvelopeBytes {
+		return nil, fmt.Errorf(
+			"widget envelope exceeds %d bytes",
+			widgetMaxEnvelopeBytes,
+		)
+	}
+
+	return payload, nil
+}
 func (s *widgetRuntime) fetchWidget(ctx context.Context, sub *widgetSubscription) widgetEnvelope {
 	envelope := widgetEnvelope{Sequence: s.sequence.Add(1), Timestamp: time.Now().UTC(), Status: "error"}
 	body, err := json.Marshal(sub.req)

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -21,6 +22,7 @@ const (
 	MaxCallTimeout        = 5 * time.Minute
 	DefaultMaxOutputBytes = 256 * 1024 // 256 KiB
 	HardMaxOutputBytes    = 1 << 20    // 1 MiB
+	maxDeclaredTools      = 200
 )
 
 var validServerID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
@@ -160,6 +162,19 @@ func (a *AuthConfig) ToMetadata(defaultProvider, defaultResourceURL string) *tun
 	}
 }
 
+// DeclaredTool describes a tool that a server is known to expose even when its
+// live catalog cannot be listed without end-user credentials (for example a
+// caller-scoped OAuth2 HTTP MCP server). Declared tools are only advertised
+// until the server reports a live catalog, and calls still require credentials.
+type DeclaredTool struct {
+	Name                string          `yaml:"name" json:"name"`
+	Description         string          `yaml:"description,omitempty" json:"description,omitempty"`
+	InputSchema         json.RawMessage `yaml:"input_schema,omitempty" json:"input_schema,omitempty"`
+	ReadOnlyHint        bool            `yaml:"read_only,omitempty" json:"read_only,omitempty"`
+	DestructiveHint     bool            `yaml:"destructive,omitempty" json:"destructive,omitempty"`
+	RequireConfirmation bool            `yaml:"require_confirmation,omitempty" json:"require_confirmation,omitempty"`
+}
+
 // ServerConfig defines one locally approved MCP server.
 type ServerConfig struct {
 	ID                  string            `yaml:"id"`
@@ -177,6 +192,7 @@ type ServerConfig struct {
 	AllowTools          []string          `yaml:"allow_tools,omitempty"`
 	DenyTools           []string          `yaml:"deny_tools,omitempty"`
 	RequireConfirmation []string          `yaml:"require_confirmation,omitempty"` // tool names or "*"
+	DeclaredTools       []DeclaredTool    `yaml:"declared_tools,omitempty"`
 	Timeout             time.Duration     `yaml:"timeout,omitempty"`
 	MaxOutputBytes      int               `yaml:"max_output_bytes,omitempty"`
 }
@@ -292,63 +308,95 @@ func (c *Config) Validate() error {
 	seen := map[string]bool{}
 	for i := range c.Servers {
 		s := &c.Servers[i]
-		s.ID = strings.TrimSpace(s.ID)
-		s.Name = SanitizeText(s.Name, MaxServerNameBytes)
-		if s.ID == "" && s.Name != "" {
-			s.ID = slugifyID(s.Name)
-		}
-		if s.Name == "" {
-			s.Name = s.ID
-		}
-		if !validServerID.MatchString(s.ID) {
-			return fmt.Errorf("mcp server %d has invalid id %q (must match %s)", i, s.ID, validServerID.String())
+		if err := s.NormalizeAndValidate(); err != nil {
+			return fmt.Errorf("mcp server %d: %w", i, err)
 		}
 		if seen[s.ID] {
 			return fmt.Errorf("duplicate mcp server id %q", s.ID)
 		}
 		seen[s.ID] = true
+	}
+	return nil
+}
 
-		if strings.TrimSpace(s.OwnerScope) == "" {
-			s.OwnerScope = "user"
-		}
-		if s.OwnerScope != "user" && !strings.HasPrefix(s.OwnerScope, "workspace:") {
-			return fmt.Errorf("mcp server %q has invalid owner_scope %q (must be \"user\" or \"workspace:<id>\")", s.ID, s.OwnerScope)
-		}
+// NormalizeAndValidate applies defaults to a single server and verifies that it
+// is safe to start. Config.Validate uses it for every mcp.yaml entry; callers
+// that add servers at runtime (plugin manifests, hot reloads) use it to reject
+// or skip one server without discarding the whole catalog.
+func (s *ServerConfig) NormalizeAndValidate() error {
+	s.ID = strings.TrimSpace(s.ID)
+	s.Name = SanitizeText(s.Name, MaxServerNameBytes)
+	if s.ID == "" && s.Name != "" {
+		s.ID = slugifyID(s.Name)
+	}
+	if s.Name == "" {
+		s.Name = s.ID
+	}
+	if !validServerID.MatchString(s.ID) {
+		return fmt.Errorf("invalid id %q (must match %s)", s.ID, validServerID.String())
+	}
 
-		tr := strings.ToLower(strings.TrimSpace(s.Transport))
-		if tr == "" {
-			if s.Command != "" {
-				tr = TransportStdio
-			} else if s.URL != "" {
-				tr = TransportStreamableHTTP
-			}
-		}
-		s.Transport = tr
+	if strings.TrimSpace(s.OwnerScope) == "" {
+		s.OwnerScope = "user"
+	}
+	if s.OwnerScope != "user" && !strings.HasPrefix(s.OwnerScope, "workspace:") {
+		return fmt.Errorf("mcp server %q has invalid owner_scope %q (must be \"user\" or \"workspace:<id>\")", s.ID, s.OwnerScope)
+	}
 
-		switch tr {
-		case TransportStdio:
-			if strings.TrimSpace(s.Command) == "" {
-				return fmt.Errorf("mcp stdio server %q requires a local command", s.ID)
-			}
-			if s.URL != "" {
-				return fmt.Errorf("mcp stdio server %q must not also specify url", s.ID)
-			}
-		case TransportStreamableHTTP:
-			if strings.TrimSpace(s.URL) == "" {
-				return fmt.Errorf("mcp streamable_http server %q requires a url", s.ID)
-			}
-			if s.Command != "" || len(s.Args) > 0 {
-				return fmt.Errorf("mcp streamable_http server %q must not specify command/args", s.ID)
-			}
-			if err := ValidateLoopbackMCPURL(s.URL, s.AllowRemoteHTTP); err != nil {
-				return fmt.Errorf("mcp server %q: %w", s.ID, err)
-			}
-		default:
-			return fmt.Errorf("mcp server %q has unsupported transport %q (supported: stdio, streamable_http)", s.ID, s.Transport)
+	tr := strings.ToLower(strings.TrimSpace(s.Transport))
+	if tr == "" {
+		if s.Command != "" {
+			tr = TransportStdio
+		} else if s.URL != "" {
+			tr = TransportStreamableHTTP
 		}
-		if err := s.Auth.Validate(s.Transport); err != nil {
+	}
+	s.Transport = tr
+
+	switch tr {
+	case TransportStdio:
+		if strings.TrimSpace(s.Command) == "" {
+			return fmt.Errorf("mcp stdio server %q requires a local command", s.ID)
+		}
+		if s.URL != "" {
+			return fmt.Errorf("mcp stdio server %q must not also specify url", s.ID)
+		}
+	case TransportStreamableHTTP:
+		if strings.TrimSpace(s.URL) == "" {
+			return fmt.Errorf("mcp streamable_http server %q requires a url", s.ID)
+		}
+		if s.Command != "" || len(s.Args) > 0 {
+			return fmt.Errorf("mcp streamable_http server %q must not specify command/args", s.ID)
+		}
+		if err := ValidateLoopbackMCPURL(s.URL, s.AllowRemoteHTTP); err != nil {
 			return fmt.Errorf("mcp server %q: %w", s.ID, err)
 		}
+	default:
+		return fmt.Errorf("mcp server %q has unsupported transport %q (supported: stdio, streamable_http)", s.ID, s.Transport)
+	}
+	if err := s.Auth.Validate(s.Transport); err != nil {
+		return fmt.Errorf("mcp server %q: %w", s.ID, err)
+	}
+	seenTools := make(map[string]bool, len(s.DeclaredTools))
+	for i := range s.DeclaredTools {
+		dt := &s.DeclaredTools[i]
+		dt.Name = strings.TrimSpace(dt.Name)
+		if dt.Name == "" {
+			return fmt.Errorf("mcp server %q declared tool %d requires a name", s.ID, i)
+		}
+		if seenTools[dt.Name] {
+			return fmt.Errorf("mcp server %q declares duplicate tool %q", s.ID, dt.Name)
+		}
+		seenTools[dt.Name] = true
+		if len(dt.InputSchema) > 0 {
+			var probe any
+			if err := json.Unmarshal(dt.InputSchema, &probe); err != nil {
+				return fmt.Errorf("mcp server %q declared tool %q has invalid input_schema", s.ID, dt.Name)
+			}
+		}
+	}
+	if len(s.DeclaredTools) > maxDeclaredTools {
+		return fmt.Errorf("mcp server %q declares too many tools (max %d)", s.ID, maxDeclaredTools)
 	}
 	return nil
 }

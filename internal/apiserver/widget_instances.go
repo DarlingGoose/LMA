@@ -504,22 +504,103 @@ func (s *widgetRuntime) HandleInstanceRefresh(w http.ResponseWriter, r *http.Req
 		return
 	}
 	results := make(map[string]json.RawMessage, len(sourceIDs))
+	totalBytes := 0
+
+	fail := func(status int, message string) {
+		output, _ := json.Marshal(map[string]any{
+			"error":         message,
+			"state_version": version,
+		})
+
+		s.finishInstanceMutation(
+			r.Context(),
+			record.Block.InstanceID,
+			input.IdempotencyKey,
+			status,
+			output,
+		)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(output)
+	}
+
 	for _, id := range sourceIDs {
-		check := mux.SetURLVars(r.Clone(r.Context()), map[string]string{"instanceId": record.Block.InstanceID, "sourceId": id})
+		check := mux.SetURLVars(
+			r.Clone(r.Context()),
+			map[string]string{
+				"instanceId": record.Block.InstanceID,
+				"sourceId":   id,
+			},
+		)
+
 		response := httptest.NewRecorder()
 		s.HandleInstanceSource(response, check)
+
 		if response.Code != http.StatusOK {
-			output, _ := json.Marshal(map[string]any{"error": "widget source unavailable", "state_version": version})
-			s.finishInstanceMutation(r.Context(), record.Block.InstanceID, input.IdempotencyKey, response.Code, output)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(response.Code)
-			_, _ = w.Write(output)
+			fail(response.Code, "widget source unavailable")
 			return
 		}
-		results[id] = json.RawMessage(response.Body.Bytes())
+
+		payload := response.Body.Bytes()
+
+		if len(payload) > widgetMaxEnvelopeBytes {
+			fail(
+				http.StatusBadGateway,
+				"widget source envelope exceeds limit",
+			)
+			return
+		}
+
+		if totalBytes+len(payload) > widgetMaxRefreshResponseBytes {
+			fail(
+				http.StatusBadGateway,
+				"combined widget refresh exceeds limit; refresh individual sources",
+			)
+			return
+		}
+
+		if !json.Valid(payload) {
+			fail(
+				http.StatusBadGateway,
+				"invalid widget source response",
+			)
+			return
+		}
+
+		totalBytes += len(payload)
+		results[id] = json.RawMessage(payload)
 	}
-	output, _ := json.Marshal(map[string]any{"state_version": version, "sources": results})
-	s.finishInstanceMutation(r.Context(), record.Block.InstanceID, input.IdempotencyKey, http.StatusOK, output)
+
+	output, err := json.Marshal(map[string]any{
+		"state_version": version,
+		"sources":       results,
+	})
+
+	if err != nil {
+		fail(
+			http.StatusBadGateway,
+			"widget refresh could not be encoded",
+		)
+		return
+	}
+
+	if len(output) > widgetMaxRefreshResponseBytes {
+		fail(
+			http.StatusBadGateway,
+			"combined widget refresh exceeds limit",
+		)
+		return
+	}
+
+	s.finishInstanceMutation(
+		r.Context(),
+		record.Block.InstanceID,
+		input.IdempotencyKey,
+		http.StatusOK,
+		output,
+	)
+
 	outcome = "allowed"
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(output)

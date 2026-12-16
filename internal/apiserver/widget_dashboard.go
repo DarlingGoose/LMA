@@ -226,9 +226,22 @@ func (s widgetDashboardService) validateLayout(w http.ResponseWriter, r *http.Re
 				}
 				item.Block.Snapshot[source.ID] = datastore.WidgetSourceSnapshot{Data: data, Timestamp: timestamp}
 			}
-			snapshotBytes, _ := json.Marshal(item.Block.Snapshot)
-			if len(snapshotBytes) > 32<<10 {
-				widgetError(w, http.StatusBadRequest, "snapshot exceeds limit")
+			snapshotBytes, err := json.Marshal(item.Block.Snapshot)
+			if err != nil {
+				widgetError(
+					w,
+					http.StatusBadGateway,
+					"snapshot could not be encoded",
+				)
+				return false
+			}
+
+			if len(snapshotBytes) > widgetMaxSavedSnapshotBytes {
+				widgetError(
+					w,
+					http.StatusBadRequest,
+					"saved snapshot exceeds limit; use a live widget instead",
+				)
 				return false
 			}
 		}

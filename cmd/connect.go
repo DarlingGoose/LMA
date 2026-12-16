@@ -307,23 +307,24 @@ func newConnectCommand() *cobra.Command {
 				}
 				mergedMCPCfg = mcpCfg
 			}
-			if pluginMCPs := pluginRes.MCPConfigs(); len(pluginMCPs) > 0 {
-				existingID := make(map[string]bool, len(mergedMCPCfg.Servers))
-				for _, s := range mergedMCPCfg.Servers {
-					existingID[strings.ToLower(s.ID)] = true
-				}
-				for _, ps := range pluginMCPs {
-					if existingID[strings.ToLower(ps.ID)] {
-						logger.Warn("mcp plugin id collides with mcp.yaml server; skipping plugin", "id", ps.ID)
+			// MCP servers declared by installed plugin manifests. Each one is
+			// validated independently so a single bad manifest cannot disable
+			// every other MCP server on the connector.
+			var pluginMCPs []mcp.ServerConfig
+			if !mcpExplicit || enableMCP {
+				for _, ps := range pluginRes.MCPConfigs() {
+					if err := ps.NormalizeAndValidate(); err != nil {
+						logger.Warn("skipping mcp server from plugin", "server_id", ps.ID, "error", err)
 						continue
 					}
-					mergedMCPCfg.Servers = append(mergedMCPCfg.Servers, ps)
+					pluginMCPs = append(pluginMCPs, ps)
 				}
 			}
-			if len(mergedMCPCfg.Servers) > 0 {
+			if len(mergedMCPCfg.Servers) > 0 || len(pluginMCPs) > 0 {
 				mgr, err = mcp.NewManager(mergedMCPCfg, effectiveCLIVersion(), logger)
 				if err != nil {
 					logger.Warn("mcp manager initialization failed; continuing without mcp servers", "error", err)
+					mgr = nil
 				} else {
 					if ls != nil {
 						mgr.SetTokenProvider(localTokenProvider)
@@ -331,6 +332,11 @@ func newConnectCommand() *cobra.Command {
 					}
 					if err := mgr.Start(runCtx); err != nil {
 						logger.Warn("one or more mcp servers failed to start; continuing", "error", err)
+					}
+					if len(pluginMCPs) > 0 {
+						if err := mgr.SyncDynamicServers(runCtx, pluginMCPs); err != nil {
+							logger.Warn("failed to start mcp servers from plugins", "error", err)
+						}
 					}
 					defer mgr.Close()
 					activeServices = append(activeServices, "mcp")

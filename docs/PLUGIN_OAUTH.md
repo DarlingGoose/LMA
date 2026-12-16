@@ -54,6 +54,12 @@ auth:
   scopes: ["repo", "read:user"]
 ```
 
+### Catalog bootstrap for caller-scoped servers
+
+A `credential_scope: caller` server rejects `initialize`/`tools/list` until a user signs in, so the connector cannot discover its catalog. When that happens, the connector advertises the tools declared in the manifest (`tools:`) as the server catalog, marks the server available, and executes each `tools/call` with that caller's token (a short-lived per-call client; caller sessions are never reused or persisted). Keep `tools:` in sync with the real server, because widgets, grants, and store verification all rely on it.
+
+For `mcp.yaml` servers the equivalent opt-in is `declared_tools:` on the server entry.
+
 ## Storage & `lma data` Offline Support
 
 OAuth2 credentials are stored through `internal/datastore.Backend` (`OAuthCredential`):

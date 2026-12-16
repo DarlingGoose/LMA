@@ -42,7 +42,7 @@ func migrateWidgetArtifacts(ctx context.Context, db *sql.DB) error {
 }
 
 func (s *widgetRuntime) saveWidgetArtifact(r *http.Request, definition plugins.WidgetDefinition, source plugins.WidgetSource, content []byte) (map[string]any, error) {
-	if len(content) == 0 || len(content) > 256<<10 || s.connectors.DB == nil {
+	if len(content) == 0 || len(content) > widgetMaxSourceBytes || s.connectors.DB == nil {
 		return nil, errors.New("widget artifact is too large or storage is unavailable")
 	}
 	principal, err := s.mcp.SessionUser(r)
@@ -173,40 +173,58 @@ func (s *widgetRuntime) HandleArtifact(w http.ResponseWriter, r *http.Request) {
 
 func widgetDataPreview(data any) any {
 	preview := widgetPreviewValue(data, 0)
-	encoded, _ := json.Marshal(preview)
-	if len(encoded) > 16<<10 {
+	encoded, err := json.Marshal(preview)
+	if err != nil || len(encoded) > widgetMaxPreviewBytes {
 		return nil
 	}
 	return preview
 }
 
 func widgetPreviewValue(value any, depth int) any {
-	if depth >= 4 {
+	if depth >= widgetMaxPreviewDepth {
 		return nil
 	}
+
 	switch v := value.(type) {
 	case string:
-		if len(v) <= 1024 {
+		if len(v) <= widgetMaxPreviewStringSize {
 			return v
 		}
-		return strings.ToValidUTF8(v[:1024], "") + "…"
+
+		return strings.ToValidUTF8(
+			v[:widgetMaxPreviewStringSize], "",
+		) + "…"
+
 	case []any:
-		out := make([]any, 0, min(len(v), 20))
-		for _, item := range v[:min(len(v), 20)] {
-			out = append(out, widgetPreviewValue(item, depth+1))
+		count := min(len(v), widgetMaxPreviewItems)
+		out := make([]any, 0, count)
+
+		for _, item := range v[:count] {
+			out = append(
+				out,
+				widgetPreviewValue(item, depth+1),
+			)
 		}
+
 		return out
+
 	case map[string]any:
-		out := make(map[string]any, min(len(v), 16))
+		count := min(len(v), widgetMaxPreviewFields)
+		out := make(map[string]any, count)
+
 		keys := make([]string, 0, len(v))
 		for key := range v {
 			keys = append(keys, key)
 		}
+
 		sort.Strings(keys)
-		for _, key := range keys[:min(len(keys), 16)] {
+
+		for _, key := range keys[:count] {
 			out[key] = widgetPreviewValue(v[key], depth+1)
 		}
+
 		return out
+
 	default:
 		return value
 	}
