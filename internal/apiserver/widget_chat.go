@@ -29,15 +29,41 @@ func (s *widgetRuntime) snapshotForChat(ctx context.Context, original *http.Requ
 	if recorder.Code != http.StatusOK {
 		return nil, time.Time{}, fmt.Errorf("source %q unavailable (%d)", sourceID, recorder.Code)
 	}
-	if recorder.Body.Len() > 16<<10 {
-		return nil, time.Time{}, errors.New("widget source exceeds snapshot limit")
+	if recorder.Body.Len() > widgetMaxEnvelopeBytes {
+		return nil, time.Time{},
+			errors.New("widget envelope exceeds limit")
 	}
+
 	var envelope struct {
-		Data      any       `json:"data"`
-		Timestamp time.Time `json:"timestamp"`
+		Data      json.RawMessage `json:"data"`
+		Timestamp time.Time       `json:"timestamp"`
 	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
-		return nil, time.Time{}, errors.New("invalid widget snapshot")
+
+	if err := json.Unmarshal(
+		recorder.Body.Bytes(), &envelope,
+	); err != nil {
+		return nil, time.Time{},
+			errors.New("invalid widget snapshot")
 	}
-	return envelope.Data, envelope.Timestamp, nil
+
+	if len(envelope.Data) == 0 {
+		return nil, time.Time{},
+			errors.New("widget snapshot is missing data")
+	}
+
+	if len(envelope.Data) > widgetMaxSavedSourceBytes {
+		return nil, time.Time{}, fmt.Errorf(
+			"widget source %q exceeds saved snapshot limit of %d bytes; use a live widget instead",
+			sourceID,
+			widgetMaxSavedSourceBytes,
+		)
+	}
+
+	var data any
+	if err := json.Unmarshal(envelope.Data, &data); err != nil {
+		return nil, time.Time{},
+			errors.New("invalid widget snapshot data")
+	}
+
+	return data, envelope.Timestamp, nil
 }

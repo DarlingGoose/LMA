@@ -443,7 +443,7 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 			PreviewTruncated bool   `json:"preview_truncated"`
 		} `json:"artifact"`
 	}
-	if status != http.StatusOK || json.Unmarshal(body, &largeSnapshot) != nil || largeSnapshot.Artifact.ID == "" || largeSnapshot.Artifact.TotalBytes < 32<<10 || !largeSnapshot.Artifact.PreviewTruncated || len(largeSnapshot.Data.Items) == 0 || len(largeSnapshot.Data.Items) > 20 {
+	if status != http.StatusOK || json.Unmarshal(body, &largeSnapshot) != nil || largeSnapshot.Artifact.ID == "" || largeSnapshot.Artifact.TotalBytes < 32<<10 || !largeSnapshot.Artifact.PreviewTruncated || len(largeSnapshot.Data.Items) != 2500 {
 		t.Fatalf("large snapshot artifact: %d %s", status, body)
 	}
 	status, body = request(http.MethodPost, catalogBase+"/sources/items/snapshot", cookies, widgetReq)

@@ -210,6 +210,25 @@ func LoadSDKPackage(dir string) (SDKPackage, error) {
 	return result, nil
 }
 
+// WidgetFixtures returns publisher-supplied samples keyed by widget ID in the
+// shape accepted by the Plugin Store preview API (widget_id -> source_id -> value).
+func (p SDKPackage) WidgetFixtures() map[string]map[string]any {
+	if len(p.Fixtures) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]any, len(p.Fixtures))
+	for _, fixture := range p.Fixtures {
+		if len(fixture.Sources) == 0 {
+			continue
+		}
+		out[fixture.WidgetID] = fixture.Sources
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // PreviewSDKInstall checks exact dependency versions and permissions without writes.
 func PreviewSDKInstall(pluginsDir string, pkg SDKPackage) (ComponentInstallPreview, error) {
 	if pkg.Root.Candidate.Plugin.ComponentContractVersion != 1 {

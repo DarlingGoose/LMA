@@ -1095,7 +1095,7 @@ func (a *Agent) resolveConfigPath(kind string) (string, string, error) {
 	}
 }
 
-func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
+func (a *Agent) handlePluginManageStream(ctx context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
 	reqID := env.RequestID
 	if reqID == "" {
 		reqID = uuid.NewString()
@@ -1473,6 +1473,17 @@ func (a *Agent) handlePluginManageStream(_ context.Context, stream *yamux.Stream
 		res := plugins.LoadDir(dir, a.log)
 		if a.cfg.PluginRunner != nil {
 			a.cfg.PluginRunner.Reload(res.CommandPlugins())
+		}
+		// MCP servers declared by plugin manifests are reconciled in place so a
+		// freshly installed or removed MCP plugin becomes available without a
+		// connector restart.
+		pluginMCPs := res.MCPConfigs()
+		if a.cfg.MCPManager != nil {
+			if err := a.cfg.MCPManager.SyncDynamicServers(ctx, pluginMCPs); err != nil {
+				a.log.Warn("failed to reconcile plugin mcp servers", "error", err)
+			}
+		} else if len(pluginMCPs) > 0 {
+			a.log.Warn("installed plugin declares mcp servers but mcp is disabled on this connector; start with 'lma connect --mcp' to run them", "servers", len(pluginMCPs))
 		}
 		go a.pushCatalogUpdate()
 		a.log.Info("remote plugin action applied", "action", action, "plugin_id", targetID, "loaded", len(res.Plugins), "attempted", res.Total)

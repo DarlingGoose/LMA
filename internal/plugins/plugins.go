@@ -141,8 +141,12 @@ type Plugin struct {
 	Env       map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
 	Headers   map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
 	BaseURL   string            `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	Auth      *mcp.AuthConfig   `yaml:"auth,omitempty" json:"auth,omitempty"`
-	Workdir   string            `yaml:"workdir,omitempty" json:"workdir,omitempty"`
+	// AllowRemoteHTTP opts a streamable_http MCP plugin into a non-loopback URL.
+	// Remote endpoints are rejected unless this is explicitly set, matching the
+	// same opt-in required for mcp.yaml servers.
+	AllowRemoteHTTP bool            `yaml:"allow_remote_http,omitempty" json:"allow_remote_http,omitempty"`
+	Auth            *mcp.AuthConfig `yaml:"auth,omitempty" json:"auth,omitempty"`
+	Workdir         string          `yaml:"workdir,omitempty" json:"workdir,omitempty"`
 
 	// For kind: command
 	Tools   []CommandToolSpec  `yaml:"tools,omitempty" json:"tools,omitempty"`
@@ -269,11 +273,25 @@ func (p Plugin) Validate() error {
 			if strings.TrimSpace(p.URL) == "" {
 				return errors.New("mcp streamable_http plugin requires url")
 			}
+			if err := mcp.ValidateLoopbackMCPURL(p.URL, p.AllowRemoteHTTP); err != nil {
+				return fmt.Errorf("mcp streamable_http plugin %q: %w", id, err)
+			}
 		default:
 			return fmt.Errorf("unsupported mcp transport %q", p.Transport)
 		}
 		if err := p.Auth.Validate(tr); err != nil {
 			return err
+		}
+		seenDeclared := make(map[string]bool, len(p.Tools))
+		for _, t := range p.Tools {
+			tn := strings.TrimSpace(t.Name)
+			if !reToolName.MatchString(tn) {
+				return fmt.Errorf("invalid mcp tool name %q", t.Name)
+			}
+			if seenDeclared[tn] {
+				return fmt.Errorf("duplicate mcp tool name %q", tn)
+			}
+			seenDeclared[tn] = true
 		}
 	case "command":
 		if len(p.Tools) == 0 {
@@ -339,6 +357,82 @@ func (p Plugin) DisplayName() string {
 	return p.ID
 }
 
+// toolInputSchema renders a JSON input schema for a declared tool.
+func toolInputSchema(t CommandToolSpec) json.RawMessage {
+	props := make(map[string]any, len(t.Parameters))
+	var req []string
+	for pname, pspec := range t.Parameters {
+		pt := strings.ToLower(strings.TrimSpace(pspec.Type))
+		if pt == "" {
+			pt = "string"
+		}
+		prop := map[string]any{"type": pt}
+		if pspec.Description != "" {
+			prop["description"] = pspec.Description
+		}
+		if len(pspec.Enum) > 0 {
+			prop["enum"] = pspec.Enum
+		}
+		if pspec.Minimum != nil && (pt == "integer" || pt == "number") {
+			prop["minimum"] = *pspec.Minimum
+		}
+		if pspec.Maximum != nil && (pt == "integer" || pt == "number") {
+			prop["maximum"] = *pspec.Maximum
+		}
+		props[pname] = prop
+		if pspec.Required && pspec.Default == "" {
+			req = append(req, pname)
+		}
+	}
+	if t.AllowDynamicArgs {
+		if _, exists := props["args"]; !exists {
+			desc := fmt.Sprintf("Arguments passed directly to `%s` as an argv array (no shell interpretation).", t.Command)
+			if len(t.AllowPatterns) > 0 {
+				desc += " Allowed patterns: " + strings.Join(t.AllowPatterns, ", ") + "."
+			}
+			if len(t.DenyPatterns) > 0 {
+				desc += " Blocked patterns: " + strings.Join(t.DenyPatterns, ", ") + "."
+			}
+			props["args"] = map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": desc,
+			}
+			req = append(req, "args")
+		}
+	}
+	sort.Strings(req)
+	schemaObj := map[string]any{
+		"type":       "object",
+		"properties": props,
+	}
+	if len(req) > 0 {
+		schemaObj["required"] = req
+	}
+	schemaRaw, _ := json.Marshal(schemaObj)
+	return schemaRaw
+}
+
+// declaredMCPTools exposes manifest-declared tools so a caller-scoped remote MCP
+// server can advertise its catalog before any user has signed in.
+func (p Plugin) declaredMCPTools() []mcp.DeclaredTool {
+	if len(p.Tools) == 0 {
+		return nil
+	}
+	out := make([]mcp.DeclaredTool, 0, len(p.Tools))
+	for _, t := range p.Tools {
+		out = append(out, mcp.DeclaredTool{
+			Name:                t.Name,
+			Description:         t.Description,
+			InputSchema:         toolInputSchema(t),
+			ReadOnlyHint:        t.ReadOnly && !t.Dangerous,
+			DestructiveHint:     t.Dangerous,
+			RequireConfirmation: t.RequireConfirmation || t.Dangerous,
+		})
+	}
+	return out
+}
+
 // ToMCPServerConfig converts a kind: mcp plugin into an mcp.ServerConfig.
 func (p Plugin) ToMCPServerConfig() mcp.ServerConfig {
 	tr := strings.ToLower(strings.TrimSpace(p.Transport))
@@ -351,16 +445,18 @@ func (p Plugin) ToMCPServerConfig() mcp.ServerConfig {
 	}
 	enabled := p.Enabled
 	return mcp.ServerConfig{
-		ID:        p.ID,
-		Name:      p.DisplayName(),
-		Transport: tr,
-		Command:   p.Command,
-		Args:      append([]string(nil), p.Args...),
-		URL:       p.URL,
-		Env:       p.Env,
-		Headers:   p.Headers,
-		Auth:      p.Auth,
-		Enabled:   &enabled,
+		ID:              p.ID,
+		Name:            p.DisplayName(),
+		Transport:       tr,
+		Command:         p.Command,
+		Args:            append([]string(nil), p.Args...),
+		URL:             p.URL,
+		AllowRemoteHTTP: p.AllowRemoteHTTP,
+		Env:             p.Env,
+		Headers:         p.Headers,
+		Auth:            p.Auth,
+		DeclaredTools:   p.declaredMCPTools(),
+		Enabled:         &enabled,
 	}
 }
 
@@ -774,61 +870,10 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 		}
 		tools := make([]tunnel.MCPToolSummary, 0, len(p.Tools))
 		for _, t := range p.Tools {
-			props := make(map[string]any, len(t.Parameters))
-			var req []string
-			for pname, pspec := range t.Parameters {
-				pt := strings.ToLower(strings.TrimSpace(pspec.Type))
-				if pt == "" {
-					pt = "string"
-				}
-				prop := map[string]any{"type": pt}
-				if pspec.Description != "" {
-					prop["description"] = pspec.Description
-				}
-				if len(pspec.Enum) > 0 {
-					prop["enum"] = pspec.Enum
-				}
-				if pspec.Minimum != nil && (pt == "integer" || pt == "number") {
-					prop["minimum"] = *pspec.Minimum
-				}
-				if pspec.Maximum != nil && (pt == "integer" || pt == "number") {
-					prop["maximum"] = *pspec.Maximum
-				}
-				props[pname] = prop
-				if pspec.Required && pspec.Default == "" {
-					req = append(req, pname)
-				}
-			}
-			if t.AllowDynamicArgs {
-				if _, exists := props["args"]; !exists {
-					desc := fmt.Sprintf("Arguments passed directly to `%s` as an argv array (no shell interpretation).", t.Command)
-					if len(t.AllowPatterns) > 0 {
-						desc += " Allowed patterns: " + strings.Join(t.AllowPatterns, ", ") + "."
-					}
-					if len(t.DenyPatterns) > 0 {
-						desc += " Blocked patterns: " + strings.Join(t.DenyPatterns, ", ") + "."
-					}
-					props["args"] = map[string]any{
-						"type":        "array",
-						"items":       map[string]any{"type": "string"},
-						"description": desc,
-					}
-					req = append(req, "args")
-				}
-			}
-			sort.Strings(req)
-			schemaObj := map[string]any{
-				"type":       "object",
-				"properties": props,
-			}
-			if len(req) > 0 {
-				schemaObj["required"] = req
-			}
-			schemaRaw, _ := json.Marshal(schemaObj)
 			tools = append(tools, tunnel.MCPToolSummary{
 				Name:                t.Name,
 				Description:         t.Description,
-				InputSchema:         schemaRaw,
+				InputSchema:         toolInputSchema(t),
 				ReadOnlyHint:        t.ReadOnly && !t.Dangerous,
 				DestructiveHint:     t.Dangerous,
 				RequireConfirmation: t.RequireConfirmation || t.Dangerous || widgetConfirmations[t.Name] || (!t.ReadOnly && (p.Kind == "http" || widgetMutations[t.Name])),

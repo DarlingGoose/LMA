@@ -273,7 +273,9 @@ func (s *widgetRuntime) backgroundSnapshot(ctx context.Context, owner string, in
 	var envelope struct {
 		Data json.RawMessage `json:"data"`
 	}
-	if json.Unmarshal(w.Body.Bytes(), &envelope) != nil || len(envelope.Data) > 256<<10 {
+	if json.Unmarshal(w.Body.Bytes(), &envelope) != nil ||
+		len(envelope.Data) > widgetMaxSourceBytes {
+
 		return 502, nil, errors.New("invalid source result")
 	}
 	return 200, envelope.Data, nil

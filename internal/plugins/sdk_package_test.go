@@ -223,3 +223,23 @@ func TestSDKLegacyYAMLCompatibility(t *testing.T) {
 		t.Fatalf("legacy reload: %+v %v", reloaded, err)
 	}
 }
+
+func TestSDKPackageWidgetFixtures(t *testing.T) {
+	pkg := SDKPackage{Fixtures: []SDKFixture{
+		{Name: "book-details", WidgetID: "book", Sources: map[string]any{
+			"details": map[string]any{"book": map[string]any{"book_name": "Sample Book"}},
+		}},
+		{Name: "empty", WidgetID: "empty", Sources: map[string]any{}},
+	}}
+	got := pkg.WidgetFixtures()
+	if len(got) != 1 {
+		t.Fatalf("widget fixtures = %+v, want only non-empty widget samples", got)
+	}
+	details, ok := got["book"]["details"].(map[string]any)
+	if !ok || details["book"] == nil {
+		t.Fatalf("book fixture sources = %+v", got["book"])
+	}
+	if pkg := (SDKPackage{}); pkg.WidgetFixtures() != nil {
+		t.Fatal("packages without fixtures should not publish preview samples")
+	}
+}

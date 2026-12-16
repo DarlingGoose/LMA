@@ -633,7 +633,7 @@ func (s *widgetRuntime) HandleSnapshot(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(response.StatusCode)
-		_, _ = io.Copy(w, io.LimitReader(response.Body, 32<<10))
+		_, _ = io.Copy(w, io.LimitReader(response.Body, widgetArtifactThreshold))
 		return
 	}
 	var call struct {
@@ -646,20 +646,38 @@ func (s *widgetRuntime) HandleSnapshot(w http.ResponseWriter, r *http.Request) {
 		widgetError(w, http.StatusBadGateway, "source returned an error")
 		return
 	}
-	data, err := decodeWidgetSourceResultLimit(widgetSourceResult(call.Result, call.RawResponse, *source), *source, 256<<10)
+	data, err := decodeWidgetSourceResultLimit(widgetSourceResult(call.Result, call.RawResponse, *source), *source, widgetMaxSourceBytes)
 	if err != nil {
 		widgetError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	result := map[string]any{"sequence": s.sequence.Add(1), "timestamp": time.Now().UTC(), "status": "ready", "data": data}
-	dataJSON, _ := json.Marshal(data)
-	if len(dataJSON) > 32<<10 {
-		artifact, err := s.saveWidgetArtifact(r, definition, *source, dataJSON)
+	result := map[string]any{
+		"sequence":  s.sequence.Add(1),
+		"timestamp": time.Now().UTC(),
+		"status":    "ready",
+		"data":      data,
+	}
+
+	dataJSON, err := json.Marshal(data)
+	if err != nil {
+		widgetError(w, http.StatusBadGateway,
+			"source result could not be encoded")
+		return
+	}
+
+	if len(dataJSON) > widgetArtifactThreshold {
+		artifact, err := s.saveWidgetArtifact(
+			r, definition, *source, dataJSON,
+		)
 		if err != nil {
-			widgetError(w, http.StatusServiceUnavailable, "widget artifact storage is unavailable")
+			widgetError(w, http.StatusServiceUnavailable,
+				"widget artifact storage is unavailable")
 			return
 		}
-		result["data"] = widgetDataPreview(data)
+
+		// Artifacts retain large results for inspection.
+		// Widget bindings must receive the original validated
+		// structured data, not a lossy diagnostic preview.
 		result["artifact"] = artifact
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -694,7 +712,7 @@ func widgetSourceResult(result mcp.CallToolResult, rawResponse string, source pl
 }
 
 func decodeWidgetSourceResult(result mcp.CallToolResult, source plugins.WidgetSource) (any, error) {
-	return decodeWidgetSourceResultLimit(result, source, 32<<10)
+	return decodeWidgetSourceResultLimit(result, source, widgetArtifactThreshold)
 }
 
 func decodeWidgetSourceResultLimit(result mcp.CallToolResult, source plugins.WidgetSource, limit int) (any, error) {
