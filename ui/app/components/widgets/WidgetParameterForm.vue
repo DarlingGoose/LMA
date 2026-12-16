@@ -118,7 +118,7 @@ function submit() {
             :error="submitted ? errors[name] : undefined"
         >
             <WidgetsWidgetParameterSelector
-                v-else-if="selectors?.[name] && loadOptions"
+                v-if="selectors?.[name] && loadOptions"
                 :model-value="String(draft[name] ?? '')"
                 :selector="selectors![name]!"
                 :disabled="busy"
@@ -129,7 +129,7 @@ function submit() {
             />
             <!-- Enumerated options -->
             <USelect
-                v-if="spec.enum?.length"
+                v-else-if="spec.enum?.length"
                 :model-value="
                     draft[name] === undefined ? undefined : String(draft[name])
                 "
