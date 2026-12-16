@@ -971,7 +971,30 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		"schema_hash":      callResp.SchemaHash,
 		"result":           callResp.Result,
 	}
-	respBytes, _ := json.Marshal(respObj)
+	if callResp.RawResponse != "" {
+		respObj["raw_response"] = callResp.RawResponse
+	}
+
+	if callResp.Truncated {
+		respObj["truncated"] = true
+	}
+	respBytes, err := json.Marshal(respObj)
+	if err != nil {
+		recordAudit(
+			srv.ConnectorID,
+			srv.OwnerScope,
+			"error",
+			tunnel.ErrCodeUpstreamError,
+		)
+		writeErrReq(
+			w,
+			http.StatusBadGateway,
+			tunnel.ErrCodeUpstreamError,
+			"failed to encode MCP response",
+			reqID,
+		)
+		return
+	}
 	if idemKey != "" {
 		_ = s.Store.SaveIdempotency(r.Context(), principal.UserID, srv.ConnectorID, srv.ServerID, tool.Name, idemKey, IdempotencyRecord{
 			ArgumentsHash: argsHash,

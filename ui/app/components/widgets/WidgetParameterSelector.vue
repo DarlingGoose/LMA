@@ -32,7 +32,16 @@ const opened = ref(false);
 let controller: AbortController | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let generation = 0;
+let requestedKey: string | undefined;
+let completedKey: string | undefined;
 
+const selectorKey = computed(() => JSON.stringify(props.selector));
+
+const normalizedQuery = computed(() => query.value.trim());
+
+const requestKey = computed(() =>
+    JSON.stringify([selectorKey.value, normalizedQuery.value]),
+);
 const minimumQueryLength = computed(() => props.selector.min_query_length ?? 0);
 
 const debounce = computed(() => props.selector.debounce_ms ?? 300);
@@ -66,33 +75,42 @@ const selectedValue = computed({
 function cancelSearch() {
     generation++;
 
-    if (timer) {
+    if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
     }
 
     controller?.abort();
     controller = undefined;
+    requestedKey = undefined;
     loading.value = false;
 }
 
-async function search() {
-    cancelSearch();
-
+async function search(force = false) {
     if (!opened.value || props.disabled || !queryReady.value) {
         return;
     }
 
+    const key = requestKey.value;
+
+    if (!force && (requestedKey === key || completedKey === key)) {
+        return;
+    }
+
+    cancelSearch();
+
     const currentGeneration = generation;
     const currentController = new AbortController();
+    const currentQuery = normalizedQuery.value;
 
     controller = currentController;
+    requestedKey = key;
     loading.value = true;
     error.value = "";
 
     try {
         const response = await props.loadOptions(
-            query.value.trim(),
+            currentQuery,
             currentController.signal,
         );
 
@@ -105,6 +123,7 @@ async function search() {
 
         options.value = response.options;
         truncated.value = response.truncated;
+        completedKey = key;
 
         const selected = response.options.find(
             (item) => item.value === props.modelValue,
@@ -123,73 +142,92 @@ async function search() {
 
         error.value = "Unable to load available options.";
         options.value = [];
+        truncated.value = false;
+
+        // Do not repeatedly retry the same failed query.
+        completedKey = key;
     } finally {
         if (currentGeneration === generation) {
             loading.value = false;
             controller = undefined;
+            requestedKey = undefined;
         }
     }
 }
 
 function scheduleSearch(immediate = false) {
-    cancelSearch();
-
-    error.value = "";
-    truncated.value = false;
-    options.value = [];
-
     if (!opened.value || props.disabled || !queryReady.value) {
+        cancelSearch();
         return;
     }
 
+    const key = requestKey.value;
+
+    if (requestedKey === key || completedKey === key) {
+        return;
+    }
+
+    cancelSearch();
+
+    requestedKey = key;
+    loading.value = true;
+    error.value = "";
+
     if (immediate) {
+        requestedKey = undefined;
         void search();
         return;
     }
 
-    loading.value = true;
-
     timer = setTimeout(() => {
         timer = undefined;
+        requestedKey = undefined;
         void search();
     }, debounce.value);
 }
 
-watch(query, () => scheduleSearch());
-
-watch(opened, (value) => {
-    if (value) {
-        scheduleSearch(true);
-    } else {
-        cancelSearch();
-    }
-});
+function retrySearch() {
+    cancelSearch();
+    completedKey = undefined;
+    opened.value = true;
+    scheduleSearch(true);
+}
 
 watch(
-    () => props.disabled,
-    (value) => {
-        if (value) {
+    [opened, normalizedQuery, selectorKey, () => props.disabled],
+    (
+        [isOpen, currentQuery, currentSelector, disabled],
+        [wasOpen, previousQuery, previousSelector, wasDisabled],
+    ) => {
+        if (currentSelector !== previousSelector) {
             cancelSearch();
-        } else if (opened.value) {
+            completedKey = undefined;
+            options.value = [];
+            truncated.value = false;
+
+            selectedOption.value = props.modelValue
+                ? {
+                      value: props.modelValue,
+                      label: props.modelValue,
+                  }
+                : undefined;
+        }
+
+        if (!isOpen || disabled) {
+            cancelSearch();
+            return;
+        }
+
+        if (!wasOpen || wasDisabled || currentSelector !== previousSelector) {
             scheduleSearch(true);
+            return;
+        }
+
+        if (currentQuery !== previousQuery) {
+            scheduleSearch();
         }
     },
-);
-watch(
-    () => props.selector,
-    () => {
-        cancelSearch();
-        options.value = [];
-        selectedOption.value = props.modelValue
-            ? {
-                  value: props.modelValue,
-                  label: props.modelValue,
-              }
-            : undefined;
-
-        scheduleSearch(true);
-    },
-    { deep: true },
+    { flush: "post" },
 );
 watch(
     () => props.modelValue,
@@ -266,15 +304,13 @@ onBeforeUnmount(cancelSearch);
             </p>
 
             <UButton
+                type="button"
                 size="xs"
                 color="neutral"
                 variant="outline"
                 label="Retry"
-                :disabled="disabled"
-                @click="
-                    opened = true;
-                    scheduleSearch(true);
-                "
+                :disabled="disabled || loading"
+                @click="retrySearch"
             />
         </div>
 

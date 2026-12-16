@@ -36,7 +36,12 @@ type AuditRecord struct {
 }
 
 func MigrateAudit(ctx context.Context, db *sql.DB) error {
-	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS lma_audit_events (
+	auditCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		3*time.Second,
+	)
+	defer cancel()
+	_, err := db.ExecContext(auditCtx, `CREATE TABLE IF NOT EXISTS lma_audit_events (
 		id CHAR(36) PRIMARY KEY,
 		actor_kind VARCHAR(32) NOT NULL,
 		actor_id VARCHAR(64) NOT NULL,
