@@ -230,8 +230,18 @@ export function playbackPosition(
 }
 
 export function clockTime(seconds: number): string {
+  if (!Number.isFinite(seconds)) return "Unavailable";
+
   const value = Math.floor(Math.max(0, seconds));
-  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor((value % 3600) / 60);
+  const remainder = value % 60;
+
+  const pad = (n: number) => String(n).padStart(2, "0");
+
+  return hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(remainder)}`
+    : `${minutes}:${pad(remainder)}`;
 }
 
 export function resolveWidgetPath(
@@ -321,8 +331,7 @@ export function formatWidgetValue(
               ),
             );
       result = `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(number / 1024 ** magnitude)} ${["B", "KiB", "MiB", "GiB", "TiB"][magnitude]}`;
-    } else if (format === "duration")
-      result = `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(number)} s`;
+    } else if (format === "duration") result = clockTime(number);
     else
       result =
         new Intl.NumberFormat(undefined, {
