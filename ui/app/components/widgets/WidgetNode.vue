@@ -390,7 +390,17 @@ function moveTab(event: KeyboardEvent) {
             :provider="node.provider"
             :resource-id="node.resource_id"
             :stream-url="context.videoStreamUrl"
+            :playback-loader="context.playbackLoader"
+            :context-key="context.playbackContextKey"
             :label="node.label"
+            :title="node.title?.startsWith('$') ? resolveWidgetPath(node.title, context) : node.title"
+            :description="node.description?.startsWith('$') ? resolveWidgetPath(node.description, context) : node.description"
+            :duration-seconds="resolveWidgetPath(node.duration, context)"
+            :initial-position="resolveWidgetPath(node.resume_position, context)"
+            :poster-resource-id="node.poster_resource_id"
+            :poster-item="node.poster_item ? resolveWidgetPath(node.poster_item, context) : value"
+            :poster-context="context"
+            @playback-event="event => node.progress_action_id && context.playbackEvent?.(node.progress_action_id, event, context.playbackContextKey)"
         />
         <WidgetPdf
             v-else-if="node.type === 'pdf'"

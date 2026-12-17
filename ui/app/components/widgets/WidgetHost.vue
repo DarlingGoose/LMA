@@ -20,11 +20,16 @@ import type {
     WidgetParameterSelector,
     WidgetSelectorResponse,
 } from "~/types/widgets";
+import {
+    createWidgetPlayback,
+    type WidgetPlaybackLoader,
+} from "~/utils/widgetPlayback";
 import { extractApiError, useApi } from "~/composables/useApi";
 import type {
     WidgetContext,
     WidgetDefinition,
     WidgetSource,
+    WidgetPlaybackEvent,
 } from "~/types/widgets";
 import {
     resolveWidgetArguments,
@@ -162,8 +167,95 @@ const context = computed<WidgetContext>(() => ({
     updated: lastUpdated,
     now: now.value,
     resourceLoader: loadResource,
-    videoStreamUrl,
+    videoStreamUrl: canExecuteSources.value
+        ? videoStreamUrl
+        : undefined,
+    playbackLoader: canExecuteSources.value
+        ? openPlayback
+        : undefined,
+    playbackContextKey: JSON.stringify([
+        props.connectorId,
+        props.pluginId,
+        props.definition.id,
+        props.definition.revision,
+        params.value,
+        state,
+        canExecuteSources.value,
+    ]),
+    playbackEvent: queuePlaybackEvent,
 }));
+
+type PendingPlaybackEvent = {
+    actionId: string;
+    event: WidgetPlaybackEvent;
+    path: string;
+    revision: number;
+    parameters: Record<string, unknown>;
+    state: Record<string, unknown>;
+};
+const pendingPlaybackEvents = new Map<string, PendingPlaybackEvent>();
+const maxPendingPlaybackEvents = 32;
+let writingPlaybackProgress = false;
+let playbackProgressTimer: ReturnType<typeof setTimeout> | undefined;
+
+function queuePlaybackEvent(actionId: string, event: WidgetPlaybackEvent, contextKey?: string) {
+    if (!canExecuteSources.value || contextKey !== context.value.playbackContextKey) return;
+    const action = props.definition.actions?.find(candidate => candidate.id === actionId);
+    if (!action || action.kind && action.kind !== "tool" || !action.tool || action.confirm || !action.background_progress) return;
+    if (!event.item_id || !Number.isFinite(event.position_seconds) || event.position_seconds < 0 ||
+        !Number.isFinite(event.duration_seconds) || event.duration_seconds < 0) return;
+
+    const key = `${actionId}\u0000${event.item_id}`;
+    if (!pendingPlaybackEvents.has(key) && pendingPlaybackEvents.size >= maxPendingPlaybackEvents) {
+        const oldest = pendingPlaybackEvents.keys().next().value;
+        if (oldest) pendingPlaybackEvents.delete(oldest);
+    }
+    pendingPlaybackEvents.set(key, {
+        actionId,
+        event,
+        path: widgetPath.value,
+        revision: props.definition.revision,
+        parameters: { ...params.value },
+        state: { ...state },
+    });
+    if (!playbackProgressTimer) {
+        playbackProgressTimer = setTimeout(() => {
+            playbackProgressTimer = undefined;
+            void flushPlaybackEvents();
+        }, 150);
+    }
+}
+
+async function flushPlaybackEvents() {
+    if (writingPlaybackProgress) return;
+    writingPlaybackProgress = true;
+    try {
+        while (pendingPlaybackEvents.size > 0) {
+            const [key, pending] = pendingPlaybackEvents.entries().next().value as [string, PendingPlaybackEvent];
+            pendingPlaybackEvents.delete(key);
+            try {
+                await api.request(
+                    `${pending.path}/actions/${encodeURIComponent(pending.actionId)}/invoke`,
+                    {
+                        method: "POST",
+                        keepalive: true,
+                        retry: false,
+                        body: {
+                            revision: pending.revision,
+                            parameters: pending.parameters,
+                            state: pending.state,
+                            event: pending.event,
+                        },
+                    },
+                );
+            } catch {
+                // Progress is optional and cannot interrupt media playback.
+            }
+        }
+    } finally {
+        writingPlaybackProgress = false;
+    }
+}
 const releases = new Map<string, () => void>();
 const inFlight = new Set<string>();
 const controllers = new Map<string, AbortController>();
@@ -340,10 +432,79 @@ async function loadResource(
         mime,
     };
 }
+const openPlayback: WidgetPlaybackLoader = async (
+    id,
+    itemId,
+    signal,
+) => {
+    if (!canExecuteSources.value) {
+        throw new Error("Live playback is unavailable");
+    }
+
+    const resource = props.definition.resources?.find(
+        (resource) => resource.id === id,
+    );
+
+    if (!resource?.mime_types?.length) {
+        throw new Error("Video resource unavailable");
+    }
+
+    const hls = resource.mime_types.every(
+        (mime) =>
+            mime === "application/vnd.apple.mpegurl" ||
+            mime === "application/x-mpegurl",
+    );
+
+    if (
+        !hls &&
+        resource.mime_types.some(
+            (mime) => !mime.startsWith("video/"),
+        )
+    ) {
+        throw new Error("Invalid video resource");
+    }
+
+    // Preserve legacy resources without weakening private
+    // resolver-backed playback.
+    if (!resource.resolver) {
+      const url = videoStreamUrl(id, itemId);
+
+        if (!url) {
+            throw new Error("Video unavailable");
+        }
+
+        return {
+            id: "",
+            provider: hls ? "hls" : "file",
+            url,
+            expiresAt: Number.MAX_SAFE_INTEGER,
+            idleTimeoutSeconds: 0,
+            close: async () => {},
+        };
+    }
+
+    return createWidgetPlayback(
+        api.resolveUrl(
+            `${widgetPath.value}/resources/${encodeURIComponent(id)}/playback`,
+        ),
+        {
+            revision: props.definition.revision,
+            parameters: { ...params.value },
+            state: { ...state },
+            event: resource.item_key ? itemId : undefined,
+        },
+        hls ? "hls" : "file",
+        signal,
+    );
+};
+
 function videoStreamUrl(id: string, itemId?: string): string {
     const resource = props.definition.resources?.find(
         (resource) => resource.id === id,
     );
+    if (!canExecuteSources.value || resource?.resolver) {
+        return "";
+    }
     if (
         !resource ||
         !resource.mime_types?.length ||
@@ -995,6 +1156,9 @@ onMounted(() => {
     if (root.value) observer.observe(root.value);
 });
 onUnmounted(() => {
+    if (playbackProgressTimer) clearTimeout(playbackProgressTimer);
+    playbackProgressTimer = undefined;
+    void flushPlaybackEvents();
     active = false;
     if (persistTimer) clearTimeout(persistTimer);
     if (instancePoll) clearInterval(instancePoll);

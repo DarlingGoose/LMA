@@ -105,6 +105,43 @@ func TestWidgetActionEventTypes(t *testing.T) {
 	}
 }
 
+func TestWidgetPlaybackProgressEvent(t *testing.T) {
+	root := plugins.WidgetNode{Type: "column", Detail: &plugins.WidgetNode{Type: "video", ProgressActionID: "save-progress"}}
+	valid := map[string]any{
+		"item_id": "video-1", "position_seconds": float64(12),
+		"duration_seconds": float64(30), "finished": false, "event": "pause",
+	}
+	if !actionEventAllowed(root, "save-progress", valid) {
+		t.Fatal("valid progress event rejected")
+	}
+	for key, value := range map[string]any{
+		"item_id": "", "position_seconds": float64(-1),
+		"duration_seconds": float64(-1), "finished": true, "event": "unknown",
+	} {
+		invalid := make(map[string]any, len(valid))
+		for k, v := range valid {
+			invalid[k] = v
+		}
+		invalid[key] = value
+		if actionEventAllowed(root, "save-progress", invalid) {
+			t.Errorf("accepted invalid %s", key)
+		}
+	}
+	if actionEventAllowed(root, "save-progress", nil) || actionEventAllowed(root, "other", valid) {
+		t.Fatal("accepted a missing event or unrelated action")
+	}
+	args, err := widgetArguments(map[string]any{
+		"id": "$event.item_id", "position_seconds": "$event.position_seconds",
+		"legacy": "$event.value",
+	}, widgetRequest{Event: valid})
+	if err != nil || args["id"] != "video-1" || args["position_seconds"] != float64(12) {
+		t.Fatalf("progress bindings failed: %v, %v", args, err)
+	}
+	if legacy, ok := args["legacy"].(map[string]any); !ok || legacy["item_id"] != "video-1" {
+		t.Fatalf("legacy event binding failed: %v", args["legacy"])
+	}
+}
+
 func TestAudioVolumeSafetyParsing(t *testing.T) {
 	for _, tc := range []struct {
 		raw  string

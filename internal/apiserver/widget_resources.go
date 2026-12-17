@@ -229,6 +229,10 @@ func (s *widgetRuntime) HandleVideoStream(w http.ResponseWriter, r *http.Request
 		widgetError(w, http.StatusNotFound, "video resource unavailable")
 		return
 	}
+	if resource.Resolver != nil {
+		widgetError(w, http.StatusForbidden, "playback session required")
+		return
+	}
 	for _, source := range definition.Sources {
 		if source.ID == resource.Source && (len(source.Arguments) != 0 || source.When != "") {
 			widgetError(w, http.StatusBadRequest, "video source must be parameter-free")
@@ -329,7 +333,28 @@ func writeWidgetResource(w http.ResponseWriter, contentType string, data []byte)
 	_, _ = w.Write(data)
 }
 
-func (s *widgetRuntime) resolveWidgetResourceURL(r *http.Request, req widgetRequest, resource plugins.WidgetResource) (string, error) {
+func (s *widgetRuntime) resolveWidgetResourceURL(
+	r *http.Request,
+	req widgetRequest,
+	resource plugins.WidgetResource,
+) (string, error) {
+	result, err := s.resolveWidgetResourceResult(
+		r,
+		req,
+		resource,
+	)
+	if err != nil {
+		return "", err
+	}
+
+	if result.Authorization != nil {
+		return "", errPlaybackAuthorization
+	}
+
+	return result.URL, nil
+}
+
+func (s *widgetRuntime) resolveWidgetResourceResult(r *http.Request, req widgetRequest, resource plugins.WidgetResource) (resolvedWidgetResource, error) {
 	vars := make(map[string]string)
 	for name, value := range mux.Vars(r) {
 		vars[name] = value
@@ -337,7 +362,7 @@ func (s *widgetRuntime) resolveWidgetResourceURL(r *http.Request, req widgetRequ
 	vars["sourceId"] = resource.Source
 	encoded, err := json.Marshal(req)
 	if err != nil {
-		return "", err
+		return resolvedWidgetResource{}, err
 	}
 	ctx := r.Context()
 	if resource.Kind == "connector_file" {
@@ -348,33 +373,33 @@ func (s *widgetRuntime) resolveWidgetResourceURL(r *http.Request, req widgetRequ
 	w := httptest.NewRecorder()
 	s.HandleSnapshot(w, check)
 	if w.Code != http.StatusOK {
-		return "", errors.New("resource source unavailable")
+		return resolvedWidgetResource{}, errors.New("resource source unavailable")
 	}
 	var envelope struct {
 		Data any `json:"data"`
 	}
 	if json.Unmarshal(w.Body.Bytes(), &envelope) != nil {
-		return "", errors.New("resource source invalid")
+		return resolvedWidgetResource{}, errors.New("resource source invalid")
 	}
 	var value any = envelope.Data
 	for _, field := range strings.Split(resource.Path, ".") {
 		object, ok := value.(map[string]any)
 		if !ok {
-			return "", errors.New("resource path unavailable")
+			return resolvedWidgetResource{}, errors.New("resource path unavailable")
 		}
 		value, ok = object[field]
 		if !ok {
-			return "", errors.New("resource path unavailable")
+			return resolvedWidgetResource{}, errors.New("resource path unavailable")
 		}
 	}
 	if resource.ItemKey != "" {
 		key, ok := req.Event.(string)
 		if !ok || key == "" || len(key) > 128 {
-			return "", errors.New("resource item ID required")
+			return resolvedWidgetResource{}, errors.New("resource item ID required")
 		}
 		rows, ok := value.([]any)
 		if !ok {
-			return "", errors.New("resource rows unavailable")
+			return resolvedWidgetResource{}, errors.New("resource rows unavailable")
 		}
 		matches := 0
 		var matchedItem map[string]any
@@ -393,13 +418,13 @@ func (s *widgetRuntime) resolveWidgetResourceURL(r *http.Request, req widgetRequ
 		}
 
 		if matches != 1 {
-			return "", errors.New("resource item unavailable")
+			return resolvedWidgetResource{}, errors.New("resource item unavailable")
 		}
 
 		if resource.Resolver != nil {
 			req.Item = matchedItem
 
-			return s.invokeWidgetResourceResolver(
+			return s.invokeWidgetResourceResolverResult(
 				r,
 				req,
 				resource,
@@ -408,13 +433,13 @@ func (s *widgetRuntime) resolveWidgetResourceURL(r *http.Request, req widgetRequ
 
 		value = matchedItem[resource.URLField]
 	} else if req.Event != nil {
-		return "", errors.New("unexpected item ID")
+		return resolvedWidgetResource{}, errors.New("unexpected item ID")
 	}
 	rawURL, ok := value.(string)
 	if !ok || rawURL == "" {
-		return "", errors.New("resource URL unavailable")
+		return resolvedWidgetResource{}, errors.New("resource URL unavailable")
 	}
-	return rawURL, nil
+	return resolvedWidgetResource{URL: rawURL}, nil
 }
 
 func widgetResourceScalar(value any) string {
@@ -472,7 +497,28 @@ func fetchWidgetResource(ctx context.Context, resource plugins.WidgetResource, r
 	return body, declared, nil
 }
 
-func openWidgetResource(ctx context.Context, resource plugins.WidgetResource, rawURL, rangeHeader string, lookup widgetIPLookup, dial widgetDial, tlsConfig *tls.Config) (*http.Response, func(), error) {
+func openWidgetResource(
+	ctx context.Context,
+	resource plugins.WidgetResource,
+	rawURL, rangeHeader string,
+	lookup widgetIPLookup,
+	dial widgetDial,
+	tlsConfig *tls.Config,
+) (*http.Response, func(), error) {
+	return openAuthorizedWidgetResource(
+		ctx,
+		resource,
+		rawURL,
+		rangeHeader,
+		nil,
+		lookup,
+		dial,
+		tlsConfig,
+	)
+}
+
+func openAuthorizedWidgetResource(ctx context.Context, resource plugins.WidgetResource, rawURL, rangeHeader string,
+	authorization *widgetMediaAuthorization, lookup widgetIPLookup, dial widgetDial, tlsConfig *tls.Config) (*http.Response, func(), error) {
 	u, err := plugins.ValidateWidgetResourceURL(rawURL, resource.Origin)
 	if err != nil {
 		return nil, nil, err
@@ -500,7 +546,7 @@ func openWidgetResource(ctx context.Context, resource plugins.WidgetResource, ra
 		return dial(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
 	}}
 	client := &http.Client{Transport: transport, CheckRedirect: func(next *http.Request, via []*http.Request) error {
-		if resource.Resolver != nil {
+		if resource.Resolver != nil || authorization != nil {
 			return errors.New(
 				"private resource redirects are forbidden",
 			)
@@ -517,13 +563,27 @@ func openWidgetResource(ctx context.Context, resource plugins.WidgetResource, ra
 		return nil, nil, err
 	}
 	request.Header.Set("Accept", strings.Join(resource.MIMETypes, ", "))
+
+	if authorization != nil {
+		if authorization.Type != "bearer" ||
+			authorization.Token == "" {
+			transport.CloseIdleConnections()
+			return nil, nil, errPlaybackAuthorization
+		}
+
+		request.Header.Set(
+			"Authorization",
+			"Bearer "+authorization.Token,
+		)
+	}
+
 	if rangeHeader != "" {
 		request.Header.Set("Range", rangeHeader)
 	}
 	response, err := client.Do(request)
 	if err != nil {
 		transport.CloseIdleConnections()
-		if resource.Resolver != nil {
+		if resource.Resolver != nil || authorization != nil {
 			return nil, nil, errors.New(
 				"private resource request failed",
 			)

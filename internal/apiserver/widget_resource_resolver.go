@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"time"
 
 	"github.com/DarlingGoose/lma/internal/mcp"
 	"github.com/DarlingGoose/lma/internal/plugins"
@@ -19,10 +20,33 @@ func (s *widgetRuntime) invokeWidgetResourceResolver(
 	req widgetRequest,
 	resource plugins.WidgetResource,
 ) (string, error) {
+	result, err := s.invokeWidgetResourceResolverResult(
+		r,
+		req,
+		resource,
+	)
+	if err != nil {
+		return "", err
+	}
+
+	// Existing URL-only consumers cannot safely handle
+	// separately supplied authorization.
+	if result.Authorization != nil {
+		return "", errPlaybackAuthorization
+	}
+
+	return result.URL, nil
+}
+
+func (s *widgetRuntime) invokeWidgetResourceResolverResult(
+	r *http.Request,
+	req widgetRequest,
+	resource plugins.WidgetResource,
+) (resolvedWidgetResource, error) {
 	resolver := resource.Resolver
 
 	if resolver == nil || req.Item == nil {
-		return "", errors.New("resource resolver unavailable")
+		return resolvedWidgetResource{}, errors.New("resource resolver unavailable")
 	}
 
 	vars := mux.Vars(r)
@@ -30,7 +54,7 @@ func (s *widgetRuntime) invokeWidgetResourceResolver(
 	pluginID := vars["pluginId"]
 
 	if connectorID == "" || pluginID == "" {
-		return "", errors.New("resource connector unavailable")
+		return resolvedWidgetResource{}, errors.New("resource connector unavailable")
 	}
 
 	tool, err := s.mcp.Store.GetTool(
@@ -41,7 +65,7 @@ func (s *widgetRuntime) invokeWidgetResourceResolver(
 	)
 
 	if err != nil || tool == nil {
-		return "", errors.New("resource resolver unavailable")
+		return resolvedWidgetResource{}, errors.New("resource resolver unavailable")
 	}
 
 	if err := mcp.ValidateToolExecution(
@@ -51,7 +75,7 @@ func (s *widgetRuntime) invokeWidgetResourceResolver(
 		tool.DestructiveHint,
 		tool.RequireConfirmation,
 	); err != nil {
-		return "", errors.New("resource resolver forbidden")
+		return resolvedWidgetResource{}, errors.New("resource resolver forbidden")
 	}
 
 	args := make(map[string]any, len(resolver.Arguments))
@@ -60,19 +84,19 @@ func (s *widgetRuntime) invokeWidgetResourceResolver(
 		if text, ok := binding.(string); ok &&
 			strings.HasPrefix(text, "$") &&
 			!strings.HasPrefix(text, "$item.") {
-			return "", errors.New("invalid resolver binding")
+			return resolvedWidgetResource{}, errors.New("invalid resolver binding")
 		}
 
 		value, err := resolveWidgetValue(binding, req)
 		if err != nil {
-			return "", errors.New("resource argument unavailable")
+			return resolvedWidgetResource{}, errors.New("resource argument unavailable")
 		}
 
 		switch value.(type) {
 		case string, bool, int, int64, float64:
 			args[name] = value
 		default:
-			return "", errors.New("invalid resolver argument")
+			return resolvedWidgetResource{}, errors.New("invalid resolver argument")
 		}
 	}
 
@@ -83,7 +107,7 @@ func (s *widgetRuntime) invokeWidgetResourceResolver(
 		"timeout_ms":           15000,
 	})
 	if err != nil {
-		return "", errors.New("resource request unavailable")
+		return resolvedWidgetResource{}, errors.New("resource request unavailable")
 	}
 
 	ctx := mcp.WithSensitiveCall(r.Context())
@@ -115,7 +139,7 @@ func (s *widgetRuntime) invokeWidgetResourceResolver(
 	if recorder.overflow ||
 		recorder.Code != http.StatusOK ||
 		recorder.Body.Len() > maxSensitiveResourceResponse {
-		return "", errors.New("resource resolver failed")
+		return resolvedWidgetResource{}, errors.New("resource resolver failed")
 	}
 
 	var response struct {
@@ -130,27 +154,75 @@ func (s *widgetRuntime) invokeWidgetResourceResolver(
 		recorder.Body.Bytes(),
 		&response,
 	); err != nil {
-		return "", errors.New("invalid resource resolver response")
+		return resolvedWidgetResource{}, errors.New("invalid resource resolver response")
 	}
 
 	if response.Truncated || response.Result.IsError {
-		return "", errors.New("resource resolver failed")
+		return resolvedWidgetResource{}, errors.New("resource resolver failed")
 	}
 
 	rawURL, ok := response.Result.StructuredContent[resolver.URLField].(string)
 
 	if !ok || rawURL == "" || len(rawURL) > 2048 {
-		return "", errors.New("resource URL unavailable")
+		return resolvedWidgetResource{}, errors.New("resource URL unavailable")
 	}
 
 	if _, err := plugins.ValidateWidgetResourceURL(
 		rawURL,
 		resource.Origin,
 	); err != nil {
-		return "", errors.New("resource URL is not approved")
+		return resolvedWidgetResource{}, errors.New("resource URL is not approved")
 	}
 
-	return rawURL, nil
+	result := resolvedWidgetResource{
+		URL: rawURL,
+	}
+
+	if resolver.ExpiresAtField != "" {
+		value, ok := response.Result.StructuredContent[resolver.ExpiresAtField].(float64)
+
+		if !ok ||
+			value <= 0 ||
+			value > 253402300799 ||
+			float64(int64(value)) != value {
+			return resolvedWidgetResource{},
+				errPlaybackAuthorization
+		}
+
+		result.ExpiresAt = int64(value)
+	}
+
+	if resolver.AuthorizationField != "" {
+		value, ok := response.Result.StructuredContent[resolver.AuthorizationField].(map[string]any)
+
+		if !ok || len(value) != 2 {
+			return resolvedWidgetResource{},
+				errPlaybackAuthorization
+		}
+
+		kind, kindOK := value["type"].(string)
+		token, tokenOK := value["token"].(string)
+
+		if !kindOK || !tokenOK {
+			return resolvedWidgetResource{},
+				errPlaybackAuthorization
+		}
+
+		result.Authorization = &widgetMediaAuthorization{
+			Type:  kind,
+			Token: token,
+		}
+	}
+
+	if err := validateResolvedWidgetResource(
+		result,
+		resource,
+		time.Now(),
+	); err != nil {
+		return resolvedWidgetResource{}, err
+	}
+
+	return result, nil
 }
 
 const maxSensitiveResourceResponse = 16 << 10

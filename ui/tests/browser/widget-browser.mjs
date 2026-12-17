@@ -1,16 +1,19 @@
 import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { chromium } from "playwright-core";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import assert from "node:assert/strict";
 import { checkPackageAccessibility } from "./package-accessibility.mjs";
+import { mediaFixturePlugin } from "./media-fixture-plugin.mjs";
 
 const uiRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const server = await createServer({
   root: uiRoot,
   configFile: false,
-  plugins: [vue()],
+  plugins: [mediaFixturePlugin(), vue()],
   resolve: { alias: { "~": resolve(uiRoot, "app") } },
   server: { host: "127.0.0.1", port: 0 },
 });
@@ -18,7 +21,10 @@ try {
   await server.listen();
   const address = server.httpServer.address();
   assert.ok(address && typeof address !== "string");
-  const chrome = process.env.LMA_TEST_CHROME || "/opt/google/chrome/chrome";
+  const chrome = process.env.LMA_TEST_CHROME ||
+    (existsSync("/opt/google/chrome/chrome")
+      ? "/opt/google/chrome/chrome"
+      : chromium.executablePath());
   const url = `http://127.0.0.1:${address.port}/tests/browser/widget.fixture.html`;
   const output = await new Promise((resolveOutput, reject) => {
     const child = spawn(
@@ -261,11 +267,10 @@ try {
         : reject(new Error(`Chrome exited ${code}: ${stderr}`)),
     );
   });
-  assert.match(
-    mediaOutput,
-    /data-media-result="pass"/,
-    "video and PDF nodes failed in Chrome",
-  );
+  if (!/data-media-result="pass"/.test(mediaOutput)) {
+    const failure = mediaOutput.match(/data-media-error="([^"]{0,200})"/)?.[1] || "unknown fixture error";
+    throw new Error(`video and PDF nodes failed in Chrome: ${failure}`);
+  }
   const galleryOutput = await new Promise((resolveOutput, reject) => {
     const child = spawn(
       chrome,

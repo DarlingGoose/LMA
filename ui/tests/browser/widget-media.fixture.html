@@ -1,1 +1,42 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>section[aria-label="Video"]{display:block;min-height:220px;width:360px}</style></head><body><div id="app"></div><script type="module" src="/tests/browser/widget-media.fixture.ts"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body {
+      margin: 8px;
+    }
+
+    section[aria-label="Video"],
+    section[aria-label="File video"],
+    section[aria-label="HLS video"] {
+      display: inline-block;
+      vertical-align: top;
+      width: 300px;
+      min-height: 200px;
+    }
+
+    .aspect-video {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+    }
+
+    .absolute.inset-0 {
+      position: absolute;
+      inset: 0;
+    }
+
+    video, iframe {
+      display: block;
+      width: 100%;
+      max-width: 100%;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/tests/browser/widget-media.fixture.ts"></script>
+</body>
+</html>

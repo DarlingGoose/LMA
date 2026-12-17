@@ -341,6 +341,217 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 		return resp.StatusCode, payload
 	}
 
+	t.Run("playback authorization uses current MCP policies", func(t *testing.T) {
+		svc := &widgetRuntime{
+			db:         pod.DB,
+			connectors: tunnel.Store{DB: pod.DB},
+			mcp:        pod.MCP,
+		}
+
+		svc.mcp.SessionUser = func(
+			*http.Request,
+		) (*session.UserSessionData, error) {
+			return &session.UserSessionData{
+				UserID: ownerUserID,
+			}, nil
+		}
+
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/playback-authorization-test",
+			nil,
+		)
+
+		req = mux.SetURLVars(req, map[string]string{
+			"connectorId": connectorID,
+			"pluginId":    "widget-fixture",
+			"widgetId":    "private-resources",
+		})
+
+		definition := plugins.WidgetDefinition{
+			ID:       "private-resources",
+			Revision: 1,
+			Sources: []plugins.WidgetSource{
+				{
+					ID:      "dependency",
+					Tool:    "choices",
+					Decoder: "json",
+				},
+				{
+					ID:      "catalog",
+					Tool:    "search",
+					Decoder: "json",
+					Arguments: map[string]any{
+						"query": "$sources.dependency.items",
+					},
+				},
+			},
+		}
+
+		resource := plugins.WidgetResource{
+			ID:     "video",
+			Source: "catalog",
+			Resolver: &plugins.WidgetResourceResolver{
+				Tool: "resolve_private_cover",
+			},
+		}
+
+		ctx := context.Background()
+		store := svc.mcp.Store
+
+		tools := []string{
+			"choices",
+			"search",
+			"resolve_private_cover",
+		}
+
+		// Restore policies even if a subtest fails.
+		for _, name := range tools {
+			name := name
+
+			previous, err := store.GetToolPolicy(
+				ctx, connectorID, "widget-fixture", name,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() {
+				if previous != nil {
+					if err := store.UpsertToolPolicy(
+						ctx, *previous,
+					); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+
+				_, err := pod.DB.ExecContext(ctx, `
+					DELETE FROM lma_mcp_tool_policies
+					WHERE connector_id = ?
+					  AND server_id = ?
+					  AND tool_name = ?
+				`, connectorID, "widget-fixture", name)
+
+				if err != nil {
+					t.Error(err)
+				}
+			})
+		}
+
+		setPolicy := func(
+			t *testing.T,
+			name string,
+			allowed bool,
+			confirmation bool,
+		) {
+			t.Helper()
+
+			err := store.UpsertToolPolicy(ctx, mcp.ToolPolicy{
+				ConnectorID:         connectorID,
+				ServerID:            "widget-fixture",
+				ToolName:            name,
+				Allowed:             allowed,
+				RequireConfirmation: confirmation,
+				UpdatedBy:           ownerUserID,
+			})
+
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		authorize := func() error {
+			return svc.authorizePlaybackTools(
+				req, definition, resource,
+			)
+		}
+
+		auditCount := func(t *testing.T) int {
+			t.Helper()
+
+			var count int
+
+			err := pod.DB.QueryRowContext(ctx, `
+				SELECT COUNT(*)
+				FROM lma_mcp_call_audit
+				WHERE connector_id = ?
+				  AND server_id = ?
+				  AND tool_name IN (?, ?, ?)
+			`,
+				connectorID,
+				"widget-fixture",
+				tools[0],
+				tools[1],
+				tools[2],
+			).Scan(&count)
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return count
+		}
+
+		before := auditCount(t)
+
+		t.Run("authorized baseline", func(t *testing.T) {
+			if err := authorize(); err != nil {
+				t.Fatal(err)
+			}
+		})
+
+		for _, name := range tools {
+			name := name
+
+			t.Run(name+"/disabled", func(t *testing.T) {
+				setPolicy(t, name, false, false)
+				defer setPolicy(t, name, true, false)
+
+				if err := authorize(); err == nil {
+					t.Fatal("disabled tool remained authorized")
+				}
+			})
+
+			t.Run(name+"/confirmation", func(t *testing.T) {
+				setPolicy(t, name, true, true)
+				defer setPolicy(t, name, true, false)
+
+				if err := authorize(); err == nil {
+					t.Fatal("confirmation requirement bypassed")
+				}
+			})
+
+			t.Run(name+"/restored", func(t *testing.T) {
+				if err := authorize(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+
+		t.Run("repeated checks do not execute tools", func(t *testing.T) {
+			for i := 0; i < 10; i++ {
+				if err := authorize(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if after := auditCount(t); after != before {
+				t.Fatalf(
+					"authorization generated execution audits: before=%d after=%d",
+					before, after,
+				)
+			}
+
+			if _, err := os.Stat(resolverMarker); !os.IsNotExist(err) {
+				t.Fatalf(
+					"authorization executed private resolver: %v",
+					err,
+				)
+			}
+		})
+	})
+
 	selectorPath := fmt.Sprintf(
 		"/v1/widgets/%s/widget-fixture/parameter-picker/parameters/id/options",
 		connectorID,

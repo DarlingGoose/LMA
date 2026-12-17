@@ -8,7 +8,10 @@
     "generate": "nuxt generate",
     "preview": "nuxt preview",
     "test:visual": "node tests/browser/local-visual-playwright.mjs",
+    "pretest:widget-browser": "node tests/browser/ensure-media.mjs",
     "test:widget-browser": "node tests/browser/widget-browser.mjs",
+    "pretest:playback-browser": "node tests/browser/ensure-media.mjs",
+    "test:playback-browser": "node tests/browser/playback-browser.mjs",
     "test:component-browser": "node tests/browser/component-browser.mjs",
     "postinstall": "nuxt prepare",
     "typecheck": "nuxt typecheck"

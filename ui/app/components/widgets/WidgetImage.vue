@@ -17,6 +17,7 @@ const props = defineProps<{
     fallbackIcon?: WidgetNode["fallback_icon"];
     reader?: boolean;
     zoom?: number;
+    decorative?: boolean;
 }>();
 
 const root = ref<HTMLElement | null>(null);
@@ -255,7 +256,7 @@ onUnmounted(() => {
             v-if="imageUrl"
             :key="imageUrl"
             :src="imageUrl"
-            :alt="alt || 'Widget image'"
+            :alt="decorative ? '' : alt || 'Widget image'"
             decoding="async"
             referrerpolicy="no-referrer"
             class="block"
@@ -293,7 +294,7 @@ onUnmounted(() => {
             />
 
             <button
-                v-if="status === 'error'"
+                v-if="status === 'error' && !decorative"
                 type="button"
                 class="rounded px-2 py-1 text-xs hover:bg-accented focus-visible:outline-primary"
                 :aria-label="`Retry ${alt || 'image'}`"

@@ -114,15 +114,51 @@ func validateWidgetResource(resource WidgetResource, sources map[string]bool) er
 			)
 		}
 
-		for _, mediaType := range resource.MIMETypes {
-			switch mediaType {
-			case "image/jpeg", "image/png", "image/webp", "image/gif":
-			default:
-				return errors.New(
-					"resource resolvers currently support images only",
-				)
-			}
+		mediaClass, err := widgetResolverMediaClass(
+			resource.MIMETypes,
+		)
+		if err != nil {
+			return err
 		}
+
+		resolver := resource.Resolver
+
+		if resolver.AuthorizationField != "" &&
+			!reWidgetField.MatchString(resolver.AuthorizationField) {
+			return errors.New("invalid resolver authorization_field")
+		}
+
+		if resolver.ExpiresAtField != "" &&
+			!reWidgetField.MatchString(resolver.ExpiresAtField) {
+			return errors.New("invalid resolver expires_at_field")
+		}
+
+		if resolver.AuthorizationField != "" &&
+			resolver.ExpiresAtField == "" {
+			return errors.New(
+				"resolver authorization requires expires_at_field",
+			)
+		}
+		if resolver.AuthorizationField != "" && mediaClass == "image" {
+			return errors.New("authorization_field requires streamed video delivery")
+		}
+
+		fields := map[string]bool{}
+
+		for _, field := range []string{
+			resolver.URLField,
+			resolver.AuthorizationField,
+			resolver.ExpiresAtField,
+		} {
+			if field == "" {
+				continue
+			}
+			if fields[field] {
+				return errors.New("resolver response fields must be distinct")
+			}
+			fields[field] = true
+		}
+
 	} else {
 		if (resource.ItemKey == "") != (resource.URLField == "") {
 			return errors.New(
@@ -163,6 +199,9 @@ func validateWidgetResource(resource WidgetResource, sources map[string]bool) er
 }
 
 func validateWidgetResourceRefs(node WidgetNode, resources map[string]bool) error {
+	if node.PosterResourceID != "" && (node.Type != "video" || !resources[node.PosterResourceID]) {
+		return fmt.Errorf("invalid poster resource reference %q", node.PosterResourceID)
+	}
 	if node.ResourceID != "" {
 		if !resources[node.ResourceID] || (node.Type != "image" && node.Type != "gallery" && node.Type != "file" && node.Type != "pdf" && node.Type != "video") {
 			return fmt.Errorf("invalid resource reference %q", node.ResourceID)
@@ -189,6 +228,23 @@ func validateWidgetResourceRefs(node WidgetNode, resources map[string]bool) erro
 }
 
 func validateWidgetMediaResources(node WidgetNode, resources []WidgetResource) error {
+	if node.Type == "video" && node.PosterResourceID != "" {
+		valid := false
+		for _, resource := range resources {
+			if resource.ID != node.PosterResourceID || len(resource.MIMETypes) == 0 {
+				continue
+			}
+			valid = true
+			for _, mediaType := range resource.MIMETypes {
+				if !map[string]bool{"image/png": true, "image/jpeg": true, "image/webp": true, "image/gif": true}[mediaType] {
+					valid = false
+				}
+			}
+		}
+		if !valid {
+			return errors.New("video poster requires an image-only resource")
+		}
+	}
 	if node.Type == "gallery" {
 		valid := false
 		binding := strings.TrimPrefix(node.Items, "$sources.")
@@ -337,4 +393,51 @@ func safeWidgetLocalPath(value string) bool {
 	}
 	u, err := url.Parse(value)
 	return err == nil && u.Scheme == "" && u.Host == "" && u.Fragment == "" && !strings.Contains(u.Path, "..")
+}
+
+// widgetResolverMediaClass prevents a sensitive resource
+// from mixing incompatible delivery mechanisms.
+func widgetResolverMediaClass(
+	mimeTypes []string,
+) (string, error) {
+	class := ""
+
+	for _, mediaType := range mimeTypes {
+		var current string
+
+		switch mediaType {
+		case "image/jpeg", "image/png",
+			"image/webp", "image/gif":
+			current = "image"
+
+		case "video/mp4", "video/webm",
+			"video/ogg", "video/quicktime":
+			current = "video"
+
+		case "application/vnd.apple.mpegurl",
+			"application/x-mpegurl":
+			current = "hls"
+
+		default:
+			return "", errors.New(
+				"unsupported resolver media type",
+			)
+		}
+
+		if class != "" && class != current {
+			return "", errors.New(
+				"resolver cannot mix media classes",
+			)
+		}
+
+		class = current
+	}
+
+	if class == "" {
+		return "", errors.New(
+			"resolver requires a media type",
+		)
+	}
+
+	return class, nil
 }

@@ -1,3 +1,13 @@
+import type { WidgetPlaybackLoader } from "../utils/widgetPlayback";
+
+export interface WidgetPlaybackEvent {
+  item_id: string;
+  position_seconds: number;
+  duration_seconds: number;
+  finished: boolean;
+  event: "play" | "progress" | "pause" | "seek" | "ended" | "close";
+}
+
 export interface WidgetNode {
   id?: string;
   type: string;
@@ -46,6 +56,13 @@ export interface WidgetNode {
     | "image-off";
   media_version?: 1;
   provider?: "youtube" | "file" | "hls";
+  poster_resource_id?: string;
+  poster_item?: string;
+  title?: string;
+  duration?: string;
+  resume_position?: string;
+  description?: string;
+  progress_action_id?: string;
   allow_download?: boolean;
   variant?: "default" | "title" | "muted" | "reader" | "carousel" | "grid";
   children?: WidgetNode[];
@@ -116,11 +133,21 @@ export interface WidgetAction {
   target?: string;
   value?: unknown;
   confirm?: boolean;
+  background_progress?: boolean;
   result_source?: string;
   refresh_sources?: string[];
 }
 
+export interface WidgetResourceResolver {
+  tool: string;
+  arguments?: Record<string, unknown>;
+  url_field: string;
+  authorization_field?: string;
+  expires_at_field?: string;
+}
+
 export interface WidgetResource {
+  resolver?: WidgetResourceResolver;
   id: string;
   kind?: "https" | "connector_file";
   origin: string;
@@ -206,6 +233,9 @@ export interface WidgetContext {
     signal?: AbortSignal,
   ) => Promise<{ url: string; mime: string }>;
   videoStreamUrl?: (id: string, itemId?: string) => string;
+  playbackLoader?: WidgetPlaybackLoader;
+  playbackContextKey?: string;
+  playbackEvent?: (actionId: string, event: WidgetPlaybackEvent, contextKey?: string) => void;
   now?: number;
 }
 
