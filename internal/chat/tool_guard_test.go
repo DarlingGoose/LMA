@@ -148,6 +148,46 @@ func TestLazyToolCatalogSearchAndActivate(t *testing.T) {
 	}
 }
 
+func TestLazyToolCatalogRanksSpecificTermsAndSchemaFields(t *testing.T) {
+	defs := []map[string]any{
+		{"function": map[string]any{"name": "git__list_branches", "description": "List repository branches and refs"}},
+		{"function": map[string]any{"name": "git__list_commits", "description": "List repository commit history"}},
+		{"function": map[string]any{"name": "library__find_video", "description": "Find a library video", "parameters": map[string]any{"properties": map[string]any{"watch_url": map[string]any{"description": "Playback URL for the selected video"}}}}},
+		{"function": map[string]any{"name": "library__find_book", "description": "Find a library book"}},
+	}
+	specs := map[string]allowedToolSpec{}
+	for _, def := range defs {
+		fn := def["function"].(map[string]any)
+		alias := fn["name"].(string)
+		specs[alias] = allowedToolSpec{ServerID: strings.Split(alias, "__")[0], ToolName: alias, Policy: "ask"}
+	}
+	cat := NewLazyToolCatalog(defs, specs)
+	_, loaded := cat.SearchAndActivate("recent commits", 1)
+	if len(loaded) != 1 || loaded[0].Alias != "git__list_commits" {
+		t.Fatalf("specific commit tool should rank first: %+v", loaded)
+	}
+	_, loaded = cat.SearchAndActivate("watch url", 1)
+	if len(loaded) != 1 || loaded[0].Alias != "library__find_video" {
+		t.Fatalf("schema field should make video tool discoverable: %+v", loaded)
+	}
+	if loaded[0].Spec.Policy != "ask" {
+		t.Fatalf("search must preserve approval policy: %+v", loaded[0].Spec)
+	}
+}
+
+func TestLazyToolCatalogIndexesOnlyAuthorizedDefinitions(t *testing.T) {
+	defs := []map[string]any{
+		{"function": map[string]any{"name": "public__search", "description": "Search public records"}},
+		{"function": map[string]any{"name": "private__delete", "description": "Delete private records"}},
+	}
+	specs := map[string]allowedToolSpec{"public__search": {ServerID: "public", ToolName: "search"}}
+	cat := NewLazyToolCatalog(defs, specs)
+	_, loaded := cat.SearchAndActivate("delete private", 3)
+	if len(loaded) != 0 {
+		t.Fatalf("unauthorized tool entered search index: %+v", loaded)
+	}
+}
+
 func TestLazyToolCatalogPreservesAskApprovalPolicy(t *testing.T) {
 	defs := []map[string]any{
 		{

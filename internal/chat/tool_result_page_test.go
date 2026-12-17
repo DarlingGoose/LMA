@@ -24,7 +24,7 @@ func TestToolResultPageAndSummaryPreserveProvenance(t *testing.T) {
 	if _, err := toolResultPage(artifact, 2, 10); err == nil {
 		t.Fatal("accepted split UTF-8 offset")
 	}
-	if _, err := toolResultPage(artifact, 0, 8193); err == nil {
+	if _, err := toolResultPage(artifact, 0, maxToolResultPageBytes+1); err == nil {
 		t.Fatal("accepted over-limit page")
 	}
 	last, err := toolResultPage(artifact, len(artifact.Content)-1, 8192)

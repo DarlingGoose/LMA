@@ -44,9 +44,16 @@ func ToolLimitsForContext(contextTokens int) ToolExecutionLimits {
 	}
 	steps := int(math.Floor(math.Log2(float64(max(4096, contextTokens)) / 4096)))
 	steps = min(8, max(0, steps))
+	inlineTokens := 512 << steps
+	extraRounds := 0
+	if steps >= 2 {
+		// Larger contexts can support more sequential artifact/history reads.
+		inlineTokens *= 2
+		extraRounds = 3
+	}
 	return ToolExecutionLimits{
-		MaxRounds: 3 + 3*steps, MaxCalls: 12 + 12*steps,
-		MaxParallelCalls: 4, MaxInlineTokens: min(16384, 512<<steps),
+		MaxRounds: min(serverToolLimits.MaxRounds, 3+3*steps+extraRounds), MaxCalls: 12 + 12*steps,
+		MaxParallelCalls: 4, MaxInlineTokens: min(16384, inlineTokens),
 		MaxTransportBytes: min(int64(16<<20), int64(256<<10)<<steps),
 	}
 }
@@ -96,6 +103,73 @@ type toolExecutionLedger struct {
 
 func newToolExecutionLedger(limits ToolExecutionLimits) *toolExecutionLedger {
 	return &toolExecutionLedger{ToolExecutionStats: ToolExecutionStats{Limits: limits}}
+}
+
+const maxRecordedToolSearchSelections = 32
+
+func toolSearchRecordSummary(selectedCount int) string {
+	if selectedCount == 0 {
+		return "No additional authorized tools matched"
+	}
+	return fmt.Sprintf("Selected %d authorized tool(s)", selectedCount)
+}
+
+func (l *toolExecutionLedger) recordToolSearch(selected []LazyToolEntry) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ToolSearch == nil {
+		l.ToolSearch = &datastore.ToolSearchStats{}
+	}
+	l.ToolSearch.Searches++
+	if len(selected) == 0 {
+		l.ToolSearch.Misses++
+	}
+	l.ToolSearch.SelectedCount += len(selected)
+	for _, entry := range selected {
+		if len(l.ToolSearch.Selections) >= maxRecordedToolSearchSelections {
+			break
+		}
+		l.ToolSearch.Selections = append(l.ToolSearch.Selections, datastore.ToolSearchSelection{Alias: entry.Alias, Outcome: "unused"})
+	}
+}
+
+func (l *toolExecutionLedger) markSelectedToolAttempt(alias string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ToolSearch == nil {
+		return
+	}
+	for i := range l.ToolSearch.Selections {
+		selection := &l.ToolSearch.Selections[i]
+		if selection.Alias == alias && selection.Outcome == "unused" {
+			selection.Outcome = "attempted"
+		}
+	}
+}
+
+func (l *toolExecutionLedger) finalizeSelectedToolOutcomes(records []datastore.ToolCallRecord) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ToolSearch == nil {
+		return
+	}
+	for _, rec := range records {
+		alias := rec.ServerID + "__" + rec.ToolName
+		for i := range l.ToolSearch.Selections {
+			selection := &l.ToolSearch.Selections[i]
+			if selection.Alias != alias {
+				continue
+			}
+			switch rec.Status {
+			case "finished", "partial":
+				selection.Outcome = "succeeded"
+			case "failed":
+				if selection.Outcome != "succeeded" {
+					selection.Outcome = "failed"
+				}
+			}
+		}
+	}
 }
 
 func (l *toolExecutionLedger) resize(limits ToolExecutionLimits) {

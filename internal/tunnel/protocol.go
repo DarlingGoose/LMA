@@ -264,6 +264,7 @@ type MCPToolSummary struct {
 	RequireConfirmation bool            `json:"require_confirmation,omitempty"`
 	ReadOnlyHint        bool            `json:"read_only_hint,omitempty"`
 	DestructiveHint     bool            `json:"destructive_hint,omitempty"`
+	InternalOnly        bool            `yaml:"internal_only,omitempty" json:"internal_only,omitempty"`
 }
 
 // MCPAuthMetadata advertises non-secret OAuth2 requirements for an MCP server or
@@ -309,8 +310,17 @@ type MCPServerSummary struct {
 	Prompts         []MCPPromptSummary `json:"prompts,omitempty"`
 }
 
+const SensitiveExecutionVersion = 1
+
 type MCPCapability struct {
 	Servers []MCPServerSummary `json:"servers,omitempty"`
+
+	SensitiveExecutionVersion int `json:"sensitive_execution_version,omitempty"`
+}
+
+func (c *MCPCapability) SupportsSensitiveExecution() bool {
+	return c != nil &&
+		c.SensitiveExecutionVersion == SensitiveExecutionVersion
 }
 
 type FilesCapability struct {
@@ -351,18 +361,19 @@ type HeartbeatPayload struct {
 
 // StreamEnvelope is the length-delimited JSON header on each yamux stream.
 type StreamEnvelope struct {
-	RequestID            string    `json:"request_id"`
-	ConnectorGeneration  int64     `json:"connector_generation"`
-	Deadline             time.Time `json:"deadline,omitempty"`
-	Service              string    `json:"service,omitempty"`
-	TargetID             string    `json:"target_id,omitempty"`
-	Method               string    `json:"method,omitempty"`
-	ContentType          string    `json:"content_type,omitempty"`
-	MaxPayloadBytes      int64     `json:"max_payload_bytes,omitempty"`
-	SingleModelPerDevice bool      `json:"single_model_per_device,omitempty"`
-	StatusCode           int       `json:"status_code,omitempty"`
-	ErrorCode            string    `json:"error_code,omitempty"`
-	ErrorMessage         string    `json:"error_message,omitempty"`
+	RequestID                         string    `json:"request_id"`
+	ConnectorGeneration               int64     `json:"connector_generation"`
+	Deadline                          time.Time `json:"deadline,omitempty"`
+	Service                           string    `json:"service,omitempty"`
+	TargetID                          string    `json:"target_id,omitempty"`
+	Method                            string    `json:"method,omitempty"`
+	ContentType                       string    `json:"content_type,omitempty"`
+	MaxPayloadBytes                   int64     `json:"max_payload_bytes,omitempty"`
+	SingleModelPerDevice              bool      `json:"single_model_per_device,omitempty"`
+	StatusCode                        int       `json:"status_code,omitempty"`
+	ErrorCode                         string    `json:"error_code,omitempty"`
+	ErrorMessage                      string    `json:"error_message,omitempty"`
+	RequiredSensitiveExecutionVersion int       `json:"required_sensitive_execution_version,omitempty"`
 }
 
 // WriteStreamHeader writes the 1-byte stream type followed by a big-endian uint32

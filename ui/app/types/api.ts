@@ -653,6 +653,12 @@ export interface ChatMessage {
     context_used_tokens: number
     context_limit_tokens: number
     exhausted: boolean
+    tool_search?: {
+      searches: number
+      misses: number
+      selected_count: number
+      selections?: Array<{ alias: string; outcome: 'unused' | 'attempted' | 'succeeded' | 'failed' }>
+    }
   }
   instruction_revision_id?: string
   interrupted?: boolean

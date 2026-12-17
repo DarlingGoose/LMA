@@ -474,17 +474,19 @@ async function openFileInCanvas(entry: ConnectorFileEntry) {
   }
 }
 
-function syncCanvasFromAssistantReply(replyText: string) {
+function syncCanvasFromAssistantReply(replyText: string, target: { id: string; content: string; projectId: string } | null) {
   const art = activeArtifact.value
-  if (!art || !artifactPanelOpen.value || !canvasSyncWithChat.value || art.kind === 'url') return
+  if (!target || !art || art.id !== target.id || activeProjectId.value !== target.projectId || !canvasSyncWithChat.value || art.kind === 'url') return
   let lastMatch: string | null = null
   if (art.kind === 'code') {
-    const wantLang = (art.language || '').toLowerCase()
+    const aliases: Record<string, string> = { py: 'python', golang: 'go', javascript: 'js', typescript: 'ts', shell: 'sh', bash: 'sh', yml: 'yaml' }
+    const normalizeLang = (lang: string) => aliases[lang.toLowerCase()] || lang.toLowerCase()
+    const wantLang = normalizeLang(art.language || '')
     const re = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g
     let m: RegExpExecArray | null
     while ((m = re.exec(replyText || '')) !== null) {
       const l = (m[1] || '').toLowerCase()
-      const norm = l === 'py' ? 'python' : l === 'golang' ? 'go' : l
+      const norm = normalizeLang(l)
       if (!wantLang || norm === wantLang) {
         lastMatch = (m[2] || '').trimEnd()
       }
@@ -495,6 +497,10 @@ function syncCanvasFromAssistantReply(replyText: string) {
     lastMatch = segs.length > 0 ? segs[segs.length - 1]!.content : null
   }
   if (lastMatch && lastMatch !== art.content) {
+    if (art.content !== target.content) {
+      toast.add({ title: 'Canvas changed while Chat was working', description: 'The reply was not applied over your newer edits.', color: 'warning' })
+      return
+    }
     updateArtifactContent(lastMatch, true)
     toast.add({
       title: 'Live Canvas updated',
@@ -2917,13 +2923,13 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     body.ephemeral_skills = ephemeralSkills.value
   }
 
-  if (
-    activeArtifact.value
-    && artifactPanelOpen.value
+  const canvasTarget = activeArtifact.value
+    && canvasArtifactProjectId.value === activeProjectId.value
     && canvasSyncWithChat.value
     && activeArtifact.value.kind !== 'url'
-    && activeArtifact.value.content.trim()
-  ) {
+    ? { id: activeArtifact.value.id, content: activeArtifact.value.content, projectId: activeProjectId.value }
+    : null
+  if (canvasTarget && activeArtifact.value) {
     body.active_document = {
       kind: activeArtifact.value.kind,
       language: activeArtifact.value.language || '',
@@ -3229,7 +3235,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             unsavedSession.value = true
           }
           if (isViewingRun() && assistantMsg.content) {
-            syncCanvasFromAssistantReply(assistantMsg.content)
+            syncCanvasFromAssistantReply(assistantMsg.content, canvasTarget)
           }
           if (payload.metrics || payload.tokens_per_second !== undefined) {
             assistantMsg.metrics = payload.metrics ?? {
@@ -3268,7 +3274,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             pushRunActivity(
               'status',
               `Tool calls: ${stats.calls || 0}/${limits.max_calls || 0} · Rounds: ${stats.rounds || 0}/${limits.max_rounds || 0}`,
-              `Context: ${Number(stats.context_used_tokens || 0).toLocaleString()}/${Number(stats.context_limit_tokens || 0).toLocaleString()} · Retrieved: ${retrievedKiB} KiB · Inline evidence: ${Number(stats.inline_tokens || 0).toLocaleString()} tokens`,
+              `Current prompt: ${Number(stats.context_used_tokens || 0).toLocaleString()}/${Number(stats.context_limit_tokens || 0).toLocaleString()} tokens · Retrieved: ${retrievedKiB} KiB · Tool output used: ${Number(stats.inline_tokens || 0).toLocaleString()}/${Number(limits.max_inline_tokens || 0).toLocaleString()} tokens this turn`,
               stats.exhausted ? 'failed' : 'completed',
             )
           }
@@ -5131,7 +5137,7 @@ onMounted(async () => {
             </div>
 
             <div v-if="msg.role === 'assistant' && msg.tool_execution && (msg.tool_execution.calls > 0 || msg.tool_execution.exhausted)" class="pt-1 text-[11px] text-muted">
-              Tool calls: {{ msg.tool_execution.calls }}/{{ msg.tool_execution.limits.max_calls }} · Rounds: {{ msg.tool_execution.rounds }}/{{ msg.tool_execution.limits.max_rounds }} · Context: {{ msg.tool_execution.context_used_tokens.toLocaleString() }}/{{ msg.tool_execution.context_limit_tokens.toLocaleString() }} · Retrieved: {{ (msg.tool_execution.retrieved_bytes / 1024).toFixed(1) }} KiB · Inline evidence: {{ msg.tool_execution.inline_tokens.toLocaleString() }} tokens
+              Tool calls: {{ msg.tool_execution.calls }}/{{ msg.tool_execution.limits.max_calls }} · Rounds: {{ msg.tool_execution.rounds }}/{{ msg.tool_execution.limits.max_rounds }} · Current prompt: {{ msg.tool_execution.context_used_tokens.toLocaleString() }}/{{ msg.tool_execution.context_limit_tokens.toLocaleString() }} tokens · Retrieved: {{ (msg.tool_execution.retrieved_bytes / 1024).toFixed(1) }} KiB · Tool output used: {{ msg.tool_execution.inline_tokens.toLocaleString() }}/{{ msg.tool_execution.limits.max_inline_tokens.toLocaleString() }} tokens this turn
             </div>
 
             <!-- Expanded inline tool output preview -->
@@ -5340,6 +5346,18 @@ onMounted(async () => {
             </span>
           </div>
 
+          <div
+            v-if="activeArtifact && canvasArtifactProjectId === activeProjectId && canvasSyncWithChat && activeArtifact.kind !== 'url'"
+            class="flex items-center gap-1.5 rounded-md bg-primary/5 px-2 py-1 text-xs text-muted"
+            role="status"
+          >
+            <UIcon name="i-lucide-file-pen" class="size-3.5 shrink-0 text-primary" />
+            <span class="shrink-0">Editing in Canvas:</span>
+            <button type="button" class="truncate font-medium text-primary hover:underline" :title="activeArtifact.filePath || activeArtifact.title" @click="artifactPanelOpen = true">
+              {{ activeArtifact.filePath || activeArtifact.title }}
+            </button>
+            <span class="hidden sm:inline shrink-0">· sent with this chat</span>
+          </div>
           <ChatComposer
             ref="chatComposerRef"
             :streaming="streaming"

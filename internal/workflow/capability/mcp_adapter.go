@@ -101,6 +101,12 @@ func RegisterMCPTool(
 	validateGrant MCPGrantValidator,
 	dispatch MCPDispatcher,
 ) error {
+	if tool.InternalOnly {
+		return workflow.NewError(
+			workflow.ErrCodeCapabilityDenied,
+			"internal-only MCP tool cannot be registered",
+		)
+	}
 	if dispatch == nil {
 		return workflow.NewError(workflow.ErrCodeInvalidContract, "MCP dispatcher is required")
 	}

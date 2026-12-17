@@ -91,6 +91,35 @@ func TestParseVerifierMCPReadTools(t *testing.T) {
 	}
 }
 
+func TestVerifierRanksOnlyAuthorizedReadOnlyRetrievalTools(t *testing.T) {
+	noop := func(context.Context, map[string]any) (string, error) { return "", nil }
+	r := &ChatEvidenceRetriever{
+		AllowedSpecs: map[string]allowedToolSpec{
+			"a_logs__search":  {Policy: "allow"},
+			"z_manga__search": {Policy: "allow"},
+		},
+		TrustedMCP: []TrustedReadOnlyMCPCapability{
+			{ServerID: "a_logs", ToolName: "search", Action: reliability.RetrievalActionSearch, Invoke: noop},
+			{ServerID: "z_manga", ToolName: "search", Action: reliability.RetrievalActionSearch, Invoke: noop},
+		},
+		ToolDefinitions: []map[string]any{
+			{"function": map[string]any{"name": "a_logs__search", "description": "Search application logs"}},
+			{"function": map[string]any{"name": "z_manga__search", "description": "Search manga chapters and pages"}},
+		},
+		RequireAllow: true,
+	}
+	if got := r.selectMCP(reliability.RetrievalActionSearch, "manga chapter", true); got == nil || got.ServerID != "z_manga" {
+		t.Fatalf("specific authorized MCP tool should win ranking: %+v", got)
+	}
+	if got := r.selectMCP(reliability.RetrievalActionSearch, "public web", true); got != nil {
+		t.Fatalf("generic web request should use built-in fallback: %+v", got)
+	}
+	r.DeniedTools = map[string]bool{"z_manga__search": true}
+	if got := r.selectMCP(reliability.RetrievalActionSearch, "manga chapter", false); got == nil || got.ServerID != "a_logs" {
+		t.Fatalf("denied MCP tool must not enter verifier index: %+v", got)
+	}
+}
+
 func TestChatEvidenceRetrieverUsesEnabledWebWithoutApproval(t *testing.T) {
 	calls := map[string]int{}
 	svc := &Service{WebSearchURL: "https://search.example/search", WebLookupIP: func(string) ([]net.IP, error) {

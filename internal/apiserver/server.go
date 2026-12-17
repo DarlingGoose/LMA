@@ -276,6 +276,14 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate widget background jobs: %w", err)
 	}
+	if err := migrateWidgetPlaybackSessions(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate widget playback sessions: %w", err)
+	}
+	if err := migrateWidgetPlaybackRequests(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate widget playback requests: %w", err)
+	}
 	if err := plugins.MigrateStore(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -946,6 +954,30 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/inference/stream", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: modelSvc.HandleInferenceStream},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/snapshot", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleSnapshot},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleResource},
+		&mserve.Endpoint{
+			Path:    "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}/playback",
+			Methods: []string{http.MethodPost},
+			Access:  mserve.AccessPolicy{Authenticated: true},
+			Handler: widgetSvc.HandleCreatePlayback,
+		},
+		&mserve.Endpoint{
+			Path:    "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}/playback/{sessionId}",
+			Methods: []string{http.MethodDelete},
+			Access:  mserve.AccessPolicy{Authenticated: true},
+			Handler: widgetSvc.HandleClosePlayback,
+		},
+		&mserve.Endpoint{
+			Path:    "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}/playback/{sessionId}/stream",
+			Methods: []string{http.MethodGet},
+			Access:  mserve.AccessPolicy{Authenticated: true},
+			Handler: widgetSvc.HandlePlaybackVideo,
+		},
+		&mserve.Endpoint{
+			Path:    "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}/playback/{sessionId}/hls",
+			Methods: []string{http.MethodGet},
+			Access:  mserve.AccessPolicy{Authenticated: true},
+			Handler: widgetSvc.HandlePlaybackHLS,
+		},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}/stream", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleVideoStream},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/resources/{resourceId}/hls", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleHLSStream},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/artifacts/{artifactId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleArtifact},
@@ -1093,6 +1125,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, fmt.Errorf("register work endpoints: %w", err)
 	}
 	go widgetSvc.runBackgroundJobs(ctx)
+	go widgetSvc.runPlaybackCleanup(ctx)
 	s.HealthCheck("/healthz", nil).HealthCheck("/readyz", func(ctx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()

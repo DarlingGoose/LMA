@@ -68,6 +68,7 @@ export function useApi() {
       headers?: Record<string, string>;
       signal?: AbortSignal;
       retry?: number | false;
+      keepalive?: boolean;
     },
   ): Promise<T> {
     const ssrHeaders = import.meta.server ? useRequestHeaders(["cookie"]) : {};
@@ -78,6 +79,7 @@ export function useApi() {
       credentials: "include",
       signal: options?.signal,
       retry: options?.retry,
+      keepalive: options?.keepalive,
       headers: {
         ...ssrHeaders,
         ...(options?.headers ?? {}),

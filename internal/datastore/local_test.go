@@ -175,6 +175,29 @@ func TestLocalStoreEncryptionLockingSearchRetentionAndBackup(t *testing.T) {
 	}
 }
 
+func TestLocalStoreReopensWithLeftoverLockFile(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, lockFileName)
+	if err := os.WriteFile(lockPath, []byte("pid=12345\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenLocalStore(dir, nil)
+	if err != nil {
+		t.Fatalf("open with leftover lock file: %v", err)
+	}
+	if _, err := OpenLocalStore(dir, nil); !errors.Is(err, ErrStoreLocked) {
+		t.Fatalf("expected active writer to keep the lock, got %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenLocalStore(dir, nil)
+	if err != nil {
+		t.Fatalf("reopen after close: %v", err)
+	}
+	defer reopened.Close()
+}
+
 func TestLocalStoreOAuthCredentialsEncryptedAndCAS(t *testing.T) {
 	dir := t.TempDir()
 	keyPath := filepath.Join(t.TempDir(), "data.key")

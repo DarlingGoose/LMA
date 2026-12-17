@@ -187,6 +187,7 @@ type LazyToolEntry struct {
 type LazyToolCatalog struct {
 	entries []LazyToolEntry
 	loaded  map[string]bool
+	index   *toolSearchIndex
 }
 
 func NewLazyToolCatalog(mcpDefs []map[string]any, mcpMap map[string]allowedToolSpec) *LazyToolCatalog {
@@ -211,6 +212,7 @@ func NewLazyToolCatalog(mcpDefs []map[string]any, mcpMap map[string]allowedToolS
 	return &LazyToolCatalog{
 		entries: entries,
 		loaded:  make(map[string]bool),
+		index:   newToolSearchIndex(entries),
 	}
 }
 
@@ -253,14 +255,17 @@ func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec,
 		strings.Contains(lowerPrompt, "latest") ||
 		strings.Contains(lowerPrompt, "official docs") ||
 		strings.Contains(lowerPrompt, "verify")
-	terms := strings.FieldsFunc(lowerPrompt, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	})
+	catalog := NewLazyToolCatalog(defs, specs)
+	rankedHits := catalog.index.search(prompt, nil)
+	baseScores := make(map[string]float64, len(rankedHits))
+	for _, hit := range rankedHits {
+		baseScores[hit.alias] = hit.score
+	}
 	type ranked struct {
 		def   map[string]any
 		spec  allowedToolSpec
 		alias string
-		score int
+		score float64
 	}
 	var hits []ranked
 	for _, def := range defs {
@@ -270,20 +275,7 @@ func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec,
 		if !ok {
 			continue
 		}
-		desc, _ := fn["description"].(string)
-		name := strings.ToLower(strings.ReplaceAll(alias, "_", " "))
-		hay := strings.ToLower(desc)
-		score := 0
-		for _, term := range terms {
-			if len(term) < 3 || term == "the" || term == "and" || term == "for" || term == "with" {
-				continue
-			}
-			if strings.Contains(name, term) {
-				score += 3
-			} else if strings.Contains(hay, term) {
-				score++
-			}
-		}
+		score := baseScores[alias]
 		if hasURLOrDomain && alias == BuiltinServerID+"__"+BuiltinToolWebFetch {
 			score += 8
 		}
@@ -383,39 +375,7 @@ func (c *LazyToolCatalog) SearchAndActivate(query string, limit int) (summary st
 	if limit <= 0 || limit > 3 {
 		limit = 2
 	}
-	terms := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
-
-	type scored struct {
-		entry LazyToolEntry
-		score int
-	}
-	var hits []scored
-	for _, e := range c.entries {
-		if c.loaded[e.Alias] {
-			continue
-		}
-		hay := strings.ToLower(e.ServerID + " " + e.ToolName + " " + e.Description)
-		score := 0
-		if len(terms) == 0 {
-			score = 1
-		} else {
-			for _, t := range terms {
-				if strings.Contains(strings.ToLower(e.ToolName), t) {
-					score += 3
-				} else if strings.Contains(strings.ToLower(e.ServerID), t) {
-					score += 2
-				} else if strings.Contains(hay, t) {
-					score += 1
-				}
-			}
-		}
-		if score > 0 {
-			hits = append(hits, scored{entry: e, score: score})
-		}
-	}
-	sort.SliceStable(hits, func(i, j int) bool {
-		return hits[i].score > hits[j].score
-	})
+	hits := c.index.search(query, c.loaded)
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}
@@ -425,10 +385,14 @@ func (c *LazyToolCatalog) SearchAndActivate(query string, limit int) (summary st
 	var sb strings.Builder
 	sb.WriteString("Loaded matching tools for this turn:\n")
 	for _, h := range hits {
-		fmt.Fprintf(&sb, "- %s: %s\n", h.entry.Alias, h.entry.Description)
-		if !c.loaded[h.entry.Alias] {
-			c.loaded[h.entry.Alias] = true
-			newlyLoaded = append(newlyLoaded, h.entry)
+		entry, ok := c.Lookup(h.alias)
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(&sb, "- %s: %s\n", entry.Alias, entry.Description)
+		if !c.loaded[entry.Alias] {
+			c.loaded[entry.Alias] = true
+			newlyLoaded = append(newlyLoaded, entry)
 		}
 	}
 	return sb.String(), newlyLoaded

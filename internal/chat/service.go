@@ -774,17 +774,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		ContinuationLimit           *int                      `json:"continuation_limit"`
 		Timezone                    string                    `json:"timezone"`
 		TruncateFromMessageID       string                    `json:"truncate_from_message_id"`
-		ActiveDocument              *struct {
-			Kind     string `json:"kind"`
-			Language string `json:"language"`
-			Title    string `json:"title"`
-			FilePath string `json:"file_path"`
-			Content  string `json:"content"`
-		} `json:"active_document"`
-		OpenCodeSession *openCodeSessionRef     `json:"opencode_session"`
-		Reliability     *TurnReliabilityRequest `json:"reliability,omitempty"`
-		References      []CallerReference       `json:"references,omitempty"`
-		EphemeralSkills []EphemeralSkill        `json:"ephemeral_skills,omitempty"`
+		ActiveDocument              *activeCanvasDocument     `json:"active_document"`
+		OpenCodeSession             *openCodeSessionRef       `json:"opencode_session"`
+		Reliability                 *TurnReliabilityRequest   `json:"reliability,omitempty"`
+		References                  []CallerReference         `json:"references,omitempty"`
+		EphemeralSkills             []EphemeralSkill          `json:"ephemeral_skills,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -1222,37 +1216,8 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 	// Inject optional active Canvas document context and sandboxed image embedding hint.
 	var canvasHints []string
-	if req.ActiveDocument != nil && strings.TrimSpace(req.ActiveDocument.Content) != "" {
-		docContent := req.ActiveDocument.Content
-		if len(docContent) > 32<<10 {
-			docContent = docContent[:32<<10] + "\n...[truncated]"
-		}
-		docKind := strings.TrimSpace(req.ActiveDocument.Kind)
-		if docKind == "" {
-			docKind = "markdown"
-		}
-		fenceHint := "```markdown"
-		if docKind == "slides" {
-			fenceHint = "```slides (with `---` between slides)"
-		} else if docKind == "html" {
-			fenceHint = "```html"
-		} else if docKind == "code" {
-			lang := strings.TrimSpace(req.ActiveDocument.Language)
-			if lang == "" {
-				lang = "text"
-			}
-			fenceHint = "```" + lang
-		}
-		var docBuf strings.Builder
-		fmt.Fprintf(&docBuf, "The user currently has an open %s document in the Live Canvas", docKind)
-		if strings.TrimSpace(req.ActiveDocument.Title) != "" {
-			fmt.Fprintf(&docBuf, " titled %q", strings.TrimSpace(req.ActiveDocument.Title))
-		}
-		if strings.TrimSpace(req.ActiveDocument.FilePath) != "" {
-			fmt.Fprintf(&docBuf, " (linked file: %s)", strings.TrimSpace(req.ActiveDocument.FilePath))
-		}
-		fmt.Fprintf(&docBuf, ". When the user asks to edit, refine, or expand it, return the complete updated document inside a single %s fenced code block so the Live Canvas updates in place.\n\nCurrent document:\n%s", fenceHint, docContent)
-		canvasHints = append(canvasHints, docBuf.String())
+	if req.ActiveDocument != nil {
+		canvasHints = append(canvasHints, formatActiveCanvasPrompt(*req.ActiveDocument))
 	}
 	if len(filesConnIDs) > 0 {
 		canvasHints = append(canvasHints, "Connected sandboxed files are available. When creating Markdown documents or slide decks, you can discover user images (.png, .jpg, .jpeg, .webp) with lma_files__list and embed them directly using standard Markdown image syntax like ![caption](relative/path/to/image.png).")
@@ -1547,43 +1512,43 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 			// Register lma_files__download_image when writable file storage is connected
 			// and the user enabled it as Auto ("allow") or Ask ("ask") in chat settings.
-			dlImagePolicy := ""
-			for _, spec := range req.AllowedTools {
-				if (spec.ServerID == BuiltinServerID || spec.ServerID == "lma_files") && spec.ToolName == "download_image" {
-					switch strings.ToLower(strings.TrimSpace(spec.Policy)) {
-					case "allow":
-						dlImagePolicy = "allow"
-					case "ask":
-						dlImagePolicy = "ask"
-					case "deny", "off":
-						dlImagePolicy = ""
-					}
-				}
-			}
-			if dlImagePolicy != "" && !deniedTools["lma_files__download_image"] && !deniedTools["lma_builtin__download_image"] {
-				toolMap["lma_files__download_image"] = allowedToolSpec{
-					ServerID:    "lma_files",
-					ToolName:    "download_image",
-					ConnectorID: defaultWriteConnID,
-					Policy:      dlImagePolicy,
-				}
-				ollamaTools = append(ollamaTools, map[string]any{
-					"type": "function",
-					"function": map[string]any{
-						"name":        "lma_files__download_image",
-						"description": "Download an image (PNG, JPEG, WebP, GIF, SVG, AVIF) from a public http(s) URL and save it into the user's connected writable file storage.",
-						"parameters": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"url":          map[string]any{"type": "string", "description": "Public http:// or https:// URL of the image to download"},
-								"file":         map[string]any{"type": "string", "description": "Destination relative path inside the sandbox (e.g. 'images/diagram.png'). Extension is added automatically if omitted."},
-								"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple writable file connectors are online"},
-							},
-							"required": []string{"url", "file"},
-						},
-					},
-				})
-			}
+			// dlImagePolicy := ""
+			// for _, spec := range req.AllowedTools {
+			// 	if (spec.ServerID == BuiltinServerID || spec.ServerID == "lma_files") && spec.ToolName == "download_image" {
+			// 		switch strings.ToLower(strings.TrimSpace(spec.Policy)) {
+			// 		case "allow":
+			// 			dlImagePolicy = "allow"
+			// 		case "ask":
+			// 			dlImagePolicy = "ask"
+			// 		case "deny", "off":
+			// 			dlImagePolicy = ""
+			// 		}
+			// 	}
+			// }
+			// if dlImagePolicy != "" && !deniedTools["lma_files__download_image"] && !deniedTools["lma_builtin__download_image"] {
+			// 	toolMap["lma_files__download_image"] = allowedToolSpec{
+			// 		ServerID:    "lma_files",
+			// 		ToolName:    "download_image",
+			// 		ConnectorID: defaultWriteConnID,
+			// 		Policy:      dlImagePolicy,
+			// 	}
+			// 	ollamaTools = append(ollamaTools, map[string]any{
+			// 		"type": "function",
+			// 		"function": map[string]any{
+			// 			"name":        "lma_files__download_image",
+			// 			"description": "Download an image (PNG, JPEG, WebP, GIF, SVG, AVIF) from a public http(s) URL and save it into the user's connected writable file storage.",
+			// 			"parameters": map[string]any{
+			// 				"type": "object",
+			// 				"properties": map[string]any{
+			// 					"url":          map[string]any{"type": "string", "description": "Public http:// or https:// URL of the image to download"},
+			// 					"file":         map[string]any{"type": "string", "description": "Destination relative path inside the sandbox (e.g. 'images/diagram.png'). Extension is added automatically if omitted."},
+			// 					"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple writable file connectors are online"},
+			// 				},
+			// 				"required": []string{"url", "file"},
+			// 			},
+			// 		},
+			// 	})
+			// }
 		}
 	}
 	// Keep the prompt small even when a chat enables many built-in or MCP tools.
@@ -1591,6 +1556,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	// Keep the authorized turn allowlist separate from the small-model schema
 	// selection. A relevant verifier retrieval must not depend on whether the
 	// generator was shown a particular tool definition.
+	retrievalDefs := append([]map[string]any(nil), ollamaTools...)
 	retrievalTools := make(map[string]allowedToolSpec, len(toolMap))
 	for alias, spec := range toolMap {
 		retrievalTools[alias] = spec
@@ -1732,6 +1698,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			}
 		}
 	}
+	recordActiveCanvasEvidence(evidenceLedger, req.ActiveDocument)
 	recordCallerReferences(evidenceLedger, req.References)
 	recordUserReferenceEvidence(evidenceLedger, req.Content)
 	recordAttachmentEvidence(evidenceLedger, authorizedAttachmentContext)
@@ -2169,7 +2136,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					sem <- struct{}{}
 					defer func() { <-sem }()
 					started := time.Now()
-					out, handled, err := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, sp, callArgs)
+					out, handled, err := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, sp, callArgs, modelCtxTokens)
 					if handled {
 						prefetched[i] = prefetchedRead{out: out, err: err, ok: true, duration: time.Since(started)}
 					}
@@ -2202,6 +2169,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				})
 				continue
 			}
+			toolLedger.markSelectedToolAttempt(fnName)
 
 			// Prevent duplicate side-effectful tool calls during retries.
 			effectKey := fmt.Sprintf("%s:%d:%d:%s:%s", turnID, round, tcIdx, spec.ServerID, spec.ToolName)
@@ -2262,8 +2230,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					lim = int(l)
 				}
 				summary, newlyLoaded := lazyCatalog.SearchAndActivate(q, lim)
+				toolLedger.recordToolSearch(newlyLoaded)
 				toolLedger.recordResult(summary, summary, false, 0, activeModel)
-				toolRecords = append(toolRecords, datastore.ToolCallRecord{CallID: callID, ServerID: "lma_mcp", ToolName: "find_tools", Status: "finished", Summary: summary})
+				// Keep the model-facing result useful while persisting only query-free metrics.
+				toolRecords = append(toolRecords, datastore.ToolCallRecord{CallID: callID, ServerID: "lma_mcp", ToolName: "find_tools", Status: "finished", Summary: toolSearchRecordSummary(len(newlyLoaded))})
 				for _, entry := range newlyLoaded {
 					ollamaTools = append(ollamaTools, entry.Definition)
 					toolMap[entry.Alias] = entry.Spec
@@ -2753,7 +2723,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				toolOut, toolErr = prefetched[tcIdx].out, prefetched[tcIdx].err
 			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments, sandboxAttachedFiles, userFilePrefs.DefaultSaveDir, callID, sendEvent); handled {
 				toolOut, toolErr = out, serr
-			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments); handled {
+			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments, modelCtxTokens); handled {
 				toolOut, toolErr = out, berr
 			} else {
 				toolOut, toolErr = s.invokeMCPTool(turnCtx, actor, spec, tc.Function.Arguments)
@@ -2829,7 +2799,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				boundedToolOut := toolOut
 				artifactID := ""
 				inlineAllowance := min(perCallInlineBudget, toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget))
-				if !unsaved && backend != nil {
+				isHistoryPage := spec.ServerID == "lma_chat" && (spec.ToolName == "read_conversation" || spec.ToolName == "read_tool_result")
+				if isHistoryPage {
+					// A page read must reach the model directly; re-compacting it into
+					// another artifact would make paging loop indefinitely.
+					boundedToolOut = toolOut
+				} else if !unsaved && backend != nil {
 					var artifactErr error
 					compactWindow := min(max(128, modelCtxTokens), max(128, 4*max(1, inlineAllowance-32)))
 					boundedToolOut, artifactID, artifactErr = compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, resultStatus, "", toolOut, compactWindow, toolResultOriginForCall(spec, tc.Function.Arguments))
@@ -2840,6 +2815,9 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					boundedToolOut = modelOnlyToolResult(toolOut)
 				}
 				visibleToolOut := fitVisibleToolResult(spec.ServerID, spec.ToolName, boundedToolOut, artifactID, inlineAllowance, activeModel)
+				if isHistoryPage && counter.Count(FormatUntrustedToolResult(spec.ServerID, spec.ToolName, boundedToolOut)) > inlineAllowance {
+					visibleToolOut = fitVisibleToolResult(spec.ServerID, spec.ToolName, "Requested history page exceeds the remaining context or tool-output budget. Retry with a smaller byte_limit, preview_bytes, limit, or fewer messages.", "", inlineAllowance, activeModel)
+				}
 				if visibleToolOut == "" {
 					toolLedger.Exhausted = true
 					toolLimitReached = true
@@ -2936,12 +2914,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		nil,
 		verifierCriticOptions(verifierContextTarget),
 	)
-	coordinator.Retriever = chatEvidenceRetriever{svc: s, tools: retrievalTools, defs: ollamaTools, deniedTools: deniedTools, projectAllowedServers: proj.AllowedMCPServers, activeConnectorID: activeConnectorID, trustedMCP: s.trustedVerifierMCPCapabilities(turnCtx, actor, activeConnectorID, proj.AllowedMCPServers, retrievalTools)}
+	coordinator.Retriever = chatEvidenceRetriever{svc: s, tools: retrievalTools, defs: retrievalDefs, deniedTools: deniedTools, projectAllowedServers: proj.AllowedMCPServers, activeConnectorID: activeConnectorID, trustedMCP: s.trustedVerifierMCPCapabilities(turnCtx, actor, activeConnectorID, proj.AllowedMCPServers, retrievalTools)}
 	sendEvent("tool_availability", toolAvailability.SSEPayload(turnID))
 	fin := coordinator.Finalize(turnCtx, FinalizeTurnInput{
 		TurnID:           turnID,
 		ProjectID:        projID,
-		Prompt:           req.Content,
+		Prompt:           verifierCanvasPrompt(req.Content, req.ActiveDocument),
 		DraftContent:     assistantText.String(),
 		Model:            req.Model,
 		ConnectorID:      activeConnectorID,
@@ -2962,6 +2940,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	})
 	finalUsage = fin.FinalUsage
 	toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, nil, lastCompactionBudget)
+	toolLedger.finalizeSelectedToolOutcomes(toolRecords)
 	toolStats := toolLedger.ToolExecutionStats
 	toolLimitReached = toolLimitReached || toolLedger.Exhausted
 	budgetReason := ""
@@ -3472,7 +3451,7 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 				tools, _ = s.MCPStore.ListServerTools(ctx, srv.ConnectorID, srv.ServerID)
 			}
 			for _, t := range tools {
-				if t.Name != spec.ToolName {
+				if t.InternalOnly || t.Name != spec.ToolName {
 					continue
 				}
 				saved, err := s.MCPStore.GetToolPolicy(ctx, srv.ConnectorID, srv.ServerID, t.Name)
@@ -3578,6 +3557,9 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 // has the MCP server's default Allow behavior. Server and grant confirmations
 // remain mandatory regardless of the chat setting.
 func discoveredMCPPolicy(followSaved bool, saved *mcp.ToolPolicy, tool mcp.RegisteredTool, grantConfirm bool) (policy, reason string, alwaysConfirm, include bool) {
+	if tool.InternalOnly {
+		return "", "internal-only tool", false, false
+	}
 	if saved != nil && !saved.Allowed {
 		return "", "", false, false
 	}
@@ -3803,7 +3785,25 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 		}
 	}
 	spec.ConnectorID = targetConnID
+	if s.MCPStore.DB != nil {
+		liveTool, err := s.MCPStore.GetTool(
+			ctx,
+			spec.ConnectorID,
+			spec.ServerID,
+			spec.ToolName,
+		)
+		if err != nil {
+			return "", errors.New(
+				"could not verify current tool permissions",
+			)
+		}
 
+		if liveTool == nil || liveTool.InternalOnly {
+			return "", errors.New(
+				"tool is no longer available for chat execution",
+			)
+		}
+	}
 	var callAuth *mcp.CallAuth
 	if s.MCPStore.DB != nil {
 		if srv, err := s.MCPStore.GetServer(ctx, spec.ConnectorID, spec.ServerID); err == nil && srv != nil && srv.Auth != nil && srv.Auth.Type == "oauth2" {

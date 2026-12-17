@@ -195,7 +195,11 @@ func (s *widgetRuntime) HandleHLSStream(w http.ResponseWriter, r *http.Request) 
 		widgetError(w, status, err.Error())
 		return
 	}
-	if len(definition.Parameters) != 0 || !normalizeWidgetRequest(w, definition, &req) {
+	if len(definition.Parameters) != 0 {
+		widgetError(w, http.StatusBadRequest, "HLS source requires a parameter-free widget")
+		return
+	}
+	if !normalizeWidgetRequest(w, definition, &req) {
 		return
 	}
 	var resource *plugins.WidgetResource
@@ -207,6 +211,10 @@ func (s *widgetRuntime) HandleHLSStream(w http.ResponseWriter, r *http.Request) 
 	}
 	if resource == nil || !widgetHLSResource(*resource) {
 		widgetError(w, http.StatusNotFound, "HLS resource unavailable")
+		return
+	}
+	if resource.Resolver != nil {
+		widgetError(w, http.StatusForbidden, "playback session required")
 		return
 	}
 	for _, source := range definition.Sources {

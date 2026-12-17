@@ -173,6 +173,7 @@ type DeclaredTool struct {
 	ReadOnlyHint        bool            `yaml:"read_only,omitempty" json:"read_only,omitempty"`
 	DestructiveHint     bool            `yaml:"destructive,omitempty" json:"destructive,omitempty"`
 	RequireConfirmation bool            `yaml:"require_confirmation,omitempty" json:"require_confirmation,omitempty"`
+	InternalOnly        bool            `yaml:"internal_only,omitempty" json:"internal_only,omitempty"`
 }
 
 // ServerConfig defines one locally approved MCP server.

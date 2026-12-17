@@ -73,7 +73,7 @@ type LocalStore struct {
 	mu          sync.RWMutex
 	storageDir  string
 	dbPath      string
-	lockPath    string
+	lockFile    *os.File
 	encKey      []byte
 	data        localSnapshot
 	searchIndex map[string]map[string]struct{} // token -> set of "convID|msgID"
@@ -91,15 +91,23 @@ func OpenLocalStore(storageDir string, encKey []byte) (*LocalStore, error) {
 		return nil, err
 	}
 	lockPath := filepath.Join(storageDir, lockFileName)
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	lf, err := openLockFile(lockPath)
 	if err != nil {
-		if os.IsExist(err) {
-			return nil, ErrStoreLocked
-		}
+		return nil, err
+	}
+	if err := lockFile(lf); err != nil {
+		_ = lf.Close()
+		return nil, err
+	}
+	if err := lf.Truncate(0); err != nil {
+		_ = lf.Close()
+		return nil, err
+	}
+	if _, err := lf.Seek(0, io.SeekStart); err != nil {
+		_ = lf.Close()
 		return nil, err
 	}
 	_, _ = fmt.Fprintf(lf, "pid=%d\nopened_at=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339Nano))
-	_ = lf.Close()
 
 	var keyCopy []byte
 	if len(encKey) == 32 {
@@ -108,20 +116,20 @@ func OpenLocalStore(storageDir string, encKey []byte) (*LocalStore, error) {
 	ls := &LocalStore{
 		storageDir:  storageDir,
 		dbPath:      filepath.Join(storageDir, dbFileName),
-		lockPath:    lockPath,
+		lockFile:    lf,
 		encKey:      keyCopy,
 		data:        newEmptySnapshot(),
 		searchIndex: make(map[string]map[string]struct{}),
 	}
 
 	if err := ls.loadLocked(); err != nil {
-		_ = os.Remove(lockPath)
+		_ = lf.Close()
 		return nil, err
 	}
 	ls.data.WriterGeneration++
 	ls.data.UpdatedAt = time.Now().UTC()
 	if err := ls.saveLocked(); err != nil {
-		_ = os.Remove(lockPath)
+		_ = lf.Close()
 		return nil, err
 	}
 	ls.rebuildIndexLocked()
@@ -135,7 +143,7 @@ func (ls *LocalStore) Close() error {
 		return nil
 	}
 	ls.closed = true
-	return os.Remove(ls.lockPath)
+	return ls.lockFile.Close()
 }
 
 func (ls *LocalStore) WriterGeneration() int64 {

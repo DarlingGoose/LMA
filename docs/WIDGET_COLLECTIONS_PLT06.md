@@ -41,3 +41,23 @@ Client-side collections render at most 1,000 loaded rows and 100 rows per page (
 Tables use captions and column headers, lists use list semantics, selection uses named native buttons with arrow/Home/End focus movement, and the visible count is announced. Empty, loading, stale, and error states are distinct. Tables scroll horizontally on narrow screens. Charts expose a text list of labels and values in addition to visual bars. Forms use native submit buttons; `date` stores an ISO date string in widget state and can optionally invoke an action. Existing search inputs and range sliders remain available.
 
 The browser fixture `ui/tests/browser/widget-collection.fixture.ts` exercises book and game catalogs, 1,200 loaded rows, paging, focus movement, selection after a reorder, date submission, table semantics, and loading/error states. Large real catalogs should use source cursors because the artifact preview contract intentionally bounds inline data.
+
+## Collection layouts
+
+List nodes support three layout variants:
+
+- `default`: vertically stacked collection items.
+- `grid`: responsive cards based on available container width.
+- `carousel`: horizontally scrollable cards with scroll snapping.
+
+All layouts preserve filtering, sorting, pagination,
+stable item identity, nested components, selection,
+detail views, and declared actions.
+
+The optional `caption_field` identifies the field used
+for accessible item labels.
+
+Grid and carousel layouts support sequential keyboard
+navigation using arrow keys, Home, and End.
+
+Table nodes retain their existing tabular layout.

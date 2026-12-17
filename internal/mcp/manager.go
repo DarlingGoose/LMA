@@ -24,6 +24,7 @@ type CallRequest struct {
 	Arguments          map[string]any `json:"arguments,omitempty"`
 	ExpectedSchemaHash string         `json:"expected_schema_hash,omitempty"`
 	Auth               *CallAuth      `json:"auth,omitempty"`
+	Sensitive          bool           `json:"sensitive,omitempty"`
 }
 
 // CallResponse is the wire response returned on StreamMCPCall (0x04) from the CLI to the API.
@@ -189,6 +190,7 @@ func (m *Manager) startManagedServer(ctx context.Context, sc ServerConfig) *mana
 	if err != nil {
 		m.log.Warn("failed initial MCP tools/list", "server_id", sc.ID, "error", SanitizeText(RedactSecrets(err.Error(), sc.SecretValues()), 256))
 	} else {
+		tools = applyDeclaredToolRestrictions(sc, tools)
 		ms.revision = 1
 		ms.tools = tools
 		for _, t := range tools {
@@ -264,6 +266,7 @@ func (m *Manager) applyDeclaredTools(ms *managedServer) {
 			SchemaHash:          ComputeSchemaHash(schema, nil),
 			ReadOnlyHint:        dt.ReadOnlyHint && !dt.DestructiveHint,
 			DestructiveHint:     dt.DestructiveHint,
+			InternalOnly:        dt.InternalOnly,
 			RequireConfirmation: dt.RequireConfirmation || dt.DestructiveHint || declaresConfirmation(sc.RequireConfirmation, dt.Name),
 		}
 		if summary.Name == "" {
@@ -273,6 +276,41 @@ func (m *Manager) applyDeclaredTools(ms *managedServer) {
 		ms.byName[summary.Name] = summary
 	}
 	m.log.Info("advertising manifest-declared mcp tools", "server_id", sc.ID, "tools", len(ms.tools))
+}
+
+func applyDeclaredToolRestrictions(
+	cfg ServerConfig,
+	tools []tunnel.MCPToolSummary,
+) []tunnel.MCPToolSummary {
+	declared := make(map[string]DeclaredTool, len(cfg.DeclaredTools))
+
+	for _, tool := range cfg.DeclaredTools {
+		declared[tool.Name] = tool
+	}
+
+	for i := range tools {
+		dt, ok := declared[tools[i].Name]
+		if !ok {
+			continue
+		}
+
+		tools[i].InternalOnly =
+			tools[i].InternalOnly || dt.InternalOnly
+
+		tools[i].DestructiveHint =
+			tools[i].DestructiveHint || dt.DestructiveHint
+
+		tools[i].RequireConfirmation =
+			tools[i].RequireConfirmation ||
+				dt.RequireConfirmation ||
+				dt.DestructiveHint
+
+		if !dt.ReadOnlyHint || tools[i].DestructiveHint {
+			tools[i].ReadOnlyHint = false
+		}
+	}
+
+	return tools
 }
 
 func declaresConfirmation(patterns []string, tool string) bool {
@@ -440,6 +478,7 @@ func (m *Manager) RefreshServer(ctx context.Context, serverID string) error {
 	if err != nil {
 		return err
 	}
+	tools = applyDeclaredToolRestrictions(ms.cfg, tools)
 	byName := make(map[string]tunnel.MCPToolSummary, len(tools))
 	for _, t := range tools {
 		byName[t.Name] = t
@@ -540,6 +579,15 @@ func (m *Manager) Call(ctx context.Context, req CallRequest) (CallResponse, erro
 			Code:    tunnel.ErrCodeToolUnavailable,
 			Message: fmt.Sprintf("tool %q is not advertised by mcp server %q", SanitizeText(req.ToolName, 64), ms.cfg.ID),
 		}
+	}
+	if err := ValidateToolExecution(
+		tool.InternalOnly,
+		req.Sensitive,
+		tool.ReadOnlyHint,
+		tool.DestructiveHint,
+		tool.RequireConfirmation,
+	); err != nil {
+		return CallResponse{}, err
 	}
 	if !client.Healthy() {
 		if !declared || len(cfg.DeclaredTools) == 0 {

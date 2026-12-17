@@ -65,6 +65,11 @@ func (a *AuditStore) Record(ctx context.Context, ev deviceauth.AuditEvent) {
 	if a == nil || a.DB == nil {
 		return
 	}
+	auditCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		3*time.Second,
+	)
+	defer cancel()
 	if a.Metrics != nil {
 		switch ev.Operation {
 		case string(authz.ConnectorRegister):
@@ -74,7 +79,7 @@ func (a *AuditStore) Record(ctx context.Context, ev deviceauth.AuditEvent) {
 		}
 	}
 	_, err := a.DB.ExecContext(
-		ctx,
+		auditCtx,
 		`INSERT INTO lma_audit_events (id,actor_kind,actor_id,scope_kind,scope_id,operation,target_id,decision,status_code,created_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		uuid.NewString(), ev.ActorKind, ev.ActorID, ev.ScopeKind, ev.ScopeID,

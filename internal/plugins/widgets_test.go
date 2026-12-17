@@ -519,3 +519,58 @@ func TestHTTPResponseProjectionMissingOptionalList(t *testing.T) {
 		t.Fatal("missing required path was accepted")
 	}
 }
+
+func TestWidgetCollectionLayouts(t *testing.T) {
+	cases := []struct {
+		name    string
+		kind    string
+		variant string
+		caption string
+		valid   bool
+	}{
+		{"default list", "list", "", "title", true},
+		{"explicit default", "list", "default", "title", true},
+		{"grid list", "list", "grid", "book_name", true},
+		{"carousel list", "list", "carousel", "title", true},
+		{"default table", "table", "", "title", true},
+		{"grid table", "table", "grid", "title", false},
+		{"carousel table", "table", "carousel", "title", false},
+		{"reader list", "list", "reader", "title", false},
+		{"unknown layout", "list", "unknown", "title", false},
+		{"unsafe caption", "list", "grid", "title.secret", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, err := ParseYAML(musicWidgetYAML)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			base.Widgets[0].Root = WidgetNode{
+				Type:         tc.kind,
+				Variant:      tc.variant,
+				Items:        "$sources.current.items",
+				ItemKey:      "id",
+				CaptionField: tc.caption,
+				PageSize:     12,
+				Children: []WidgetNode{
+					{
+						Type:  "text",
+						Value: "$item.title",
+					},
+				},
+			}
+
+			err = validatePluginWidgets(base)
+
+			if tc.valid && err != nil {
+				t.Fatalf("valid collection rejected: %v", err)
+			}
+
+			if !tc.valid && err == nil {
+				t.Fatal("invalid collection accepted")
+			}
+		})
+	}
+}

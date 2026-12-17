@@ -95,33 +95,43 @@ type WidgetEvent struct {
 }
 
 type WidgetAction struct {
-	ID             string         `yaml:"id" json:"id"`
-	HostButton     bool           `yaml:"host_button,omitempty" json:"host_button,omitempty"`
-	Label          string         `yaml:"label,omitempty" json:"label,omitempty"`
-	ConfirmText    string         `yaml:"confirm_text,omitempty" json:"confirm_text,omitempty"`
-	DocumentInput  bool           `yaml:"document_input,omitempty" json:"document_input,omitempty"`
-	Kind           string         `yaml:"kind,omitempty" json:"kind,omitempty"`
-	Tool           string         `yaml:"tool,omitempty" json:"tool,omitempty"`
-	Arguments      map[string]any `yaml:"arguments,omitempty" json:"arguments,omitempty"`
-	Target         string         `yaml:"target,omitempty" json:"target,omitempty"`
-	Value          any            `yaml:"value,omitempty" json:"value,omitempty"`
-	Confirm        bool           `yaml:"confirm,omitempty" json:"confirm,omitempty"`
-	ResultSource   string         `yaml:"result_source,omitempty" json:"result_source,omitempty"`
-	RefreshSources []string       `yaml:"refresh_sources,omitempty" json:"refresh_sources,omitempty"`
+	ID                 string         `yaml:"id" json:"id"`
+	HostButton         bool           `yaml:"host_button,omitempty" json:"host_button,omitempty"`
+	Label              string         `yaml:"label,omitempty" json:"label,omitempty"`
+	ConfirmText        string         `yaml:"confirm_text,omitempty" json:"confirm_text,omitempty"`
+	DocumentInput      bool           `yaml:"document_input,omitempty" json:"document_input,omitempty"`
+	Kind               string         `yaml:"kind,omitempty" json:"kind,omitempty"`
+	Tool               string         `yaml:"tool,omitempty" json:"tool,omitempty"`
+	Arguments          map[string]any `yaml:"arguments,omitempty" json:"arguments,omitempty"`
+	Target             string         `yaml:"target,omitempty" json:"target,omitempty"`
+	Value              any            `yaml:"value,omitempty" json:"value,omitempty"`
+	Confirm            bool           `yaml:"confirm,omitempty" json:"confirm,omitempty"`
+	BackgroundProgress bool           `yaml:"background_progress,omitempty" json:"background_progress,omitempty"`
+	ResultSource       string         `yaml:"result_source,omitempty" json:"result_source,omitempty"`
+	RefreshSources     []string       `yaml:"refresh_sources,omitempty" json:"refresh_sources,omitempty"`
 }
 
 // WidgetResource resolves an untrusted URL only through a fresh authorized source.
 // Origin is an exact HTTPS origin; no browser-provided URL is accepted.
 type WidgetResource struct {
-	ID        string   `yaml:"id" json:"id"`
-	Kind      string   `yaml:"kind,omitempty" json:"kind,omitempty"`
-	Origin    string   `yaml:"origin" json:"origin"`
-	Source    string   `yaml:"source" json:"source"`
-	Path      string   `yaml:"path" json:"path"`
-	ItemKey   string   `yaml:"item_key,omitempty" json:"item_key,omitempty"`
-	URLField  string   `yaml:"url_field,omitempty" json:"url_field,omitempty"`
-	MIMETypes []string `yaml:"mime_types" json:"mime_types"`
-	MaxBytes  int      `yaml:"max_bytes,omitempty" json:"max_bytes,omitempty"`
+	ID        string                  `yaml:"id" json:"id"`
+	Kind      string                  `yaml:"kind,omitempty" json:"kind,omitempty"`
+	Origin    string                  `yaml:"origin" json:"origin"`
+	Source    string                  `yaml:"source" json:"source"`
+	Path      string                  `yaml:"path" json:"path"`
+	ItemKey   string                  `yaml:"item_key,omitempty" json:"item_key,omitempty"`
+	URLField  string                  `yaml:"url_field,omitempty" json:"url_field,omitempty"`
+	Resolver  *WidgetResourceResolver `yaml:"resolver,omitempty" json:"resolver,omitempty"`
+	MIMETypes []string                `yaml:"mime_types" json:"mime_types"`
+	MaxBytes  int                     `yaml:"max_bytes,omitempty" json:"max_bytes,omitempty"`
+}
+
+type WidgetResourceResolver struct {
+	Tool               string         `yaml:"tool" json:"tool"`
+	Arguments          map[string]any `yaml:"arguments,omitempty" json:"arguments,omitempty"`
+	URLField           string         `yaml:"url_field" json:"url_field"`
+	AuthorizationField string         `yaml:"authorization_field,omitempty" json:"authorization_field,omitempty"`
+	ExpiresAtField     string         `yaml:"expires_at_field,omitempty" json:"expires_at_field,omitempty"`
 }
 
 // WidgetNode has a bounded component vocabulary and data bindings only.
@@ -160,8 +170,18 @@ type WidgetNode struct {
 	Running          string                  `yaml:"running,omitempty" json:"running,omitempty"`
 	MaxScale         *float64                `yaml:"max_scale,omitempty" json:"max_scale,omitempty"`
 	ImageSize        string                  `yaml:"image_size,omitempty" json:"image_size,omitempty"`
+	AspectRatio      string                  `yaml:"aspect_ratio,omitempty" json:"aspect_ratio,omitempty"`
+	ObjectFit        string                  `yaml:"object_fit,omitempty" json:"object_fit,omitempty"`
+	FallbackIcon     string                  `yaml:"fallback_icon,omitempty" json:"fallback_icon,omitempty"`
 	MediaVersion     int                     `yaml:"media_version,omitempty" json:"media_version,omitempty"`
 	Provider         string                  `yaml:"provider,omitempty" json:"provider,omitempty"`
+	PosterResourceID string                  `yaml:"poster_resource_id,omitempty" json:"poster_resource_id,omitempty"`
+	PosterItem       string                  `yaml:"poster_item,omitempty" json:"poster_item,omitempty"`
+	Title            string                  `yaml:"title,omitempty" json:"title,omitempty"`
+	Duration         string                  `yaml:"duration,omitempty" json:"duration,omitempty"`
+	ResumePosition   string                  `yaml:"resume_position,omitempty" json:"resume_position,omitempty"`
+	Description      string                  `yaml:"description,omitempty" json:"description,omitempty"`
+	ProgressActionID string                  `yaml:"progress_action_id,omitempty" json:"progress_action_id,omitempty"`
 	AllowDownload    bool                    `yaml:"allow_download,omitempty" json:"allow_download,omitempty"`
 	Variant          string                  `yaml:"variant,omitempty" json:"variant,omitempty"`
 	Detail           *WidgetNode             `yaml:"detail,omitempty" json:"detail,omitempty"`
@@ -267,6 +287,24 @@ func validatePluginWidgets(p Plugin) error {
 			}
 			if err := validateWidgetResource(resource, sources); err != nil {
 				return fmt.Errorf("widget %q resource %q: %w", w.ID, resource.ID, err)
+			}
+			if resource.Resolver != nil {
+				if internalSources[resource.Source] {
+					return fmt.Errorf(
+						"widget %q resource %q requires a normal collection source",
+						w.ID, resource.ID,
+					)
+				}
+
+				if err := validateWidgetResolverTool(
+					tools,
+					*resource.Resolver,
+				); err != nil {
+					return fmt.Errorf(
+						"widget %q resource %q: %w",
+						w.ID, resource.ID, err,
+					)
+				}
 			}
 		}
 		graph := map[string][]string{}
@@ -424,6 +462,9 @@ func validatePluginWidgets(p Plugin) error {
 			if len(a.ConfirmText) > 240 || (a.ConfirmText != "" && !a.Confirm) || (a.DocumentInput && (!a.HostButton || a.Kind != "" && a.Kind != "tool")) {
 				return fmt.Errorf("widget %q action %q has invalid host action options", w.ID, a.ID)
 			}
+			if a.BackgroundProgress && a.Kind != "" && a.Kind != "tool" {
+				return fmt.Errorf("widget %q action %q background progress must call a tool", w.ID, a.ID)
+			}
 			if a.Kind == "" || a.Kind == "tool" {
 				if prior, used := toolActionConfirm[a.Tool]; used && prior != a.Confirm {
 					return fmt.Errorf("widget action tool %q has conflicting confirmation requirements", a.Tool)
@@ -438,8 +479,14 @@ func validatePluginWidgets(p Plugin) error {
 				if err := validateWidgetToolArguments(tools[a.Tool], a.Arguments); err != nil {
 					return fmt.Errorf("widget %q action %q: %w", w.ID, a.ID, err)
 				}
-				if t, ok := tools[a.Tool]; ok && (!t.ReadOnly || t.Dangerous) && !a.Confirm {
+				if t, ok := tools[a.Tool]; ok && (!t.ReadOnly || t.Dangerous) && !a.Confirm && !a.BackgroundProgress {
 					return fmt.Errorf("widget %q action %q must require confirmation for mutation", w.ID, a.ID)
+				}
+				if a.BackgroundProgress {
+					t := tools[a.Tool]
+					if a.Confirm || a.HostButton || t.Dangerous || t.RequireConfirmation || !widgetProgressAction(w.Root, a.ID) || !validProgressActionArguments(a.Arguments) {
+						return fmt.Errorf("widget %q action %q is not a safe background progress action", w.ID, a.ID)
+					}
 				}
 				if t, ok := tools[a.Tool]; ok && t.RequireConfirmation && !a.Confirm {
 					return fmt.Errorf("widget %q action %q must require tool confirmation", w.ID, a.ID)
@@ -470,6 +517,9 @@ func validatePluginWidgets(p Plugin) error {
 		if err := validateWidgetNode(w.Root, sources, w.Parameters, state, actions, 0, &count); err != nil {
 			return fmt.Errorf("widget %q: %w", w.ID, err)
 		}
+		if err := validateWidgetProgressActions(w.Root, w.Actions); err != nil {
+			return fmt.Errorf("widget %q: %w", w.ID, err)
+		}
 		if err := validateWidgetResourceRefs(w.Root, resources); err != nil {
 			return fmt.Errorf("widget %q: %w", w.ID, err)
 		}
@@ -478,11 +528,17 @@ func validatePluginWidgets(p Plugin) error {
 		}
 		hlsResources := map[string]bool{}
 		collectWidgetHLSResources(w.Root, hlsResources)
-		if len(hlsResources) > 0 && len(w.Parameters) != 0 {
+		legacyHLS := map[string]bool{}
+		for _, resource := range w.Resources {
+			if hlsResources[resource.ID] && resource.Resolver == nil {
+				legacyHLS[resource.ID] = true
+			}
+		}
+		if len(legacyHLS) > 0 && len(w.Parameters) != 0 {
 			return fmt.Errorf("widget %q HLS requires a parameter-free widget", w.ID)
 		}
 		for _, resource := range w.Resources {
-			if !hlsResources[resource.ID] {
+			if !legacyHLS[resource.ID] {
 				continue
 			}
 			for _, source := range w.Sources {
@@ -515,27 +571,138 @@ func collectWidgetHLSResources(node WidgetNode, resources map[string]bool) {
 	}
 }
 
-func validateWidgetTool(p Plugin, tools map[string]CommandToolSpec, name string, read bool) error {
+func validateWidgetProgressActions(node WidgetNode, actions []WidgetAction) error {
+	for _, action := range actions {
+		if action.BackgroundProgress && (node.ActionID == action.ID || node.Events != nil && widgetEventUsesAction(node.Events, action.ID)) {
+			return fmt.Errorf("background progress action %q cannot be a user control", action.ID)
+		}
+	}
+	if node.ProgressActionID != "" {
+		if node.Type != "video" || node.Value == "" {
+			return fmt.Errorf("progress action requires a video with an item binding")
+		}
+		valid := false
+		for _, action := range actions {
+			if action.ID == node.ProgressActionID && action.BackgroundProgress && !action.Confirm && action.Tool != "" && (action.Kind == "" || action.Kind == "tool") {
+				valid = true
+			}
+		}
+		if !valid {
+			return fmt.Errorf("progress action %q must be an unconfirmed tool action", node.ProgressActionID)
+		}
+	}
+	for _, child := range node.Children {
+		if err := validateWidgetProgressActions(child, actions); err != nil {
+			return err
+		}
+	}
+	if node.Detail != nil {
+		if err := validateWidgetProgressActions(*node.Detail, actions); err != nil {
+			return err
+		}
+	}
+	for _, children := range node.Slots {
+		for _, child := range children {
+			if err := validateWidgetProgressActions(child, actions); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validProgressActionArguments(arguments map[string]any) bool {
+	required := map[string]bool{
+		"$event.item_id":          false,
+		"$event.position_seconds": false,
+		"$event.finished":         false,
+		"$event.event":            false,
+	}
+	for _, value := range arguments {
+		if binding, ok := value.(string); ok {
+			if _, exists := required[binding]; exists {
+				required[binding] = true
+			}
+		}
+	}
+	for _, present := range required {
+		if !present {
+			return false
+		}
+	}
+	return true
+}
+
+func widgetEventUsesAction(events map[string]string, id string) bool {
+	for _, actionID := range events {
+		if actionID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func widgetProgressAction(node WidgetNode, id string) bool {
+	if node.Type == "video" && node.ProgressActionID == id {
+		return true
+	}
+	for _, child := range node.Children {
+		if widgetProgressAction(child, id) {
+			return true
+		}
+	}
+	if node.Detail != nil && widgetProgressAction(*node.Detail, id) {
+		return true
+	}
+	for _, children := range node.Slots {
+		for _, child := range children {
+			if widgetProgressAction(child, id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateWidgetTool(
+	p Plugin,
+	tools map[string]CommandToolSpec,
+	name string,
+	read bool,
+) error {
 	if !reToolName.MatchString(name) {
 		return fmt.Errorf("invalid tool reference %q", name)
 	}
-	if strings.EqualFold(p.Kind, "mcp") {
-		t, ok := tools[name]
-		if !ok {
-			return fmt.Errorf("MCP widget tool %q needs a declared tool contract", name)
-		}
-		if read && (!t.ReadOnly || t.Dangerous) {
-			return fmt.Errorf("MCP widget tool %q is not declared read-only", name)
-		}
-		return nil
-	}
+
 	t, ok := tools[name]
 	if !ok {
-		return fmt.Errorf("tool %q is not registered in plugin", name)
+		if strings.EqualFold(p.Kind, "mcp") {
+			return fmt.Errorf(
+				"MCP widget tool %q needs a declared tool contract",
+				name,
+			)
+		}
+
+		return fmt.Errorf(
+			"tool %q is not registered in plugin",
+			name,
+		)
 	}
+
+	if t.InternalOnly {
+		return fmt.Errorf(
+			"internal-only tool %q cannot be used as an ordinary widget tool",
+			name,
+		)
+	}
+
 	if read && (!t.ReadOnly || t.Dangerous) {
-		return fmt.Errorf("tool %q is not read-only", name)
+		return fmt.Errorf(
+			"tool %q is not declared read-only",
+			name,
+		)
 	}
+
 	return nil
 }
 
@@ -737,6 +904,17 @@ func validateWidgetBinding(path string, sources map[string]bool, params map[stri
 	return nil
 }
 
+func validateVideoBinding(path string, sources map[string]bool, params map[string]ParamSpec, state map[string]bool) error {
+	if strings.HasPrefix(path, "$state.") {
+		parts := strings.Split(path, ".")
+		if len(parts) < 2 || !state[parts[1]] || !widgetBinding.MatchString(path) {
+			return fmt.Errorf("video references unknown state %q", path)
+		}
+		return nil
+	}
+	return validateWidgetBinding(path, sources, params, false)
+}
+
 func collectWidgetState(node WidgetNode, state map[string]bool) error {
 	if (node.Type == "input" || node.Type == "choice" || node.Type == "date" || ((node.Type == "list" || node.Type == "table") && node.NextCursor != "")) && node.ID != "" {
 		if state[node.ID] {
@@ -863,6 +1041,9 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 		return fmt.Errorf("unknown component type %q", node.Type)
 	}
 	if node.Type == "video" {
+		if node.ProgressActionID != "" && !actions[node.ProgressActionID] {
+			return fmt.Errorf("video references unknown progress action %q", node.ProgressActionID)
+		}
 		if node.MediaVersion != 1 || node.AllowDownload {
 			return fmt.Errorf("video requires media_version 1; downloads are unsupported")
 		}
@@ -877,6 +1058,23 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 			}
 		default:
 			return fmt.Errorf("unsupported video provider %q", node.Provider)
+		}
+		for _, binding := range []string{node.PosterItem, node.Duration, node.ResumePosition} {
+			if binding != "" {
+				if err := validateVideoBinding(binding, sources, params, state); err != nil {
+					return err
+				}
+			}
+		}
+		for _, text := range []string{node.Title, node.Description} {
+			if len(text) > 512 || strings.ContainsAny(text, "<>\n\r") {
+				return fmt.Errorf("invalid video description")
+			}
+			if strings.HasPrefix(text, "$") {
+				if err := validateVideoBinding(text, sources, params, state); err != nil {
+					return err
+				}
+			}
 		}
 	} else if node.Type == "pdf" {
 		if node.MediaVersion != 1 || node.Provider != "" || node.ResourceID == "" || node.Value != "" {
@@ -899,6 +1097,13 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 		return fmt.Errorf("media options require a video or pdf node")
 	}
 	if node.Type == "list" || node.Type == "table" {
+		if node.CaptionField != "" &&
+			!reWidgetField.MatchString(node.CaptionField) {
+			return fmt.Errorf(
+				"invalid collection caption_field %q",
+				node.CaptionField,
+			)
+		}
 		if node.PageSize < 0 || node.PageSize > 100 {
 			return fmt.Errorf("collection page_size must be 1..100")
 		}
@@ -937,7 +1142,61 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 	if node.ImageSize != "" && !map[string]bool{"small": true, "medium": true, "large": true, "full": true}[node.ImageSize] {
 		return fmt.Errorf("invalid image_size %q", node.ImageSize)
 	}
-	if node.Variant != "" && !map[string]bool{"default": true, "title": true, "muted": true, "reader": node.Type == "gallery", "carousel": node.Type == "gallery", "grid": node.Type == "gallery"}[node.Variant] {
+	if node.AspectRatio != "" {
+		if node.Type != "image" {
+			return fmt.Errorf("aspect_ratio requires an image component")
+		}
+
+		if !map[string]bool{
+			"auto": true,
+			"1:1":  true,
+			"2:3":  true,
+			"3:2":  true,
+			"4:3":  true,
+			"16:9": true,
+		}[node.AspectRatio] {
+			return fmt.Errorf(
+				"invalid aspect_ratio %q",
+				node.AspectRatio,
+			)
+		}
+	}
+
+	if node.ObjectFit != "" {
+		if node.Type != "image" ||
+			(node.ObjectFit != "cover" &&
+				node.ObjectFit != "contain") {
+			return fmt.Errorf(
+				"invalid object_fit %q",
+				node.ObjectFit,
+			)
+		}
+	}
+
+	if node.FallbackIcon != "" {
+		if node.Type != "image" || !map[string]bool{
+			"image":     true,
+			"book":      true,
+			"video":     true,
+			"music":     true,
+			"file":      true,
+			"user":      true,
+			"image-off": true,
+		}[node.FallbackIcon] {
+			return fmt.Errorf(
+				"invalid fallback_icon %q",
+				node.FallbackIcon,
+			)
+		}
+	}
+	if node.Variant != "" && !map[string]bool{
+		"default":  true,
+		"title":    true,
+		"muted":    true,
+		"reader":   node.Type == "gallery",
+		"carousel": node.Type == "gallery" || node.Type == "list",
+		"grid":     node.Type == "gallery" || node.Type == "list",
+	}[node.Variant] {
 		return fmt.Errorf("invalid component variant %q", node.Variant)
 	}
 	if len(node.Unit) > 32 || strings.ContainsAny(node.Unit, "<>\n\r") {

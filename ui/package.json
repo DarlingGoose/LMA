@@ -8,7 +8,10 @@
     "generate": "nuxt generate",
     "preview": "nuxt preview",
     "test:visual": "node tests/browser/local-visual-playwright.mjs",
+    "pretest:widget-browser": "node tests/browser/ensure-media.mjs",
     "test:widget-browser": "node tests/browser/widget-browser.mjs",
+    "pretest:playback-browser": "node tests/browser/ensure-media.mjs",
+    "test:playback-browser": "node tests/browser/playback-browser.mjs",
     "test:component-browser": "node tests/browser/component-browser.mjs",
     "postinstall": "nuxt prepare",
     "typecheck": "nuxt typecheck"
@@ -23,7 +26,7 @@
     "pptxgenjs": "^4.0.1",
     "tailwindcss": "^4.1.18",
     "vue": "^3.5.13",
-    "vue-router": "^4.5.0"
+    "vue-router": "^5.7.2"
   },
   "devDependencies": {
     "playwright-core": "^1.66.0",

@@ -197,6 +197,20 @@ type ToolExecutionStats struct {
 	ContextUsedTokens  int                 `json:"context_used_tokens"`
 	ContextLimitTokens int                 `json:"context_limit_tokens"`
 	Exhausted          bool                `json:"exhausted"`
+	ToolSearch         *ToolSearchStats    `json:"tool_search,omitempty"`
+}
+
+// ToolSearchStats records discovery effectiveness without storing search text.
+type ToolSearchStats struct {
+	Searches      int                   `json:"searches"`
+	Misses        int                   `json:"misses"`
+	SelectedCount int                   `json:"selected_count"`
+	Selections    []ToolSearchSelection `json:"selections,omitempty"`
+}
+
+type ToolSearchSelection struct {
+	Alias   string `json:"alias"`
+	Outcome string `json:"outcome"`
 }
 
 type Message struct {

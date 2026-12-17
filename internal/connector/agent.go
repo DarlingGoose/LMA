@@ -458,6 +458,10 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 		}
 	}
 	contextsize.AnnotateModels(ollamaCap, hw)
+	if mcpCap != nil {
+		mcpCap.SensitiveExecutionVersion =
+			tunnel.SensitiveExecutionVersion
+	}
 	return tunnel.Capabilities{
 		Services: services,
 		Ollama:   ollamaCap,
@@ -930,6 +934,21 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeForbidden, "invalid MCP call request")
 		return
 	}
+	required := env.RequiredSensitiveExecutionVersion
+
+	if (callReq.Sensitive &&
+		required != tunnel.SensitiveExecutionVersion) ||
+		(!callReq.Sensitive && required != 0) {
+		writeStreamErr(
+			stream,
+			tunnel.StreamMCPCall,
+			env.RequestID,
+			gen,
+			tunnel.ErrCodeForbidden,
+			"sensitive execution protocol mismatch",
+		)
+		return
+	}
 	if !a.tryAcquire() {
 		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeConnectorBusy, "connector is at local concurrency limit")
 		return
@@ -964,9 +983,31 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 		err      error
 	)
 	if webSrv := a.webMCP(); callReq.ServerID == webmcp.MCPServerID && webSrv != nil {
+		if callReq.Sensitive {
+			writeStreamErr(
+				stream,
+				tunnel.StreamMCPCall,
+				reqID,
+				gen,
+				tunnel.ErrCodeForbidden,
+				"web tools do not support sensitive execution",
+			)
+			return
+		}
+
 		callResp, err = webSrv.CallMCP(reqCtx, a.cfg.ConnectorID, callReq.ToolName, callReq.Arguments)
 	} else if a.cfg.PluginRunner != nil && a.cfg.PluginRunner.Handles(callReq.ServerID) {
-		callResp, err = a.cfg.PluginRunner.CallMCPWithAuth(reqCtx, callReq.ServerID, callReq.ToolName, callReq.Arguments, callReq.Auth)
+		if callReq.Sensitive {
+			reqCtx = mcp.WithSensitiveCall(reqCtx)
+		}
+
+		callResp, err = a.cfg.PluginRunner.CallMCPWithAuth(
+			reqCtx,
+			callReq.ServerID,
+			callReq.ToolName,
+			callReq.Arguments,
+			callReq.Auth,
+		)
 	} else if a.cfg.MCPManager != nil {
 		callResp, err = a.cfg.MCPManager.Call(reqCtx, callReq)
 	} else {
@@ -979,6 +1020,9 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 		if errors.As(err, &te) {
 			code = te.Code
 			msg = te.Message
+		}
+		if callReq.Sensitive {
+			msg = "internal tool execution failed"
 		}
 		writeStreamErr(stream, tunnel.StreamMCPCall, reqID, gen, code, msg)
 		return
