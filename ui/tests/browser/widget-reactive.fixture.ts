@@ -233,8 +233,14 @@ setTimeout(() => {
         inspect?.click();
       }
 
+      const refresh = document.querySelector<HTMLButtonElement>(
+        '#app button[aria-label="Refresh widget"]',
+      );
+      refresh?.click();
+
       setTimeout(() => {
         const text = document.querySelector("#app")?.textContent ?? "";
+        const currentInputs = document.querySelectorAll<HTMLInputElement>("#app input");
 
         const checks = {
           initiallyCollapsed,
@@ -243,8 +249,10 @@ setTimeout(() => {
           latestResult: text.includes("ab"),
           artifactLoaded: text.includes("item-0000"),
           noUnavailable: !text.includes("Unavailable"),
-          correctCalls: calls.join(",") === ",a,ab",
+          correctCalls: calls.join(",") === ",a,ab,ab",
           correctRegion: observedStates.at(-1)?.region === "jp",
+          inputsPreserved: currentInputs[0] === input && input.value === "ab" && currentInputs[1]?.value === "jp",
+          diagnosticsPreserved: diagnostics?.getAttribute("aria-expanded") === "true",
           staleRequestAborted: aborted.includes("a"),
           singleArtifactRead: pageCalls === 1,
           savedSnapshot: !!saved.textContent?.includes("saved"),

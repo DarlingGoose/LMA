@@ -487,21 +487,30 @@ func containsCompositeNode(node WidgetNode) bool {
 }
 
 func ExpandWidgetSummaries(dir string, summaries []tunnel.WidgetManifestSummary) []tunnel.WidgetManifestSummary {
+	expanded, _ := ExpandWidgetSummariesWithDiagnostics(dir, summaries)
+	return expanded
+}
+
+func ExpandWidgetSummariesWithDiagnostics(dir string, summaries []tunnel.WidgetManifestSummary) ([]tunnel.WidgetManifestSummary, []WidgetAdvertisementDiagnostic) {
 	total := 0
 	out := make([]tunnel.WidgetManifestSummary, 0, len(summaries))
+	var diagnostics []WidgetAdvertisementDiagnostic
 	for i := range summaries {
 		var widget WidgetDefinition
 		if json.Unmarshal(summaries[i].Definition, &widget) != nil {
+			diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{summaries[i].PluginID, "unknown", "definition", "widget definition is invalid JSON"})
 			continue
 		}
 		expanded := ExpandWidgetComponents(dir, summaries[i].PluginID, widget)
 		data, err := json.Marshal(expanded)
 		if err != nil {
+			diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{summaries[i].PluginID, widget.ID, "definition", "expanded widget cannot be serialized"})
 			continue
 		}
 		if total+len(data) > 256<<10 {
 			data, err = json.Marshal(unavailableCompositeWidget(widget))
 			if err != nil || total+len(data) > 256<<10 {
+				diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{summaries[i].PluginID, widget.ID, "definition", "connector widget catalog exceeds 256 KiB after component expansion"})
 				continue
 			}
 		}
@@ -509,5 +518,5 @@ func ExpandWidgetSummaries(dir string, summaries []tunnel.WidgetManifestSummary)
 		total += len(data)
 		out = append(out, summaries[i])
 	}
-	return out
+	return out, diagnostics
 }

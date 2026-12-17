@@ -103,7 +103,7 @@ const selectedItem = computed(
 const hasSelection = computed(() =>
     Boolean(props.node.selectable || props.node.detail || props.node.action_id),
 );
-watch([filterTerm, sortField, sortDirection, rawValue], () => {
+watch([filterTerm, sortField, sortDirection], () => {
     page.value = 0;
 });
 watch(pageCount, (count) => {

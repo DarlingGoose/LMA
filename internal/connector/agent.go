@@ -424,9 +424,18 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 			Skills:                plugins.CollectLocalSkills(a.cfg.PluginsDir, a.cfg.SkillsDir, a.log),
 		}
 		if a.cfg.MCPManager != nil && strings.TrimSpace(a.cfg.PluginsDir) != "" {
-			pluginsCap.Widgets = append(pluginsCap.Widgets, plugins.MCPWidgetSummaries(plugins.LoadDir(a.cfg.PluginsDir, nil).Plugins, mcpCap)...)
+			installed := plugins.LoadDir(a.cfg.PluginsDir, a.log)
+			widgets, diagnostics := plugins.MCPWidgetSummariesWithDiagnostics(installed.Plugins, mcpCap)
+			pluginsCap.Widgets = append(pluginsCap.Widgets, widgets...)
+			for _, diagnostic := range diagnostics {
+				a.log.Warn("MCP widget not advertised", "plugin_id", diagnostic.PluginID, "widget_id", diagnostic.WidgetID, "property", diagnostic.Property, "reason", diagnostic.Reason)
+			}
 		}
-		pluginsCap.Widgets = plugins.ExpandWidgetSummaries(a.cfg.PluginsDir, pluginsCap.Widgets)
+		expanded, diagnostics := plugins.ExpandWidgetSummariesWithDiagnostics(a.cfg.PluginsDir, pluginsCap.Widgets)
+		pluginsCap.Widgets = expanded
+		for _, diagnostic := range diagnostics {
+			a.log.Warn("widget not advertised after component expansion", "plugin_id", diagnostic.PluginID, "widget_id", diagnostic.WidgetID, "property", diagnostic.Property, "reason", diagnostic.Reason)
+		}
 	}
 
 	var hw *tunnel.HardwareSummary

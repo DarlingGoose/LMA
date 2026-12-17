@@ -800,8 +800,31 @@ func (r *CommandRunner) WidgetSummaries() []tunnel.WidgetManifestSummary {
 // MCPWidgetSummaries advertises a declared MCP widget only when its live tool
 // catalog still matches the manifest's source and action contract.
 func MCPWidgetSummaries(list []Plugin, catalog *tunnel.MCPCapability) []tunnel.WidgetManifestSummary {
+	summaries, _ := MCPWidgetSummariesWithDiagnostics(list, catalog)
+	return summaries
+}
+
+// WidgetAdvertisementDiagnostic explains why a declared widget was not sent to
+// the API. It contains no tool arguments, credentials, or resource URLs.
+type WidgetAdvertisementDiagnostic struct {
+	PluginID string
+	WidgetID string
+	Property string
+	Reason   string
+}
+
+func MCPWidgetSummariesWithDiagnostics(list []Plugin, catalog *tunnel.MCPCapability) ([]tunnel.WidgetManifestSummary, []WidgetAdvertisementDiagnostic) {
+	var diagnostics []WidgetAdvertisementDiagnostic
 	if catalog == nil {
-		return nil
+		for _, plugin := range list {
+			if !plugin.Enabled || !strings.EqualFold(plugin.Kind, "mcp") {
+				continue
+			}
+			for _, widget := range plugin.Widgets {
+				diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{plugin.ID, widget.ID, "mcp.catalog", "live MCP catalog unavailable"})
+			}
+		}
+		return nil, diagnostics
 	}
 	live := make(map[string]tunnel.MCPServerSummary, len(catalog.Servers))
 	for _, server := range catalog.Servers {
@@ -812,11 +835,20 @@ func MCPWidgetSummaries(list []Plugin, catalog *tunnel.MCPCapability) []tunnel.W
 	var out []tunnel.WidgetManifestSummary
 	totalBytes := 0
 	for _, p := range list {
-		if !p.Enabled || !strings.EqualFold(p.Kind, "mcp") || p.Validate() != nil {
+		if !p.Enabled || !strings.EqualFold(p.Kind, "mcp") {
+			continue
+		}
+		if err := p.Validate(); err != nil {
+			for _, widget := range p.Widgets {
+				diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{p.ID, widget.ID, "manifest", err.Error()})
+			}
 			continue
 		}
 		server, ok := live[p.ID]
 		if !ok {
+			for _, widget := range p.Widgets {
+				diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{p.ID, widget.ID, "mcp.server", "live MCP server unavailable or unhealthy"})
+			}
 			continue
 		}
 		tools := make(map[string]tunnel.MCPToolSummary, len(server.Tools))
@@ -824,32 +856,57 @@ func MCPWidgetSummaries(list []Plugin, catalog *tunnel.MCPCapability) []tunnel.W
 			tools[tool.Name] = tool
 		}
 		for _, widget := range p.Widgets {
-			valid := true
 			for _, source := range widget.Sources {
 				tool, ok := tools[source.Tool]
-				if !ok || !tool.ReadOnlyHint || tool.DestructiveHint {
-					valid = false
-					break
+				if !ok {
+					diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{p.ID, widget.ID, "sources." + source.ID + ".tool", "MCP tool " + source.Tool + " is missing"})
+				} else if !tool.ReadOnlyHint || tool.DestructiveHint {
+					diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{p.ID, widget.ID, "sources." + source.ID + ".tool", "MCP tool " + source.Tool + " must have readOnlyHint and no destructiveHint"})
 				}
 			}
 			for _, action := range widget.Actions {
 				tool, ok := tools[action.Tool]
-				if !ok || tool.RequireConfirmation != action.Confirm || (!action.Confirm && (!tool.ReadOnlyHint || tool.DestructiveHint)) {
-					valid = false
+				if !ok {
+					diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{p.ID, widget.ID, "actions." + action.ID + ".tool", "MCP tool " + action.Tool + " is missing"})
+				} else if !mcpWidgetActionCompatible(action, tool) {
+					diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{p.ID, widget.ID, "actions." + action.ID + ".confirm", "MCP confirmation or read-only hints differ from the widget action"})
+				}
+			}
+			rejected := false
+			for _, diagnostic := range diagnostics {
+				if diagnostic.PluginID == p.ID && diagnostic.WidgetID == widget.ID {
+					rejected = true
 					break
 				}
 			}
-			if !valid {
+			if rejected {
 				continue
 			}
 			encoded, err := json.Marshal(widget)
-			if err == nil && totalBytes+len(encoded) <= 256<<10 {
+			if err != nil {
+				diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{p.ID, widget.ID, "definition", "widget definition cannot be serialized"})
+			} else if totalBytes+len(encoded) > 256<<10 {
+				diagnostics = append(diagnostics, WidgetAdvertisementDiagnostic{p.ID, widget.ID, "definition", "connector widget catalog exceeds 256 KiB"})
+			} else {
 				out = append(out, tunnel.WidgetManifestSummary{PluginID: p.ID, Definition: encoded})
 				totalBytes += len(encoded)
 			}
 		}
 	}
-	return out
+	return out, diagnostics
+}
+
+func mcpWidgetActionCompatible(action WidgetAction, tool tunnel.MCPToolSummary) bool {
+	if tool.RequireConfirmation != action.Confirm {
+		return false
+	}
+	if action.Confirm {
+		return true
+	}
+	if action.BackgroundProgress {
+		return !tool.DestructiveHint
+	}
+	return tool.ReadOnlyHint && !tool.DestructiveHint
 }
 
 func (r *CommandRunner) Handles(serverID string) bool {

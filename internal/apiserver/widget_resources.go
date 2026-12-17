@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -34,6 +36,16 @@ type widgetDial func(context.Context, string, string) (net.Conn, error)
 
 var widgetVideoRange = regexp.MustCompile(`^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$`)
 var widgetVideoContentRange = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
+
+func logWidgetResourceFailure(w http.ResponseWriter, r *http.Request, stage string) {
+	slog.Warn("widget resource delivery failed",
+		"request_id", w.Header().Get("X-Request-ID"),
+		"stage", stage,
+		"connector_id", mux.Vars(r)["connectorId"],
+		"plugin_id", mux.Vars(r)["pluginId"],
+		"widget_id", mux.Vars(r)["widgetId"],
+		"resource_id", mux.Vars(r)["resourceId"])
+}
 
 func widgetVideoResource(resource plugins.WidgetResource) bool {
 	if resource.Kind == "connector_file" || len(resource.MIMETypes) == 0 {
@@ -106,6 +118,7 @@ func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 	}()
 	rawURL, err := s.resolveWidgetResourceURL(r, req, *resource)
 	if err != nil {
+		logWidgetResourceFailure(w, r, "source_or_resolver:"+err.Error())
 		widgetError(w, http.StatusNotFound, "resource unavailable")
 		return
 	}
@@ -128,6 +141,7 @@ func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := plugins.ValidateWidgetResourceURL(rawURL, resource.Origin); err != nil {
+		logWidgetResourceFailure(w, r, "origin_validation")
 		widgetError(w, http.StatusBadRequest, "resource URL is not approved")
 		return
 	}
@@ -145,6 +159,7 @@ func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 		)
 
 		if err != nil {
+			logWidgetResourceFailure(w, r, "private_upstream_fetch_or_content_validation")
 			widgetError(
 				w,
 				http.StatusBadGateway,
@@ -177,6 +192,7 @@ func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 		rawURL,
 	)
 	if err != nil {
+		logWidgetResourceFailure(w, r, "upstream_fetch_or_content_validation")
 		widgetError(w, http.StatusBadGateway, "resource fetch failed")
 		return
 	}
@@ -373,7 +389,7 @@ func (s *widgetRuntime) resolveWidgetResourceResult(r *http.Request, req widgetR
 	w := httptest.NewRecorder()
 	s.HandleSnapshot(w, check)
 	if w.Code != http.StatusOK {
-		return resolvedWidgetResource{}, errors.New("resource source unavailable")
+		return resolvedWidgetResource{}, fmt.Errorf("resource source HTTP %d", w.Code)
 	}
 	var envelope struct {
 		Data any `json:"data"`
@@ -381,16 +397,9 @@ func (s *widgetRuntime) resolveWidgetResourceResult(r *http.Request, req widgetR
 	if json.Unmarshal(w.Body.Bytes(), &envelope) != nil {
 		return resolvedWidgetResource{}, errors.New("resource source invalid")
 	}
-	var value any = envelope.Data
-	for _, field := range strings.Split(resource.Path, ".") {
-		object, ok := value.(map[string]any)
-		if !ok {
-			return resolvedWidgetResource{}, errors.New("resource path unavailable")
-		}
-		value, ok = object[field]
-		if !ok {
-			return resolvedWidgetResource{}, errors.New("resource path unavailable")
-		}
+	value, err := resolveWidgetResourcePath(envelope.Data, resource)
+	if err != nil {
+		return resolvedWidgetResource{}, err
 	}
 	if resource.ItemKey != "" {
 		key, ok := req.Event.(string)
@@ -440,6 +449,30 @@ func (s *widgetRuntime) resolveWidgetResourceResult(r *http.Request, req widgetR
 		return resolvedWidgetResource{}, errors.New("resource URL unavailable")
 	}
 	return resolvedWidgetResource{URL: rawURL}, nil
+}
+
+func resolveWidgetResourcePath(data any, resource plugins.WidgetResource) (any, error) {
+	var value any = data
+	for _, field := range strings.Split(resource.Path, ".") {
+		object, ok := value.(map[string]any)
+		if !ok {
+			return nil, errors.New("resource path unavailable")
+		}
+		value, ok = object[field]
+		if !ok {
+			// Older video-detail manifests declare "items" even though get_video
+			// returns one top-level video. The item ID must still match the
+			// currently authorized snapshot before invoking its resolver.
+			if resource.Resolver != nil && resource.Path == "items" && field == "items" {
+				if id, present := object[resource.ItemKey]; present && widgetResourceScalar(id) != "" {
+					value = []any{object}
+					break
+				}
+			}
+			return nil, errors.New("resource path unavailable")
+		}
+	}
+	return value, nil
 }
 
 func widgetResourceScalar(value any) string {

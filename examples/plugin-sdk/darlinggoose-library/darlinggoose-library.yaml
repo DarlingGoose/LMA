@@ -6,6 +6,7 @@ kind: mcp
 enabled: true
 transport: streamable_http
 url: https://lib-api.darlinggoose.com/mcp
+allow_remote_http: true
 component_contract_version: 1
 package_version: 1.0.0
 auth:

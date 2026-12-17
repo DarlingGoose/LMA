@@ -1,4 +1,5 @@
 import { createWidgetImageQueue } from "../../app/utils/widgetImageQueue";
+import { acquireWidgetImage } from "../../app/utils/widgetImageResources";
 
 async function run() {
   const queue = createWidgetImageQueue(4);
@@ -92,6 +93,37 @@ async function run() {
   if (!preAborted || preAbortedExecuted) {
     throw new Error("Pre-aborted request executed");
   }
+
+  let resourceRequests = 0;
+  let canceledResource = false;
+  const load = async (signal: AbortSignal) => {
+    resourceRequests++;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    if (signal.aborted) canceledResource = true;
+    return { url: URL.createObjectURL(new Blob(["image"])), mime: "image/png" };
+  };
+  const first = acquireWidgetImage("user-a:cover:1", load);
+  const duplicate = acquireWidgetImage("user-a:cover:1", load);
+  await Promise.all([first.promise, duplicate.promise]);
+  if (resourceRequests !== 1) throw new Error("Identical resources were fetched twice");
+  first.release();
+  duplicate.release();
+  const changedUser = acquireWidgetImage("user-b:cover:1", load);
+  await changedUser.promise;
+  changedUser.release();
+  if (resourceRequests !== 2) throw new Error("Authorization identity reused private media");
+  const visible = Array.from({ length: 6 }, (_, index) => acquireWidgetImage(`user-a:cover:${index}`, load));
+  await Promise.all(visible.map(item => item.promise));
+  if (resourceRequests !== 8) throw new Error("Six visible resources did not initiate six loads");
+  const rerendered = Array.from({ length: 6 }, (_, index) => acquireWidgetImage(`user-a:cover:${index}`, load));
+  await Promise.all(rerendered.map(item => item.promise));
+  if (resourceRequests !== 8) throw new Error("Unchanged resources reloaded on rerender");
+  visible.forEach(item => item.release());
+  rerendered.forEach(item => item.release());
+  const obsolete = acquireWidgetImage("user-a:cover:obsolete", load);
+  obsolete.release();
+  await obsolete.promise.catch(() => {});
+  if (!canceledResource) throw new Error("Obsolete resource was not canceled");
 }
 
 run().then(

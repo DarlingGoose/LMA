@@ -15,6 +15,23 @@ import (
 	"github.com/DarlingGoose/lma/internal/plugins"
 )
 
+func TestWidgetResourceSingleVideoSnapshotCompatibility(t *testing.T) {
+	resource := plugins.WidgetResource{Path: "items", ItemKey: "video_id", Resolver: &plugins.WidgetResourceResolver{Tool: "resolve_media_resource"}}
+	item := map[string]any{"video_id": "video-1", "name": "Example"}
+	value, err := resolveWidgetResourcePath(item, resource)
+	rows, ok := value.([]any)
+	if err != nil || !ok || len(rows) != 1 || rows[0].(map[string]any)["video_id"] != "video-1" {
+		t.Fatalf("single video snapshot: value=%#v err=%v", value, err)
+	}
+	if _, err := resolveWidgetResourcePath(map[string]any{"name": "Example"}, resource); err == nil {
+		t.Fatal("accepted video without an authorization item key")
+	}
+	resource.Resolver = nil
+	if _, err := resolveWidgetResourcePath(item, resource); err == nil {
+		t.Fatal("accepted undeclared scalar resource path")
+	}
+}
+
 func TestWidgetResourcePinnedDNSRedirectMIMEAndSize(t *testing.T) {
 	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 0, 0, 0, 0}
 	mode := "ok"
