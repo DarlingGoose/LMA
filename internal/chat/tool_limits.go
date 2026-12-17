@@ -44,9 +44,16 @@ func ToolLimitsForContext(contextTokens int) ToolExecutionLimits {
 	}
 	steps := int(math.Floor(math.Log2(float64(max(4096, contextTokens)) / 4096)))
 	steps = min(8, max(0, steps))
+	inlineTokens := 512 << steps
+	extraRounds := 0
+	if steps >= 2 {
+		// Larger contexts can support more sequential artifact/history reads.
+		inlineTokens *= 2
+		extraRounds = 3
+	}
 	return ToolExecutionLimits{
-		MaxRounds: 3 + 3*steps, MaxCalls: 12 + 12*steps,
-		MaxParallelCalls: 4, MaxInlineTokens: min(16384, 512<<steps),
+		MaxRounds: min(serverToolLimits.MaxRounds, 3+3*steps+extraRounds), MaxCalls: 12 + 12*steps,
+		MaxParallelCalls: 4, MaxInlineTokens: min(16384, inlineTokens),
 		MaxTransportBytes: min(int64(16<<20), int64(256<<10)<<steps),
 	}
 }

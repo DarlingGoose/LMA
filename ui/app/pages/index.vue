@@ -3274,7 +3274,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             pushRunActivity(
               'status',
               `Tool calls: ${stats.calls || 0}/${limits.max_calls || 0} · Rounds: ${stats.rounds || 0}/${limits.max_rounds || 0}`,
-              `Context: ${Number(stats.context_used_tokens || 0).toLocaleString()}/${Number(stats.context_limit_tokens || 0).toLocaleString()} · Retrieved: ${retrievedKiB} KiB · Inline evidence: ${Number(stats.inline_tokens || 0).toLocaleString()} tokens`,
+              `Current prompt: ${Number(stats.context_used_tokens || 0).toLocaleString()}/${Number(stats.context_limit_tokens || 0).toLocaleString()} tokens · Retrieved: ${retrievedKiB} KiB · Tool output used: ${Number(stats.inline_tokens || 0).toLocaleString()}/${Number(limits.max_inline_tokens || 0).toLocaleString()} tokens this turn`,
               stats.exhausted ? 'failed' : 'completed',
             )
           }
@@ -5137,7 +5137,7 @@ onMounted(async () => {
             </div>
 
             <div v-if="msg.role === 'assistant' && msg.tool_execution && (msg.tool_execution.calls > 0 || msg.tool_execution.exhausted)" class="pt-1 text-[11px] text-muted">
-              Tool calls: {{ msg.tool_execution.calls }}/{{ msg.tool_execution.limits.max_calls }} · Rounds: {{ msg.tool_execution.rounds }}/{{ msg.tool_execution.limits.max_rounds }} · Context: {{ msg.tool_execution.context_used_tokens.toLocaleString() }}/{{ msg.tool_execution.context_limit_tokens.toLocaleString() }} · Retrieved: {{ (msg.tool_execution.retrieved_bytes / 1024).toFixed(1) }} KiB · Inline evidence: {{ msg.tool_execution.inline_tokens.toLocaleString() }} tokens
+              Tool calls: {{ msg.tool_execution.calls }}/{{ msg.tool_execution.limits.max_calls }} · Rounds: {{ msg.tool_execution.rounds }}/{{ msg.tool_execution.limits.max_rounds }} · Current prompt: {{ msg.tool_execution.context_used_tokens.toLocaleString() }}/{{ msg.tool_execution.context_limit_tokens.toLocaleString() }} tokens · Retrieved: {{ (msg.tool_execution.retrieved_bytes / 1024).toFixed(1) }} KiB · Tool output used: {{ msg.tool_execution.inline_tokens.toLocaleString() }}/{{ msg.tool_execution.limits.max_inline_tokens.toLocaleString() }} tokens this turn
             </div>
 
             <!-- Expanded inline tool output preview -->

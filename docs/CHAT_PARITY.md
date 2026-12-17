@@ -22,6 +22,8 @@ This checklist audits reusable chat capabilities from `/home/n9s/go/src/github.c
 
 Tool execution statistics record tool discovery search counts, misses, selected aliases, and each recorded selection's outcome (`unused`, `attempted`, `succeeded`, or `failed`). Selection details are capped at 32 per turn; the total count remains exact. Search queries are not stored in these statistics or in `find_tools` call summaries.
 
+History reads list recent messages with message IDs and an explicit marker when content is shortened. `read_conversation` can page a specific message with `message_id`, `offset`, and `byte_limit` (up to 8 KiB); `read_tool_result` accepts a past `conversation_id` for its stored tool artifacts after the usual ownership and authorization checks. The tool meter shows current prompt size separately from cumulative inline tool output. Automatic 16k-context turns allow 12 tool rounds and 4,096 inline tool output tokens, while the full prompt still reserves room for model output.
+
 ## Explicitly Omitted `jpn-learning`-Only Features
 
 The following domain-specific features from `jpn-learning` have no backing data in LMA and are intentionally omitted:

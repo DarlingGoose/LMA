@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DarlingGoose/lma/internal/authz"
 	"github.com/DarlingGoose/lma/internal/datastore"
@@ -50,6 +51,45 @@ const (
 	ToolMemoryForget     = "lma_memory__forget"
 )
 
+func boundedUTF8Prefix(content string, limit int) (string, bool) {
+	if len(content) <= limit {
+		return content, false
+	}
+	end := limit
+	for end > 0 && !utf8.RuneStart(content[end]) {
+		end--
+	}
+	return content[:end], true
+}
+
+func conversationMessagePage(message datastore.Message, offset, limit int) (map[string]any, error) {
+	content := message.Content
+	if offset < 0 || offset > len(content) || limit < 1 || limit > maxToolResultPageBytes {
+		return nil, errors.New("offset or byte_limit is outside the message bounds")
+	}
+	if offset < len(content) && !utf8.RuneStart(content[offset]) {
+		return nil, errors.New("offset must start at a UTF-8 character boundary")
+	}
+	end := min(len(content), offset+limit)
+	for end < len(content) && end > offset && !utf8.RuneStart(content[end]) {
+		end--
+	}
+	if end == offset && offset < len(content) {
+		return nil, errors.New("byte_limit is too small for the next UTF-8 character")
+	}
+	artifacts := make([]map[string]string, 0)
+	for _, call := range message.ToolCalls {
+		if call.ArtifactID != "" {
+			artifacts = append(artifacts, map[string]string{"artifact_id": call.ArtifactID, "tool": call.ServerID + "__" + call.ToolName})
+		}
+	}
+	return map[string]any{
+		"message_id": message.ID, "role": message.Role, "content": content[offset:end],
+		"offset": offset, "next_offset": end, "total_bytes": len(content), "has_more": end < len(content),
+		"tool_artifacts": artifacts,
+	}, nil
+}
+
 // registerBuiltInMemoryAndHistoryTools appends project-scoped history search and
 // (when memory_opt_in is true) memory search/remember tools for the current turn.
 func registerBuiltInMemoryAndHistoryTools(
@@ -67,15 +107,16 @@ func registerBuiltInMemoryAndHistoryTools(
 			"type": "function",
 			"function": map[string]any{
 				"name":        ToolReadToolResult,
-				"description": "Inspect or read a bounded chunk of an original tool result artifact from this conversation. Use the artifact ID in a tool receipt; offset and limit are byte counts.",
+				"description": "Inspect or read a bounded chunk of an original tool result artifact. For artifacts from a past project conversation, provide its conversation_id as well. Use the artifact ID in a tool receipt; offset and limit are byte counts.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"artifact_id": map[string]any{"type": "string", "description": "Artifact ID from a tool result receipt"},
-						"view":        map[string]any{"type": "string", "enum": []string{"summary"}, "description": "Return compact status, provenance, format and typed resource reference without the full content"},
-						"path":        map[string]any{"type": "string", "description": "Optional JSON path, e.g. $.result.content[0].text or $.results.songs.data"},
-						"offset":      map[string]any{"type": "integer", "description": "Byte offset for text, record offset for a JSON array; default 0"},
-						"limit":       map[string]any{"type": "integer", "description": "Maximum bytes for text (1-8192), records for JSON arrays (1-100); default 4096 or 10"},
+						"artifact_id":     map[string]any{"type": "string", "description": "Artifact ID from a tool result receipt"},
+						"conversation_id": map[string]any{"type": "string", "description": "Conversation containing the artifact; defaults to this conversation"},
+						"view":            map[string]any{"type": "string", "enum": []string{"summary"}, "description": "Return compact status, provenance, format and typed resource reference without the full content"},
+						"path":            map[string]any{"type": "string", "description": "Optional JSON path, e.g. $.result.content[0].text or $.results.songs.data"},
+						"offset":          map[string]any{"type": "integer", "description": "Byte offset for text, record offset for a JSON array; default 0"},
+						"limit":           map[string]any{"type": "integer", "description": "Maximum bytes for text (1-8192), records for JSON arrays (1-100); default 4096 or 10"},
 					},
 					"required": []string{"artifact_id"},
 				},
@@ -102,12 +143,15 @@ func registerBuiltInMemoryAndHistoryTools(
 			"type": "function",
 			"function": map[string]any{
 				"name":        ToolReadConversation,
-				"description": "Read bounded messages from a specific past conversation in the current project (using conversation_id returned by lma_chat__search_history).",
+				"description": "List recent messages in a past project conversation, then page a specific message by message_id when its content is truncated. Tool output artifacts are separate and may have their own limits.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"conversation_id": map[string]any{"type": "string", "description": "Conversation ID from lma_chat__search_history"},
 						"limit":           map[string]any{"type": "integer", "description": "Maximum recent messages to read (1-20)"},
+						"message_id":      map[string]any{"type": "string", "description": "Optional message ID from this conversation to read in full with paging"},
+						"offset":          map[string]any{"type": "integer", "description": "Byte offset within message_id content; default 0"},
+						"byte_limit":      map[string]any{"type": "integer", "description": "Maximum bytes from message_id (1-8192); default 4096"},
 					},
 					"required": []string{"conversation_id"},
 				},
@@ -186,7 +230,12 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if artifactID == "" {
 			return "", true, errors.New("artifact_id is required")
 		}
-		conversation, err := backend.GetConversation(ctx, projID, convID)
+		artifactConvID, _ := args["conversation_id"].(string)
+		artifactConvID = strings.TrimSpace(artifactConvID)
+		if artifactConvID == "" {
+			artifactConvID = convID
+		}
+		conversation, err := backend.GetConversation(ctx, projID, artifactConvID)
 		if err != nil || (conversation.OwnerUserID != "" && conversation.OwnerUserID != userID) {
 			return "", true, datastore.ErrNotFound
 		}
@@ -194,7 +243,7 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if !ok {
 			return "", true, errors.New("tool result artifacts are unavailable for this conversation")
 		}
-		artifact, err := store.GetToolOutput(ctx, projID, convID, artifactID)
+		artifact, err := store.GetToolOutput(ctx, projID, artifactConvID, artifactID)
 		if err != nil {
 			return "", true, fmt.Errorf("tool result artifact is unavailable in this conversation: %w", err)
 		}
@@ -275,17 +324,35 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if err != nil {
 			return "", true, err
 		}
+		if messageID, _ := args["message_id"].(string); messageID != "" {
+			offset, err := toolResultIntArg(args, "offset", 0)
+			if err != nil {
+				return "", true, err
+			}
+			byteLimit, err := toolResultIntArg(args, "byte_limit", 4096)
+			if err != nil {
+				return "", true, err
+			}
+			for _, message := range msgs {
+				if message.ID == messageID {
+					page, err := conversationMessagePage(message, offset, byteLimit)
+					if err != nil {
+						return "", true, err
+					}
+					encoded, _ := json.Marshal(page)
+					return string(encoded), true, nil
+				}
+			}
+			return "", true, errors.New("message not found in this conversation")
+		}
 		if len(msgs) > limit {
 			msgs = msgs[len(msgs)-limit:]
 		}
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "Conversation %q (%s):\n", conv.Title, conv.ID)
 		for _, m := range msgs {
-			text := strings.TrimSpace(m.Content)
-			if len(text) > 1000 {
-				text = text[:1000] + "…"
-			}
-			fmt.Fprintf(&sb, "- [%s]: %s\n", m.Role, text)
+			text, truncated := boundedUTF8Prefix(strings.TrimSpace(m.Content), 1000)
+			fmt.Fprintf(&sb, "- [message_id=%s | %s | %d bytes%s]: %s\n", m.ID, m.Role, len(m.Content), map[bool]string{true: " | more available via message_id", false: ""}[truncated], text)
 		}
 		return sb.String(), true, nil
 
