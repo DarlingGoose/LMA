@@ -101,7 +101,11 @@ async function loadNodeResource() {
     }
 }
 watch(
-    () => [props.node.resource_id, value.value, props.context.resourceLoader],
+    [
+        () => props.node.resource_id,
+        value,
+        () => props.context.resourceLoader,
+    ],
     () => {
         void loadNodeResource();
     },

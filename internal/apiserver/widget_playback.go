@@ -185,6 +185,7 @@ func (s *widgetRuntime) HandleCreatePlayback(
 		resource,
 	)
 	if err != nil {
+		logWidgetResourceFailure(w, r, "playback_source_or_resolver:"+err.Error())
 		widgetError(w, 502, "playback resource unavailable")
 		return
 	}
@@ -194,6 +195,7 @@ func (s *widgetRuntime) HandleCreatePlayback(
 		resource,
 		time.Now(),
 	); err != nil {
+		logWidgetResourceFailure(w, r, "playback_authorization_validation")
 		widgetError(w, 502, "playback authorization unavailable")
 		return
 	}
@@ -203,6 +205,7 @@ func (s *widgetRuntime) HandleCreatePlayback(
 			authorization,
 			resource,
 		); err != nil {
+			logWidgetResourceFailure(w, r, "playback_hls_root_validation")
 			widgetError(w, 502, "unsupported HLS authorization")
 			return
 		}
