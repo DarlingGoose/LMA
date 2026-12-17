@@ -1240,6 +1240,19 @@ const contextMode = ref<'default' | 'auto' | 'fixed'>('auto')
 const contextMaxTokens = ref(0)
 const continuationLimit = ref(1)
 const contextChoices = [4096, 8192, 16384, 32768, 65536, 131072]
+const defaultCustomToolLimits = { max_rounds: 18, max_calls: 60, max_parallel_calls: 4, max_inline_tokens: 16384, max_transport_bytes: 16777216 }
+const toolBudgetMode = ref<'inherit' | 'automatic' | 'conservative' | 'extended' | 'custom'>('inherit')
+const customToolLimits = ref({ ...defaultCustomToolLimits })
+const memoryRecallLimit = ref(0)
+
+watch([toolBudgetMode, customToolLimits, memoryRecallLimit], () => {
+  if (!import.meta.client) return
+  localStorage.setItem('lma-chat-budgets', JSON.stringify({
+    mode: toolBudgetMode.value,
+    limits: customToolLimits.value,
+    memoryRecallLimit: memoryRecallLimit.value,
+  }))
+}, { deep: true })
 
 watch([contextMode, contextMaxTokens, continuationLimit], () => {
   serverContextUsage.value = null
@@ -2902,6 +2915,10 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
     follow_discovered_mcp_policies: followDiscoveredMCPPolicies.value,
     context_mode: contextMode.value,
     context_max_tokens: contextMaxTokens.value,
+    tool_budget: toolBudgetMode.value === 'inherit' ? undefined : toolBudgetMode.value === 'custom'
+      ? { mode: 'custom', limits: { ...customToolLimits.value } }
+      : { mode: toolBudgetMode.value },
+    memory_recall_limit: memoryRecallLimit.value || undefined,
     compaction: effectiveCompaction.value,
     continuation_limit: continuationLimit.value,
     instruction_override: chatInstructionOverride.value.trim() || undefined,
@@ -3796,6 +3813,15 @@ onMounted(async () => {
       if (['default', 'auto', 'fixed'].includes(savedContext.mode)) contextMode.value = savedContext.mode
       if ([0, ...contextChoices].includes(Number(savedContext.max))) contextMaxTokens.value = Number(savedContext.max)
       if ([0, 1, 2, 3].includes(Number(savedContext.continuations))) continuationLimit.value = Number(savedContext.continuations)
+      const savedBudgets = JSON.parse(localStorage.getItem('lma-chat-budgets') || '{}')
+      if (['inherit', 'automatic', 'conservative', 'extended', 'custom'].includes(savedBudgets.mode)) toolBudgetMode.value = savedBudgets.mode
+      if (savedBudgets.limits && typeof savedBudgets.limits === 'object') {
+        for (const key of Object.keys(defaultCustomToolLimits) as Array<keyof typeof defaultCustomToolLimits>) {
+          const value = Number(savedBudgets.limits[key])
+          if (Number.isSafeInteger(value) && value > 0) customToolLimits.value[key] = value
+        }
+      }
+      if (Number.isSafeInteger(savedBudgets.memoryRecallLimit) && savedBudgets.memoryRecallLimit >= 0 && savedBudgets.memoryRecallLimit <= 32) memoryRecallLimit.value = savedBudgets.memoryRecallLimit
       const savedCompaction = JSON.parse(localStorage.getItem('lma-compaction-settings') || '{}')
       globalCompaction.value = savedCompaction.global || {}
       modelCompaction.value = savedCompaction.models || {}
@@ -4406,6 +4432,33 @@ onMounted(async () => {
                     Context and reply continuation guide
                     <UIcon name="i-lucide-arrow-up-right" class="size-3" />
                   </NuxtLink>
+                </div>
+              </template>
+            </UPopover>
+
+            <UPopover :content="{ align: 'start', sideOffset: 6 }">
+              <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-wrench" :label="`Tools: ${toolBudgetMode === 'inherit' ? 'default' : toolBudgetMode}`" />
+              <template #content>
+                <div class="w-72 max-w-[92vw] max-h-[75vh] overflow-y-auto p-3 space-y-3 text-xs">
+                  <p class="font-semibold text-highlighted">Tools and memory</p>
+                  <label class="block space-y-1"><span>Tool budget</span>
+                    <select v-model="toolBudgetMode" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default">
+                      <option value="inherit">Conversation or server default</option>
+                      <option value="automatic">Automatic for context size</option>
+                      <option value="conservative">Conservative</option>
+                      <option value="extended">Extended</option>
+                      <option value="custom">Custom</option>
+                    </select>
+                  </label>
+                  <template v-if="toolBudgetMode === 'custom'">
+                    <label class="block space-y-1"><span>Tool rounds</span><input v-model.number="customToolLimits.max_rounds" type="number" min="1" step="1" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                    <label class="block space-y-1"><span>Tool calls</span><input v-model.number="customToolLimits.max_calls" type="number" min="1" step="1" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                    <label class="block space-y-1"><span>Parallel calls</span><input v-model.number="customToolLimits.max_parallel_calls" type="number" min="1" step="1" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                    <label class="block space-y-1"><span>Inline tool output tokens</span><input v-model.number="customToolLimits.max_inline_tokens" type="number" min="1" step="128" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                    <label class="block space-y-1"><span>Tool transfer bytes</span><input v-model.number="customToolLimits.max_transport_bytes" type="number" min="1" step="1024" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                  </template>
+                  <label class="block space-y-1"><span>Memories recalled per turn (0 = automatic)</span><input v-model.number="memoryRecallLimit" type="number" min="0" max="32" step="1" class="w-full rounded-md border border-default bg-elevated px-2 py-1.5 text-default" /></label>
+                  <p class="text-muted">Saved in this browser. Server tool ceilings may lower custom values; effective limits appear in the turn usage summary.</p>
                 </div>
               </template>
             </UPopover>

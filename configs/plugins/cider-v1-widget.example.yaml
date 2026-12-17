@@ -9,7 +9,6 @@ base_url: http://localhost:10767/api/v1
 
 headers:
   apptoken: "${CIDER_TOKEN}"
-  Content-Type: application/json
 
 tools:
   - name: now_playing

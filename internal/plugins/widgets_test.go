@@ -61,6 +61,29 @@ widgets:
           action_id: pause
 `
 
+func TestWidgetIconAndLinkValidation(t *testing.T) {
+	p, err := ParseYAML(musicWidgetYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Widgets[0].Root.Children = append(p.Widgets[0].Root.Children,
+		WidgetNode{Type: "icon", Icon: "i-mdi-music-note", Label: "Music"},
+		WidgetNode{Type: "link", Icon: "i-lucide-external-link", Label: "Open music", Value: "$sources.current.watch_url"},
+	)
+	if err := validatePluginWidgets(p); err != nil {
+		t.Fatalf("valid icon and link: %v", err)
+	}
+	p.Widgets[0].Root.Children[2].Icon = "https://example.com/icon.svg"
+	if err := validatePluginWidgets(p); err == nil || !strings.Contains(err.Error(), "invalid icon") {
+		t.Fatalf("expected actionable icon diagnostic, got %v", err)
+	}
+	p.Widgets[0].Root.Children[2].Icon = "i-mdi-music-note"
+	p.Widgets[0].Root.Children[3].Value = ""
+	if err := validatePluginWidgets(p); err == nil || !strings.Contains(err.Error(), "link node requires") {
+		t.Fatalf("expected missing URL binding diagnostic, got %v", err)
+	}
+}
+
 func TestReactiveWidgetSourceValidation(t *testing.T) {
 	p, err := ParseYAML(musicWidgetYAML)
 	if err != nil {

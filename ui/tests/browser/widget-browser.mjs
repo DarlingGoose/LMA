@@ -484,6 +484,20 @@ try {
     /data-image-queue-result="pass"/,
     "image request queue failed concurrency or cancellation checks",
   );
+  const detailsOutput = await new Promise((resolveOutput, reject) => {
+    const child = spawn(chrome, [
+      "--headless=new", "--no-sandbox", "--disable-gpu",
+      "--disable-dev-shm-usage", "--virtual-time-budget=3000", "--dump-dom",
+      `http://127.0.0.1:${address.port}/tests/browser/widget-details.fixture.html`,
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", chunk => { stdout += chunk; });
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    child.on("error", reject);
+    child.on("close", code => code === 0 ? resolveOutput(stdout) : reject(new Error(`Chrome exited ${code}: ${stderr}`)));
+  });
+  assert.match(detailsOutput, /data-details-result="pass"/, "details selection cleared or failed to load");
   await checkPackageAccessibility(
     chrome,
     `http://127.0.0.1:${address.port}/tests/browser/package.fixture.html`,

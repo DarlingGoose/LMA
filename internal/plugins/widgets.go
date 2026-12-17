@@ -145,6 +145,7 @@ type WidgetNode struct {
 	Slot             string                  `yaml:"slot,omitempty" json:"slot,omitempty"`
 	Events           map[string]string       `yaml:"events,omitempty" json:"events,omitempty"`
 	Label            string                  `yaml:"label,omitempty" json:"label,omitempty"`
+	Icon             string                  `yaml:"icon,omitempty" json:"icon,omitempty"`
 	Text             string                  `yaml:"text,omitempty" json:"text,omitempty"`
 	Value            string                  `yaml:"value,omitempty" json:"value,omitempty"`
 	Items            string                  `yaml:"items,omitempty" json:"items,omitempty"`
@@ -200,7 +201,7 @@ var reWidgetField = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 
 var widgetTypes = map[string]bool{
 	"row": true, "column": true, "grid": true, "card": true, "tabs": true,
-	"text": true, "markdown": true, "image": true, "gallery": true, "video": true, "pdf": true, "badge": true, "statistic": true,
+	"text": true, "markdown": true, "icon": true, "link": true, "image": true, "gallery": true, "video": true, "pdf": true, "badge": true, "statistic": true,
 	"progress": true, "gauge": true, "timer": true, "chart": true, "table": true, "list": true,
 	"logs": true, "button": true, "slider": true, "toggle": true, "select": true, "choice": true, "input": true, "date": true, "form": true, "file": true,
 }
@@ -1135,6 +1136,22 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 	}
 	if len(node.Label) > 256 || len(node.Text) > 2000 {
 		return fmt.Errorf("component label or text is too long")
+	}
+	if node.Icon != "" {
+		// Only icon collections bundled with the UI are accepted. Never fetch
+		// arbitrary icon assets from a plugin-supplied URL.
+		if !regexp.MustCompile(`^i-(lucide|mdi)-[a-z0-9]+(?:-[a-z0-9]+)*$`).MatchString(node.Icon) {
+			return fmt.Errorf("invalid icon %q: use a bundled i-lucide-* or i-mdi-* Iconify name", node.Icon)
+		}
+		if node.Type != "icon" && node.Type != "link" && node.Type != "button" && node.Type != "text" && node.Type != "badge" && node.Type != "statistic" {
+			return fmt.Errorf("icon is unsupported on %q", node.Type)
+		}
+	}
+	if node.Type == "icon" && node.Icon == "" {
+		return fmt.Errorf("icon node requires icon")
+	}
+	if node.Type == "link" && node.Value == "" {
+		return fmt.Errorf("link node requires a URL value binding")
 	}
 	if node.Format != "" && !map[string]bool{"text": true, "number": true, "percent": true, "bytes": true, "duration": true, "date": true}[node.Format] {
 		return fmt.Errorf("invalid component format %q", node.Format)

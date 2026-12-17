@@ -13,6 +13,12 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 )
 
+const (
+	defaultCompactionContextTokens   = 8192
+	defaultCompactionMessageOverhead = 4
+	contextCharsPerToken             = 4
+)
+
 // compactPromptToBudget is shared by persisted and offline turns. It budgets
 // the final prompt, including the actual tool schemas, before model execution.
 // Raw messages remain in the datastore; only the prompt view changes.
@@ -32,18 +38,18 @@ func (s *Service) compactPromptToBudget(
 		return msgs, priorCount, latest, nil, err
 	}
 	if window <= 0 {
-		window = 8192
+		window = defaultCompactionContextTokens
 	}
 	if policy.EffectiveWindow <= 0 {
 		policy.EffectiveWindow = window
 	}
-	if s.ContextBudgetChars > 0 && s.ContextBudgetChars/4 < policy.EffectiveWindow {
-		policy.EffectiveWindow = s.ContextBudgetChars / 4
+	if s.ContextBudgetChars > 0 && s.ContextBudgetChars/contextCharsPerToken < policy.EffectiveWindow {
+		policy.EffectiveWindow = s.ContextBudgetChars / contextCharsPerToken
 	}
 	policy.AllocatedWindow = window
 	policy.AdvertisedWindow = advertised
 	if policy.MessageOverhead <= 0 {
-		policy.MessageOverhead = 4
+		policy.MessageOverhead = defaultCompactionMessageOverhead
 	}
 
 	historyStart := 0
@@ -97,7 +103,11 @@ func (s *Service) compactPromptToBudget(
 			rebuilt := make([]map[string]any, 0, len(msgs)+len(rawPrior))
 			rebuilt = append(rebuilt, msgs[:summaryIndex]...)
 			for _, m := range rawPrior {
-				rebuilt = append(rebuilt, map[string]any{"role": m.Role, "content": m.Content})
+				content := m.Content
+				if m.Role == "assistant" {
+					content = messageCompactionText(m)
+				}
+				rebuilt = append(rebuilt, map[string]any{"role": m.Role, "content": content})
 			}
 			rebuilt = append(rebuilt, msgs[historyStart+priorCount:]...)
 			return s.compactPromptToBudget(ctx, model, window, advertised, override, rebuilt, tools, len(rawPrior), nil, nil, nil, projectID, conversationID, auto)

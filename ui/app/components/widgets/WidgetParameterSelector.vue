@@ -88,9 +88,12 @@ const items = computed(() => {
 
 const selectedValue = computed({
     get: () => props.modelValue || undefined,
-    set: (value: string | undefined) => {
-        selectedOption.value = items.value.find((item) => item.value === value);
-
+    set: (selection: string | WidgetSelectorOption | undefined) => {
+        const value = typeof selection === "object" ? selection?.value : selection;
+        selectedOption.value =
+            items.value.find((item) => item.value === value) ??
+            options.value.find((item) => item.value === value) ??
+            (value ? { value, label: value } : undefined);
         emit("update:modelValue", value ?? "");
     },
 });

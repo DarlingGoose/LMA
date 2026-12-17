@@ -92,6 +92,14 @@ func TestLargeToolOutputStoredAndRetrieved(t *testing.T) {
 	}
 }
 
+func TestModerateToolOutputStaysInlineWhenContextAllows(t *testing.T) {
+	raw := strings.Repeat("Sasha Sloan discography and popular tracks. ", 180)
+	inline, artifactID, err := compactToolOutput(context.Background(), nil, "project", "conversation", "call", "web/fetch", "finished", "", raw, 16384)
+	if err != nil || artifactID != "" || inline != raw {
+		t.Fatalf("moderate fetched page was unnecessarily hidden: artifact=%q error=%v", artifactID, err)
+	}
+}
+
 func TestProjectedToolResultPreviewAndJSONPaging(t *testing.T) {
 	ctx := context.Background()
 	store, err := datastore.OpenLocalStore(t.TempDir(), nil)

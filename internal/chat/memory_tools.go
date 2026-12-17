@@ -62,12 +62,22 @@ func boundedUTF8Prefix(content string, limit int) (string, bool) {
 	return content[:end], true
 }
 
+const (
+	defaultHistoryReadContextTokens = 8192
+	minHistoryPreviewBytes          = 256
+	maxHistoryPreviewBytes          = 8192
+	minHistoryPreviewPageBytes      = 512
+	maxHistoryPreviewPageBytes      = 16384
+	minHistoryPageBytes             = 512
+	minHistoryPageMaxBytes          = 1024
+)
+
 func historyReadLimits(contextTokens int) (previewDefault, previewMax, pageDefault, pageMax int) {
 	if contextTokens <= 0 {
-		contextTokens = 8192
+		contextTokens = defaultHistoryReadContextTokens
 	}
-	return max(256, min(8192, contextTokens/8)), max(512, min(16384, contextTokens/4)),
-		max(512, min(maxToolResultPageBytes, contextTokens/4)), max(1024, min(maxToolResultPageBytes, contextTokens/2))
+	return max(minHistoryPreviewBytes, min(maxHistoryPreviewBytes, contextTokens/8)), max(minHistoryPreviewPageBytes, min(maxHistoryPreviewPageBytes, contextTokens/4)),
+		max(minHistoryPageBytes, min(maxToolResultPageBytes, contextTokens/4)), max(minHistoryPageMaxBytes, min(maxToolResultPageBytes, contextTokens/2))
 }
 
 func conversationMessagePage(message datastore.Message, offset, limit int) (map[string]any, error) {

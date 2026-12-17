@@ -19,6 +19,15 @@ export default defineNuxtConfig({
   devtools: { enabled: false },
   modules: ['@nuxt/ui'],
   css: ['~/assets/css/main.css'],
+  icon: {
+    // Widget definitions arrive at runtime, so static template scanning cannot
+    // discover their icons. Bundle the library defaults; other validated icons
+    // resolve from the locally installed Lucide and MDI collections.
+    clientBundle: {
+      icons: ['lucide:clock', 'lucide:eye', 'lucide:play', 'lucide:external-link', 'mdi:music-note'],
+    },
+    serverBundle: { collections: ['lucide', 'mdi'] },
+  },
 
   ui: {
     fonts: false,
