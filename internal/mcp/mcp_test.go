@@ -92,6 +92,11 @@ func TestHelperMCPStdioServer(t *testing.T) {
 							"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}},
 						},
 						{
+							"name":        "media_token",
+							"inputSchema": map[string]any{"type": "object"},
+							"annotations": map[string]any{"readOnlyHint": true},
+						},
+						{
 							"name":        "forbidden_tool",
 							"description": "Blocked by local deny_tools",
 							"inputSchema": map[string]any{"type": "object"},
@@ -147,6 +152,10 @@ func TestHelperMCPStdioServer(t *testing.T) {
 						"content": []map[string]any{{"type": "text", "text": txt + " " + sec}},
 					},
 				})
+			case "media_token":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
+					"structuredContent": map[string]any{"authorization": map[string]any{"type": "bearer", "token": "private-media-capability"}},
+				}})
 			case "slow_tool":
 				idCopy := append(json.RawMessage(nil), req.ID...)
 				go func() {

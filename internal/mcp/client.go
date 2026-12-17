@@ -631,7 +631,13 @@ func (c *Client) CallToolWithAuth(ctx context.Context, toolName string, args map
 	if auth != nil && len(auth.AccessToken) >= 4 {
 		secrets = append(append([]string(nil), c.secrets...), auth.AccessToken)
 	}
-	redacted := RedactValue(decoded, secrets)
+	// Sensitive calls are restricted by the manager and connector to internal,
+	// read-only tools. Their capability result is consumed only by a server-side
+	// widget resolver; redacting bearer tokens here breaks private playback.
+	redacted := decoded
+	if !isSensitiveCall(ctx) {
+		redacted = RedactValue(decoded, secrets)
+	}
 	redactedBytes, err := json.Marshal(redacted)
 	if err != nil {
 		return CallToolResult{}, &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "failed to encode tool result"}
