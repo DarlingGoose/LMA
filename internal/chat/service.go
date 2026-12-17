@@ -774,17 +774,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		ContinuationLimit           *int                      `json:"continuation_limit"`
 		Timezone                    string                    `json:"timezone"`
 		TruncateFromMessageID       string                    `json:"truncate_from_message_id"`
-		ActiveDocument              *struct {
-			Kind     string `json:"kind"`
-			Language string `json:"language"`
-			Title    string `json:"title"`
-			FilePath string `json:"file_path"`
-			Content  string `json:"content"`
-		} `json:"active_document"`
-		OpenCodeSession *openCodeSessionRef     `json:"opencode_session"`
-		Reliability     *TurnReliabilityRequest `json:"reliability,omitempty"`
-		References      []CallerReference       `json:"references,omitempty"`
-		EphemeralSkills []EphemeralSkill        `json:"ephemeral_skills,omitempty"`
+		ActiveDocument              *activeCanvasDocument     `json:"active_document"`
+		OpenCodeSession             *openCodeSessionRef       `json:"opencode_session"`
+		Reliability                 *TurnReliabilityRequest   `json:"reliability,omitempty"`
+		References                  []CallerReference         `json:"references,omitempty"`
+		EphemeralSkills             []EphemeralSkill          `json:"ephemeral_skills,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
@@ -1222,37 +1216,8 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 	// Inject optional active Canvas document context and sandboxed image embedding hint.
 	var canvasHints []string
-	if req.ActiveDocument != nil && strings.TrimSpace(req.ActiveDocument.Content) != "" {
-		docContent := req.ActiveDocument.Content
-		if len(docContent) > 32<<10 {
-			docContent = docContent[:32<<10] + "\n...[truncated]"
-		}
-		docKind := strings.TrimSpace(req.ActiveDocument.Kind)
-		if docKind == "" {
-			docKind = "markdown"
-		}
-		fenceHint := "```markdown"
-		if docKind == "slides" {
-			fenceHint = "```slides (with `---` between slides)"
-		} else if docKind == "html" {
-			fenceHint = "```html"
-		} else if docKind == "code" {
-			lang := strings.TrimSpace(req.ActiveDocument.Language)
-			if lang == "" {
-				lang = "text"
-			}
-			fenceHint = "```" + lang
-		}
-		var docBuf strings.Builder
-		fmt.Fprintf(&docBuf, "The user currently has an open %s document in the Live Canvas", docKind)
-		if strings.TrimSpace(req.ActiveDocument.Title) != "" {
-			fmt.Fprintf(&docBuf, " titled %q", strings.TrimSpace(req.ActiveDocument.Title))
-		}
-		if strings.TrimSpace(req.ActiveDocument.FilePath) != "" {
-			fmt.Fprintf(&docBuf, " (linked file: %s)", strings.TrimSpace(req.ActiveDocument.FilePath))
-		}
-		fmt.Fprintf(&docBuf, ". When the user asks to edit, refine, or expand it, return the complete updated document inside a single %s fenced code block so the Live Canvas updates in place.\n\nCurrent document:\n%s", fenceHint, docContent)
-		canvasHints = append(canvasHints, docBuf.String())
+	if req.ActiveDocument != nil {
+		canvasHints = append(canvasHints, formatActiveCanvasPrompt(*req.ActiveDocument))
 	}
 	if len(filesConnIDs) > 0 {
 		canvasHints = append(canvasHints, "Connected sandboxed files are available. When creating Markdown documents or slide decks, you can discover user images (.png, .jpg, .jpeg, .webp) with lma_files__list and embed them directly using standard Markdown image syntax like ![caption](relative/path/to/image.png).")
@@ -1591,6 +1556,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	// Keep the authorized turn allowlist separate from the small-model schema
 	// selection. A relevant verifier retrieval must not depend on whether the
 	// generator was shown a particular tool definition.
+	retrievalDefs := append([]map[string]any(nil), ollamaTools...)
 	retrievalTools := make(map[string]allowedToolSpec, len(toolMap))
 	for alias, spec := range toolMap {
 		retrievalTools[alias] = spec
@@ -1732,6 +1698,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 			}
 		}
 	}
+	recordActiveCanvasEvidence(evidenceLedger, req.ActiveDocument)
 	recordCallerReferences(evidenceLedger, req.References)
 	recordUserReferenceEvidence(evidenceLedger, req.Content)
 	recordAttachmentEvidence(evidenceLedger, authorizedAttachmentContext)
@@ -2202,6 +2169,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				})
 				continue
 			}
+			toolLedger.markSelectedToolAttempt(fnName)
 
 			// Prevent duplicate side-effectful tool calls during retries.
 			effectKey := fmt.Sprintf("%s:%d:%d:%s:%s", turnID, round, tcIdx, spec.ServerID, spec.ToolName)
@@ -2262,8 +2230,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					lim = int(l)
 				}
 				summary, newlyLoaded := lazyCatalog.SearchAndActivate(q, lim)
+				toolLedger.recordToolSearch(newlyLoaded)
 				toolLedger.recordResult(summary, summary, false, 0, activeModel)
-				toolRecords = append(toolRecords, datastore.ToolCallRecord{CallID: callID, ServerID: "lma_mcp", ToolName: "find_tools", Status: "finished", Summary: summary})
+				// Keep the model-facing result useful while persisting only query-free metrics.
+				toolRecords = append(toolRecords, datastore.ToolCallRecord{CallID: callID, ServerID: "lma_mcp", ToolName: "find_tools", Status: "finished", Summary: toolSearchRecordSummary(len(newlyLoaded))})
 				for _, entry := range newlyLoaded {
 					ollamaTools = append(ollamaTools, entry.Definition)
 					toolMap[entry.Alias] = entry.Spec
@@ -2936,12 +2906,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		nil,
 		verifierCriticOptions(verifierContextTarget),
 	)
-	coordinator.Retriever = chatEvidenceRetriever{svc: s, tools: retrievalTools, defs: ollamaTools, deniedTools: deniedTools, projectAllowedServers: proj.AllowedMCPServers, activeConnectorID: activeConnectorID, trustedMCP: s.trustedVerifierMCPCapabilities(turnCtx, actor, activeConnectorID, proj.AllowedMCPServers, retrievalTools)}
+	coordinator.Retriever = chatEvidenceRetriever{svc: s, tools: retrievalTools, defs: retrievalDefs, deniedTools: deniedTools, projectAllowedServers: proj.AllowedMCPServers, activeConnectorID: activeConnectorID, trustedMCP: s.trustedVerifierMCPCapabilities(turnCtx, actor, activeConnectorID, proj.AllowedMCPServers, retrievalTools)}
 	sendEvent("tool_availability", toolAvailability.SSEPayload(turnID))
 	fin := coordinator.Finalize(turnCtx, FinalizeTurnInput{
 		TurnID:           turnID,
 		ProjectID:        projID,
-		Prompt:           req.Content,
+		Prompt:           verifierCanvasPrompt(req.Content, req.ActiveDocument),
 		DraftContent:     assistantText.String(),
 		Model:            req.Model,
 		ConnectorID:      activeConnectorID,
@@ -2962,6 +2932,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	})
 	finalUsage = fin.FinalUsage
 	toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, nil, lastCompactionBudget)
+	toolLedger.finalizeSelectedToolOutcomes(toolRecords)
 	toolStats := toolLedger.ToolExecutionStats
 	toolLimitReached = toolLimitReached || toolLedger.Exhausted
 	budgetReason := ""

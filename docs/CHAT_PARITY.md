@@ -18,7 +18,9 @@ This checklist audits reusable chat capabilities from `/home/n9s/go/src/github.c
 | Opt-in long-term memory (`agentmemory`-compatible contract) | Implemented | Original Apache-2.0 adapter over `datastore.Backend` (hosted & local) while `agentmemory` upstream license remains pending in `docs/THIRD_PARTY.md`. Disabled until `memory_opt_in=true`; candidate review, provenance, forget, and retention supported. |
 | Separate chat & memory retention + bulk purge | Implemented | `GET/PUT /v1/chat/retention`, `POST /v1/chat/retention/purge`; cascade-deletes derived memories unless `retain_on_chat_delete=true`. |
 | Local-mode offline unsaved browser session | Implemented | When local data connector is offline, `POST /v1/chat/stream` streams from Ollama with `unsaved: true` and writes zero rows to hosted MySQL. |
-| MCP tool calling | Implemented | Uses LMA's MCP registry (`internal/mcp`) with a small context-scaled initial tool set, turn-by-turn `find_tools` discovery of authorized connected tools, approval for tools not enabled in the chat, bounded rounds/output, and explicit untrusted-output framing. |
+| MCP tool calling | Implemented | Uses LMA's MCP registry (`internal/mcp`) with a small context-scaled initial tool set, turn-by-turn `find_tools` discovery ranked by a per-turn lexical index of authorized tool names, descriptions, and argument metadata, approval for tools not enabled in the chat, bounded rounds/output, and explicit untrusted-output framing. Full schemas are loaded into the model context only when selected. |
+
+Tool execution statistics record tool discovery search counts, misses, selected aliases, and each recorded selection's outcome (`unused`, `attempted`, `succeeded`, or `failed`). Selection details are capped at 32 per turn; the total count remains exact. Search queries are not stored in these statistics or in `find_tools` call summaries.
 
 ## Explicitly Omitted `jpn-learning`-Only Features
 

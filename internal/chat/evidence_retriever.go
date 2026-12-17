@@ -3,6 +3,7 @@ package chat
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync/atomic"
 
@@ -68,14 +69,15 @@ type chatEvidenceRetriever struct {
 
 func (r chatEvidenceRetriever) Retrieve(ctx context.Context, auth reliability.AuthContext, req reliability.RetrievalRequest) (reliability.RetrievalResult, error) {
 	adapter := &ChatEvidenceRetriever{
-		Service:        r.svc,
-		AllowedSpecs:   r.tools,
-		DeniedTools:    r.deniedTools,
-		TrustedMCP:     r.trustedMCP,
-		Offline:        r.offline,
-		AllowRetrieval: true,
-		RequireAllow:   true,
-		AllowAskWeb:    true,
+		Service:         r.svc,
+		AllowedSpecs:    r.tools,
+		ToolDefinitions: r.defs,
+		DeniedTools:     r.deniedTools,
+		TrustedMCP:      r.trustedMCP,
+		Offline:         r.offline,
+		AllowRetrieval:  true,
+		RequireAllow:    true,
+		AllowAskWeb:     true,
 	}
 	return adapter.Retrieve(ctx, auth, req)
 }
@@ -85,14 +87,15 @@ func (r chatEvidenceRetriever) Retrieve(ctx context.Context, auth reliability.Au
 // trusted read-only MCP capabilities. It operates independently of generator
 // native tool-calling support.
 type ChatEvidenceRetriever struct {
-	Service        *Service
-	AllowedSpecs   map[string]allowedToolSpec
-	DeniedTools    map[string]bool
-	TrustedMCP     []TrustedReadOnlyMCPCapability
-	Offline        bool
-	AllowRetrieval bool
-	RequireAllow   bool // When true, only policy=="allow" grants unattended retrieval ("ask" does not).
-	AllowAskWeb    bool // Permits enabled built-in web search/fetch with "ask" during verification only.
+	Service         *Service
+	AllowedSpecs    map[string]allowedToolSpec
+	ToolDefinitions []map[string]any
+	DeniedTools     map[string]bool
+	TrustedMCP      []TrustedReadOnlyMCPCapability
+	Offline         bool
+	AllowRetrieval  bool
+	RequireAllow    bool // When true, only policy=="allow" grants unattended retrieval ("ask" does not).
+	AllowAskWeb     bool // Permits enabled built-in web search/fetch with "ask" during verification only.
 
 	inProgress atomic.Bool
 }
@@ -172,8 +175,9 @@ func (r *ChatEvidenceRetriever) Retrieve(ctx context.Context, auth reliability.A
 			if targetURL == "" {
 				continue
 			}
+			mcpFetch = r.selectMCP(reliability.RetrievalActionFetch, targetURL, canWebFetch && r.Service != nil)
 			callID := "ret-" + uuid.NewString()
-			if canWebFetch && r.Service != nil {
+			if canWebFetch && mcpFetch == nil && r.Service != nil {
 				out.ToolCallsUsed++
 				raw, err := r.Service.runBuiltinWebFetch(ctx, map[string]any{
 					"url":       targetURL,
@@ -255,8 +259,9 @@ func (r *ChatEvidenceRetriever) Retrieve(ctx context.Context, auth reliability.A
 			if queryStr == "" {
 				continue
 			}
+			mcpSearch = r.selectMCP(reliability.RetrievalActionSearch, queryStr, canWebSearch && r.Service != nil)
 			callID := "ret-" + uuid.NewString()
-			if canWebSearch && r.Service != nil {
+			if canWebSearch && mcpSearch == nil && r.Service != nil {
 				out.ToolCallsUsed++
 				raw, err := r.Service.runBuiltinWebSearch(ctx, map[string]any{
 					"query":       queryStr,
@@ -342,6 +347,15 @@ func (r *ChatEvidenceRetriever) anyRetrievalDenied() bool {
 }
 
 func (r *ChatEvidenceRetriever) findAuthorizedMCP(action reliability.RetrievalAction) *TrustedReadOnlyMCPCapability {
+	caps := r.authorizedMCPs(action)
+	if len(caps) == 0 {
+		return nil
+	}
+	return caps[0]
+}
+
+func (r *ChatEvidenceRetriever) authorizedMCPs(action reliability.RetrievalAction) []*TrustedReadOnlyMCPCapability {
+	var caps []*TrustedReadOnlyMCPCapability
 	for i := range r.TrustedMCP {
 		cap := &r.TrustedMCP[i]
 		if cap.Action != action || cap.Invoke == nil {
@@ -363,9 +377,65 @@ func (r *ChatEvidenceRetriever) findAuthorizedMCP(action reliability.RetrievalAc
 		} else if pol != "allow" && pol != "ask" {
 			continue
 		}
-		return cap
+		caps = append(caps, cap)
 	}
-	return nil
+	sort.Slice(caps, func(i, j int) bool {
+		return caps[i].ServerID+"__"+caps[i].ToolName < caps[j].ServerID+"__"+caps[j].ToolName
+	})
+	return caps
+}
+
+// selectMCP applies the chat tool index to the verifier's trusted read-only
+// subset. A generic built-in web tool remains the fallback when no metadata
+// matches; the semantic critic never receives callable tool definitions.
+func (r *ChatEvidenceRetriever) selectMCP(action reliability.RetrievalAction, query string, builtinAllowed bool) *TrustedReadOnlyMCPCapability {
+	caps := r.authorizedMCPs(action)
+	if len(caps) == 0 {
+		return nil
+	}
+	definitions := make(map[string]map[string]any, len(r.ToolDefinitions))
+	for _, def := range r.ToolDefinitions {
+		fn, _ := def["function"].(map[string]any)
+		if alias, _ := fn["name"].(string); alias != "" {
+			definitions[alias] = def
+		}
+	}
+	entries := make([]LazyToolEntry, 0, len(caps)+1)
+	byAlias := make(map[string]*TrustedReadOnlyMCPCapability, len(caps))
+	for _, cap := range caps {
+		alias := cap.ServerID + "__" + cap.ToolName
+		desc := cap.ToolName
+		if fn, ok := definitions[alias]["function"].(map[string]any); ok {
+			if value, ok := fn["description"].(string); ok {
+				desc = value
+			}
+		}
+		entries = append(entries, LazyToolEntry{Alias: alias, ServerID: cap.ServerID, ToolName: cap.ToolName, Description: desc, Definition: definitions[alias]})
+		byAlias[alias] = cap
+	}
+	if builtinAllowed {
+		name := BuiltinToolWebSearch
+		desc := "Search the public web"
+		if action == reliability.RetrievalActionFetch {
+			name = BuiltinToolWebFetch
+			desc = "Fetch a public web URL"
+		}
+		alias := BuiltinServerID + "__" + name
+		if fn, ok := definitions[alias]["function"].(map[string]any); ok {
+			if value, ok := fn["description"].(string); ok {
+				desc = value
+			}
+		}
+		entries = append(entries, LazyToolEntry{Alias: alias, ServerID: BuiltinServerID, ToolName: name, Description: desc, Definition: definitions[alias]})
+	}
+	hits := newToolSearchIndex(entries).search(query, nil)
+	if len(hits) == 0 {
+		if builtinAllowed {
+			return nil
+		}
+		return caps[0]
+	}
+	return byAlias[hits[0].alias]
 }
 
 func parseSearchObservations(raw, callID, serverID, toolName, connectorID string, maxBytes int) []reliability.RetrievalObservation {
