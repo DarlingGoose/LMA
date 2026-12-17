@@ -4,7 +4,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import type { WidgetContext, WidgetNode } from "~/types/widgets";
 
 import { safeWidgetImageUrl } from "~/types/widgets";
-import { widgetImageQueue } from "~/utils/widgetImageQueue";
+import { acquireWidgetImage } from "~/utils/widgetImageResources";
 
 const props = defineProps<{
     value?: unknown;
@@ -23,14 +23,14 @@ const props = defineProps<{
 const root = ref<HTMLElement | null>(null);
 const imageUrl = ref("");
 const status = ref<"idle" | "loading" | "ready" | "error">("idle");
+const errorDetail = ref("");
 
 const mounted = ref(false);
 const nearViewport = ref(false);
 
 let observer: IntersectionObserver | undefined;
-let controller: AbortController | undefined;
 let generation = 0;
-let ownedUrl = "";
+let releaseLease: (() => void) | undefined;
 
 const allowedMimeTypes = new Set([
     "image/png",
@@ -104,23 +104,21 @@ const itemId = computed(() =>
 );
 
 function release() {
-    if (ownedUrl) {
-        URL.revokeObjectURL(ownedUrl);
-        ownedUrl = "";
-    }
-
+    releaseLease?.();
+    releaseLease = undefined;
     imageUrl.value = "";
 }
 
 function cancel() {
     generation++;
-    controller?.abort();
-    controller = undefined;
+    releaseLease?.();
+    releaseLease = undefined;
 }
 
 function reset() {
     cancel();
     release();
+    errorDetail.value = "";
     status.value = "idle";
 }
 
@@ -131,10 +129,8 @@ async function load() {
     release();
 
     const current = generation;
-    const request = new AbortController();
-    controller = request;
-
     status.value = "loading";
+    errorDetail.value = "";
 
     try {
         if (!props.resourceId) {
@@ -152,25 +148,30 @@ async function load() {
 
         if (!loader) throw new Error("Image unavailable");
 
-        const resource = await widgetImageQueue.run(
-            () => loader(resourceId, requestedItem, request.signal),
-            request.signal,
+        const identity = JSON.stringify([
+            props.context.resourceIdentity,
+            resourceId,
+            requestedItem ?? null,
+        ]);
+        const lease = acquireWidgetImage(identity, signal =>
+            loader(resourceId, requestedItem, signal),
         );
+        releaseLease = lease.release;
+        const resource = await lease.promise;
 
-        if (current !== generation || request.signal.aborted) {
-            URL.revokeObjectURL(resource.url);
+        if (current !== generation) {
             return;
         }
 
         if (!allowedMimeTypes.has(resource.mime)) {
-            URL.revokeObjectURL(resource.url);
             throw new Error("Invalid image type");
         }
 
-        ownedUrl = resource.url;
         imageUrl.value = resource.url;
-    } catch {
-        if (current === generation && !request.signal.aborted) {
+    } catch (error) {
+        if (current === generation) {
+            release();
+            errorDetail.value = error instanceof Error ? error.message : "Image unavailable";
             status.value = "error";
         }
     }
@@ -194,7 +195,7 @@ function imageFailed(event: Event) {
 }
 
 watch(
-    () => [props.resourceId, props.value, props.context.resourceLoader],
+    () => [props.resourceId, itemId.value, props.context.resourceIdentity, props.context.resourceLoader],
     () => {
         reset();
 
@@ -298,6 +299,7 @@ onUnmounted(() => {
                 type="button"
                 class="rounded px-2 py-1 text-xs hover:bg-accented focus-visible:outline-primary"
                 :aria-label="`Retry ${alt || 'image'}`"
+                :title="errorDetail"
                 @click.stop="load"
             >
                 Retry

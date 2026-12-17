@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -136,10 +137,11 @@ func (s *widgetRuntime) invokeWidgetResourceResolverResult(
 
 	s.mcp.HandleCallTool(recorder, call)
 
-	if recorder.overflow ||
-		recorder.Code != http.StatusOK ||
-		recorder.Body.Len() > maxSensitiveResourceResponse {
-		return resolvedWidgetResource{}, errors.New("resource resolver failed")
+	if recorder.overflow || recorder.Body.Len() > maxSensitiveResourceResponse {
+		return resolvedWidgetResource{}, errors.New("resource resolver response too large")
+	}
+	if recorder.Code != http.StatusOK {
+		return resolvedWidgetResource{}, fmt.Errorf("resource resolver HTTP %d", recorder.Code)
 	}
 
 	var response struct {
@@ -158,7 +160,7 @@ func (s *widgetRuntime) invokeWidgetResourceResolverResult(
 	}
 
 	if response.Truncated || response.Result.IsError {
-		return resolvedWidgetResource{}, errors.New("resource resolver failed")
+		return resolvedWidgetResource{}, errors.New("resource resolver returned an error or truncated result")
 	}
 
 	rawURL, ok := response.Result.StructuredContent[resolver.URLField].(string)

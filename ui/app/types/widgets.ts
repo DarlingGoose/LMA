@@ -232,6 +232,7 @@ export interface WidgetContext {
     itemId?: string,
     signal?: AbortSignal,
   ) => Promise<{ url: string; mime: string }>;
+  resourceIdentity?: string;
   videoStreamUrl?: (id: string, itemId?: string) => string;
   playbackLoader?: WidgetPlaybackLoader;
   playbackContextKey?: string;

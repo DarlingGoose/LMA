@@ -56,6 +56,8 @@ const props = defineProps<{
         title: string;
     } | null;
     hostActionsOnly?: boolean;
+    authorizationId?: string;
+    refreshGeneration?: number;
 }>();
 const api = useApi();
 const root = ref<HTMLElement | null>(null);
@@ -167,6 +169,14 @@ const context = computed<WidgetContext>(() => ({
     updated: lastUpdated,
     now: now.value,
     resourceLoader: loadResource,
+    resourceIdentity: JSON.stringify([
+        props.authorizationId ?? "anonymous",
+        props.connectorId,
+        props.pluginId,
+        props.definition.id,
+        props.definition.revision,
+        params.value,
+    ]),
     videoStreamUrl: canExecuteSources.value
         ? videoStreamUrl
         : undefined,
@@ -184,6 +194,18 @@ const context = computed<WidgetContext>(() => ({
     ]),
     playbackEvent: queuePlaybackEvent,
 }));
+
+watch(() => props.authorizationId, (current, previous) => {
+    if (current === previous || previous === undefined) return;
+    for (const controller of controllers.values()) controller.abort();
+    for (const record of [data, sourceStatus, sourceErrors, sourceArtifacts, artifactPages, artifactErrors, lastUpdated]) {
+        for (const key of Object.keys(record)) delete record[key];
+    }
+});
+watch(() => props.refreshGeneration, (current, previous) => {
+    if (current === previous || previous === undefined) return;
+    void refreshAll();
+});
 
 type PendingPlaybackEvent = {
     actionId: string;
@@ -414,7 +436,8 @@ async function loadResource(
     );
 
     if (!response.ok) {
-        throw new Error(`Resource unavailable (${response.status})`);
+        const requestId = response.headers.get("X-Request-ID");
+        throw new Error(`Resource unavailable (${response.status})${requestId ? `; request ${requestId}` : ""}`);
     }
 
     const mime = response.headers.get("Content-Type")?.split(";")[0] || "";
@@ -598,11 +621,16 @@ function acceptEnvelope(source: WidgetSource, envelope: WidgetEnvelope) {
     }
     if (envelope.status === "denied")
         envelope = { ...envelope, status: "permission_denied", data: null };
-    if (envelope.data !== undefined) data[source.id] = envelope.data;
+    const authorized = envelope.status !== "permission_denied";
+    const failed = envelope.status === "error" || envelope.status === "stale" || envelope.status === "partial";
+    if (authorized && envelope.data !== undefined && (!failed || data[source.id] === undefined))
+        data[source.id] = envelope.data;
     if (envelope.timestamp) lastUpdated[source.id] = envelope.timestamp;
     if (envelope.status === "permission_denied") delete data[source.id];
     sourceStatus[source.id] =
-        envelope.status === "ready" && isEmptyWidgetData(envelope.data)
+        failed && data[source.id] !== undefined
+            ? "stale"
+            : envelope.status === "ready" && isEmptyWidgetData(envelope.data)
             ? "empty"
             : envelope.status;
     if (envelope.status === "ready" || envelope.status === "empty")

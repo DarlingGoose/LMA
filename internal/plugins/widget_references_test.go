@@ -121,11 +121,30 @@ func TestMCPWidgetCatalogResolution(t *testing.T) {
 		t.Fatalf("wrong definition: %+v", widget)
 	}
 	catalog.Servers[0].Tools[0].ReadOnlyHint = false
+	_, diagnostics := MCPWidgetSummariesWithDiagnostics([]Plugin{p}, catalog)
+	if len(diagnostics) != 1 || diagnostics[0].WidgetID != "sample" || diagnostics[0].Property != "sources.metrics.tool" {
+		t.Fatalf("missing per-widget rejection reason: %+v", diagnostics)
+	}
 	if got = MCPWidgetSummaries([]Plugin{p}, catalog); len(got) != 0 {
 		t.Fatal("unsafe source was advertised")
 	}
 	catalog.Servers[0].Tools = nil
 	if got = MCPWidgetSummaries([]Plugin{p}, catalog); len(got) != 0 {
 		t.Fatal("missing tool was advertised")
+	}
+}
+
+func TestMCPBackgroundProgressActionCompatibility(t *testing.T) {
+	progress := WidgetAction{BackgroundProgress: true}
+	mutation := tunnel.MCPToolSummary{ReadOnlyHint: false, DestructiveHint: false}
+	if !mcpWidgetActionCompatible(progress, mutation) {
+		t.Fatal("safe background progress action was omitted from the catalog")
+	}
+	if mcpWidgetActionCompatible(WidgetAction{}, mutation) {
+		t.Fatal("ordinary unconfirmed mutation was accepted")
+	}
+	mutation.DestructiveHint = true
+	if mcpWidgetActionCompatible(progress, mutation) {
+		t.Fatal("destructive progress action was accepted")
 	}
 }
