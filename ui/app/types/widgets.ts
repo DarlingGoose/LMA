@@ -34,6 +34,16 @@ export interface WidgetNode {
   running?: string;
   max_scale?: number;
   image_size?: "small" | "medium" | "large" | "full";
+  aspect_ratio?: "auto" | "1:1" | "2:3" | "3:2" | "4:3" | "16:9";
+  object_fit?: "cover" | "contain";
+  fallback_icon?:
+    | "image"
+    | "book"
+    | "video"
+    | "music"
+    | "file"
+    | "user"
+    | "image-off";
   media_version?: 1;
   provider?: "youtube" | "file" | "hls";
   allow_download?: boolean;
@@ -193,6 +203,7 @@ export interface WidgetContext {
   resourceLoader?: (
     id: string,
     itemId?: string,
+    signal?: AbortSignal,
   ) => Promise<{ url: string; mime: string }>;
   videoStreamUrl?: (id: string, itemId?: string) => string;
   now?: number;

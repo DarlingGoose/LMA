@@ -167,6 +167,9 @@ type WidgetNode struct {
 	Running          string                  `yaml:"running,omitempty" json:"running,omitempty"`
 	MaxScale         *float64                `yaml:"max_scale,omitempty" json:"max_scale,omitempty"`
 	ImageSize        string                  `yaml:"image_size,omitempty" json:"image_size,omitempty"`
+	AspectRatio      string                  `yaml:"aspect_ratio,omitempty" json:"aspect_ratio,omitempty"`
+	ObjectFit        string                  `yaml:"object_fit,omitempty" json:"object_fit,omitempty"`
+	FallbackIcon     string                  `yaml:"fallback_icon,omitempty" json:"fallback_icon,omitempty"`
 	MediaVersion     int                     `yaml:"media_version,omitempty" json:"media_version,omitempty"`
 	Provider         string                  `yaml:"provider,omitempty" json:"provider,omitempty"`
 	AllowDownload    bool                    `yaml:"allow_download,omitempty" json:"allow_download,omitempty"`
@@ -942,6 +945,13 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 		return fmt.Errorf("media options require a video or pdf node")
 	}
 	if node.Type == "list" || node.Type == "table" {
+		if node.CaptionField != "" &&
+			!reWidgetField.MatchString(node.CaptionField) {
+			return fmt.Errorf(
+				"invalid collection caption_field %q",
+				node.CaptionField,
+			)
+		}
 		if node.PageSize < 0 || node.PageSize > 100 {
 			return fmt.Errorf("collection page_size must be 1..100")
 		}
@@ -980,7 +990,61 @@ func validateWidgetNode(node WidgetNode, sources map[string]bool, params map[str
 	if node.ImageSize != "" && !map[string]bool{"small": true, "medium": true, "large": true, "full": true}[node.ImageSize] {
 		return fmt.Errorf("invalid image_size %q", node.ImageSize)
 	}
-	if node.Variant != "" && !map[string]bool{"default": true, "title": true, "muted": true, "reader": node.Type == "gallery", "carousel": node.Type == "gallery", "grid": node.Type == "gallery"}[node.Variant] {
+	if node.AspectRatio != "" {
+		if node.Type != "image" {
+			return fmt.Errorf("aspect_ratio requires an image component")
+		}
+
+		if !map[string]bool{
+			"auto": true,
+			"1:1":  true,
+			"2:3":  true,
+			"3:2":  true,
+			"4:3":  true,
+			"16:9": true,
+		}[node.AspectRatio] {
+			return fmt.Errorf(
+				"invalid aspect_ratio %q",
+				node.AspectRatio,
+			)
+		}
+	}
+
+	if node.ObjectFit != "" {
+		if node.Type != "image" ||
+			(node.ObjectFit != "cover" &&
+				node.ObjectFit != "contain") {
+			return fmt.Errorf(
+				"invalid object_fit %q",
+				node.ObjectFit,
+			)
+		}
+	}
+
+	if node.FallbackIcon != "" {
+		if node.Type != "image" || !map[string]bool{
+			"image":     true,
+			"book":      true,
+			"video":     true,
+			"music":     true,
+			"file":      true,
+			"user":      true,
+			"image-off": true,
+		}[node.FallbackIcon] {
+			return fmt.Errorf(
+				"invalid fallback_icon %q",
+				node.FallbackIcon,
+			)
+		}
+	}
+	if node.Variant != "" && !map[string]bool{
+		"default":  true,
+		"title":    true,
+		"muted":    true,
+		"reader":   node.Type == "gallery",
+		"carousel": node.Type == "gallery" || node.Type == "list",
+		"grid":     node.Type == "gallery" || node.Type == "list",
+	}[node.Variant] {
 		return fmt.Errorf("invalid component variant %q", node.Variant)
 	}
 	if len(node.Unit) > 32 || strings.ContainsAny(node.Unit, "<>\n\r") {

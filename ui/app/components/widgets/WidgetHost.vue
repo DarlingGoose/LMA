@@ -294,9 +294,14 @@ watch(
 async function loadResource(
     id: string,
     itemId?: string,
+    signal?: AbortSignal,
 ): Promise<{ url: string; mime: string }> {
-    if (!props.definition.resources?.some((resource) => resource.id === id))
+    if (!props.definition.resources?.some((resource) => resource.id === id)) {
         throw new Error("Resource is unavailable");
+    }
+
+    signal?.throwIfAborted();
+
     const response = await fetch(
         api.resolveUrl(
             `${widgetPath.value}/resources/${encodeURIComponent(id)}`,
@@ -304,7 +309,10 @@ async function loadResource(
         {
             method: "POST",
             credentials: "include",
-            headers: { "Content-Type": "application/json" },
+            signal,
+            headers: {
+                "Content-Type": "application/json",
+            },
             body: JSON.stringify({
                 ...widgetRequest.value,
                 state: { ...state },
@@ -312,13 +320,25 @@ async function loadResource(
             }),
         },
     );
-    if (!response.ok)
+
+    if (!response.ok) {
         throw new Error(`Resource unavailable (${response.status})`);
+    }
+
     const mime = response.headers.get("Content-Type")?.split(";")[0] || "";
+
     const blob = await response.blob();
-    if (!mime || blob.size > 8 * 1024 * 1024)
+
+    signal?.throwIfAborted();
+
+    if (!mime || blob.size > 8 * 1024 * 1024) {
         throw new Error("Resource is invalid or too large");
-    return { url: URL.createObjectURL(blob), mime };
+    }
+
+    return {
+        url: URL.createObjectURL(blob),
+        mime,
+    };
 }
 function videoStreamUrl(id: string, itemId?: string): string {
     const resource = props.definition.resources?.find(
