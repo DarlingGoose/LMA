@@ -77,7 +77,7 @@ func compactToolOutput(ctx context.Context, backend datastore.Backend, projectID
 	if err != nil {
 		return "", "", err
 	}
-	receipt := fmt.Sprintf("Tool status: %s. Tool: %s. Call ID: %s. Artifact: %s (%d bytes). Read with lma_chat__read_tool_result {\"artifact_id\":%q,\"offset\":0,\"limit\":4096}; use path for JSON records. Preview: %s", status, toolName, callID, artifact.ID, len(raw), artifact.ID, toolResultPreview(raw))
+	receipt := fmt.Sprintf("Tool status: %s. Tool: %s. Call ID: %s. Artifact: %s (%d bytes). Read with lma_chat__read_tool_result {\"artifact_id\":%q,\"offset\":0}; page size follows the active context; use path for JSON records. Preview: %s", status, toolName, callID, artifact.ID, len(raw), artifact.ID, toolResultPreview(raw))
 	if artifact.ExitCode != nil {
 		receipt += fmt.Sprintf(" Tool-reported exit code: %d.", *artifact.ExitCode)
 	}

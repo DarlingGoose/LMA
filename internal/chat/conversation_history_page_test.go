@@ -63,6 +63,13 @@ func TestHistoryToolsPageMessageAndPastArtifact(t *testing.T) {
 	if err != nil || !strings.Contains(listing, "message_id="+message.ID) || !strings.Contains(listing, "more available via message_id") {
 		t.Fatalf("history listing lost paging pointer: %q, %v", listing, err)
 	}
+	customListing, _, err := svc.invokeBuiltInHistoryOrMemoryTool(ctx, store, "project", "owner", current.ID, "", false, false, readConversation, map[string]any{"conversation_id": past.ID, "preview_bytes": float64(4096)}, 16384)
+	if err != nil || !strings.Contains(customListing, strings.Repeat("detail ", 500)) {
+		t.Fatalf("context-sized preview was not delivered: %q, %v", customListing, err)
+	}
+	if _, _, err := svc.invokeBuiltInHistoryOrMemoryTool(ctx, store, "project", "owner", current.ID, "", false, false, readConversation, map[string]any{"conversation_id": past.ID, "preview_bytes": float64(8192)}, 16384); err == nil {
+		t.Fatal("preview exceeded the active context limit")
+	}
 	pageRaw, _, err := svc.invokeBuiltInHistoryOrMemoryTool(ctx, store, "project", "owner", current.ID, "", false, false, readConversation, map[string]any{"conversation_id": past.ID, "message_id": message.ID, "byte_limit": float64(4096)})
 	if err != nil {
 		t.Fatal(err)
@@ -85,5 +92,21 @@ func TestBoundedUTF8Prefix(t *testing.T) {
 	text, truncated := boundedUTF8Prefix("a界b", 2)
 	if text != "a" || !truncated {
 		t.Fatalf("invalid UTF-8 prefix: %q, %v", text, truncated)
+	}
+}
+
+func TestHistoryReadLimitsFollowContext(t *testing.T) {
+	for _, tc := range []struct {
+		context, previewDefault, previewMax, pageDefault, pageMax int
+	}{
+		{4096, 512, 1024, 1024, 2048},
+		{16384, 2048, 4096, 4096, 8192},
+		{32768, 4096, 8192, 8192, 16384},
+		{65536, 8192, 16384, 16384, 32768},
+	} {
+		previewDefault, previewMax, pageDefault, pageMax := historyReadLimits(tc.context)
+		if previewDefault != tc.previewDefault || previewMax != tc.previewMax || pageDefault != tc.pageDefault || pageMax != tc.pageMax {
+			t.Errorf("context %d: got %d/%d, %d/%d", tc.context, previewDefault, previewMax, pageDefault, pageMax)
+		}
 	}
 }

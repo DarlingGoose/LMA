@@ -1512,43 +1512,43 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 			// Register lma_files__download_image when writable file storage is connected
 			// and the user enabled it as Auto ("allow") or Ask ("ask") in chat settings.
-			dlImagePolicy := ""
-			for _, spec := range req.AllowedTools {
-				if (spec.ServerID == BuiltinServerID || spec.ServerID == "lma_files") && spec.ToolName == "download_image" {
-					switch strings.ToLower(strings.TrimSpace(spec.Policy)) {
-					case "allow":
-						dlImagePolicy = "allow"
-					case "ask":
-						dlImagePolicy = "ask"
-					case "deny", "off":
-						dlImagePolicy = ""
-					}
-				}
-			}
-			if dlImagePolicy != "" && !deniedTools["lma_files__download_image"] && !deniedTools["lma_builtin__download_image"] {
-				toolMap["lma_files__download_image"] = allowedToolSpec{
-					ServerID:    "lma_files",
-					ToolName:    "download_image",
-					ConnectorID: defaultWriteConnID,
-					Policy:      dlImagePolicy,
-				}
-				ollamaTools = append(ollamaTools, map[string]any{
-					"type": "function",
-					"function": map[string]any{
-						"name":        "lma_files__download_image",
-						"description": "Download an image (PNG, JPEG, WebP, GIF, SVG, AVIF) from a public http(s) URL and save it into the user's connected writable file storage.",
-						"parameters": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"url":          map[string]any{"type": "string", "description": "Public http:// or https:// URL of the image to download"},
-								"file":         map[string]any{"type": "string", "description": "Destination relative path inside the sandbox (e.g. 'images/diagram.png'). Extension is added automatically if omitted."},
-								"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple writable file connectors are online"},
-							},
-							"required": []string{"url", "file"},
-						},
-					},
-				})
-			}
+			// dlImagePolicy := ""
+			// for _, spec := range req.AllowedTools {
+			// 	if (spec.ServerID == BuiltinServerID || spec.ServerID == "lma_files") && spec.ToolName == "download_image" {
+			// 		switch strings.ToLower(strings.TrimSpace(spec.Policy)) {
+			// 		case "allow":
+			// 			dlImagePolicy = "allow"
+			// 		case "ask":
+			// 			dlImagePolicy = "ask"
+			// 		case "deny", "off":
+			// 			dlImagePolicy = ""
+			// 		}
+			// 	}
+			// }
+			// if dlImagePolicy != "" && !deniedTools["lma_files__download_image"] && !deniedTools["lma_builtin__download_image"] {
+			// 	toolMap["lma_files__download_image"] = allowedToolSpec{
+			// 		ServerID:    "lma_files",
+			// 		ToolName:    "download_image",
+			// 		ConnectorID: defaultWriteConnID,
+			// 		Policy:      dlImagePolicy,
+			// 	}
+			// 	ollamaTools = append(ollamaTools, map[string]any{
+			// 		"type": "function",
+			// 		"function": map[string]any{
+			// 			"name":        "lma_files__download_image",
+			// 			"description": "Download an image (PNG, JPEG, WebP, GIF, SVG, AVIF) from a public http(s) URL and save it into the user's connected writable file storage.",
+			// 			"parameters": map[string]any{
+			// 				"type": "object",
+			// 				"properties": map[string]any{
+			// 					"url":          map[string]any{"type": "string", "description": "Public http:// or https:// URL of the image to download"},
+			// 					"file":         map[string]any{"type": "string", "description": "Destination relative path inside the sandbox (e.g. 'images/diagram.png'). Extension is added automatically if omitted."},
+			// 					"connector_id": map[string]any{"type": "string", "description": "Optional connector ID if multiple writable file connectors are online"},
+			// 				},
+			// 				"required": []string{"url", "file"},
+			// 			},
+			// 		},
+			// 	})
+			// }
 		}
 	}
 	// Keep the prompt small even when a chat enables many built-in or MCP tools.
@@ -2136,7 +2136,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					sem <- struct{}{}
 					defer func() { <-sem }()
 					started := time.Now()
-					out, handled, err := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, sp, callArgs)
+					out, handled, err := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, sp, callArgs, modelCtxTokens)
 					if handled {
 						prefetched[i] = prefetchedRead{out: out, err: err, ok: true, duration: time.Since(started)}
 					}
@@ -2723,7 +2723,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				toolOut, toolErr = prefetched[tcIdx].out, prefetched[tcIdx].err
 			} else if out, handled, serr := s.invokeSandboxExecTool(turnCtx, actor, conv.ID, spec, tc.Function.Arguments, sandboxAttachedFiles, userFilePrefs.DefaultSaveDir, callID, sendEvent); handled {
 				toolOut, toolErr = out, serr
-			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments); handled {
+			} else if out, handled, berr := s.invokeBuiltInHistoryOrMemoryTool(turnCtx, backend, projID, userID, conv.ID, "", memoryOptIn, memoryAutoConfirm, spec, tc.Function.Arguments, modelCtxTokens); handled {
 				toolOut, toolErr = out, berr
 			} else {
 				toolOut, toolErr = s.invokeMCPTool(turnCtx, actor, spec, tc.Function.Arguments)
@@ -2799,7 +2799,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				boundedToolOut := toolOut
 				artifactID := ""
 				inlineAllowance := min(perCallInlineBudget, toolLedger.availableInline(modelCtxTokens, activeModel, ollamaMessages, ollamaTools, lastCompactionBudget))
-				if !unsaved && backend != nil {
+				isHistoryPage := spec.ServerID == "lma_chat" && (spec.ToolName == "read_conversation" || spec.ToolName == "read_tool_result")
+				if isHistoryPage {
+					// A page read must reach the model directly; re-compacting it into
+					// another artifact would make paging loop indefinitely.
+					boundedToolOut = toolOut
+				} else if !unsaved && backend != nil {
 					var artifactErr error
 					compactWindow := min(max(128, modelCtxTokens), max(128, 4*max(1, inlineAllowance-32)))
 					boundedToolOut, artifactID, artifactErr = compactToolOutput(turnCtx, backend, projID, conv.ID, callID, spec.ServerID+"/"+spec.ToolName, resultStatus, "", toolOut, compactWindow, toolResultOriginForCall(spec, tc.Function.Arguments))
@@ -2810,6 +2815,9 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					boundedToolOut = modelOnlyToolResult(toolOut)
 				}
 				visibleToolOut := fitVisibleToolResult(spec.ServerID, spec.ToolName, boundedToolOut, artifactID, inlineAllowance, activeModel)
+				if isHistoryPage && counter.Count(FormatUntrustedToolResult(spec.ServerID, spec.ToolName, boundedToolOut)) > inlineAllowance {
+					visibleToolOut = fitVisibleToolResult(spec.ServerID, spec.ToolName, "Requested history page exceeds the remaining context or tool-output budget. Retry with a smaller byte_limit, preview_bytes, limit, or fewer messages.", "", inlineAllowance, activeModel)
+				}
 				if visibleToolOut == "" {
 					toolLedger.Exhausted = true
 					toolLimitReached = true

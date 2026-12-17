@@ -62,6 +62,14 @@ func boundedUTF8Prefix(content string, limit int) (string, bool) {
 	return content[:end], true
 }
 
+func historyReadLimits(contextTokens int) (previewDefault, previewMax, pageDefault, pageMax int) {
+	if contextTokens <= 0 {
+		contextTokens = 8192
+	}
+	return max(256, min(8192, contextTokens/8)), max(512, min(16384, contextTokens/4)),
+		max(512, min(maxToolResultPageBytes, contextTokens/4)), max(1024, min(maxToolResultPageBytes, contextTokens/2))
+}
+
 func conversationMessagePage(message datastore.Message, offset, limit int) (map[string]any, error) {
 	content := message.Content
 	if offset < 0 || offset > len(content) || limit < 1 || limit > maxToolResultPageBytes {
@@ -107,7 +115,7 @@ func registerBuiltInMemoryAndHistoryTools(
 			"type": "function",
 			"function": map[string]any{
 				"name":        ToolReadToolResult,
-				"description": "Inspect or read a bounded chunk of an original tool result artifact. For artifacts from a past project conversation, provide its conversation_id as well. Use the artifact ID in a tool receipt; offset and limit are byte counts.",
+				"description": "Inspect or read a bounded chunk of an original tool result artifact. For artifacts from a past project conversation, provide its conversation_id as well. Offset and limit are byte counts; page sizes scale with the active context.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -116,7 +124,7 @@ func registerBuiltInMemoryAndHistoryTools(
 						"view":            map[string]any{"type": "string", "enum": []string{"summary"}, "description": "Return compact status, provenance, format and typed resource reference without the full content"},
 						"path":            map[string]any{"type": "string", "description": "Optional JSON path, e.g. $.result.content[0].text or $.results.songs.data"},
 						"offset":          map[string]any{"type": "integer", "description": "Byte offset for text, record offset for a JSON array; default 0"},
-						"limit":           map[string]any{"type": "integer", "description": "Maximum bytes for text (1-8192), records for JSON arrays (1-100); default 4096 or 10"},
+						"limit":           map[string]any{"type": "integer", "description": "Maximum bytes for text (up to the context-scaled page limit), records for JSON arrays (1-100); omit for the context-scaled default or 10 records"},
 					},
 					"required": []string{"artifact_id"},
 				},
@@ -143,15 +151,16 @@ func registerBuiltInMemoryAndHistoryTools(
 			"type": "function",
 			"function": map[string]any{
 				"name":        ToolReadConversation,
-				"description": "List recent messages in a past project conversation, then page a specific message by message_id when its content is truncated. Tool output artifacts are separate and may have their own limits.",
+				"description": "List recent messages in a past project conversation, then page a specific message by message_id. Preview and page byte limits scale with the active context and can be set per call. Tool output artifacts are separate.",
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"conversation_id": map[string]any{"type": "string", "description": "Conversation ID from lma_chat__search_history"},
 						"limit":           map[string]any{"type": "integer", "description": "Maximum recent messages to read (1-20)"},
+						"preview_bytes":   map[string]any{"type": "integer", "description": "Maximum bytes shown per listed message, up to the context-scaled limit"},
 						"message_id":      map[string]any{"type": "string", "description": "Optional message ID from this conversation to read in full with paging"},
 						"offset":          map[string]any{"type": "integer", "description": "Byte offset within message_id content; default 0"},
-						"byte_limit":      map[string]any{"type": "integer", "description": "Maximum bytes from message_id (1-8192); default 4096"},
+						"byte_limit":      map[string]any{"type": "integer", "description": "Maximum bytes from message_id, up to the context-scaled page limit"},
 					},
 					"required": []string{"conversation_id"},
 				},
@@ -218,10 +227,16 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 	memoryAutoConfirm bool,
 	spec allowedToolSpec,
 	args map[string]any,
+	contextWindows ...int,
 ) (string, bool, error) {
 	if backend == nil {
 		return "", false, errors.New("storage backend is offline")
 	}
+	contextTokens := 0
+	if len(contextWindows) > 0 {
+		contextTokens = contextWindows[0]
+	}
+	previewDefault, previewMax, pageDefault, pageMax := historyReadLimits(contextTokens)
 
 	switch spec.ServerID + "__" + spec.ToolName {
 	case ToolReadToolResult:
@@ -268,9 +283,12 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if err != nil {
 			return "", true, err
 		}
-		limit, err := toolResultIntArg(args, "limit", 4096)
+		limit, err := toolResultIntArg(args, "limit", pageDefault)
 		if err != nil {
 			return "", true, err
+		}
+		if limit < 1 || limit > pageMax {
+			return "", true, fmt.Errorf("limit must be 1-%d bytes for this context", pageMax)
 		}
 		page, err := toolResultPage(artifact, offset, limit)
 		if err != nil {
@@ -312,7 +330,7 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if targetConvID == "" {
 			return "", true, errors.New("conversation_id is required")
 		}
-		limit := 12
+		limit := 6
 		if l, ok := args["limit"].(float64); ok && int(l) > 0 && int(l) <= 20 {
 			limit = int(l)
 		}
@@ -329,9 +347,12 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 			if err != nil {
 				return "", true, err
 			}
-			byteLimit, err := toolResultIntArg(args, "byte_limit", 4096)
+			byteLimit, err := toolResultIntArg(args, "byte_limit", pageDefault)
 			if err != nil {
 				return "", true, err
+			}
+			if byteLimit < 1 || byteLimit > pageMax {
+				return "", true, fmt.Errorf("byte_limit must be 1-%d bytes for this context", pageMax)
 			}
 			for _, message := range msgs {
 				if message.ID == messageID {
@@ -348,10 +369,17 @@ func (s *Service) invokeBuiltInHistoryOrMemoryTool(
 		if len(msgs) > limit {
 			msgs = msgs[len(msgs)-limit:]
 		}
+		previewBytes, err := toolResultIntArg(args, "preview_bytes", previewDefault)
+		if err != nil {
+			return "", true, err
+		}
+		if previewBytes < 1 || previewBytes > previewMax {
+			return "", true, fmt.Errorf("preview_bytes must be 1-%d for this context", previewMax)
+		}
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "Conversation %q (%s):\n", conv.Title, conv.ID)
 		for _, m := range msgs {
-			text, truncated := boundedUTF8Prefix(strings.TrimSpace(m.Content), 1000)
+			text, truncated := boundedUTF8Prefix(strings.TrimSpace(m.Content), previewBytes)
 			fmt.Fprintf(&sb, "- [message_id=%s | %s | %d bytes%s]: %s\n", m.ID, m.Role, len(m.Content), map[bool]string{true: " | more available via message_id", false: ""}[truncated], text)
 		}
 		return sb.String(), true, nil

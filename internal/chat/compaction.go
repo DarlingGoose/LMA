@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	DefaultContextBudgetChars = 16000 // ~4k tokens when runtime context is unknown
+	DefaultContextBudgetChars = 32000
 	DefaultKeepRecentMessages = 4
-	MaxInstructionFieldBytes  = 4096
+	MaxInstructionFieldBytes  = 4096 * 2
 )
 
 // HistoryBudgetChars reserves room for the current prompt and generation.
@@ -22,8 +22,8 @@ func HistoryBudgetChars(contextChars, fixedPromptChars int) int {
 		contextChars = DefaultContextBudgetChars
 	}
 	outputReserve := contextChars / 4
-	if outputReserve < 4096 {
-		outputReserve = 4096
+	if outputReserve < MaxInstructionFieldBytes {
+		outputReserve = MaxInstructionFieldBytes
 	}
 	budget := contextChars - outputReserve - fixedPromptChars
 	if budget < 1024 {
@@ -34,7 +34,7 @@ func HistoryBudgetChars(contextChars, fixedPromptChars int) int {
 
 func budgetedSummary(model string, window int, previous string, older []datastore.Message) (string, error) {
 	if window <= 0 {
-		window = 4096
+		window = MaxInstructionFieldBytes
 	}
 	target := window / 8
 	if target < 64 {

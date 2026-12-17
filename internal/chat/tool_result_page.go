@@ -12,7 +12,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/datastore"
 )
 
-const maxToolResultPageBytes = 8192
+const maxToolResultPageBytes = 32768
 
 func toolResultIntArg(args map[string]any, name string, defaultValue int) (int, error) {
 	value, ok := args[name]
