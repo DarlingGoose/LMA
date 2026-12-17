@@ -424,7 +424,9 @@ func (a *Agent) snapshotCapabilities(ctx context.Context) (tunnel.Capabilities, 
 			Skills:                plugins.CollectLocalSkills(a.cfg.PluginsDir, a.cfg.SkillsDir, a.log),
 		}
 		if a.cfg.MCPManager != nil && strings.TrimSpace(a.cfg.PluginsDir) != "" {
-			installed := plugins.LoadDir(a.cfg.PluginsDir, a.log)
+			// Capability snapshots run on every heartbeat. Validation diagnostics
+			// below remain visible without repeating the normal load summary.
+			installed := plugins.LoadDir(a.cfg.PluginsDir, nil)
 			widgets, diagnostics := plugins.MCPWidgetSummariesWithDiagnostics(installed.Plugins, mcpCap)
 			pluginsCap.Widgets = append(pluginsCap.Widgets, widgets...)
 			for _, diagnostic := range diagnostics {

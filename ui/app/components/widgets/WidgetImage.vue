@@ -195,7 +195,12 @@ function imageFailed(event: Event) {
 }
 
 watch(
-    () => [props.resourceId, itemId.value, props.context.resourceIdentity, props.context.resourceLoader],
+    [
+        () => props.resourceId,
+        itemId,
+        () => props.context.resourceIdentity,
+        () => props.context.resourceLoader,
+    ],
     () => {
         reset();
 
