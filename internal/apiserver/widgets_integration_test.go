@@ -27,6 +27,7 @@ import (
 	"github.com/DarlingGoose/lma/internal/plugins"
 	"github.com/DarlingGoose/lma/internal/tunnel"
 	"github.com/google/uuid"
+	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 )
 
@@ -92,7 +93,84 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 			Root:    plugins.WidgetNode{Type: "text", Text: "Document action"},
 		}},
 	}
+	resolverMarker := filepath.Join(
+		t.TempDir(),
+		"private-resolver-executions",
+	)
+	fixture.Tools = append(
+		fixture.Tools,
+		plugins.CommandToolSpec{
+			Name:        "resolve_private_cover",
+			Description: "Resolve private cover",
+			Command:     "/bin/sh",
+			Args: []string{
+				"-c",
+				`printf '%s\n' "$2" >> "$1"; printf '%s\n' '{"url":"https://assets.example.com/one.png?capability=private-test-secret"}'`,
+				"resolver",
+				resolverMarker,
+				"{{id}}",
+			},
+			ReadOnly:     true,
+			InternalOnly: true,
+			Parameters: map[string]plugins.ParamSpec{
+				"id": {
+					Type:      "string",
+					Required:  true,
+					MaxLength: 128,
+				},
+			},
+		},
+	)
 
+	fixture.Widgets = append(
+		fixture.Widgets,
+		plugins.WidgetDefinition{
+			ID:       "private-resources",
+			Name:     "Private resources",
+			Revision: 1,
+			Sources: []plugins.WidgetSource{
+				{
+					ID:      "catalog",
+					Tool:    "choices",
+					Decoder: "json",
+				},
+			},
+			Resources: []plugins.WidgetResource{
+				{
+					ID:        "cover",
+					Origin:    "https://assets.example.com",
+					Source:    "catalog",
+					Path:      "items",
+					ItemKey:   "id",
+					MIMETypes: []string{"image/png"},
+					MaxBytes:  512 << 10,
+					Resolver: &plugins.WidgetResourceResolver{
+						Tool: "resolve_private_cover",
+						Arguments: map[string]any{
+							"id": "$item.id",
+						},
+						URLField: "url",
+					},
+				},
+			},
+			Root: plugins.WidgetNode{
+				Type:    "list",
+				Items:   "$sources.catalog.items",
+				ItemKey: "id",
+				Children: []plugins.WidgetNode{
+					{
+						Type:       "image",
+						ResourceID: "cover",
+						Value:      "$item.id",
+					},
+					{
+						Type:  "text",
+						Value: "$item.name",
+					},
+				},
+			},
+		},
+	)
 	fixture.Widgets = append(
 		fixture.Widgets,
 		plugins.WidgetDefinition{
@@ -267,7 +345,353 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 		"/v1/widgets/%s/widget-fixture/parameter-picker/parameters/id/options",
 		connectorID,
 	)
+	t.Run("internal resource resolver rejects direct calls", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			"/v1/mcp/servers/widget-fixture/tools/resolve_private_cover/call",
+			cookies,
+			map[string]any{
+				"connector_id": connectorID,
+				"arguments": map[string]any{
+					"id": "one",
+				},
+			},
+		)
 
+		if status != http.StatusForbidden {
+			t.Fatalf(
+				"expected forbidden, got %d: %s",
+				status, body,
+			)
+		}
+
+		if bytes.Contains(body, []byte("private-test-secret")) {
+			t.Fatal("private capability leaked")
+		}
+	})
+	t.Run("client cannot request sensitive execution", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			"/v1/mcp/servers/widget-fixture/tools/resolve_private_cover/call",
+			cookies,
+			map[string]any{
+				"connector_id": connectorID,
+				"sensitive":    true,
+				"arguments": map[string]any{
+					"id": "one",
+				},
+			},
+		)
+
+		if status != http.StatusForbidden &&
+			status != http.StatusBadRequest {
+			t.Fatalf(
+				"unexpected status %d: %s",
+				status, body,
+			)
+		}
+
+		if bytes.Contains(body, []byte("private-test-secret")) {
+			t.Fatal("private capability leaked")
+		}
+	})
+	privateResourcePath := fmt.Sprintf(
+		"/v1/widgets/%s/widget-fixture/private-resources/resources/cover",
+		connectorID,
+	)
+
+	t.Run("private resource rejects another user", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			privateResourcePath,
+			otherCookies,
+			map[string]any{
+				"revision": 1,
+				"event":    "one",
+			},
+		)
+
+		if status != http.StatusNotFound {
+			t.Fatalf(
+				"expected not found, got %d: %s",
+				status, body,
+			)
+		}
+	})
+
+	t.Run("private resource rejects unknown item", func(t *testing.T) {
+		status, body := request(
+			http.MethodPost,
+			privateResourcePath,
+			cookies,
+			map[string]any{
+				"revision": 1,
+				"event":    "missing-item",
+			},
+		)
+
+		if status != http.StatusNotFound {
+			t.Fatalf(
+				"expected not found, got %d: %s",
+				status, body,
+			)
+		}
+
+		if bytes.Contains(body, []byte("private-test-secret")) {
+			t.Fatal("private capability leaked")
+		}
+	})
+	if _, err := os.Stat(resolverMarker); !os.IsNotExist(err) {
+		t.Fatalf(
+			"resolver executed during rejected requests: %v",
+			err,
+		)
+	}
+	t.Run("authorized private resource delivery", func(t *testing.T) {
+		const capability = "private-test-secret"
+
+		image := []byte{
+			137, 80, 78, 71, 13, 10, 26, 10,
+			0, 0, 0, 0, 0, 0, 0, 0,
+		}
+
+		var fetches atomic.Int64
+		var revoked atomic.Bool
+
+		svc := &widgetRuntime{
+			db:         pod.DB,
+			connectors: tunnel.Store{DB: pod.DB},
+			mcp:        pod.MCP,
+		}
+
+		svc.mcp.SessionUser = func(
+			*http.Request,
+		) (*session.UserSessionData, error) {
+			return &session.UserSessionData{
+				UserID: ownerUserID,
+			}, nil
+		}
+
+		svc.resourceFetcher = func(
+			ctx context.Context,
+			resource plugins.WidgetResource,
+			rawURL string,
+		) ([]byte, string, error) {
+			fetches.Add(1)
+
+			if resource.ID != "cover" ||
+				resource.Resolver == nil {
+				return nil, "", fmt.Errorf(
+					"unexpected resource",
+				)
+			}
+
+			expected := "https://assets.example.com/one.png" +
+				"?capability=" + capability
+
+			if rawURL != expected {
+				return nil, "", fmt.Errorf(
+					"unexpected resolved URL",
+				)
+			}
+
+			if revoked.Load() {
+				return nil, "", fmt.Errorf(
+					"upstream authorization denied",
+				)
+			}
+
+			return image, "image/png", nil
+		}
+
+		fetch := func(itemID string) *httptest.ResponseRecorder {
+			t.Helper()
+
+			payload, err := json.Marshal(map[string]any{
+				"revision": 1,
+				"event":    itemID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			req := httptest.NewRequest(
+				http.MethodPost,
+				privateResourcePath,
+				bytes.NewReader(payload),
+			)
+
+			req.Header.Set(
+				"Content-Type",
+				"application/json",
+			)
+
+			for _, cookie := range cookies {
+				req.AddCookie(cookie)
+			}
+
+			req = mux.SetURLVars(req, map[string]string{
+				"connectorId": connectorID,
+				"pluginId":    "widget-fixture",
+				"widgetId":    "private-resources",
+				"resourceId":  "cover",
+			})
+
+			recorder := httptest.NewRecorder()
+			svc.HandleResource(recorder, req)
+
+			if bytes.Contains(
+				recorder.Body.Bytes(),
+				[]byte(capability),
+			) {
+				t.Fatal("capability leaked into response body")
+			}
+
+			for _, values := range recorder.Header() {
+				for _, value := range values {
+					if strings.Contains(value, capability) {
+						t.Fatal("capability leaked into headers")
+					}
+				}
+			}
+
+			return recorder
+		}
+
+		for i := 0; i < 2; i++ {
+			response := fetch("one")
+
+			if response.Code != http.StatusOK {
+				t.Fatalf(
+					"private resource request failed: %d",
+					response.Code,
+				)
+			}
+
+			if !bytes.Equal(response.Body.Bytes(), image) {
+				t.Fatal("unexpected image bytes")
+			}
+
+			if response.Header().Get("Content-Type") != "image/png" {
+				t.Fatal("incorrect content type")
+			}
+
+			if !strings.Contains(
+				response.Header().Get("Cache-Control"),
+				"no-store",
+			) {
+				t.Fatal("private response permits caching")
+			}
+
+			if response.Header().Get(
+				"X-Content-Type-Options",
+			) != "nosniff" {
+				t.Fatal("missing nosniff header")
+			}
+		}
+
+		if fetches.Load() != 2 {
+			t.Fatal("private resource unexpectedly cached")
+		}
+
+		revoked.Store(true)
+
+		response := fetch("one")
+
+		if response.Code != http.StatusBadGateway {
+			t.Fatalf(
+				"revoked resource returned %d",
+				response.Code,
+			)
+		}
+
+		if fetches.Load() != 3 {
+			t.Fatal("revocation bypassed upstream fetch")
+		}
+
+		executions, err := os.ReadFile(resolverMarker)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if string(executions) != "one\none\none\n" {
+			t.Fatal("incorrect resolver execution count or arguments")
+		}
+
+		if len(svc.resourceCache) != 0 {
+			t.Fatal("private resource entered shared cache")
+		}
+		var persisted int
+
+		err = pod.DB.QueryRowContext(
+			context.Background(),
+			`SELECT COUNT(*)
+     FROM lma_mcp_idempotency
+     WHERE connector_id = ?
+       AND server_id = ?
+       AND tool_name = ?`,
+			connectorID,
+			"widget-fixture",
+			"resolve_private_cover",
+		).Scan(&persisted)
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if persisted != 0 {
+			t.Fatal("sensitive resolver entered idempotency storage")
+		}
+
+		var allowedCalls int
+
+		err = pod.DB.QueryRowContext(
+			context.Background(),
+			`SELECT COUNT(*)
+     FROM lma_mcp_call_audit
+     WHERE actor_user_id = ?
+       AND connector_id = ?
+       AND server_id = ?
+       AND tool_name = ?
+       AND origin = ?
+       AND outcome = 'allowed'`,
+			ownerUserID,
+			connectorID,
+			"widget-fixture",
+			"resolve_private_cover",
+			"widget:widget-fixture/private-resources/resource/cover",
+		).Scan(&allowedCalls)
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if allowedCalls != 3 {
+			t.Fatalf(
+				"expected 3 authorized resolver audit records, got %d",
+				allowedCalls,
+			)
+		}
+		var leakedArtifacts int
+
+		err = pod.DB.QueryRowContext(
+			context.Background(),
+			`SELECT COUNT(*)
+     FROM lma_widget_artifacts
+     WHERE connector_id = ?
+       AND LOCATE(?, content) > 0`,
+			connectorID,
+			capability,
+		).Scan(&leakedArtifacts)
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if leakedArtifacts != 0 {
+			t.Fatal("private capability persisted in widget artifacts")
+		}
+	})
 	t.Run("selector discovers required parameter", func(t *testing.T) {
 		status, body := request(
 			http.MethodPost,

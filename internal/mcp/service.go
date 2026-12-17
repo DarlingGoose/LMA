@@ -137,6 +137,9 @@ func (s Service) buildServerView(ctx context.Context, srv RegisteredServer, now 
 	}
 	tools := make([]APIToolView, 0, len(srv.Tools))
 	for _, t := range srv.Tools {
+		if t.InternalOnly {
+			continue
+		}
 		allowed := true
 		reqConfirm := t.RequireConfirmation || t.DestructiveHint
 		var maxTimeoutMS, maxOut int
@@ -571,6 +574,11 @@ func (s Service) HandleListAudit(w http.ResponseWriter, r *http.Request) {
 // HandleCallTool serves POST /v1/mcp/servers/{serverId}/tools/{toolName}/call.
 func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 	startedAt := time.Now()
+	sensitive := isSensitiveCall(r.Context())
+
+	if sensitive {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
 	if reqID == "" {
 		reqID = uuid.NewString()
@@ -653,7 +661,27 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		writeResolvedError(w, err, reqID)
 		return
 	}
+	if sensitive &&
+		(!tool.ReadOnlyHint ||
+			tool.DestructiveHint ||
+			tool.RequireConfirmation) {
 
+		recordAudit(
+			srv.ConnectorID,
+			srv.OwnerScope,
+			"denied",
+			tunnel.ErrCodeForbidden,
+		)
+
+		writeErrReq(
+			w,
+			http.StatusForbidden,
+			tunnel.ErrCodeForbidden,
+			"sensitive execution requires a read-only tool",
+			reqID,
+		)
+		return
+	}
 	// Rate limit per user + connector + server + tool.
 	if s.RateLimiter != nil {
 		rlKey := principal.UserID + "|" + srv.ConnectorID + "|" + srv.ServerID + "|" + tool.Name
@@ -734,7 +762,14 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check Idempotency-Key BEFORE consuming approval or invoking the tool.
-	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	idemKey := ""
+
+	if !sensitive {
+		idemKey = strings.TrimSpace(
+			r.Header.Get("Idempotency-Key"),
+		)
+	}
+
 	argsHash := HashArguments(req.Arguments)
 	if idemKey != "" {
 		if len(idemKey) > 128 {
@@ -758,6 +793,23 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 
 	// Enforce confirmation for write/side-effectful tools.
 	requireConfirm := tool.RequireConfirmation || tool.DestructiveHint || (pol != nil && pol.RequireConfirmation) || (grant != nil && grant.RequireConfirmation)
+	if sensitive && requireConfirm {
+		recordAudit(
+			srv.ConnectorID,
+			srv.OwnerScope,
+			"denied",
+			tunnel.ErrCodeApprovalRequired,
+		)
+
+		writeErrReq(
+			w,
+			http.StatusForbidden,
+			tunnel.ErrCodeApprovalRequired,
+			"sensitive execution cannot consume approvals",
+			reqID,
+		)
+		return
+	}
 	if requireConfirm {
 		if strings.TrimSpace(req.ApprovalID) == "" {
 			recordAudit(srv.ConnectorID, srv.OwnerScope, "denied", tunnel.ErrCodeApprovalRequired)
@@ -791,6 +843,10 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	maxOutput := HardMaxOutputBytes
+
+	if sensitive {
+		maxOutput = min(maxOutput, 16<<10)
+	}
 	if pol != nil && pol.MaxOutputBytes > 0 && pol.MaxOutputBytes < maxOutput {
 		maxOutput = pol.MaxOutputBytes
 	}
@@ -901,19 +957,24 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 
 	callCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
-
 	wireBody, err := json.Marshal(CallRequest{
 		ServerID:           srv.ServerID,
 		ToolName:           tool.Name,
 		Arguments:          req.Arguments,
 		ExpectedSchemaHash: tool.SchemaHash,
 		Auth:               callAuth,
+		Sensitive:          isSensitiveCall(r.Context()),
 	})
 	if err != nil {
 		writeErrReq(w, http.StatusInternalServerError, tunnel.ErrCodeUpstreamError, "failed to encode MCP call", reqID)
 		return
 	}
+	requiredSensitiveVersion := 0
 
+	if isSensitiveCall(r.Context()) {
+		requiredSensitiveVersion =
+			tunnel.SensitiveExecutionVersion
+	}
 	var outBuf bytes.Buffer
 	err = s.Hub.RouteStream(
 		callCtx,
@@ -923,13 +984,14 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 			Action:      authz.MCPCall,
 			StreamType:  tunnel.StreamMCPCall,
 			Envelope: tunnel.StreamEnvelope{
-				RequestID:       reqID,
-				Service:         "mcp",
-				TargetID:        srv.ServerID + "/" + tool.Name,
-				Method:          "tools/call",
-				ContentType:     "application/json",
-				Deadline:        time.Now().UTC().Add(timeout),
-				MaxPayloadBytes: int64(maxOutput),
+				RequiredSensitiveExecutionVersion: requiredSensitiveVersion,
+				RequestID:                         reqID,
+				Service:                           "mcp",
+				TargetID:                          srv.ServerID + "/" + tool.Name,
+				Method:                            "tools/call",
+				ContentType:                       "application/json",
+				Deadline:                          time.Now().UTC().Add(timeout),
+				MaxPayloadBytes:                   int64(maxOutput),
 			},
 			Body: wireBody,
 		},
@@ -955,6 +1017,18 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		recordAudit(srv.ConnectorID, srv.OwnerScope, outcome, code)
+
+		if sensitive {
+			writeErrReq(
+				w,
+				http.StatusBadGateway,
+				tunnel.ErrCodeUpstreamError,
+				"sensitive tool execution failed",
+				reqID,
+			)
+			return
+		}
+
 		writeResolvedError(w, err, reqID)
 		return
 	}
@@ -965,7 +1039,36 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		writeErrReq(w, http.StatusBadGateway, tunnel.ErrCodeUpstreamError, "invalid response from MCP connector", reqID)
 		return
 	}
+	if sensitive {
+		if callResp.Truncated ||
+			callResp.Result.IsError ||
+			callResp.Result.StructuredContent == nil {
 
+			recordAudit(
+				srv.ConnectorID,
+				srv.OwnerScope,
+				"error",
+				tunnel.ErrCodeUpstreamError,
+			)
+
+			writeErrReq(
+				w,
+				http.StatusBadGateway,
+				tunnel.ErrCodeUpstreamError,
+				"invalid sensitive tool result",
+				reqID,
+			)
+			return
+		}
+
+		// Retain only structured output. Discard duplicate
+		// text content and original HTTP response bodies.
+		callResp.Result = CallToolResult{
+			StructuredContent: callResp.Result.StructuredContent,
+		}
+
+		callResp.RawResponse = ""
+	}
 	respObj := map[string]any{
 		"request_id":       reqID,
 		"server_id":        callResp.ServerID,
@@ -999,7 +1102,7 @@ func (s Service) HandleCallTool(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
-	if idemKey != "" {
+	if !sensitive && idemKey != "" {
 		_ = s.Store.SaveIdempotency(r.Context(), principal.UserID, srv.ConnectorID, srv.ServerID, tool.Name, idemKey, IdempotencyRecord{
 			ArgumentsHash: argsHash,
 			RequestID:     reqID,
@@ -1167,9 +1270,33 @@ func (s Service) resolveServerAndTool(
 		return RegisteredServer{}, RegisteredTool{}, err
 	}
 	for _, t := range srv.Tools {
-		if t.Name == toolName {
-			return srv, t, nil
+		if t.Name != toolName {
+			continue
 		}
+
+		if err := authorizeToolVisibility(
+			ctx, t.InternalOnly,
+		); err != nil {
+			return RegisteredServer{}, RegisteredTool{}, err
+		}
+		if isSensitiveCall(ctx) {
+			conn, err := s.Connectors.GetConnector(
+				ctx,
+				connectorID,
+			)
+
+			if err != nil ||
+				!conn.Capabilities.MCP.SupportsSensitiveExecution() {
+				return RegisteredServer{},
+					RegisteredTool{},
+					&tunnel.TunnelError{
+						Code: tunnel.ErrCodeForbidden,
+						Message: "connector does not support " +
+							"the required sensitive execution protocol",
+					}
+			}
+		}
+		return srv, t, nil
 	}
 	return RegisteredServer{}, RegisteredTool{}, &tunnel.TunnelError{
 		Code:    tunnel.ErrCodeToolUnavailable,

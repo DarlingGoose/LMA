@@ -1,6 +1,7 @@
 package apiserver
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/DarlingGoose/lma/internal/plugins"
@@ -126,5 +128,143 @@ func TestWidgetVideoRangeUsesPinnedApprovedOrigin(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusPartialContent || response.Header.Get("Content-Range") != "bytes 2-5/12" {
 		t.Fatalf("unexpected range response: %d %q", response.StatusCode, response.Header.Get("Content-Range"))
+	}
+}
+
+func TestWidgetPrivateResourceFetch(t *testing.T) {
+	const secret = "private-test-secret"
+
+	png := []byte{
+		137, 80, 78, 71, 13, 10, 26, 10,
+		0, 0, 0, 0, 0, 0, 0, 0,
+	}
+
+	var requests atomic.Int64
+	var redirected atomic.Int64
+	var revoked atomic.Bool
+
+	server := httptest.NewTLSServer(
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+
+			if r.URL.Path == "/redirected.png" {
+				redirected.Add(1)
+			}
+
+			if r.URL.Query().Get("capability") != secret {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+
+			if revoked.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+
+			if r.URL.Path == "/redirect.png" {
+				http.Redirect(
+					w, r,
+					"/redirected.png?capability="+secret,
+					http.StatusFound,
+				)
+				return
+			}
+
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png)
+		}),
+	)
+	defer server.Close()
+
+	resource := plugins.WidgetResource{
+		Origin:    "https://assets.example.com",
+		MIMETypes: []string{"image/png"},
+		MaxBytes:  512 << 10,
+		Resolver: &plugins.WidgetResourceResolver{
+			Tool:     "resolve_private_cover",
+			URLField: "url",
+		},
+	}
+
+	lookup := func(
+		context.Context, string,
+	) ([]net.IPAddr, error) {
+		return []net.IPAddr{
+			{IP: net.ParseIP("8.8.8.8")},
+		}, nil
+	}
+
+	dial := func(
+		ctx context.Context,
+		network, address string,
+	) (net.Conn, error) {
+		if address != "8.8.8.8:443" {
+			return nil, fmt.Errorf("unexpected destination")
+		}
+
+		return (&net.Dialer{}).DialContext(
+			ctx,
+			network,
+			server.Listener.Addr().String(),
+		)
+	}
+
+	tlsTest := &tls.Config{
+		InsecureSkipVerify: true, // Test fixture only.
+	}
+
+	fetch := func(path string) ([]byte, string, error) {
+		return fetchWidgetResource(
+			context.Background(),
+			resource,
+			resource.Origin+path+"?capability="+secret,
+			lookup,
+			dial,
+			tlsTest,
+		)
+	}
+
+	t.Run("authorized image", func(t *testing.T) {
+		data, mime, err := fetch("/one.png")
+
+		if err != nil || mime != "image/png" ||
+			!bytes.Equal(data, png) {
+			t.Fatal("authorized image fetch failed")
+		}
+	})
+
+	t.Run("same origin redirect forbidden", func(t *testing.T) {
+		_, _, err := fetch("/redirect.png")
+
+		if err == nil {
+			t.Fatal("private redirect accepted")
+		}
+
+		if redirected.Load() != 0 {
+			t.Fatal("redirect destination was contacted")
+		}
+
+		if strings.Contains(err.Error(), secret) {
+			t.Fatal("capability leaked through error")
+		}
+	})
+
+	t.Run("revoked capability rejected", func(t *testing.T) {
+		revoked.Store(true)
+		defer revoked.Store(false)
+
+		_, _, err := fetch("/one.png")
+
+		if err == nil {
+			t.Fatal("revoked capability accepted")
+		}
+
+		if strings.Contains(err.Error(), secret) {
+			t.Fatal("capability leaked through error")
+		}
+	})
+
+	if requests.Load() != 3 {
+		t.Fatalf("unexpected request count: %d", requests.Load())
 	}
 }

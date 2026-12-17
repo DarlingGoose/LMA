@@ -3472,7 +3472,7 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 				tools, _ = s.MCPStore.ListServerTools(ctx, srv.ConnectorID, srv.ServerID)
 			}
 			for _, t := range tools {
-				if t.Name != spec.ToolName {
+				if t.InternalOnly || t.Name != spec.ToolName {
 					continue
 				}
 				saved, err := s.MCPStore.GetToolPolicy(ctx, srv.ConnectorID, srv.ServerID, t.Name)
@@ -3578,6 +3578,9 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 // has the MCP server's default Allow behavior. Server and grant confirmations
 // remain mandatory regardless of the chat setting.
 func discoveredMCPPolicy(followSaved bool, saved *mcp.ToolPolicy, tool mcp.RegisteredTool, grantConfirm bool) (policy, reason string, alwaysConfirm, include bool) {
+	if tool.InternalOnly {
+		return "", "internal-only tool", false, false
+	}
 	if saved != nil && !saved.Allowed {
 		return "", "", false, false
 	}
@@ -3803,7 +3806,25 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 		}
 	}
 	spec.ConnectorID = targetConnID
+	if s.MCPStore.DB != nil {
+		liveTool, err := s.MCPStore.GetTool(
+			ctx,
+			spec.ConnectorID,
+			spec.ServerID,
+			spec.ToolName,
+		)
+		if err != nil {
+			return "", errors.New(
+				"could not verify current tool permissions",
+			)
+		}
 
+		if liveTool == nil || liveTool.InternalOnly {
+			return "", errors.New(
+				"tool is no longer available for chat execution",
+			)
+		}
+	}
 	var callAuth *mcp.CallAuth
 	if s.MCPStore.DB != nil {
 		if srv, err := s.MCPStore.GetServer(ctx, spec.ConnectorID, spec.ServerID); err == nil && srv != nil && srv.Auth != nil && srv.Auth.Type == "oauth2" {

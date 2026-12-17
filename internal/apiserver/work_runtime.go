@@ -538,6 +538,9 @@ func (w *workRuntime) registerMCP(ctx context.Context, run workflow.Run, registr
 			continue
 		}
 		for _, tool := range srv.Tools {
+			if tool.InternalOnly {
+				continue
+			}
 			requiresApproval := !tool.ReadOnlyHint || tool.DestructiveHint || tool.RequireConfirmation
 			pol, perr := ms.GetToolPolicy(ctx, srv.ConnectorID, srv.ServerID, tool.Name)
 			if perr != nil {
@@ -600,7 +603,12 @@ func (w *workRuntime) registerMCP(ctx context.Context, run workflow.Run, registr
 				}
 				valid := false
 				for _, live := range tools {
-					if live.Name == tool.Name && live.SchemaHash == tool.SchemaHash && live.ReadOnlyHint == tool.ReadOnlyHint && live.DestructiveHint == tool.DestructiveHint && live.RequireConfirmation == tool.RequireConfirmation {
+					if !live.InternalOnly &&
+						live.Name == tool.Name &&
+						live.SchemaHash == tool.SchemaHash &&
+						live.ReadOnlyHint == tool.ReadOnlyHint &&
+						live.DestructiveHint == tool.DestructiveHint &&
+						live.RequireConfirmation == tool.RequireConfirmation {
 						valid = true
 						break
 					}

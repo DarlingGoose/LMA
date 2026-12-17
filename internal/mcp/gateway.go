@@ -115,7 +115,7 @@ type gatewayRPCResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
 	Result  any             `json:"result,omitempty"`
-	Error   *jsonRPCError       `json:"error,omitempty"`
+	Error   *jsonRPCError   `json:"error,omitempty"`
 }
 
 func canonicalIDKey(raw json.RawMessage) string {

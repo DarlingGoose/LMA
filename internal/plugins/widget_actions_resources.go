@@ -95,11 +95,46 @@ func validateWidgetResource(resource WidgetResource, sources map[string]bool) er
 	if !sources[resource.Source] || !widgetResourcePath.MatchString(resource.Path) {
 		return errors.New("resource requires declared source and simple path")
 	}
-	if (resource.ItemKey == "") != (resource.URLField == "") {
-		return errors.New("item_key and url_field must be declared together")
-	}
-	if resource.ItemKey != "" && (!reWidgetField.MatchString(resource.ItemKey) || !reWidgetField.MatchString(resource.URLField)) {
-		return errors.New("invalid resource item fields")
+	if resource.Resolver != nil {
+		if resource.Kind == "connector_file" {
+			return errors.New(
+				"connector file resources cannot use a resolver",
+			)
+		}
+
+		if !reWidgetField.MatchString(resource.ItemKey) {
+			return errors.New(
+				"resource resolver requires a valid item_key",
+			)
+		}
+
+		if resource.URLField != "" {
+			return errors.New(
+				"resource cannot declare both url_field and resolver",
+			)
+		}
+
+		for _, mediaType := range resource.MIMETypes {
+			switch mediaType {
+			case "image/jpeg", "image/png", "image/webp", "image/gif":
+			default:
+				return errors.New(
+					"resource resolvers currently support images only",
+				)
+			}
+		}
+	} else {
+		if (resource.ItemKey == "") != (resource.URLField == "") {
+			return errors.New(
+				"item_key and url_field must be declared together",
+			)
+		}
+
+		if resource.ItemKey != "" &&
+			(!reWidgetField.MatchString(resource.ItemKey) ||
+				!reWidgetField.MatchString(resource.URLField)) {
+			return errors.New("invalid resource item fields")
+		}
 	}
 	if len(resource.MIMETypes) == 0 || len(resource.MIMETypes) > 6 {
 		return errors.New("resource requires 1–6 MIME types")

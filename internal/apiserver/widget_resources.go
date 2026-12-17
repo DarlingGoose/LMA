@@ -131,6 +131,32 @@ func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 		widgetError(w, http.StatusBadRequest, "resource URL is not approved")
 		return
 	}
+	if resource.Resolver != nil {
+		ctx, cancel := context.WithTimeout(
+			r.Context(),
+			20*time.Second,
+		)
+		defer cancel()
+
+		data, contentType, err := s.fetchResource(
+			ctx,
+			*resource,
+			rawURL,
+		)
+
+		if err != nil {
+			widgetError(
+				w,
+				http.StatusBadGateway,
+				"private resource fetch failed",
+			)
+			return
+		}
+
+		outcome = "allowed"
+		writeWidgetResource(w, contentType, data)
+		return
+	}
 	hash := sha256.Sum256([]byte(strings.Join([]string{session.UserID, connectorID, mux.Vars(r)["pluginId"], definition.ID, strconv.Itoa(definition.Revision), resource.ID, rawURL}, "\x00")))
 	cacheKey := hex.EncodeToString(hash[:])
 	s.mu.Lock()
@@ -145,7 +171,11 @@ func (s *widgetRuntime) HandleResource(w http.ResponseWriter, r *http.Request) {
 		writeWidgetResource(w, cached.mime, cached.data)
 		return
 	}
-	data, contentType, err := fetchWidgetResource(r.Context(), *resource, rawURL, nil, nil, nil)
+	data, contentType, err := s.fetchResource(
+		r.Context(),
+		*resource,
+		rawURL,
+	)
 	if err != nil {
 		widgetError(w, http.StatusBadGateway, "resource fetch failed")
 		return
@@ -347,19 +377,36 @@ func (s *widgetRuntime) resolveWidgetResourceURL(r *http.Request, req widgetRequ
 			return "", errors.New("resource rows unavailable")
 		}
 		matches := 0
+		var matchedItem map[string]any
+
 		for _, row := range rows {
 			object, ok := row.(map[string]any)
 			if !ok {
 				continue
 			}
-			if id, ok := object[resource.ItemKey]; ok && widgetResourceScalar(id) == key {
-				value = object[resource.URLField]
+
+			if id, ok := object[resource.ItemKey]; ok &&
+				widgetResourceScalar(id) == key {
+				matchedItem = object
 				matches++
 			}
 		}
+
 		if matches != 1 {
 			return "", errors.New("resource item unavailable")
 		}
+
+		if resource.Resolver != nil {
+			req.Item = matchedItem
+
+			return s.invokeWidgetResourceResolver(
+				r,
+				req,
+				resource,
+			)
+		}
+
+		value = matchedItem[resource.URLField]
 	} else if req.Event != nil {
 		return "", errors.New("unexpected item ID")
 	}
@@ -453,6 +500,11 @@ func openWidgetResource(ctx context.Context, resource plugins.WidgetResource, ra
 		return dial(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
 	}}
 	client := &http.Client{Transport: transport, CheckRedirect: func(next *http.Request, via []*http.Request) error {
+		if resource.Resolver != nil {
+			return errors.New(
+				"private resource redirects are forbidden",
+			)
+		}
 		if len(via) >= 3 {
 			return errors.New("resource redirect limit exceeded")
 		}
@@ -471,7 +523,19 @@ func openWidgetResource(ctx context.Context, resource plugins.WidgetResource, ra
 	response, err := client.Do(request)
 	if err != nil {
 		transport.CloseIdleConnections()
+		if resource.Resolver != nil {
+			return nil, nil, errors.New(
+				"private resource request failed",
+			)
+		}
+
 		return nil, nil, err
 	}
 	return response, transport.CloseIdleConnections, nil
 }
+
+type widgetResourceFetcher func(
+	context.Context,
+	plugins.WidgetResource,
+	string,
+) ([]byte, string, error)

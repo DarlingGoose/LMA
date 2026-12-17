@@ -405,6 +405,31 @@ func callHTTPPluginInternal(ctx context.Context, p Plugin, tool CommandToolSpec,
 		return mcp.CallResponse{}, fmt.Errorf("http plugin response exceeds %d bytes", MaxHTTPOutputBytes)
 	}
 	text := mcp.RedactSecrets(string(raw), secrets)
+	if tool.InternalOnly {
+		if len(text) > 16<<10 {
+			return mcp.CallResponse{},
+				fmt.Errorf("internal HTTP response exceeds limit")
+		}
+
+		var structured map[string]any
+
+		if err := json.Unmarshal(
+			[]byte(text),
+			&structured,
+		); err != nil || structured == nil {
+			return mcp.CallResponse{},
+				fmt.Errorf("internal HTTP response is not a JSON object")
+		}
+
+		return mcp.CallResponse{
+			ServerID:        p.ID,
+			ToolName:        tool.Name,
+			CatalogRevision: 1,
+			Result: mcp.CallToolResult{
+				StructuredContent: structured,
+			},
+		}, nil
+	}
 	rawResponse := ""
 	if tool.Response != nil {
 		rawResponse = text

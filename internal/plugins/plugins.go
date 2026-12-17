@@ -104,6 +104,7 @@ type CommandToolSpec struct {
 	Body                map[string]any       `yaml:"body,omitempty" json:"body,omitempty"`
 	Response            *HTTPResponseSpec    `yaml:"response,omitempty" json:"response,omitempty"`
 	Safeguards          *HTTPSafeguards      `yaml:"safeguards,omitempty" json:"safeguards,omitempty"`
+	InternalOnly        bool                 `yaml:"internal_only,omitempty" json:"internal_only,omitempty"`
 }
 
 type DependencySpec struct {
@@ -441,6 +442,7 @@ func (p Plugin) declaredMCPTools() []mcp.DeclaredTool {
 			ReadOnlyHint:        t.ReadOnly && !t.Dangerous,
 			DestructiveHint:     t.Dangerous,
 			RequireConfirmation: t.RequireConfirmation || t.Dangerous,
+			InternalOnly:        t.InternalOnly,
 		})
 	}
 	return out
@@ -890,6 +892,7 @@ func (r *CommandRunner) MCPSummaries() []tunnel.MCPServerSummary {
 				InputSchema:         toolInputSchema(t),
 				ReadOnlyHint:        t.ReadOnly && !t.Dangerous,
 				DestructiveHint:     t.Dangerous,
+				InternalOnly:        t.InternalOnly,
 				RequireConfirmation: t.RequireConfirmation || t.Dangerous || widgetConfirmations[t.Name] || (!t.ReadOnly && (p.Kind == "http" || widgetMutations[t.Name])),
 			})
 		}
@@ -988,6 +991,31 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 	}
 	if tool == nil {
 		return mcp.CallResponse{}, fmt.Errorf("unknown tool %q in plugin %q", toolName, serverID)
+	}
+	requireConfirmation := tool.RequireConfirmation || tool.Dangerous
+
+	for _, widget := range p.Widgets {
+		for _, action := range widget.Actions {
+			if action.Tool == tool.Name {
+				requireConfirmation = requireConfirmation ||
+					action.Confirm ||
+					!tool.ReadOnly
+			}
+		}
+	}
+
+	if p.Kind == "http" && !tool.ReadOnly {
+		requireConfirmation = true
+	}
+
+	if err := mcp.ValidateToolExecution(
+		tool.InternalOnly,
+		mcp.IsSensitiveCall(ctx),
+		tool.ReadOnly,
+		tool.Dangerous,
+		requireConfirmation,
+	); err != nil {
+		return mcp.CallResponse{}, err
 	}
 	effectiveAuth := auth
 	if p.Auth != nil && p.Auth.Type != "none" && p.Auth.Type != "local_ref" {
@@ -1118,6 +1146,10 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 		outText += "\n...(output truncated)"
 	}
 	if runErr != nil {
+		if tool.InternalOnly {
+			return mcp.CallResponse{},
+				errors.New("internal command execution failed")
+		}
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return mcp.CallResponse{}, fmt.Errorf("command timed out after %ds", timeoutSec)
 		}
@@ -1129,14 +1161,39 @@ func (r *CommandRunner) CallMCPWithAuth(ctx context.Context, serverID, toolName 
 	if outText == "" {
 		outText = "(command completed with no output)"
 	}
+	result := mcp.CallToolResult{
+		Content: []map[string]any{
+			{"type": "text", "text": outText},
+		},
+	}
+
+	if tool.InternalOnly {
+		if limited.truncated {
+			return mcp.CallResponse{},
+				errors.New("internal command output exceeded limit")
+		}
+
+		var structured map[string]any
+
+		if err := json.Unmarshal(
+			[]byte(outText),
+			&structured,
+		); err != nil || structured == nil {
+			return mcp.CallResponse{},
+				errors.New("internal command returned invalid structured output")
+		}
+
+		result = mcp.CallToolResult{
+			StructuredContent: structured,
+		}
+	}
+
 	return mcp.CallResponse{
 		ServerID:        p.ID,
 		ToolName:        tool.Name,
 		CatalogRevision: 1,
 		Truncated:       limited.truncated,
-		Result: mcp.CallToolResult{
-			Content: []map[string]any{{"type": "text", "text": outText}},
-		},
+		Result:          result,
 	}, nil
 }
 

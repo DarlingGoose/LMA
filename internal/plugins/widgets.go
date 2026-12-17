@@ -113,15 +113,22 @@ type WidgetAction struct {
 // WidgetResource resolves an untrusted URL only through a fresh authorized source.
 // Origin is an exact HTTPS origin; no browser-provided URL is accepted.
 type WidgetResource struct {
-	ID        string   `yaml:"id" json:"id"`
-	Kind      string   `yaml:"kind,omitempty" json:"kind,omitempty"`
-	Origin    string   `yaml:"origin" json:"origin"`
-	Source    string   `yaml:"source" json:"source"`
-	Path      string   `yaml:"path" json:"path"`
-	ItemKey   string   `yaml:"item_key,omitempty" json:"item_key,omitempty"`
-	URLField  string   `yaml:"url_field,omitempty" json:"url_field,omitempty"`
-	MIMETypes []string `yaml:"mime_types" json:"mime_types"`
-	MaxBytes  int      `yaml:"max_bytes,omitempty" json:"max_bytes,omitempty"`
+	ID        string                  `yaml:"id" json:"id"`
+	Kind      string                  `yaml:"kind,omitempty" json:"kind,omitempty"`
+	Origin    string                  `yaml:"origin" json:"origin"`
+	Source    string                  `yaml:"source" json:"source"`
+	Path      string                  `yaml:"path" json:"path"`
+	ItemKey   string                  `yaml:"item_key,omitempty" json:"item_key,omitempty"`
+	URLField  string                  `yaml:"url_field,omitempty" json:"url_field,omitempty"`
+	Resolver  *WidgetResourceResolver `yaml:"resolver,omitempty" json:"resolver,omitempty"`
+	MIMETypes []string                `yaml:"mime_types" json:"mime_types"`
+	MaxBytes  int                     `yaml:"max_bytes,omitempty" json:"max_bytes,omitempty"`
+}
+
+type WidgetResourceResolver struct {
+	Tool      string         `yaml:"tool" json:"tool"`
+	Arguments map[string]any `yaml:"arguments,omitempty" json:"arguments,omitempty"`
+	URLField  string         `yaml:"url_field" json:"url_field"`
 }
 
 // WidgetNode has a bounded component vocabulary and data bindings only.
@@ -267,6 +274,24 @@ func validatePluginWidgets(p Plugin) error {
 			}
 			if err := validateWidgetResource(resource, sources); err != nil {
 				return fmt.Errorf("widget %q resource %q: %w", w.ID, resource.ID, err)
+			}
+			if resource.Resolver != nil {
+				if internalSources[resource.Source] {
+					return fmt.Errorf(
+						"widget %q resource %q requires a normal collection source",
+						w.ID, resource.ID,
+					)
+				}
+
+				if err := validateWidgetResolverTool(
+					tools,
+					*resource.Resolver,
+				); err != nil {
+					return fmt.Errorf(
+						"widget %q resource %q: %w",
+						w.ID, resource.ID, err,
+					)
+				}
 			}
 		}
 		graph := map[string][]string{}
@@ -515,27 +540,45 @@ func collectWidgetHLSResources(node WidgetNode, resources map[string]bool) {
 	}
 }
 
-func validateWidgetTool(p Plugin, tools map[string]CommandToolSpec, name string, read bool) error {
+func validateWidgetTool(
+	p Plugin,
+	tools map[string]CommandToolSpec,
+	name string,
+	read bool,
+) error {
 	if !reToolName.MatchString(name) {
 		return fmt.Errorf("invalid tool reference %q", name)
 	}
-	if strings.EqualFold(p.Kind, "mcp") {
-		t, ok := tools[name]
-		if !ok {
-			return fmt.Errorf("MCP widget tool %q needs a declared tool contract", name)
-		}
-		if read && (!t.ReadOnly || t.Dangerous) {
-			return fmt.Errorf("MCP widget tool %q is not declared read-only", name)
-		}
-		return nil
-	}
+
 	t, ok := tools[name]
 	if !ok {
-		return fmt.Errorf("tool %q is not registered in plugin", name)
+		if strings.EqualFold(p.Kind, "mcp") {
+			return fmt.Errorf(
+				"MCP widget tool %q needs a declared tool contract",
+				name,
+			)
+		}
+
+		return fmt.Errorf(
+			"tool %q is not registered in plugin",
+			name,
+		)
 	}
+
+	if t.InternalOnly {
+		return fmt.Errorf(
+			"internal-only tool %q cannot be used as an ordinary widget tool",
+			name,
+		)
+	}
+
 	if read && (!t.ReadOnly || t.Dangerous) {
-		return fmt.Errorf("tool %q is not read-only", name)
+		return fmt.Errorf(
+			"tool %q is not declared read-only",
+			name,
+		)
 	}
+
 	return nil
 }
 

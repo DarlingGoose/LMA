@@ -35,6 +35,8 @@ const entries = computed(() => Object.entries(props.parameters ?? {}));
 
 const errors = computed(() => widgetParameterErrors(props.parameters, draft));
 
+const valid = computed(() => Object.keys(errors.value).length === 0);
+
 watch(
     () => [props.parameters, props.values],
     () => {
@@ -87,27 +89,21 @@ function updateValue(name: string, raw: string) {
 function submit() {
     submitted.value = true;
 
-    if (Object.keys(errors.value).length) return;
+    if (props.busy || !valid.value) return;
 
     emit("submit", { ...draft });
 }
 </script>
 
 <template>
-    <form class="min-w-0 space-y-4" novalidate @submit.prevent="submit">
-        <div class="flex flex-col items-center gap-2 py-3 text-center">
-            <div class="rounded-xl bg-elevated p-3">
-                <UIcon name="i-lucide-settings-2" class="size-6 text-muted" />
-            </div>
-
-            <h3 class="text-sm font-semibold text-highlighted">
-                Configure widget
-            </h3>
-
-            <p class="max-w-xs text-xs text-muted">
-                Provide the information needed to load this widget.
-            </p>
-        </div>
+    <form class="min-w-0 space-y-3" novalidate @submit.prevent="submit">
+        <p class="text-xs text-muted">
+            {{
+                entries.length === 1
+                    ? "Select or enter an option to get started."
+                    : "Configure the options below to get started."
+            }}
+        </p>
 
         <UFormField
             v-for="[name, spec] in entries"
@@ -196,9 +192,12 @@ function submit() {
         <UButton
             type="submit"
             block
+            size="sm"
             color="primary"
+            :variant="valid ? 'solid' : 'soft'"
             :loading="busy"
-            icon="i-lucide-arrow-right"
+            :disabled="busy || !valid"
+            trailing-icon="i-lucide-arrow-right"
         >
             Load widget
         </UButton>

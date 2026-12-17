@@ -614,6 +614,9 @@ func (h *Hub) RouteStream(
 	if !rec.IsRoutable(time.Now()) {
 		return &TunnelError{Code: ErrCodeConnectorOffline, Message: "connector is offline or unhealthy"}
 	}
+	if err := validateSensitiveRoute(rec, req); err != nil {
+		return err
+	}
 	if rec.OwnerPodID == h.cfg.PodID {
 		return h.executeLocal(ctx, rec, req, onHeader, onChunk)
 	}
@@ -627,6 +630,9 @@ func (h *Hub) executeLocal(
 	onHeader func(StreamEnvelope) error,
 	onChunk func([]byte) error,
 ) error {
+	if err := validateSensitiveRoute(rec, req); err != nil {
+		return err
+	}
 	h.mu.RLock()
 	ls := h.sessions[rec.ID]
 	h.mu.RUnlock()

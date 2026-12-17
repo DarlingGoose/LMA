@@ -93,12 +93,15 @@ func (s *widgetRuntime) HandleArtifact(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if source == nil {
+	if source == nil || source.Internal {
 		widgetError(w, http.StatusNotFound, "source not found")
 		return
 	}
 	tool, err := s.mcp.Store.GetTool(r.Context(), connectorID, vars["pluginId"], source.Tool)
-	if err != nil || tool == nil || !tool.ReadOnlyHint || tool.DestructiveHint {
+	if err != nil || tool == nil ||
+		tool.InternalOnly ||
+		!tool.ReadOnlyHint ||
+		tool.DestructiveHint {
 		widgetError(w, http.StatusNotFound, "artifact not found")
 		return
 	}

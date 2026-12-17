@@ -29,19 +29,20 @@ import (
 // owner-visible catalog. Execution is forwarded into the existing MCP HTTP
 // handlers so grants, approval consumption, rate limits and audit stay intact.
 type widgetRuntime struct {
-	db            *sql.DB
-	connectors    tunnel.Store
-	mcp           mcp.Service
-	files         *files.Service
-	sequence      atomic.Uint64
-	mu            sync.Mutex
-	groups        map[string]*widgetPollGroup
-	subs          map[string]*widgetSubscription
-	pollSlots     chan struct{}
-	provider      widgetSourceProvider
-	resourceCache map[string]widgetResourceCacheEntry
-	hlsKey        []byte
-	actionGuards  map[widgetActionGuardKey]widgetActionGuard
+	db              *sql.DB
+	connectors      tunnel.Store
+	mcp             mcp.Service
+	files           *files.Service
+	sequence        atomic.Uint64
+	mu              sync.Mutex
+	groups          map[string]*widgetPollGroup
+	subs            map[string]*widgetSubscription
+	pollSlots       chan struct{}
+	provider        widgetSourceProvider
+	resourceCache   map[string]widgetResourceCacheEntry
+	hlsKey          []byte
+	actionGuards    map[widgetActionGuardKey]widgetActionGuard
+	resourceFetcher widgetResourceFetcher
 }
 
 type widgetActionGuardKey struct{ pluginID, toolName string }
@@ -62,6 +63,25 @@ func widgetError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": mcp.SanitizeText(message, mcp.MaxErrorBytes)})
+}
+
+func (s *widgetRuntime) fetchResource(
+	ctx context.Context,
+	resource plugins.WidgetResource,
+	rawURL string,
+) ([]byte, string, error) {
+	if s.resourceFetcher != nil {
+		return s.resourceFetcher(ctx, resource, rawURL)
+	}
+
+	return fetchWidgetResource(
+		ctx,
+		resource,
+		rawURL,
+		nil,
+		nil,
+		nil,
+	)
 }
 
 func (s *widgetRuntime) resolve(r *http.Request, req widgetRequest) (plugins.WidgetDefinition, string, int, error) {
@@ -608,8 +628,15 @@ func (s *widgetRuntime) HandleSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	tool, err := s.mcp.Store.GetTool(r.Context(), connectorID, mux.Vars(r)["pluginId"], source.Tool)
-	if err != nil || tool == nil || !tool.ReadOnlyHint || tool.DestructiveHint {
-		widgetError(w, http.StatusForbidden, "source tool is not available as read-only")
+	if err != nil || tool == nil ||
+		tool.InternalOnly ||
+		!tool.ReadOnlyHint ||
+		tool.DestructiveHint {
+		widgetError(
+			w,
+			http.StatusForbidden,
+			"source tool is not available as read-only",
+		)
 		return
 	}
 	args, err := widgetArguments(source.Arguments, req)
@@ -668,7 +695,7 @@ func (s *widgetRuntime) HandleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(dataJSON) > widgetArtifactThreshold {
+	if !source.Internal && len(dataJSON) > widgetArtifactThreshold {
 		artifact, err := s.saveWidgetArtifact(
 			r, definition, *source, dataJSON,
 		)
