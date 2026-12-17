@@ -620,6 +620,9 @@ func (m *Manager) Call(ctx context.Context, req CallRequest) (CallResponse, erro
 		}
 	}
 
+	if req.Sensitive {
+		ctx = WithSensitiveCall(ctx)
+	}
 	res, err := client.CallToolWithAuth(ctx, tool.Name, req.Arguments, req.Auth)
 	if err != nil {
 		return CallResponse{}, err
