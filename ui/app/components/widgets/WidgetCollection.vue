@@ -136,7 +136,7 @@ const itemClass = computed(() => {
     switch (layout.value) {
         case "grid":
         case "carousel":
-            return "min-w-0 space-y-2 rounded-lg border border-default p-2";
+            return "widget-collection-card min-w-0 rounded-xl border border-default bg-default p-2.5 shadow-sm transition-colors hover:border-primary/40";
         default:
             return "border-b border-default p-2 last:border-b-0";
     }
@@ -185,6 +185,19 @@ function selectRow(item: unknown, index: number) {
         actionKey.length <= 128
     )
         emit("action", props.node.action_id, actionKey, item);
+}
+function returnToCollection() {
+    const key = selectedKey.value;
+    selectedKey.value = "";
+    nextTick(() => {
+        const index = visibleRows.value.findIndex(
+            (row) => keyOf(row.item, row.index) === key,
+        );
+        const row = index < 0 ? null : collection.value?.querySelector<HTMLButtonElement>(
+            `[data-row-index="${index}"]`,
+        );
+        (row ?? collection.value)?.focus();
+    });
 }
 function moveRow(event: KeyboardEvent, index: number) {
     let next = index;
@@ -250,6 +263,7 @@ function previousPage() {
 <template>
     <section
         ref="collection"
+        tabindex="-1"
         class="min-w-0 space-y-2"
         :aria-label="
             node.label ||
@@ -500,7 +514,17 @@ function previousPage() {
             class="rounded border border-default bg-elevated p-3"
             :aria-label="`${node.label || 'Item'} details`"
         >
-            <h3 class="mb-2 font-medium">Details</h3>
+            <div class="mb-2 flex items-center gap-2">
+                <button
+                    type="button"
+                    class="rounded border border-default px-2 py-1 text-xs focus-visible:outline-2 focus-visible:outline-primary"
+                    :aria-label="`Back to ${node.label || 'items'}`"
+                    @click="returnToCollection"
+                >
+                    Back to {{ node.label || "items" }}
+                </button>
+                <h3 class="font-medium">Details</h3>
+            </div>
             <RenderedWidgetNode
                 :node="node.detail"
                 :context="{ ...context, item: selectedItem }"
@@ -520,7 +544,28 @@ function previousPage() {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 140px), 1fr));
     gap: 0.75rem;
-    align-items: start;
+    align-items: stretch;
+}
+
+.widget-collection-card {
+    display: flex;
+    height: 100%;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.widget-collection-card :deep(.widget-media-title) {
+    min-height: 2.5em;
+    line-height: 1.25;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+}
+
+.widget-collection-card :deep(.widget-media-title > span:last-child) {
+    font-size: 0.875rem;
 }
 
 .widget-collection-carousel {

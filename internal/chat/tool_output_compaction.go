@@ -18,6 +18,11 @@ type toolResultOrigin struct {
 	OutputSchema json.RawMessage
 }
 
+const (
+	defaultToolOutputWindowTokens = 4096
+	minInlineToolResultTokens     = 32
+)
+
 func toolResultOriginForCall(spec allowedToolSpec, args map[string]any) toolResultOrigin {
 	connectorID := spec.ConnectorID
 	if len(spec.DeviceTargets) > 0 {
@@ -41,15 +46,13 @@ func toolResultOriginForCall(spec allowedToolSpec, args map[string]any) toolResu
 // it does not interpret output as evidence of task completion.
 func compactToolOutput(ctx context.Context, backend datastore.Backend, projectID, convID, callID, toolName, status, executionError, raw string, window int, origins ...toolResultOrigin) (string, string, error) {
 	if window <= 0 {
-		window = 4096
+		window = defaultToolOutputWindowTokens
 	}
 	threshold := window / 4
-	if threshold < 32 {
-		threshold = 32
+	if threshold < minInlineToolResultTokens {
+		threshold = minInlineToolResultTokens
 	}
-	if threshold > 1024 {
-		threshold = 1024
-	}
+	// The caller bounds window by the selected inline tool budget.
 	counter := compaction.ConservativeCounter{}
 	// Projected HTTP results carry raw_response for authorized retrieval. Keep
 	// that raw payload out of the model request even when it happens to be small.

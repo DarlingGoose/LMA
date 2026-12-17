@@ -38,7 +38,7 @@ const errors = computed(() => widgetParameterErrors(props.parameters, draft));
 const valid = computed(() => Object.keys(errors.value).length === 0);
 
 watch(
-    () => [props.parameters, props.values],
+    () => JSON.stringify([props.parameters ?? {}, props.values ?? {}]),
     () => {
         for (const key of Object.keys(draft)) {
             delete draft[key];
@@ -52,7 +52,7 @@ watch(
 
         submitted.value = false;
     },
-    { immediate: true, deep: true },
+    { immediate: true },
 );
 
 function fieldLabel(name: string): string {

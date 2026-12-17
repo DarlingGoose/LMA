@@ -606,7 +606,7 @@ async function configureWidget(values: Record<string, unknown>) {
         if (["polling", "event", "stream"].includes(source.refresh || "")) {
             startPolling(source);
         } else {
-            void refreshSource(source);
+            void refreshSource(source, false, true);
         }
     }
 }
@@ -650,11 +650,11 @@ function acceptEnvelope(source: WidgetSource, envelope: WidgetEnvelope) {
         }
     }
 }
-async function refreshSource(source: WidgetSource, replace = false) {
+async function refreshSource(source: WidgetSource, replace = false, explicit = false) {
     if (!canExecuteSources.value) return;
     if (
         !active ||
-        !visible.value ||
+        (!visible.value && !explicit) ||
         document.hidden ||
         props.snapshot ||
         props.mode === "snapshot"
@@ -1177,7 +1177,8 @@ onMounted(() => {
                     props.mode !== "snapshot"
                 )
                     startPolling(source);
-                else void refreshSource(source);
+                else if (sourceStatus[source.id] === undefined)
+                    void refreshSource(source);
             }
         else if (!visible.value && wasVisible) stopPolling();
     });
@@ -1241,6 +1242,16 @@ onUnmounted(() => {
                 />
 
                 <template v-else>
+                    <UButton
+                        v-if="configuredParameters && !instanceId && !snapshot && mode !== 'snapshot'"
+                        size="xs"
+                        color="neutral"
+                        variant="ghost"
+                        class="mb-2"
+                        @click="configuredParameters = null"
+                    >
+                        Back to selection
+                    </UButton>
                     <WidgetsWidgetStatus
                         :state="lifecycle.state"
                         :failed-count="lifecycle.failedSources.length"

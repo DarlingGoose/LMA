@@ -100,3 +100,32 @@ func TestWidgetInstanceToolsAreCompactAndDelegated(t *testing.T) {
 		t.Fatalf("instance tool dispatch: %s %v %v", out, block, err)
 	}
 }
+
+func TestMediaWidgetDiscoveryUsesAdvertisedPresentation(t *testing.T) {
+	candidates := []widgetCandidate{
+		{ConnectorID: "device", PluginID: "darlinggoose-library", Definition: plugins.WidgetDefinition{ID: "recent-books", Name: "Recently read books", Revision: 2, Root: plugins.WidgetNode{Type: "list", Children: []plugins.WidgetNode{{Type: "image"}}}}},
+		{ConnectorID: "device", PluginID: "darlinggoose-library", Definition: plugins.WidgetDefinition{ID: "video", Name: "Video details", Revision: 3, Parameters: map[string]plugins.ParamSpec{"id": {Type: "string", Required: true}}, Root: plugins.WidgetNode{Type: "column", Children: []plugins.WidgetNode{{Type: "video"}}}}},
+		{ConnectorID: "device", PluginID: "cider", Definition: plugins.WidgetDefinition{ID: "player", Name: "Cider player", Revision: 2, Root: plugins.WidgetNode{Type: "column", Children: []plugins.WidgetNode{{Type: "button", Label: "Play"}}}}},
+	}
+	svc := &Service{}
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	for _, check := range []struct{ query, widgetID string }{{"book cover", "recent-books"}, {"video playback", "video"}, {"cider", "player"}} {
+		out, _, err := svc.runWidgetToolWithCandidates(context.Background(), req, candidates, "search_widgets", map[string]any{"query": check.query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found struct {
+			Items []struct {
+				Ref          string   `json:"widget_ref"`
+				PluginID     string   `json:"plugin_id"`
+				Capabilities []string `json:"capabilities"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(out), &found); err != nil || len(found.Items) != 1 || !strings.Contains(found.Items[0].Ref, "/"+check.widgetID+"@") || found.Items[0].PluginID == "" {
+			t.Fatalf("query %q: %s (%v)", check.query, out, err)
+		}
+	}
+	if _, _, err := svc.runWidgetToolWithCandidates(context.Background(), req, candidates, "show_widget", map[string]any{"widget_ref": candidates[1].ref(), "parameters": map[string]any{"id": "video-123"}}); err != nil {
+		t.Fatalf("show authorized video: %v", err)
+	}
+}

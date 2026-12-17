@@ -18,6 +18,7 @@ export interface WidgetNode {
   slot?: string;
   events?: Record<string, string>;
   label?: string;
+  icon?: string;
   text?: string;
   value?: string;
   items?: string;

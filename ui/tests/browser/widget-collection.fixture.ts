@@ -10,10 +10,15 @@ const games = [
   { id: "g1", title: "Chess", players: 2 },
   { id: "g2", title: "Go", players: 2 },
 ];
+const media = Array.from({ length: 6 }, (_, index) => ({
+  id: `m${index}`,
+  title: index === 1 ? "A much longer video title that wraps across several lines in a narrow card" : `Video ${index}`,
+}));
 const context = reactive({
   sources: {
     books,
     games,
+    media,
     pages: { items: [{ id: "p1", title: "Page one" }], next_cursor: "second" },
   },
   params: {},
@@ -63,12 +68,12 @@ const root = {
       type: "list",
       variant: "grid",
       label: "Book grid",
-      items: "$sources.books",
+      items: "$sources.media",
       item_key: "id",
       caption_field: "title",
       page_size: 6,
       selectable: true,
-      children: [{ type: "text", value: "$item.title" }],
+      children: [{ type: "text", value: "$item.title", variant: "title" }],
     },
     {
       type: "list",
@@ -136,6 +141,14 @@ setTimeout(async () => {
   const selected =
     first.getAttribute("aria-pressed") === "true" &&
     book.textContent?.includes("Author");
+  book.querySelector<HTMLButtonElement>('[aria-label="Back to Books"]')!.click();
+  await nextTick();
+  const backToBooks =
+    book.querySelector('[aria-label="Books details"]') === null &&
+    first.getAttribute("aria-pressed") === "false" &&
+    document.activeElement === first;
+  first.click();
+  await nextTick();
   const filter = book.querySelector<HTMLInputElement>('input[type="search"]')!;
   filter.value = "Book 0";
   filter.dispatchEvent(new Event("input", { bubbles: true }));
@@ -220,6 +233,10 @@ setTimeout(async () => {
   const gridLayout =
     getComputedStyle(gridList).display === "grid" &&
     gridList.querySelectorAll("li").length === 6;
+  const gridCards = [...gridList.querySelectorAll<HTMLElement>("li")];
+  const equalCardHeights = gridCards.length === 6 &&
+    Math.abs(gridCards[0]!.getBoundingClientRect().height - gridCards[1]!.getBoundingClientRect().height) < 1 &&
+    getComputedStyle(gridCards[1]!.querySelector<HTMLElement>(".widget-media-title")!).overflow === "hidden";
 
   const carouselLayout =
     getComputedStyle(carouselList).gridAutoFlow === "column" &&
@@ -278,6 +295,7 @@ setTimeout(async () => {
   document.body.dataset.collectionResult =
     keyboard &&
     selected &&
+    backToBooks &&
     stable &&
     paging &&
     table &&
@@ -290,6 +308,7 @@ setTimeout(async () => {
     cursorPrevious &&
     responsive &&
     gridLayout &&
+    equalCardHeights &&
     carouselLayout &&
     containerResponsive &&
     carouselOverflow &&

@@ -65,6 +65,32 @@ func TestToolBudgetConfigLayersAndCaps(t *testing.T) {
 	}
 }
 
+func TestConfiguredToolCeilingsApplyToTurn(t *testing.T) {
+	svc := &Service{ToolBudgetCaps: ToolExecutionLimits{MaxRounds: 9, MaxCalls: 20, MaxParallelCalls: 2, MaxInlineTokens: 2048, MaxTransportBytes: 1048576}}
+	limits := resolveToolLimitsWithCaps(65536, svc.effectiveToolBudgetCaps(), &ToolBudgetConfig{Mode: "extended"})
+	if limits.MaxRounds != 9 || limits.MaxCalls != 20 || limits.MaxParallelCalls != 2 || limits.MaxInlineTokens != 2048 || limits.MaxTransportBytes != 1048576 {
+		t.Fatalf("configured ceilings not enforced: %+v", limits)
+	}
+}
+
+func TestMemoryRecallLimitOverridesContextDefault(t *testing.T) {
+	svc := &Service{}
+	if got := svc.memoryRecallLimitForContext(4096, nil); got != SmallContextMemoryRecallLimit {
+		t.Fatalf("small context recall: %d", got)
+	}
+	if got := svc.memoryRecallLimitForContext(65536, nil); got != DefaultMemoryRecallLimit {
+		t.Fatalf("large context recall: %d", got)
+	}
+	svc.MemoryRecallLimit = 9
+	if got := svc.memoryRecallLimitForContext(4096, nil); got != 9 {
+		t.Fatalf("server recall override: %d", got)
+	}
+	requested := 12
+	if got := svc.memoryRecallLimitForContext(4096, &requested); got != 12 {
+		t.Fatalf("turn recall override: %d", got)
+	}
+}
+
 func TestConcurrentToolReservationsStayWithinCallLimit(t *testing.T) {
 	l := newToolExecutionLedger(ToolLimitsForContext(4096))
 	var wg sync.WaitGroup

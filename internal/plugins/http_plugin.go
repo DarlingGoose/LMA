@@ -336,6 +336,11 @@ func callHTTPPluginInternal(ctx context.Context, p Plugin, tool CommandToolSpec,
 	}
 	secrets := []string{}
 	for name, raw := range p.Headers {
+		// A bodyless request must not advertise JSON. Fastify rejects an empty
+		// POST with Content-Type: application/json before it reaches the handler.
+		if tool.Body == nil && strings.EqualFold(name, "Content-Type") {
+			continue
+		}
 		var missing string
 		value := envPlaceholder.ReplaceAllStringFunc(raw, func(token string) string {
 			key := token[2 : len(token)-1]

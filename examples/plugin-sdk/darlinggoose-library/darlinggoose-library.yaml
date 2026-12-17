@@ -67,7 +67,7 @@ widgets:
   - id: video
     name: Video details
     description: Show a video and its library watch link.
-    revision: 1
+    revision: 2
     parameters:
       id: {type: string, required: true, max_length: 128}
     sources:
@@ -81,9 +81,9 @@ widgets:
       children:
         - {type: text, value: "$sources.details.name"}
         - {type: text, label: Description, value: "$sources.details.description"}
-        - {type: statistic, label: Length in seconds, value: "$sources.details.length"}
-        - {type: statistic, label: Views, value: "$sources.details.views"}
-        - {type: text, label: Watch URL, value: "$sources.details.watch_url"}
+        - {type: badge, icon: i-lucide-clock, value: "$sources.details.duration_seconds", format: duration}
+        - {type: badge, icon: i-lucide-eye, label: Views, value: "$sources.details.views", format: number}
+        - {type: link, icon: i-lucide-play, label: Open in Library, value: "$sources.details.watch_url"}
   - id: job
     name: Import job status
     description: Show the current status of one of your import jobs.

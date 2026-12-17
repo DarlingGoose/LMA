@@ -34,6 +34,39 @@ func (c widgetCandidate) ref() string {
 	return fmt.Sprintf("%s/%s/%s@%d", c.ConnectorID, c.PluginID, c.Definition.ID, c.Definition.Revision)
 }
 
+func widgetPresentationCapabilities(node plugins.WidgetNode) []string {
+	seen := map[string]bool{}
+	var walk func(plugins.WidgetNode)
+	walk = func(current plugins.WidgetNode) {
+		switch current.Type {
+		case "image", "gallery":
+			seen["images"] = true
+		case "video":
+			seen["video playback"] = true
+		case "list", "table":
+			seen["collection"] = true
+		}
+		for _, child := range current.Children {
+			walk(child)
+		}
+		if current.Detail != nil {
+			walk(*current.Detail)
+		}
+		for _, slot := range current.Slots {
+			for _, child := range slot {
+				walk(child)
+			}
+		}
+	}
+	walk(node)
+	out := make([]string, 0, len(seen))
+	for capability := range seen {
+		out = append(out, capability)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func registerWidgetTools(defs []map[string]any, byName map[string]allowedToolSpec, denied map[string]bool) ([]map[string]any, map[string]allowedToolSpec) {
 	if byName == nil {
 		byName = make(map[string]allowedToolSpec)
@@ -43,7 +76,7 @@ func registerWidgetTools(defs []map[string]any, byName map[string]allowedToolSpe
 		properties       map[string]any
 		required         []string
 	}{
-		{ToolSearchWidgets, "search_widgets", "Search authorized installed widgets by name or capability. Returns compact widget references. Call before show_widget.", map[string]any{"query": map[string]any{"type": "string"}, "offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, nil},
+		{ToolSearchWidgets, "search_widgets", "Find widgets advertised by connected plugins, including image collections, video playback, and player controls. Search by plugin, widget name, or capability; call before show_widget.", map[string]any{"query": map[string]any{"type": "string"}, "offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, nil},
 		{ToolShowWidget, "show_widget", "Display one previously found widget in chat. Use the exact widget_ref returned by search_widgets. This does not inspect live data unless mode is snapshot.", map[string]any{"widget_ref": map[string]any{"type": "string"}, "mode": map[string]any{"type": "string", "enum": []string{"live", "snapshot"}}, "parameters": map[string]any{"type": "object"}}, []string{"widget_ref"}},
 		{ToolListInstances, "list_instances", "Find displayed widget instances. Returns IDs and versions; use use_instance to inspect or interact.", map[string]any{"offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, nil},
 		{ToolUseInstance, "use_instance", "Inspect, read, change state, invoke a permitted action, refresh, or navigate a displayed widget. Mutations require the current state_version and a new UUID idempotency_key. Restricted actions need a human.", map[string]any{"instance_id": map[string]any{"type": "string"}, "operation": map[string]any{"type": "string", "enum": []string{"inspect", "read", "state", "invoke", "refresh", "navigate"}}, "source_id": map[string]any{"type": "string"}, "action_id": map[string]any{"type": "string"}, "state": map[string]any{"type": "object"}, "event": map[string]any{}, "expected_version": map[string]any{"type": "integer"}, "idempotency_key": map[string]any{"type": "string"}}, []string{"instance_id", "operation"}},
@@ -134,20 +167,33 @@ func (s *Service) runWidgetToolWithCandidates(ctx context.Context, request *http
 		matched := make([]widgetCandidate, 0)
 		for _, c := range candidates {
 			text := c.Definition.Name + " " + c.Definition.Description + " " + c.PluginID
+			for _, capability := range widgetPresentationCapabilities(c.Definition.Root) {
+				text += " " + capability
+				if capability == "images" {
+					text += " cover thumbnail preview"
+				}
+			}
 			for _, source := range c.Definition.Sources {
 				text += " " + source.Tool
 			}
 			for _, action := range c.Definition.Actions {
 				text += " " + action.Tool
 			}
-			if query == "" || strings.Contains(strings.ToLower(text), query) {
+			match := true
+			for _, word := range strings.Fields(query) {
+				if !strings.Contains(strings.ToLower(text), word) {
+					match = false
+					break
+				}
+			}
+			if match {
 				matched = append(matched, c)
 			}
 		}
 		items := make([]map[string]any, 0, limit)
 		for i := offset; i < len(matched) && len(items) < limit; i++ {
 			c := matched[i]
-			items = append(items, map[string]any{"widget_ref": c.ref(), "name": c.Definition.Name, "description": c.Definition.Description, "device": c.DeviceName, "parameters": c.Definition.Parameters})
+			items = append(items, map[string]any{"widget_ref": c.ref(), "plugin_id": c.PluginID, "name": c.Definition.Name, "description": c.Definition.Description, "device": c.DeviceName, "capabilities": widgetPresentationCapabilities(c.Definition.Root), "parameters": c.Definition.Parameters})
 		}
 		encoded, _ := json.Marshal(map[string]any{"items": items, "total": len(matched), "next_offset": offset + len(items)})
 		return string(encoded), nil, nil

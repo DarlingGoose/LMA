@@ -696,7 +696,15 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 			return session.GetSessionFromCookieWithKeyRing(r, keys)
 		},
 	}
+	chatBudgets, err := readChatBudgetEnvironment()
+	if err != nil {
+		return nil, err
+	}
 	chatSvc := &chat.Service{
+		ContextBudgetChars:   chatBudgets.contextBudgetChars,
+		KeepRecentMessages:   chatBudgets.keepRecentMessages,
+		MemoryRecallLimit:    chatBudgets.memoryRecallLimit,
+		ToolBudgetCaps:       chatBudgets.toolCaps,
 		VerifierMCPReadTools: chat.ParseVerifierMCPReadTools(os.Getenv("LMA_VERIFIER_MCP_READ_TOOLS")),
 		DataStore:            dataSvc,
 		Workspaces:           workspaceSvc.Store,

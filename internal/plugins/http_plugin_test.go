@@ -435,3 +435,49 @@ tools:
 		t.Fatalf("pause changed volume: err=%v sets=%d pauses=%d", err, sets, pauses)
 	}
 }
+
+func TestHTTPPluginBodylessPOSTOmitsGlobalContentType(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/playback/play" {
+			if r.Header.Get("Content-Type") != "" || r.ContentLength > 0 {
+				http.Error(w, "empty JSON body", http.StatusBadRequest)
+				return
+			}
+		} else if r.URL.Path == "/playback/volume" {
+			if r.Header.Get("Content-Type") != "application/json" {
+				http.Error(w, "missing JSON content type", http.StatusBadRequest)
+				return
+			}
+		} else {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+	p, err := ParseYAML(fmt.Sprintf(`version: 1
+id: cider
+kind: http
+enabled: true
+base_url: %s
+headers:
+  Content-Type: application/json
+tools:
+  - name: play
+    method: POST
+    path: /playback/play
+  - name: volume
+    method: POST
+    path: /playback/volume
+    body: {volume: 0.15}
+`, server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range p.Tools {
+		if _, err := callHTTPPlugin(context.Background(), p, tool, nil); err != nil {
+			t.Fatalf("%s: %v", tool.Name, err)
+		}
+	}
+}

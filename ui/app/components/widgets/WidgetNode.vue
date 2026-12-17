@@ -43,6 +43,15 @@ const display = computed(() =>
         ? formatWidgetValue(value.value, props.node.format, props.node.unit)
         : props.node.text || "Unavailable",
 );
+const linkUrl = computed(() => {
+    if (props.node.type !== "link" || typeof value.value !== "string") return "";
+    try {
+        const url = new URL(value.value);
+        return url.protocol === "https:" ? url.href : "";
+    } catch {
+        return "";
+    }
+});
 const items = computed(() =>
     widgetRows(
         resolveWidgetPath(props.node.items, props.context),
@@ -207,6 +216,7 @@ function moveTab(event: KeyboardEvent) {
         v-if="visible && depth <= 8"
         class="min-w-0"
         :class="[
+            node.type === 'text' && node.variant === 'title' ? 'widget-media-title' : '',
             node.type === 'row' ? 'flex flex-wrap items-center gap-3' : '',
             node.type === 'column' ||
             node.type === 'card' ||
@@ -288,6 +298,21 @@ function moveTab(event: KeyboardEvent) {
                 @input="(id, payload) => emit('input', id, payload)"
             />
         </template>
+        <template v-else-if="node.type === 'icon'">
+            <span class="inline-flex items-center gap-1.5 text-sm text-muted" :aria-label="node.label || undefined">
+                <UIcon :name="node.icon || 'i-lucide-circle-help'" class="size-4 shrink-0" aria-hidden="true" />
+                <span v-if="node.label">{{ node.label }}</span>
+            </span>
+        </template>
+        <template v-else-if="node.type === 'link'">
+            <a v-if="linkUrl" :href="linkUrl" target="_blank" rel="noopener noreferrer"
+                class="inline-flex w-fit items-center gap-1.5 rounded-md px-2 py-1 text-sm font-medium text-primary hover:bg-elevated focus-visible:outline-2 focus-visible:outline-primary">
+                <UIcon v-if="node.icon" :name="node.icon" class="size-4 shrink-0" aria-hidden="true" />
+                {{ node.label || 'Open link' }}
+                <UIcon name="i-lucide-external-link" class="size-3.5 shrink-0" aria-hidden="true" />
+            </a>
+            <span v-else class="text-xs text-muted">{{ node.label || 'Link' }} unavailable</span>
+        </template>
         <template
             v-else-if="
                 node.type === 'text' ||
@@ -295,9 +320,9 @@ function moveTab(event: KeyboardEvent) {
                 node.type === 'statistic'
             "
         >
-            <span v-if="node.label" class="block text-xs text-muted">{{
-                node.label
-            }}</span>
+            <span v-if="node.label" class="inline-flex items-center gap-1 text-xs text-muted">
+                <UIcon v-if="node.icon" :name="node.icon" class="size-3.5 shrink-0" aria-hidden="true" />{{ node.label }}
+            </span>
             <span
                 :class="[
                     node.type === 'statistic'
@@ -311,7 +336,7 @@ function moveTab(event: KeyboardEvent) {
                         ? 'text-muted'
                         : 'text-highlighted',
                 ]"
-                >{{ display }}</span
+                ><UIcon v-if="node.icon && !node.label" :name="node.icon" class="mr-1 inline-block size-4 align-[-0.1em]" aria-hidden="true" />{{ display }}</span
             >
         </template>
         <template v-else-if="node.type === 'markdown'">
@@ -508,7 +533,7 @@ function moveTab(event: KeyboardEvent) {
             :disabled="busy"
             @click="emitAction(node.action_id)"
         >
-            {{ node.label || "Run" }}
+            <UIcon v-if="node.icon" :name="node.icon" class="mr-1 inline-block size-4 align-[-0.1em]" aria-hidden="true" />{{ node.label || "Run" }}
         </button>
         <label
             v-else-if="node.type === 'select'"
