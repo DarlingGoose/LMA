@@ -37,7 +37,7 @@ func registerSandboxExecTools(
 		"type": "function",
 		"function": map[string]any{
 			"name":        ToolSandboxRunGo,
-			"description": "Run Go code or commands (e.g. `go run`, `go test`, `go mod vendor`) inside an ephemeral hardened Docker container. Chat-attached files are automatically staged into /inputs and /scratch; you can also discover any previously uploaded or existing sandboxed files via `lma_files__list` and request attaching them via `input_files`. Requires per-run user approval.",
+			"description": "Run Go code or commands (e.g. `go run`, `go test`, `go mod vendor`) inside an ephemeral hardened Docker container. Use existing files via `input_files` and `command` when available; inline `code` is for temporary experiments and is not saved. To change a persistent file, read and update its existing path with `lma_files__write`. Chat-attached files are automatically staged into /inputs and /scratch. Requires per-run user approval.",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -61,7 +61,7 @@ func registerSandboxExecTools(
 		"type": "function",
 		"function": map[string]any{
 			"name":        ToolSandboxRunPython,
-			"description": "Run Python code via `uv` inside an ephemeral hardened Docker container. Chat-attached files are automatically staged into /inputs and /scratch; you can also discover any previously uploaded or existing sandboxed files via `lma_files__list` and request attaching them via `input_files`. For plots/charts (e.g. matplotlib), save to a file in /scratch like `plt.savefig('chart.png')` instead of `plt.show()` — newly generated images/files are automatically exported to sandboxed storage and returned so you can embed them in Markdown as `![caption](path)`. Requires per-run user approval.",
+			"description": "Run Python code via `uv` inside an ephemeral hardened Docker container. Use existing files via `input_files` and `command` when available; inline `code` is for temporary experiments and is not saved. To change a persistent file, read and update its existing path with `lma_files__write`. Chat-attached files are automatically staged into /inputs and /scratch. For plots/charts, save an image in /scratch; new output artifacts are exported to sandboxed storage. Requires per-run user approval.",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

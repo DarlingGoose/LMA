@@ -85,6 +85,7 @@ func TestHelperMCPStdioServer(t *testing.T) {
 							"description": "Add two numbers",
 							"inputSchema": addSchema,
 							"annotations": map[string]any{"readOnlyHint": true},
+							"_meta":       map[string]any{"ui": map[string]any{"resourceUri": "ui://test/add.html"}, "org.a2ui/ui": map[string]any{"resourceUri": "a2ui://test/add"}},
 						},
 						{
 							"name":        "echo_secret",
@@ -124,6 +125,16 @@ func TestHelperMCPStdioServer(t *testing.T) {
 					},
 				},
 			})
+		case "resources/read":
+			var params struct {
+				URI string `json:"uri"`
+			}
+			_ = json.Unmarshal(req.Params, &params)
+			text, mime := "<main>Test MCP App</main>", "text/html;profile=mcp-app"
+			if params.URI == "a2ui://test/add" {
+				text, mime = `[{"version":"1.0","createSurface":{"surfaceId":"test","catalogId":"https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"}}]`, "application/a2ui+json"
+			}
+			writeMsg(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"contents": []map[string]any{{"uri": params.URI, "mimeType": mime, "text": text}}}})
 		case "tools/call":
 			var p struct {
 				Name      string         `json:"name"`

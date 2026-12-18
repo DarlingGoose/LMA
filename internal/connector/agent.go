@@ -940,6 +940,10 @@ func (a *Agent) handleMCPCallStream(parentCtx context.Context, stream *yamux.Str
 		a.handleMCPPromptGetStream(parentCtx, stream, env, gen, body)
 		return
 	}
+	if env.Method == "resources/read" {
+		a.handleMCPUIResourceReadStream(parentCtx, stream, env, gen, body)
+		return
+	}
 	var callReq mcp.CallRequest
 	if err := json.Unmarshal(body, &callReq); err != nil || callReq.ServerID == "" || callReq.ToolName == "" {
 		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeForbidden, "invalid MCP call request")
@@ -1097,6 +1101,44 @@ func (a *Agent) handleMCPPromptGetStream(parentCtx context.Context, stream *yamu
 		StatusCode:          http.StatusOK,
 		ContentType:         "application/json",
 	}); err != nil {
+		return
+	}
+	_ = tunnel.StreamBodyToChunks(stream, bytes.NewReader(payload), 16*1024)
+}
+
+func (a *Agent) handleMCPUIResourceReadStream(parentCtx context.Context, stream *yamux.Stream, env tunnel.StreamEnvelope, gen int64, body []byte) {
+	var readReq mcp.UIResourceRequest
+	if json.Unmarshal(body, &readReq) != nil || readReq.ServerID == "" || readReq.ToolName == "" || (readReq.Format != "app" && readReq.Format != "a2ui") {
+		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeForbidden, "invalid MCP UI resource request")
+		return
+	}
+	if a.cfg.MCPManager == nil {
+		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeToolUnavailable, "mcp manager is not enabled on this connector")
+		return
+	}
+	reqCtx, stop := tunnel.ContextForStream(parentCtx, stream)
+	defer stop()
+	if !env.Deadline.IsZero() {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithDeadline(reqCtx, env.Deadline)
+		defer cancel()
+	}
+	resp, err := a.cfg.MCPManager.ReadUIResource(reqCtx, readReq)
+	if err != nil {
+		code := tunnel.ErrCodeUpstreamError
+		var te *tunnel.TunnelError
+		if errors.As(err, &te) && te.Code != "" {
+			code = te.Code
+		}
+		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, code, "MCP UI resource unavailable")
+		return
+	}
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		writeStreamErr(stream, tunnel.StreamMCPCall, env.RequestID, gen, tunnel.ErrCodeUpstreamError, "failed to encode MCP UI resource")
+		return
+	}
+	if err := tunnel.WriteStreamHeader(stream, tunnel.StreamMCPCall, tunnel.StreamEnvelope{RequestID: env.RequestID, ConnectorGeneration: gen, StatusCode: http.StatusOK, ContentType: "application/json"}); err != nil {
 		return
 	}
 	_ = tunnel.StreamBodyToChunks(stream, bytes.NewReader(payload), 16*1024)

@@ -214,11 +214,13 @@ export interface ModelPullPreflight {
 export interface MCPToolRecord {
   name: string
   description: string
+  ui?: { app_resource_uri?: string; a2ui_resource_uri?: string }
   input_schema?: Record<string, unknown>
   allowed?: boolean
   require_confirmation?: boolean
   read_only_hint?: boolean
   destructive_hint?: boolean
+  app_only?: boolean
   policy?: {
     mode: 'allow' | 'ask' | 'deny'
   }
@@ -390,6 +392,8 @@ export interface AttachmentRef {
 export interface ToolCallRecord {
   id?: string
   call_id?: string
+  artifact_id?: string
+  ui_format?: 'a2ui' | 'app'
   server_id: string
   tool_name: string
   connector_id?: string
@@ -624,6 +628,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
   widget_blocks?: import('./widgets').WidgetBlock[]
+  composed_ui?: ComposedUIBlock[]
   attachments?: AttachmentRef[]
   tool_calls?: ToolCallRecord[]
   activity_events?: ActivityEventV1[]
@@ -671,6 +676,18 @@ export interface ChatMessage {
   plugin_suggestions?: Array<{ query?: string; plugins: any[] }>
   plugin_drafts?: any[]
   created_at?: string
+}
+
+export interface ComposedUIBlock {
+  id: string
+  title: string
+  components: Array<{
+    type: 'text' | 'metric' | 'widget'
+    text?: string
+    label?: string
+    value?: string
+    widget?: import('./widgets').WidgetBlock
+  }>
 }
 
 export interface ActivityEventV1 {

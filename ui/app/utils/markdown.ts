@@ -30,6 +30,19 @@ export function sanitizeHref(href: string | null | undefined): string | null {
   }
 }
 
+function sanitizeRemoteImageUrl(href: string | null | undefined): string | null {
+  if (!href) return null
+  try {
+    const url = new URL(href.trim())
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || !url.hostname || url.username || url.password) {
+      return null
+    }
+    return url.href
+  } catch {
+    return null
+  }
+}
+
 /**
  * Extracts a safe relative file path for local sandboxed raster images.
  * Accepts `lma-file://path/to/img.png` or relative `path/to/img.png` (no `..`, no external URLs).
@@ -95,19 +108,23 @@ function createSafeMarked(resolveLocalImage?: (relPath: string) => string | null
         return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer nofollow"${titleAttr}>${text}</a>`
       },
 
-      // Render authenticated local sandboxed images inline when a resolver is provided,
-      // while keeping arbitrary remote/model-injected third-party images blocked as links.
+      // Render local sandboxed images through the authenticated file resolver and
+      // external HTTP(S) images directly in the browser without sending a referrer.
       image(token: Tokens.Image) {
         const alt = escapeHtml(token.text || 'image')
+        const titleAttr = token.title ? ` title="${escapeHtml(token.title)}"` : ''
         if (resolveLocalImage) {
           const localPath = extractLocalImagePath(token.href)
           if (localPath) {
             const resolved = resolveLocalImage(localPath)
             if (resolved) {
-              const titleAttr = token.title ? ` title="${escapeHtml(token.title)}"` : ''
               return `<img src="${escapeHtml(resolved)}" alt="${alt}"${titleAttr} loading="lazy" class="lma-local-image max-h-80 max-w-full rounded-lg border border-muted my-2 object-contain" />`
             }
           }
+        }
+        const remoteUrl = sanitizeRemoteImageUrl(token.href)
+        if (remoteUrl) {
+          return `<img src="${escapeHtml(remoteUrl)}" alt="${alt}"${titleAttr} loading="lazy" referrerpolicy="no-referrer" class="lma-local-image max-h-80 max-w-full rounded-lg border border-muted my-2 object-contain" />`
         }
         const safeUrl = sanitizeHref(token.href)
         if (!safeUrl) {

@@ -34,6 +34,7 @@ type Service struct {
 	OAuthResolver         *pluginoauth.Resolver
 	CheckProjectMCPServer func(ctx context.Context, userID, projectID, serverID string) error
 	OnAudit               func(ctx context.Context, actorUserID, action, scopeKind, scopeID, outcome string, detail map[string]any)
+	UIEnabled             bool
 }
 
 type apiError struct {
@@ -100,18 +101,20 @@ func (s Service) requireMCPConsumer(r *http.Request) (authz.Principal, error) {
 }
 
 type APIToolView struct {
-	Name                string          `json:"name"`
-	Description         string          `json:"description,omitempty"`
-	InputSchema         json.RawMessage `json:"input_schema"`
-	OutputSchema        json.RawMessage `json:"output_schema,omitempty"`
-	SchemaHash          string          `json:"schema_hash"`
-	SchemaVersion       int64           `json:"schema_version"`
-	Allowed             bool            `json:"allowed"`
-	RequireConfirmation bool            `json:"require_confirmation"`
-	MaxTimeoutMS        int             `json:"max_timeout_ms,omitempty"`
-	MaxOutputBytes      int             `json:"max_output_bytes,omitempty"`
-	ReadOnlyHint        bool            `json:"read_only_hint,omitempty"`
-	DestructiveHint     bool            `json:"destructive_hint,omitempty"`
+	Name                string                 `json:"name"`
+	Description         string                 `json:"description,omitempty"`
+	InputSchema         json.RawMessage        `json:"input_schema"`
+	OutputSchema        json.RawMessage        `json:"output_schema,omitempty"`
+	SchemaHash          string                 `json:"schema_hash"`
+	SchemaVersion       int64                  `json:"schema_version"`
+	Allowed             bool                   `json:"allowed"`
+	RequireConfirmation bool                   `json:"require_confirmation"`
+	MaxTimeoutMS        int                    `json:"max_timeout_ms,omitempty"`
+	MaxOutputBytes      int                    `json:"max_output_bytes,omitempty"`
+	ReadOnlyHint        bool                   `json:"read_only_hint,omitempty"`
+	DestructiveHint     bool                   `json:"destructive_hint,omitempty"`
+	AppOnly             bool                   `json:"app_only,omitempty"`
+	UI                  *tunnel.MCPUIReference `json:"ui,omitempty"`
 }
 
 type APIServerView struct {
@@ -168,6 +171,8 @@ func (s Service) buildServerView(ctx context.Context, srv RegisteredServer, now 
 			MaxOutputBytes:      maxOut,
 			ReadOnlyHint:        t.ReadOnlyHint,
 			DestructiveHint:     t.DestructiveHint,
+			AppOnly:             t.AppOnly,
+			UI:                  s.uiReferenceForTool(ctx, srv.ConnectorID, srv.ServerID, t.Name),
 		})
 	}
 	return APIServerView{

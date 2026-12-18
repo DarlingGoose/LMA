@@ -24,10 +24,12 @@ import (
 // Pinned MCP protocol version negotiated at initialize.
 const (
 	PinnedProtocolVersion = "2025-03-26"
+	UIProtocolVersion     = "2025-11-25"
 )
 
 var compatibleProtocolVersions = map[string]bool{
 	"2025-03-26": true,
+	"2025-11-25": true,
 	"2024-11-05": true,
 }
 
@@ -69,6 +71,7 @@ type rawMCPTool struct {
 	Description  string          `json:"description,omitempty"`
 	InputSchema  json.RawMessage `json:"inputSchema,omitempty"`
 	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
+	Meta         json.RawMessage `json:"_meta,omitempty"`
 	Annotations  *struct {
 		ReadOnlyHint    bool `json:"readOnlyHint,omitempty"`
 		DestructiveHint bool `json:"destructiveHint,omitempty"`
@@ -138,7 +141,38 @@ func callAuthFromContext(ctx context.Context) *CallAuth {
 type CallToolResult struct {
 	Content           []map[string]any `json:"content,omitempty"`
 	StructuredContent map[string]any   `json:"structuredContent,omitempty"`
-	IsError           bool             `json:"isError,omitempty"`
+	Meta              *struct {
+		A2UI *struct {
+			ResourceURI                json.RawMessage   `json:"resourceUri,omitempty"`
+			StructuredContentSurfaceID string            `json:"structuredContentSurfaceId,omitempty"`
+			Messages                   []json.RawMessage `json:"messages,omitempty"`
+		} `json:"org.a2ui/ui,omitempty"`
+	} `json:"_meta,omitempty"`
+	IsError bool `json:"isError,omitempty"`
+}
+
+type ReadUIResourceResult struct {
+	Contents []struct {
+		URI      string `json:"uri"`
+		MIMEType string `json:"mimeType"`
+		Text     string `json:"text,omitempty"`
+	} `json:"contents"`
+}
+
+func (c *Client) ReadUIResourceWithAuth(ctx context.Context, uri string, auth *CallAuth) (ReadUIResourceResult, error) {
+	if !c.Healthy() {
+		return ReadUIResourceResult{}, &tunnel.TunnelError{Code: tunnel.ErrCodeConnectionLost, Message: "mcp server is unavailable"}
+	}
+	callCtx, cancel := context.WithTimeout(withCallAuth(ctx, auth), c.cfg.EffectiveTimeout())
+	defer cancel()
+	var res ReadUIResourceResult
+	if err := c.call(callCtx, "resources/read", map[string]string{"uri": uri}, &res); err != nil {
+		return ReadUIResourceResult{}, err
+	}
+	if len(res.Contents) != 1 || res.Contents[0].URI != uri {
+		return ReadUIResourceResult{}, &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "invalid MCP UI resource response"}
+	}
+	return res, nil
 }
 
 // Client manages one local MCP server connection (stdio or streamable_http).
@@ -217,9 +251,18 @@ func (c *Client) Start(ctx context.Context) error {
 	defer cancel()
 
 	var res initializeResult
+	requestedVersion := PinnedProtocolVersion
+	capabilities := map[string]any{}
+	if os.Getenv("LMA_MCP_UI_ENABLED") == "1" {
+		requestedVersion = UIProtocolVersion
+		capabilities["extensions"] = map[string]any{
+			"io.modelcontextprotocol/ui": map[string]any{"mimeTypes": []string{"text/html;profile=mcp-app"}},
+			"org.a2ui/ui":                map[string]any{},
+		}
+	}
 	err := c.call(initCtx, "initialize", map[string]any{
-		"protocolVersion": PinnedProtocolVersion,
-		"capabilities":    map[string]any{},
+		"protocolVersion": requestedVersion,
+		"capabilities":    capabilities,
 		"clientInfo": map[string]any{
 			"name":    "lma",
 			"version": c.clientVersion,
@@ -478,6 +521,8 @@ func (c *Client) ListTools(ctx context.Context) ([]tunnel.MCPToolSummary, error)
 				RequireConfirmation: reqConfirm,
 				ReadOnlyHint:        readOnly,
 				DestructiveHint:     destructive,
+				UI:                  parseMCPUIReference(t.Meta),
+				AppOnly:             appOnlyMCPTool(t.Name, t.Meta),
 			})
 		}
 		if res.NextCursor == "" {
@@ -631,9 +676,11 @@ func (c *Client) CallToolWithAuth(ctx context.Context, toolName string, args map
 	if auth != nil && len(auth.AccessToken) >= 4 {
 		secrets = append(append([]string(nil), c.secrets...), auth.AccessToken)
 	}
-	// Sensitive calls are restricted by the manager and connector to internal,
-	// read-only tools. Their capability result is consumed only by a server-side
-	// widget resolver; redacting bearer tokens here breaks private playback.
+	// Sensitive calls are accepted only for internal, read-only tools after the
+	// manager and tunnel have checked the protocol version and tool visibility.
+	// Their structured result is consumed by the API's server-side resource
+	// resolver. Redacting its bearer capability here makes private playback
+	// impossible; the public API path never permits this execution mode.
 	redacted := decoded
 	if !isSensitiveCall(ctx) {
 		redacted = RedactValue(decoded, secrets)

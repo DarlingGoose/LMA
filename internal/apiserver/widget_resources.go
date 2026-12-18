@@ -472,6 +472,16 @@ func resolveWidgetResourcePath(data any, resource plugins.WidgetResource) (any, 
 			return nil, errors.New("resource path unavailable")
 		}
 	}
+	// Detail tools can return one authorized item as an object rather than
+	// an array. Keep the same exact item-ID check used for collection resources.
+	if resource.Resolver != nil && resource.ItemKey != "" {
+		if item, ok := value.(map[string]any); ok {
+			if id, present := item[resource.ItemKey]; present && widgetResourceScalar(id) != "" {
+				return []any{item}, nil
+			}
+			return nil, errors.New("resource item unavailable")
+		}
+	}
 	return value, nil
 }
 

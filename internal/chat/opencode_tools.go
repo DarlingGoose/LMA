@@ -175,6 +175,7 @@ func formatOpenCodeSystemPrompt(ref openCodeSessionRef, projectSnapshot string) 
 	base := fmt.Sprintf(
 		"You are acting as a remote coding agent connected to an isolated OpenCode session for repository %q (session %s). "+
 			"You have direct access to `lma_opencode__list_files`, `lma_opencode__search_files` (grep/regex with optional path and file_glob filters), and `lma_opencode__read_file` to inspect the codebase. "+
+			"Before changing code, locate and read the relevant existing files. Update those files in place; create a new file only when the requested feature needs one. Reuse established names and directories instead of generating numbered or random script files. "+
 			"When you want to edit or create a file, call `lma_opencode__propose_edit` with the complete updated file content — this stages a reviewable diff for the user to approve and apply. "+
 			"When you want to run tests, builds, scripts, or shell commands in the sandbox, call `lma_opencode__run_command` (e.g. command \"go\", args [\"test\", \"./...\"] or command \"sh\", args [\"-c\", \"ls -la\"]) — LMA will prompt the user to approve the command inline and return its output directly to you. "+
 			"Never claim an edit is applied until the user applies the diff.",
@@ -251,7 +252,7 @@ func registerOpenCodeTools(tools []map[string]any, toolMap map[string]allowedToo
 		[]string{"query"},
 	)
 	add(ToolOpenCodePropose, "propose_edit", "allow",
-		"Propose a reviewable file edit or new file in the active OpenCode session. The user must review and click Apply Diff before it is written to disk.",
+		"Propose a reviewable file edit in the active OpenCode session. Inspect and reuse an existing path when changing existing behavior; create a new file only when needed. The user must review and click Apply Diff before it is written to disk.",
 		map[string]any{
 			"rel_path":    map[string]any{"type": "string", "description": "Relative path of the file to edit or create."},
 			"new_content": map[string]any{"type": "string", "description": "Complete new file content."},

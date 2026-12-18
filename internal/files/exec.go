@@ -27,6 +27,7 @@ type ExecuteRequest struct {
 	Image         string       `json:"image,omitempty"`
 	Command       []string     `json:"command,omitempty"`
 	Code          string       `json:"code,omitempty"`          // optional inline script/main.go staged in /scratch
+	SaveSource    bool         `json:"save_source,omitempty"`   // persist inline source only when explicitly requested
 	Packages      []string     `json:"packages,omitempty"`      // optional go get / uv --with packages (requires allow_network)
 	AllowNetwork  bool         `json:"allow_network,omitempty"` // per-run opt-in; honored only if connector config also allows network
 	InputFiles    []string     `json:"input_files,omitempty"`
@@ -210,7 +211,7 @@ func (s *Sandbox) ExecuteWithEvents(ctx context.Context, req ExecuteRequest, emi
 
 	jobID := uuid.NewString()
 	sourceFile := ""
-	if req.Code != "" && s.cfg.AllowWrite {
+	if req.SaveSource && req.Code != "" && s.cfg.AllowWrite {
 		name := "script.py"
 		if strings.EqualFold(req.Runtime, "go") {
 			name = "main.go"

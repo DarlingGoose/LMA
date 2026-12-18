@@ -357,13 +357,22 @@ func promptItemText(msg map[string]any) string {
 // messageCompactionText includes durable tool receipts in the material handed
 // to compaction. Artifact references and failures must survive summarization.
 func messageCompactionText(m datastore.Message) string {
-	if len(m.ToolCalls) == 0 && len(m.WidgetBlocks) == 0 {
+	if len(m.ToolCalls) == 0 && len(m.WidgetBlocks) == 0 && len(m.ComposedUI) == 0 {
 		return m.Content
 	}
 	var b strings.Builder
 	b.WriteString(m.Content)
 	for _, block := range m.WidgetBlocks {
 		fmt.Fprintf(&b, "\n[widget reference: %s/%s/%s@%d mode=%s instance=%s]", block.ConnectorID, block.PluginID, block.WidgetID, block.Revision, block.Mode, block.InstanceID)
+	}
+	for _, composed := range m.ComposedUI {
+		fmt.Fprintf(&b, "\n[composed interface: %s]", composed.Title)
+		for _, component := range composed.Components {
+			if component.Widget != nil {
+				w := component.Widget
+				fmt.Fprintf(&b, "\n[widget reference: %s/%s/%s@%d mode=%s instance=%s]", w.ConnectorID, w.PluginID, w.WidgetID, w.Revision, w.Mode, w.InstanceID)
+			}
+		}
 	}
 	for _, call := range m.ToolCalls {
 		fmt.Fprintf(&b, "\n[tool receipt: call=%s tool=%s/%s status=%s", call.CallID, call.ServerID, call.ToolName, call.Status)

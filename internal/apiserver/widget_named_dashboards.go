@@ -21,10 +21,11 @@ type namedWidgetDashboard struct {
 }
 
 type namedDashboardInput struct {
-	ProjectID   string            `json:"project_id"`
-	Name        string            `json:"name"`
-	Widgets     []dashboardWidget `json:"widgets"`
-	ConfirmName string            `json:"confirm_name"`
+	ProjectID         string            `json:"project_id"`
+	Name              string            `json:"name"`
+	Widgets           []dashboardWidget `json:"widgets"`
+	ConfirmName       string            `json:"confirm_name"`
+	ExpectedUpdatedAt string            `json:"expected_updated_at,omitempty"`
 }
 
 func readNamedDashboardInput(w http.ResponseWriter, r *http.Request) (namedDashboardInput, bool) {
@@ -142,7 +143,7 @@ func (s widgetDashboardService) HandleNamedCollection(w http.ResponseWriter, r *
 		return
 	}
 	id := uuid.NewString()
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	payload := dashboardPayload{ProjectID: input.ProjectID, Widgets: []dashboardWidget{}}
 	raw, _ := json.Marshal(payload)
 	_, err := s.DB.ExecContext(r.Context(), "INSERT INTO lma_named_widget_dashboards (id,user_id,project_id,name,layout_json,updated_at) VALUES (?,?,?,?,?,?)", id, userID, input.ProjectID, strings.TrimSpace(input.Name), raw, now)
@@ -175,6 +176,10 @@ func (s widgetDashboardService) HandleNamedItem(w http.ResponseWriter, r *http.R
 		if !ok {
 			return
 		}
+		if input.ExpectedUpdatedAt != "" && input.ExpectedUpdatedAt != previous.UpdatedAt.UTC().Format(time.RFC3339Nano) {
+			widgetError(w, http.StatusConflict, "dashboard changed in another tab; reload before saving")
+			return
+		}
 		if r.Method == http.MethodDelete {
 			if input.ConfirmName != previous.Name {
 				widgetError(w, http.StatusBadRequest, "dashboard name confirmation does not match")
@@ -205,10 +210,24 @@ func (s widgetDashboardService) HandleNamedItem(w http.ResponseWriter, r *http.R
 			widgetError(w, http.StatusBadRequest, "dashboard layout exceeds limit")
 			return
 		}
-		now := time.Now().UTC()
-		if _, err = s.DB.ExecContext(r.Context(), "UPDATE lma_named_widget_dashboards SET name=?,layout_json=?,updated_at=? WHERE id=? AND user_id=? AND project_id=?", strings.TrimSpace(input.Name), raw, now, id, userID, projectID); err != nil {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		query := "UPDATE lma_named_widget_dashboards SET name=?,layout_json=?,updated_at=? WHERE id=? AND user_id=? AND project_id=?"
+		arguments := []any{strings.TrimSpace(input.Name), raw, now, id, userID, projectID}
+		if input.ExpectedUpdatedAt != "" {
+			query += " AND updated_at=?"
+			arguments = append(arguments, previous.UpdatedAt)
+		}
+		result, updateErr := s.DB.ExecContext(r.Context(), query, arguments...)
+		if updateErr != nil {
 			widgetError(w, http.StatusInternalServerError, "dashboard unavailable")
 			return
+		}
+		if input.ExpectedUpdatedAt != "" {
+			affected, affectedErr := result.RowsAffected()
+			if affectedErr != nil || affected != 1 {
+				widgetError(w, http.StatusConflict, "dashboard changed in another tab; reload before saving")
+				return
+			}
 		}
 		for _, item := range payload.Widgets {
 			if err := s.Runtime.registerInstance(r.Context(), userID, item.Block); err != nil {

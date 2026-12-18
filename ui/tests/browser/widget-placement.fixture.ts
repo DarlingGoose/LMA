@@ -90,7 +90,7 @@ setTimeout(() => {
     confirm?.click();
     const canvas = [
       ...document.querySelectorAll<HTMLButtonElement>("#placement button"),
-    ].find((item) => item.textContent?.includes("Open in Canvas"));
+    ].find((item) => item.textContent?.includes("Canvas"));
     canvas?.click();
     setTimeout(() => {
       document.body.dataset.placementResult =

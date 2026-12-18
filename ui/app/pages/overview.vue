@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { DashboardWidget } from '~/composables/useWidgetDashboard'
+import type { DashboardWidget, OverviewSystemTile } from '~/composables/useWidgetDashboard'
 import type { WidgetBlock, WidgetDefinition } from '~/types/widgets'
 
 usePageSeo({
@@ -12,7 +12,9 @@ usePageSeo({
 const { user } = useAuth()
 const { connectors } = useConnectors()
 const { activeProjectId } = useWorkspaceContext()
-const { dashboard, loading: widgetsLoading, error: widgetsError, load: loadWidgets, save: saveWidgets } = useWidgetDashboard()
+const { dashboard, loading: widgetsLoading, saving: widgetsSaving, error: widgetsError, load: loadWidgets, save: saveWidgets, saveSystemTiles } = useWidgetDashboard()
+const widgetLayoutReset = ref(0)
+const systemLayoutReset = ref(0)
 const { items: namedDashboards, list: listNamedDashboards, pin: pinNamedWidget } = useNamedWidgetDashboards()
 const transferDestination = reactive<Record<string, string>>({})
 const transferError = ref('')
@@ -86,6 +88,33 @@ async function moveWidget(index: number, direction: number) {
   ;[widgets[index], widgets[target]] = [widgets[target]!, widgets[index]!]
   try { await saveWidgets(widgets) } catch { /* surfaced by widgetsError */ }
 }
+const widgetTiles = computed(() => dashboard.value.widgets.map(item => ({ id: item.block.instance_id, label: item.block.label, size: item.size, height: item.height })))
+const defaultSystemTiles: OverviewSystemTile[] = [
+  { id: 'system:devices', size: 'normal' }, { id: 'system:workspaces', size: 'normal' },
+  { id: 'system:config', size: 'normal' }, { id: 'system:recent-conversations', size: 'normal' },
+]
+const systemTiles = computed(() => {
+  const saved = dashboard.value.system_tiles || []
+  const seen = new Set(saved.map(tile => tile.id))
+  return [...saved, ...defaultSystemTiles.filter(tile => !seen.has(tile.id))].map(tile => ({ ...tile, label: tile.id.replace('system:', '').replaceAll('-', ' ') }))
+})
+async function reorderSystemTiles(ids: string[]) {
+  const byId = new Map<string, (typeof systemTiles.value)[number]>(systemTiles.value.map(tile => [tile.id, tile]))
+  if (ids.length !== defaultSystemTiles.length || ids.some(id => !byId.has(id))) return
+  try { await saveSystemTiles(ids.map(id => ({ id: id as OverviewSystemTile['id'], size: byId.get(id)!.size, height: byId.get(id)!.height }))) } catch { systemLayoutReset.value++ }
+}
+async function resizeSystemTile(id: string, size: DashboardWidget['size'], height: 0 | 1 | 2) {
+  try { await saveSystemTiles(systemTiles.value.map(tile => ({ id: tile.id, size: tile.id === id ? size : tile.size, height: tile.id === id ? height : tile.height }))) } catch { systemLayoutReset.value++ }
+}
+async function reorderWidgets(ids: string[]) {
+  const byId = new Map(dashboard.value.widgets.map(item => [item.block.instance_id, item]))
+  if (ids.length !== byId.size || ids.some(id => !byId.has(id))) return
+  try { await saveWidgets(ids.map(id => byId.get(id)!)) } catch { widgetLayoutReset.value++ }
+}
+async function resizeWidget(id: string, size: DashboardWidget['size'], height: 0 | 1 | 2) {
+  try { await saveWidgets(dashboard.value.widgets.map(item => item.block.instance_id === id ? { ...item, size, height } : item)) } catch { widgetLayoutReset.value++ }
+}
+function widgetIndex(id: string) { return dashboard.value.widgets.findIndex(item => item.block.instance_id === id) }
 function replaceWidget(index: number, key: string) {
   const item = catalog.value.find(entry => entry.key === key)
   if (!item) return
@@ -230,30 +259,26 @@ watch(() => activeProjectId.value, (id, prevId) => {
         <UButton size="sm" icon="i-lucide-plus" :disabled="!chosen || dashboard.widgets.length >= 24" @click="addWidget">Add widget</UButton>
       </div>
       <p v-if="!widgetsLoading && !dashboard.widgets.length" class="text-sm text-muted">No widgets pinned to this project yet.</p>
-      <div class="grid gap-4 lg:grid-cols-2">
-        <div v-for="(item, index) in dashboard.widgets" :key="item.block.instance_id" class="min-w-0 space-y-2" :class="item.size === 'wide' ? 'lg:col-span-2' : ''">
-          <div class="flex flex-wrap items-center gap-1"><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated disabled:opacity-40" :disabled="index === 0" :aria-label="`Move ${item.block.label} earlier`" @click="moveWidget(index, -1)">↑</button><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated disabled:opacity-40" :disabled="index === dashboard.widgets.length - 1" :aria-label="`Move ${item.block.label} later`" @click="moveWidget(index, 1)">↓</button><select :value="item.size" :aria-label="`Size of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(index, { size: ($event.target as HTMLSelectElement).value as DashboardWidget['size'] })"><option value="compact">Compact</option><option value="normal">Normal</option><option value="wide">Wide</option></select><select :value="item.block.mode" :aria-label="`Mode of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(index, { block: { ...item.block, mode: ($event.target as HTMLSelectElement).value as WidgetBlock['mode'], snapshot: undefined } })"><option value="live">Live</option><option value="snapshot">Snapshot</option></select><button type="button" class="ml-auto rounded px-2 py-1 text-xs text-error hover:bg-elevated" :aria-label="`Remove ${item.block.label}`" @click="removeWidget(index)">Remove</button></div>
-          <details class="text-xs text-muted"><summary class="cursor-pointer">Device and parameters</summary><select :value="`${item.block.connector_id}/${item.block.plugin_id}/${item.block.widget_id}@${item.block.revision}`" class="mt-2 w-full rounded border border-default bg-default p-1" @change="replaceWidget(index, ($event.target as HTMLSelectElement).value)"><option v-for="entry in catalog" :key="entry.key" :value="entry.key">{{ entry.definition.name }} · {{ entry.connectorName }}</option></select><div v-for="(value, key) in item.block.parameters" :key="key" class="mt-2"><label>{{ key }}<input :value="String(value)" :type="parameterSpec(item, String(key))?.type === 'integer' || parameterSpec(item, String(key))?.type === 'number' ? 'number' : 'text'" :min="parameterSpec(item, String(key))?.minimum" :max="parameterSpec(item, String(key))?.maximum" :step="parameterSpec(item, String(key))?.type === 'integer' ? 1 : 'any'" class="mt-1 w-full rounded border border-default bg-default p-1" @change="changeParameter(index, String(key), ($event.target as HTMLInputElement).value)"></label></div></details>
-          <div class="flex flex-wrap items-center gap-2 text-xs"><label>Destination <select v-model="transferDestination[item.block.instance_id]" class="rounded border border-default bg-default p-1"><option value="">Choose a dashboard</option><option v-for="target in namedDashboards" :key="target.id" :value="target.id">{{ target.name }}</option></select></label><UButton size="xs" color="neutral" variant="outline" label="Copy" :disabled="transferBusy || !transferDestination[item.block.instance_id]" @click="transferWidget(index, false)" /><UButton size="xs" color="neutral" variant="outline" label="Move" :disabled="transferBusy || !transferDestination[item.block.instance_id]" @click="transferWidget(index, true)" /></div>
+      <WidgetsWidgetTileGrid :tiles="widgetTiles" :busy="widgetsSaving" :reset-generation="widgetLayoutReset" @reorder="reorderWidgets" @resize="resizeWidget">
+        <template #default="{ tile, index }">
+        <div v-for="item in dashboard.widgets.filter(entry => entry.block.instance_id === tile.id)" :key="item.block.instance_id" class="min-w-0 space-y-2">
+          <div class="flex flex-wrap items-center gap-1"><select :value="item.block.mode" :aria-label="`Mode of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(widgetIndex(tile.id), { block: { ...item.block, mode: ($event.target as HTMLSelectElement).value as WidgetBlock['mode'], snapshot: undefined } })"><option value="live">Live</option><option value="snapshot">Snapshot</option></select><button type="button" class="ml-auto rounded px-2 py-1 text-xs text-error hover:bg-elevated" :aria-label="`Remove ${item.block.label}`" @click="removeWidget(widgetIndex(tile.id))">Remove</button></div>
+          <details class="text-xs text-muted"><summary class="cursor-pointer">Device and parameters</summary><select :value="`${item.block.connector_id}/${item.block.plugin_id}/${item.block.widget_id}@${item.block.revision}`" class="mt-2 w-full rounded border border-default bg-default p-1" @change="replaceWidget(widgetIndex(tile.id), ($event.target as HTMLSelectElement).value)"><option v-for="entry in catalog" :key="entry.key" :value="entry.key">{{ entry.definition.name }} · {{ entry.connectorName }}</option></select><div v-for="(value, key) in item.block.parameters" :key="key" class="mt-2"><label>{{ key }}<input :value="String(value)" :type="parameterSpec(item, String(key))?.type === 'integer' || parameterSpec(item, String(key))?.type === 'number' ? 'number' : 'text'" :min="parameterSpec(item, String(key))?.minimum" :max="parameterSpec(item, String(key))?.maximum" :step="parameterSpec(item, String(key))?.type === 'integer' ? 1 : 'any'" class="mt-1 w-full rounded border border-default bg-default p-1" @change="changeParameter(widgetIndex(tile.id), String(key), ($event.target as HTMLInputElement).value)"></label></div></details>
+          <div class="flex flex-wrap items-center gap-2 text-xs"><label>Destination <select v-model="transferDestination[item.block.instance_id]" class="rounded border border-default bg-default p-1"><option value="">Choose a dashboard</option><option v-for="target in namedDashboards" :key="target.id" :value="target.id">{{ target.name }}</option></select></label><UButton size="xs" color="neutral" variant="outline" label="Copy" :disabled="transferBusy || !transferDestination[item.block.instance_id]" @click="transferWidget(widgetIndex(tile.id), false)" /><UButton size="xs" color="neutral" variant="outline" label="Move" :disabled="transferBusy || !transferDestination[item.block.instance_id]" @click="transferWidget(widgetIndex(tile.id), true)" /></div>
           <WidgetsWidgetInstance :block="item.block" :size="item.size" />
         </div>
-      </div>
+        </template>
+      </WidgetsWidgetTileGrid>
     </section>
 
-    <!-- Main dashboard grid -->
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
-      <OverviewDevicesCard />
-      <OverviewWorkspacesCard />
-      <OverviewConfigCard
-        :retention="retention"
-        :retention-error="retentionError"
-      />
-      <OverviewRecentConversationsCard
-        :conversations="recentConversations"
-        :loading="conversationsLoading"
-        :error="conversationsError"
-        @retry="loadRecentConversations()"
-      />
-    </div>
+    <!-- Built-in Overview cards share the widget layout controls. -->
+    <WidgetsWidgetTileGrid :tiles="systemTiles" :busy="widgetsSaving" :reset-generation="systemLayoutReset" @reorder="reorderSystemTiles" @resize="resizeSystemTile">
+      <template #default="{ tile }">
+        <OverviewDevicesCard v-if="tile.id === 'system:devices'" />
+        <OverviewWorkspacesCard v-else-if="tile.id === 'system:workspaces'" />
+        <OverviewConfigCard v-else-if="tile.id === 'system:config'" :retention="retention" :retention-error="retentionError" />
+        <OverviewRecentConversationsCard v-else-if="tile.id === 'system:recent-conversations'" :conversations="recentConversations" :loading="conversationsLoading" :error="conversationsError" @retry="loadRecentConversations()" />
+      </template>
+    </WidgetsWidgetTileGrid>
   </div>
 </template>

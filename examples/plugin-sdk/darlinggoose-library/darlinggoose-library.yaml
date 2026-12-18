@@ -1,14 +1,14 @@
 version: 1
 id: darlinggoose-library
 name: DarlingGoose Library
-description: Browse your books and videos, view your jobs, and open video watch links through your library account.
+description: Browse your books and videos, view your jobs, and open books or videos in your library account.
 kind: mcp
 enabled: true
 transport: streamable_http
 url: https://lib-api.darlinggoose.com/mcp
 allow_remote_http: true
 component_contract_version: 1
-package_version: 1.0.0
+package_version: 1.0.1
 auth:
   version: 1
   type: oauth2
@@ -21,7 +21,8 @@ auth:
   scopes: [library.read, jobs.create]
 instructions: >-
   Use the signed-in person's library data. Search or read books and videos before
-  recommending items. Give the watch_url when the person asks to watch a video.
+  recommending items. Give the book_url when the person asks to read a book, and
+  the watch_url when the person asks to watch a video.
   Create an import job only when explicitly requested; explain the target URL first.
 example_prompts:
   - Find books tagged fantasy and sort by popularity.
@@ -32,6 +33,13 @@ tools:
     description: Read one accessible book by its book ID.
     read_only: true
     parameters:
+      id: {type: string, required: true, max_length: 128}
+  - name: resolve_media_resource
+    description: Resolve an authorized library image for a widget resource.
+    read_only: true
+    internal_only: true
+    parameters:
+      kind: {type: string, required: true, enum: [book_cover]}
       id: {type: string, required: true, max_length: 128}
   - name: get_video
     description: Read one accessible video by its video ID, including a watch link.
@@ -46,8 +54,8 @@ tools:
 widgets:
   - id: book
     name: Book details
-    description: Show an accessible book and its popularity.
-    revision: 1
+    description: Show a book cover and details, and open the book in the library reader.
+    revision: 2
     parameters:
       id: {type: string, required: true, max_length: 128}
     sources:
@@ -56,14 +64,28 @@ widgets:
         arguments: {id: "$params.id"}
         decoder: json
         refresh: manual
+    resources:
+      - id: book-cover
+        origin: https://lib-api.darlinggoose.com
+        source: details
+        path: book
+        item_key: book_id
+        mime_types: [image/jpeg, image/png, image/webp, image/gif]
+        max_bytes: 2097152
+        resolver:
+          tool: resolve_media_resource
+          arguments: {kind: book_cover, id: "$item.book_id"}
+          url_field: url
     root:
       type: column
       children:
+        - {type: image, label: Book cover, resource_id: book-cover, value: "$sources.details.book.book_id", image_size: large, aspect_ratio: "2:3", object_fit: contain, fallback_icon: book}
         - {type: text, value: "$sources.details.book.book_name"}
         - {type: text, label: Description, value: "$sources.details.book.description"}
         - {type: statistic, label: Pages, value: "$sources.details.book.total_pages"}
         - {type: statistic, label: Views, value: "$sources.details.book.views"}
         - {type: statistic, label: Likes, value: "$sources.details.book.likes"}
+        - {type: link, icon: i-lucide-book-open, label: Read in Library, value: "$sources.details.book_url"}
   - id: video
     name: Video details
     description: Show a video and its library watch link.

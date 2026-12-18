@@ -19,6 +19,7 @@ const (
 	WidgetServerID    = "lma_widgets"
 	ToolSearchWidgets = "lma_widgets__search_widgets"
 	ToolShowWidget    = "lma_widgets__show_widget"
+	ToolComposeUI     = "lma_widgets__compose_ui"
 	ToolListInstances = "lma_widgets__list_instances"
 	ToolUseInstance   = "lma_widgets__use_instance"
 )
@@ -78,6 +79,7 @@ func registerWidgetTools(defs []map[string]any, byName map[string]allowedToolSpe
 	}{
 		{ToolSearchWidgets, "search_widgets", "Find widgets advertised by connected plugins, including image collections, video playback, and player controls. Search by plugin, widget name, or capability; call before show_widget.", map[string]any{"query": map[string]any{"type": "string"}, "offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, nil},
 		{ToolShowWidget, "show_widget", "Display one previously found widget in chat. Use the exact widget_ref returned by search_widgets. This does not inspect live data unless mode is snapshot.", map[string]any{"widget_ref": map[string]any{"type": "string"}, "mode": map[string]any{"type": "string", "enum": []string{"live", "snapshot"}}, "parameters": map[string]any{"type": "object"}}, []string{"widget_ref"}},
+		{ToolComposeUI, "compose_ui", "Compose a chat card from trusted text, metric, and authorized live widget components. Search widgets first and use exact widget_ref values. Widget controls work without another model call. Do not include private URLs or credentials in text.", map[string]any{"title": map[string]any{"type": "string"}, "components": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"type": map[string]any{"type": "string", "enum": []string{"text", "metric", "widget"}}, "text": map[string]any{"type": "string"}, "label": map[string]any{"type": "string"}, "value": map[string]any{"type": "string"}, "widget_ref": map[string]any{"type": "string"}, "parameters": map[string]any{"type": "object"}}, "required": []string{"type"}}}}, []string{"title", "components"}},
 		{ToolListInstances, "list_instances", "Find displayed widget instances. Returns IDs and versions; use use_instance to inspect or interact.", map[string]any{"offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, nil},
 		{ToolUseInstance, "use_instance", "Inspect, read, change state, invoke a permitted action, refresh, or navigate a displayed widget. Mutations require the current state_version and a new UUID idempotency_key. Restricted actions need a human.", map[string]any{"instance_id": map[string]any{"type": "string"}, "operation": map[string]any{"type": "string", "enum": []string{"inspect", "read", "state", "invoke", "refresh", "navigate"}}, "source_id": map[string]any{"type": "string"}, "action_id": map[string]any{"type": "string"}, "state": map[string]any{"type": "object"}, "event": map[string]any{}, "expected_version": map[string]any{"type": "integer"}, "idempotency_key": map[string]any{"type": "string"}}, []string{"instance_id", "operation"}},
 	} {
@@ -88,6 +90,29 @@ func registerWidgetTools(defs []map[string]any, byName map[string]allowedToolSpe
 		defs = append(defs, map[string]any{"type": "function", "function": map[string]any{"name": item.name, "description": item.desc, "parameters": map[string]any{"type": "object", "properties": item.properties, "required": item.required}}})
 	}
 	return defs, byName
+}
+
+// Some model adapters encode a nested tool argument as a JSON string. Accept
+// that form only when it decodes to an object, then validate against the same
+// declared widget schema as a native object.
+func normalizeShowWidgetArguments(args map[string]any) (map[string]any, error) {
+	raw, ok := args["parameters"].(string)
+	if !ok {
+		return args, nil
+	}
+	if len(raw) > 16<<10 {
+		return nil, errors.New("widget parameters exceed limit")
+	}
+	var params map[string]any
+	if err := json.Unmarshal([]byte(raw), &params); err != nil || params == nil {
+		return nil, errors.New("widget parameters must be a JSON object")
+	}
+	normalized := make(map[string]any, len(args))
+	for key, value := range args {
+		normalized[key] = value
+	}
+	normalized["parameters"] = params
+	return normalized, nil
 }
 
 func (s *Service) availableWidgets(ctx context.Context, userID string) ([]widgetCandidate, error) {
@@ -216,7 +241,10 @@ func (s *Service) runWidgetToolWithCandidates(ctx context.Context, request *http
 		if chosen == nil {
 			return "", nil, errors.New("widget not found or no longer authorized; search again")
 		}
-		params, _ := args["parameters"].(map[string]any)
+		params, ok := args["parameters"].(map[string]any)
+		if args["parameters"] != nil && !ok {
+			return "", nil, errors.New("widget parameters must be a JSON object")
+		}
 		normalized, err := plugins.ValidateWidgetParameters(chosen.Definition, params)
 		if err != nil {
 			return "", nil, err

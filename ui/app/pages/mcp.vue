@@ -9,6 +9,13 @@ const grants = ref<MCPGrantRecord[]>([])
 const audit = ref<MCPAuditRecord[]>([])
 const loading = ref(false)
 const expandedSchemas = ref<Record<string, boolean>>({})
+const previewAppKey = ref('')
+const previewFormat = ref<'a2ui' | 'app'>('a2ui')
+const previewArguments = ref('{}')
+const previewParsedArguments = ref<Record<string, unknown>>({})
+const previewResult = ref<{ content?: unknown[]; structuredContent?: Record<string, unknown>; isError?: boolean; _meta?: Record<string, unknown> } | undefined>()
+const previewRunning = ref(false)
+const previewError = ref('')
 
 // Sidebar, search, filter & collapsible sections
 const sidebarOpen = ref(true)
@@ -73,6 +80,32 @@ function toggleSchema(key: string) {
   expandedSchemas.value = {
     ...expandedSchemas.value,
     [key]: !expandedSchemas.value[key],
+  }
+}
+
+async function runPreview(srv: MCPServerRecord, tool: MCPToolRecord) {
+  previewError.value = ''
+  let args: Record<string, unknown>
+  try {
+    const parsed: unknown = JSON.parse(previewArguments.value)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Arguments must be a JSON object')
+    args = parsed as Record<string, unknown>
+  } catch (cause) {
+    previewError.value = cause instanceof Error ? cause.message : String(cause)
+    return
+  }
+  previewRunning.value = true
+  previewParsedArguments.value = args
+  try {
+    const path = `/v1/mcp/servers/${encodeURIComponent(resolveServerId(srv))}/tools/${encodeURIComponent(tool.name)}/call`
+    const response = await api.request<{ result: typeof previewResult.value }>(path, {
+      method: 'POST', body: { connector_id: srv.connector_id, arguments: args }, retry: false,
+    })
+    previewResult.value = response.result
+  } catch (cause) {
+    previewError.value = extractApiError(cause).message
+  } finally {
+    previewRunning.value = false
   }
 }
 
@@ -575,6 +608,7 @@ onMounted(loadAll)
                           <UBadge v-if="tool.destructive_hint" color="error" variant="subtle" size="xs">
                             Destructive
                           </UBadge>
+                          <UBadge v-if="tool.app_only" color="info" variant="subtle" size="xs">App UI</UBadge>
                         </div>
                         <p class="text-muted leading-relaxed">
                           {{ tool.description || 'No description provided.' }}
@@ -611,12 +645,48 @@ onMounted(loadAll)
                       </button>
 
                       <UButton
+                        v-if="tool.ui?.app_resource_uri || tool.ui?.a2ui_resource_uri"
+                        size="xs"
+                        color="primary"
+                        variant="soft"
+                        icon="i-lucide-app-window"
+                        :label="previewAppKey === `${serverKey(srv)}:${tool.name}` ? 'Close UI' : 'Preview UI'"
+                        @click="previewAppKey = previewAppKey === `${serverKey(srv)}:${tool.name}` ? '' : `${serverKey(srv)}:${tool.name}`; previewFormat = tool.ui?.a2ui_resource_uri ? 'a2ui' : 'app'; previewResult = undefined; previewArguments = '{}'"
+                      />
+                      <UButton
                         size="xs"
                         color="neutral"
                         variant="ghost"
                         icon="i-lucide-share-2"
                         label="Use in Grant"
                         @click="prefillGrant(srv, tool)"
+                      />
+                    </div>
+
+                    <div v-if="previewAppKey === `${serverKey(srv)}:${tool.name}` && tool.ui" class="space-y-2">
+                      <div class="flex items-start gap-2">
+                        <UTextarea v-model="previewArguments" aria-label="Tool arguments as JSON" :rows="2" class="min-w-0 flex-1 font-mono text-xs" />
+                        <UButton size="xs" color="primary" :loading="previewRunning" label="Run tool" @click="runPreview(srv, tool)" />
+                      </div>
+                      <p v-if="previewError" role="alert" class="text-xs text-error">{{ previewError }}</p>
+                      <div v-if="tool.ui.app_resource_uri && tool.ui.a2ui_resource_uri" class="flex gap-2 text-xs">
+                        <UButton size="xs" :variant="previewFormat === 'a2ui' ? 'soft' : 'ghost'" label="A2UI" @click="previewFormat = 'a2ui'" />
+                        <UButton size="xs" :variant="previewFormat === 'app' ? 'soft' : 'ghost'" label="MCP App" @click="previewFormat = 'app'" />
+                      </div>
+                      <McpA2UIView
+                        v-if="previewFormat === 'a2ui' && tool.ui.a2ui_resource_uri"
+                        :connector-id="srv.connector_id"
+                        :server-id="resolveServerId(srv)"
+                        :tool-name="tool.name"
+                        :result="previewResult"
+                      />
+                      <McpAppView
+                        v-else-if="tool.ui.app_resource_uri"
+                      :connector-id="srv.connector_id"
+                      :server-id="resolveServerId(srv)"
+                      :tool-name="tool.name"
+                      :arguments="previewParsedArguments"
+                      :result="previewResult"
                       />
                     </div>
 

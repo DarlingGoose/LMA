@@ -494,7 +494,7 @@ func (s *Service) invokePluginTool(
 
 		var sb strings.Builder
 		if draft.Verification.OK {
-			fmt.Fprintf(&sb, "Draft plugin %q (%s, kind=%s, risk=%s, test_mode=%s) passed all automated validation checks and has been rendered as an interactive Draft Card for the user.\n",
+			fmt.Fprintf(&sb, "Draft plugin %q (%s, kind=%s, risk=%s, test_mode=%s) passed automated validation. It is a draft; it has NOT been installed or saved to My Skills. The chat UI displays an interactive Draft Card.\n",
 				draft.Name, draft.Slug, draft.Kind, draft.RiskLevel, draft.TestMode)
 			switch draft.TestMode {
 			case "ephemeral_skill":

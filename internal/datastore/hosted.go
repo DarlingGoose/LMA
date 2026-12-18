@@ -103,6 +103,9 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			tool_execution_json MEDIUMTEXT NULL,
 			usage_json TEXT NULL,
 			widget_blocks_json MEDIUMTEXT NULL,
+			composed_ui_json MEDIUMTEXT NULL,
+			plugin_suggestions_json MEDIUMTEXT NULL,
+			plugin_drafts_json MEDIUMTEXT NULL,
 			interrupted TINYINT(1) NOT NULL DEFAULT 0,
 			interrupt_reason VARCHAR(255) NOT NULL DEFAULT '',
 			created_at DATETIME(6) NOT NULL,
@@ -188,6 +191,9 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE lma_memories ADD COLUMN IF NOT EXISTS embedding_json LONGTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS reliability_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS widget_blocks_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS composed_ui_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS plugin_suggestions_json MEDIUMTEXT NULL`,
+		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS plugin_drafts_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS tool_execution_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_messages ADD COLUMN IF NOT EXISTS activity_events_json MEDIUMTEXT NULL`,
 		`ALTER TABLE lma_chat_conversations ADD COLUMN IF NOT EXISTS compaction_policy_json MEDIUMTEXT NULL`,
@@ -478,12 +484,15 @@ func (s HostedStore) AppendMessage(ctx context.Context, msg Message) (Message, e
 	usageJSON := marshalNullable(msg.Usage)
 	relJSON := marshalNullable(msg.Reliability)
 	widgetJSON := marshalNullable(msg.WidgetBlocks)
+	composedJSON := marshalNullable(msg.ComposedUI)
+	suggestionsJSON := marshalNullable(msg.PluginSuggestions)
+	draftsJSON := marshalNullable(msg.PluginDrafts)
 
 	_, err := s.DB.ExecContext(ctx,
-		`INSERT IGNORE INTO lma_chat_messages (id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, activity_events_json, tool_execution_json, usage_json, reliability_json, widget_blocks_json, interrupted, interrupt_reason, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT IGNORE INTO lma_chat_messages (id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, activity_events_json, tool_execution_json, usage_json, reliability_json, widget_blocks_json, composed_ui_json, plugin_suggestions_json, plugin_drafts_json, interrupted, interrupt_reason, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		msg.ID, msg.ConversationID, msg.ProjectID, msg.TurnID, msg.Role, msg.Content,
-		attJSON, msg.Model, msg.ConnectorID, msg.InstructionRevisionID, tcJSON, activityJSON, toolExecutionJSON, usageJSON, relJSON, widgetJSON,
+		attJSON, msg.Model, msg.ConnectorID, msg.InstructionRevisionID, tcJSON, activityJSON, toolExecutionJSON, usageJSON, relJSON, widgetJSON, composedJSON, suggestionsJSON, draftsJSON,
 		boolToInt(msg.Interrupted), msg.InterruptReason, msg.CreatedAt,
 	)
 	if err != nil {
@@ -494,7 +503,7 @@ func (s HostedStore) AppendMessage(ctx context.Context, msg Message) (Message, e
 		msg.CreatedAt, msg.CreatedAt, msg.ConversationID,
 	)
 	row := s.DB.QueryRowContext(ctx,
-		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, activity_events_json, tool_execution_json, usage_json, reliability_json, widget_blocks_json, interrupted, interrupt_reason, created_at
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, activity_events_json, tool_execution_json, usage_json, reliability_json, widget_blocks_json, composed_ui_json, plugin_suggestions_json, plugin_drafts_json, interrupted, interrupt_reason, created_at
 		 FROM lma_chat_messages WHERE conversation_id=? AND turn_id=? AND role=?`,
 		msg.ConversationID, msg.TurnID, msg.Role,
 	)
@@ -506,7 +515,7 @@ func (s HostedStore) ListMessages(ctx context.Context, projectID, convID string)
 		return nil, err
 	}
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, activity_events_json, tool_execution_json, usage_json, reliability_json, widget_blocks_json, interrupted, interrupt_reason, created_at
+		`SELECT id, conversation_id, project_id, turn_id, role, content, attachments_json, model, connector_id, instruction_revision_id, tool_calls_json, activity_events_json, tool_execution_json, usage_json, reliability_json, widget_blocks_json, composed_ui_json, plugin_suggestions_json, plugin_drafts_json, interrupted, interrupt_reason, created_at
 		 FROM lma_chat_messages WHERE conversation_id=? ORDER BY created_at ASC`,
 		convID,
 	)
@@ -1411,11 +1420,11 @@ func scanHostedConversation(r scanner) (Conversation, error) {
 
 func scanHostedMessage(r scanner) (Message, error) {
 	var m Message
-	var attJSON, tcJSON, activityJSON, toolExecutionJSON, usageJSON, relJSON, widgetJSON sql.NullString
+	var attJSON, tcJSON, activityJSON, toolExecutionJSON, usageJSON, relJSON, widgetJSON, composedJSON, suggestionsJSON, draftsJSON sql.NullString
 	var interrupted int
 	err := r.Scan(
 		&m.ID, &m.ConversationID, &m.ProjectID, &m.TurnID, &m.Role, &m.Content,
-		&attJSON, &m.Model, &m.ConnectorID, &m.InstructionRevisionID, &tcJSON, &activityJSON, &toolExecutionJSON, &usageJSON, &relJSON, &widgetJSON,
+		&attJSON, &m.Model, &m.ConnectorID, &m.InstructionRevisionID, &tcJSON, &activityJSON, &toolExecutionJSON, &usageJSON, &relJSON, &widgetJSON, &composedJSON, &suggestionsJSON, &draftsJSON,
 		&interrupted, &m.InterruptReason, &m.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1427,6 +1436,15 @@ func scanHostedMessage(r scanner) (Message, error) {
 	m.Interrupted = interrupted != 0
 	if widgetJSON.Valid && widgetJSON.String != "" {
 		_ = json.Unmarshal([]byte(widgetJSON.String), &m.WidgetBlocks)
+	}
+	if composedJSON.Valid && composedJSON.String != "" {
+		_ = json.Unmarshal([]byte(composedJSON.String), &m.ComposedUI)
+	}
+	if suggestionsJSON.Valid && suggestionsJSON.String != "" {
+		_ = json.Unmarshal([]byte(suggestionsJSON.String), &m.PluginSuggestions)
+	}
+	if draftsJSON.Valid && draftsJSON.String != "" {
+		_ = json.Unmarshal([]byte(draftsJSON.String), &m.PluginDrafts)
 	}
 	if attJSON.Valid && attJSON.String != "" {
 		_ = json.Unmarshal([]byte(attJSON.String), &m.Attachments)

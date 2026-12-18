@@ -51,6 +51,7 @@ type RegisteredTool struct {
 	DestructiveHint     bool
 	UpdatedAt           time.Time
 	InternalOnly        bool
+	AppOnly             bool
 }
 
 type ToolGrant struct {
@@ -154,10 +155,12 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			destructive_hint TINYINT(1) NOT NULL DEFAULT 0,
 			updated_at DATETIME(6) NOT NULL,
 			internal_only TINYINT(1) NOT NULL DEFAULT 0,
+			app_only TINYINT(1) NOT NULL DEFAULT 0,
 			PRIMARY KEY (connector_id, server_id, tool_name)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`ALTER TABLE lma_mcp_tools
  ADD COLUMN IF NOT EXISTS internal_only TINYINT(1) NOT NULL DEFAULT 0`,
+		`ALTER TABLE lma_mcp_tools ADD COLUMN IF NOT EXISTS app_only TINYINT(1) NOT NULL DEFAULT 0`,
 		`CREATE TABLE IF NOT EXISTS lma_mcp_grants (
 			id CHAR(36) PRIMARY KEY,
 			connector_id CHAR(36) NOT NULL,
@@ -339,8 +342,8 @@ func (s Store) SyncConnectorCatalog(ctx context.Context, connectorID, ownerUserI
 				(connector_id, server_id, tool_name, description,
 				 input_schema, output_schema, schema_hash, schema_version,
 				 require_confirmation, read_only_hint, destructive_hint,
-				 internal_only, updated_at)
-				VALUES (?,?,?,?,?,?,?, 1, ?,?,?,?,?)
+				 internal_only, app_only, updated_at)
+				VALUES (?,?,?,?,?,?,?, 1, ?,?,?,?,?,?)
 				ON DUPLICATE KEY UPDATE
 					description=VALUES(description),
 					input_schema=VALUES(input_schema),
@@ -355,10 +358,11 @@ func (s Store) SyncConnectorCatalog(ctx context.Context, connectorID, ownerUserI
 					read_only_hint=VALUES(read_only_hint),
 					destructive_hint=VALUES(destructive_hint),
 					internal_only=VALUES(internal_only),
+					app_only=VALUES(app_only),
 					updated_at=VALUES(updated_at)`,
 				connectorID, sid, tname, desc, inSchema, outSchema,
 				hash, t.RequireConfirmation, t.ReadOnlyHint,
-				t.DestructiveHint, t.InternalOnly, now,
+				t.DestructiveHint, t.InternalOnly, t.AppOnly, now,
 			)
 			if err != nil {
 				return err
@@ -642,7 +646,7 @@ func (s Store) GetServer(ctx context.Context, connectorID, serverID string) (*Re
 
 func (s Store) ListServerTools(ctx context.Context, connectorID, serverID string) ([]RegisteredTool, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT connector_id, server_id, tool_name, description, input_schema, output_schema,
-		schema_hash, schema_version, require_confirmation, read_only_hint, destructive_hint, internal_only, updated_at
+		schema_hash, schema_version, require_confirmation, read_only_hint, destructive_hint, internal_only, app_only, updated_at
 		FROM lma_mcp_tools
 		WHERE connector_id=? AND server_id=?
 		ORDER BY tool_name ASC`, connectorID, serverID)
@@ -664,7 +668,7 @@ func (s Store) ListServerTools(ctx context.Context, connectorID, serverID string
 func (s Store) GetTool(ctx context.Context, connectorID, serverID, toolName string) (*RegisteredTool, error) {
 	row := s.DB.QueryRowContext(ctx, `SELECT connector_id, server_id, tool_name, description, input_schema, output_schema,
 		schema_hash, schema_version, require_confirmation,
-read_only_hint, destructive_hint, internal_only, updated_at
+read_only_hint, destructive_hint, internal_only, app_only, updated_at
 		FROM lma_mcp_tools
 		WHERE connector_id=? AND server_id=? AND tool_name=?`, connectorID, serverID, toolName)
 	t, err := scanTool(row)
@@ -716,7 +720,7 @@ func scanTool(scanner interface{ Scan(...any) error }) (RegisteredTool, error) {
 	var t RegisteredTool
 	var inS, outS string
 	var reqConf, ro, dest int8
-	var internalOnly int
+	var internalOnly, appOnly int
 	err := scanner.Scan(
 		&t.ConnectorID, &t.ServerID, &t.Name, &t.Description, &inS, &outS,
 		&t.SchemaHash,
@@ -725,12 +729,14 @@ func scanTool(scanner interface{ Scan(...any) error }) (RegisteredTool, error) {
 		&ro,
 		&dest,
 		&internalOnly,
+		&appOnly,
 		&t.UpdatedAt,
 	)
 	if err != nil {
 		return RegisteredTool{}, err
 	}
 	t.InternalOnly = internalOnly != 0
+	t.AppOnly = appOnly != 0
 	t.InputSchema = json.RawMessage(inS)
 	if outS != "" {
 		t.OutputSchema = json.RawMessage(outS)
