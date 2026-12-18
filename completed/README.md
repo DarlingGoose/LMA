@@ -125,4 +125,4 @@ WGT-01–11 are recorded complete on the [widget board](../tasks/lma-widget-task
 - [ONB-06 — configure storage, agent memory, reliability and optional tools](ONB-06-memory-reliability-capabilities.md)
 - [ONB-07 — authenticated overview and setup dashboard](ONB-07-authenticated-overview.md)
 
-ONB-08 is still open because rendered-browser and screen-reader checks remain; see [the active task](../tasks/lma-onboarding-tasks/ONB-08-release-regression-accessibility.md).
+ONB-08 was left open because rendered-browser and screen-reader checks remained at the last triage. Its active task file is absent from this checkout; verify the current status before closing it.
