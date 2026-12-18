@@ -177,7 +177,7 @@ func formatOpenCodeSystemPrompt(ref openCodeSessionRef, projectSnapshot string) 
 			"You have direct access to `lma_opencode__list_files`, `lma_opencode__search_files` (grep/regex with optional path and file_glob filters), and `lma_opencode__read_file` to inspect the codebase. "+
 			"Before changing code, locate and read the relevant existing files. Update those files in place; create a new file only when the requested feature needs one. Reuse established names and directories instead of generating numbered or random script files. "+
 			"When you want to edit or create a file, call `lma_opencode__propose_edit` with the complete updated file content — this stages a reviewable diff for the user to approve and apply. "+
-			"When you want to run tests, builds, scripts, or shell commands in the sandbox, call `lma_opencode__run_command` (e.g. command \"go\", args [\"test\", \"./...\"] or command \"sh\", args [\"-c\", \"ls -la\"]) — LMA will prompt the user to approve the command inline and return its output directly to you. "+
+			"When you want to run tests, builds, scripts, or shell commands in the sandbox, call `lma_opencode__run_command` with an executable and separate arguments (e.g. command \"go\", args [\"test\", \"./...\"] or command \"ls\", args [\"-la\"]). Check the command against the repository and use a shell only when a pipeline or shell expansion is actually needed. LMA will prompt the user to approve the command inline and return its output directly to you. "+
 			"Never claim an edit is applied until the user applies the diff.",
 		label, ref.SessionID,
 	)
@@ -260,9 +260,9 @@ func registerOpenCodeTools(tools []map[string]any, toolMap map[string]allowedToo
 		[]string{"rel_path", "new_content"},
 	)
 	add(ToolOpenCodeRunCmd, "run_command", "ask",
-		"Run a sandboxed command (e.g. go test ./..., pytest, npm test, sh -c '...') inside the active OpenCode session. Prompts the user inline for approval and returns the command output.",
+		"Run a sandboxed command in the active OpenCode session. Supply the executable as command and each argument separately in args. Check the repository before selecting a build or test command. Prompts the user inline for approval and returns the command output.",
 		map[string]any{
-			"command": map[string]any{"type": "string", "description": "Executable name (e.g. 'go', 'python3', 'npm', 'pytest', 'sh')."},
+			"command": map[string]any{"type": "string", "description": "Executable name only, not a command line (e.g. 'go', 'python3', 'npm', 'pytest')."},
 			"args": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},

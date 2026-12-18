@@ -1591,7 +1591,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	for alias, spec := range toolMap {
 		retrievalTools[alias] = spec
 	}
-	ollamaTools, toolMap, lazyCatalog = PrepareToolCatalog(ollamaTools, toolMap, discDefs, discMap, req.Content, modelCtxTokens)
+	ollamaTools, toolMap, lazyCatalog = PrepareToolCatalog(ollamaTools, toolMap, discDefs, discMap, req.Content, modelCtxTokens, recentToolSelectionContext(history))
 	if s.OpenCode != nil && req.OpenCodeSession != nil && strings.TrimSpace(req.OpenCodeSession.SessionID) != "" {
 		ollamaTools, toolMap = registerOpenCodeTools(ollamaTools, toolMap, *req.OpenCodeSession)
 		if lazyCatalog != nil {
