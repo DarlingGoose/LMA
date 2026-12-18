@@ -26,7 +26,7 @@ func TestSensitiveMediaCapabilitySurvivesInternalCall(t *testing.T) {
 	}
 	ordinaryAuth := ordinary.StructuredContent["authorization"].(map[string]any)
 	if ordinaryAuth["token"] != "[REDACTED]" {
-		t.Fatalf("ordinary result leaked token: %v", ordinaryAuth["token"])
+		t.Fatal("ordinary result leaked media capability")
 	}
 	internal, err := client.CallToolWithAuth(WithSensitiveCall(context.Background()), "media_token", nil, nil)
 	if err != nil {
