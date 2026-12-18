@@ -10,6 +10,7 @@
     "test:visual": "node tests/browser/local-visual-playwright.mjs",
     "pretest:widget-browser": "node tests/browser/ensure-media.mjs",
     "test:widget-browser": "node tests/browser/widget-browser.mjs",
+    "test:widget-tile-browser": "node tests/browser/widget-tile-browser.mjs",
     "test:composed-ui-browser": "node tests/browser/composed-ui-browser.mjs",
     "pretest:playback-browser": "node tests/browser/ensure-media.mjs",
     "test:playback-browser": "node tests/browser/playback-browser.mjs",

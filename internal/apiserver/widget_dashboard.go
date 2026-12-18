@@ -18,12 +18,20 @@ import (
 )
 
 type dashboardWidget struct {
-	Block datastore.WidgetBlock `json:"block"`
-	Size  string                `json:"size"`
+	Block  datastore.WidgetBlock `json:"block"`
+	Size   string                `json:"size"`
+	Height *int                  `json:"height,omitempty"`
 }
 type dashboardPayload struct {
-	ProjectID string            `json:"project_id"`
-	Widgets   []dashboardWidget `json:"widgets"`
+	ProjectID   string            `json:"project_id"`
+	Widgets     []dashboardWidget `json:"widgets"`
+	SystemTiles []systemTile      `json:"system_tiles,omitempty"`
+	Revision    string            `json:"revision,omitempty"`
+}
+type systemTile struct {
+	ID     string `json:"id"`
+	Size   string `json:"size"`
+	Height int    `json:"height,omitempty"`
 }
 type widgetDashboardService struct {
 	DB          *sql.DB
@@ -62,7 +70,8 @@ func (s widgetDashboardService) actor(w http.ResponseWriter, r *http.Request) (s
 }
 func (s widgetDashboardService) load(ctx context.Context, userID, projectID string) (dashboardPayload, error) {
 	var raw string
-	err := s.DB.QueryRowContext(ctx, `SELECT layout_json FROM lma_widget_dashboards WHERE user_id=? AND project_id=?`, userID, projectID).Scan(&raw)
+	var updated time.Time
+	err := s.DB.QueryRowContext(ctx, `SELECT layout_json,updated_at FROM lma_widget_dashboards WHERE user_id=? AND project_id=?`, userID, projectID).Scan(&raw, &updated)
 	if err == sql.ErrNoRows {
 		return dashboardPayload{ProjectID: projectID, Widgets: []dashboardWidget{}}, nil
 	}
@@ -73,6 +82,7 @@ func (s widgetDashboardService) load(ctx context.Context, userID, projectID stri
 	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 		return dashboardPayload{}, err
 	}
+	payload.Revision = updated.UTC().Format(time.RFC3339Nano)
 	return payload, nil
 }
 func (s widgetDashboardService) Handle(w http.ResponseWriter, r *http.Request) {
@@ -103,15 +113,43 @@ func (s widgetDashboardService) Handle(w http.ResponseWriter, r *http.Request) {
 			widgetError(w, http.StatusInternalServerError, "dashboard unavailable")
 			return
 		}
+		if payload.Revision != "" && payload.Revision != previous.Revision {
+			widgetError(w, http.StatusConflict, "dashboard changed in another tab; reload before saving")
+			return
+		}
+		if headerRevision := r.Header.Get("X-LMA-Layout-Revision"); headerRevision != "" && headerRevision != payload.Revision {
+			widgetError(w, http.StatusBadRequest, "dashboard revision header does not match layout")
+			return
+		}
 		if !s.validateLayout(w, r, userID, &payload, previous) {
 			return
 		}
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		payload.Revision = now.Format(time.RFC3339Nano)
 		encoded, err := json.Marshal(payload)
 		if err != nil || len(encoded) > 64<<10 {
 			widgetError(w, http.StatusBadRequest, "dashboard layout exceeds limit")
 			return
 		}
-		_, err = s.DB.ExecContext(r.Context(), `INSERT INTO lma_widget_dashboards (user_id,project_id,layout_json,updated_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE layout_json=VALUES(layout_json),updated_at=VALUES(updated_at)`, userID, projectID, encoded, time.Now().UTC())
+		if previous.Revision != "" && r.Header.Get("X-LMA-Layout-Revision") != "" {
+			previousTime, parseErr := time.Parse(time.RFC3339Nano, previous.Revision)
+			if parseErr != nil {
+				widgetError(w, http.StatusConflict, "dashboard revision unavailable")
+				return
+			}
+			var result sql.Result
+			result, err = s.DB.ExecContext(r.Context(), `UPDATE lma_widget_dashboards SET layout_json=?,updated_at=? WHERE user_id=? AND project_id=? AND updated_at=?`, encoded, now, userID, projectID, previousTime)
+			if err == nil {
+				var affected int64
+				affected, err = result.RowsAffected()
+				if err == nil && affected != 1 {
+					widgetError(w, http.StatusConflict, "dashboard changed in another tab; reload before saving")
+					return
+				}
+			}
+		} else {
+			_, err = s.DB.ExecContext(r.Context(), `INSERT INTO lma_widget_dashboards (user_id,project_id,layout_json,updated_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE layout_json=VALUES(layout_json),updated_at=VALUES(updated_at)`, userID, projectID, encoded, now)
+		}
 		if err != nil {
 			widgetError(w, http.StatusInternalServerError, "dashboard unavailable")
 			return
@@ -157,6 +195,27 @@ func (s widgetDashboardService) Handle(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 func (s widgetDashboardService) validateLayout(w http.ResponseWriter, r *http.Request, userID string, payload *dashboardPayload, previous dashboardPayload) bool {
+	if payload.SystemTiles == nil {
+		payload.SystemTiles = previous.SystemTiles
+	}
+	if len(payload.SystemTiles) > 4 {
+		widgetError(w, http.StatusBadRequest, "invalid Overview tile layout")
+		return false
+	}
+	seenSystem := make(map[string]bool, len(payload.SystemTiles))
+	for _, tile := range payload.SystemTiles {
+		switch tile.ID {
+		case "system:devices", "system:workspaces", "system:config", "system:recent-conversations":
+		default:
+			widgetError(w, http.StatusBadRequest, "unknown Overview tile")
+			return false
+		}
+		if seenSystem[tile.ID] || (tile.Size != "compact" && tile.Size != "normal" && tile.Size != "wide") || tile.Height < 0 || tile.Height > 2 {
+			widgetError(w, http.StatusBadRequest, "invalid Overview tile layout")
+			return false
+		}
+		seenSystem[tile.ID] = true
+	}
 	old := make(map[string]dashboardWidget)
 	for _, item := range previous.Widgets {
 		old[item.Block.InstanceID] = item
@@ -166,6 +225,15 @@ func (s widgetDashboardService) validateLayout(w http.ResponseWriter, r *http.Re
 		item := &payload.Widgets[i]
 		if item.Size != "compact" && item.Size != "normal" && item.Size != "wide" {
 			widgetError(w, http.StatusBadRequest, "invalid widget size")
+			return false
+		}
+		if item.Height == nil {
+			if prior, exists := old[item.Block.InstanceID]; exists {
+				item.Height = prior.Height // Legacy clients do not erase saved geometry.
+			}
+		}
+		if item.Height != nil && (*item.Height < 0 || *item.Height > 2) {
+			widgetError(w, http.StatusBadRequest, "invalid widget height")
 			return false
 		}
 		if _, err := uuid.Parse(item.Block.InstanceID); err != nil || seen[item.Block.InstanceID] {

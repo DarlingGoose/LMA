@@ -6,7 +6,7 @@ import type { SlashCommandItem } from '~/components/ChatComposer.vue'
 import type { ChatPluginSuggestion } from '~/components/PluginSuggestionCard.vue'
 import type { ChatPluginDraft, EphemeralSkillPayload } from '~/components/PluginDraftCard.vue'
 import type { WidgetBlock } from '~/types/widgets'
-import { MAX_PINNED_SIDE_WIDGETS, parseWidgetLayout, widgetLayoutKey, type WidgetPlacement } from '~/utils/widgetLayout'
+import { MAX_CANVAS_WIDGETS, MAX_PINNED_SIDE_WIDGETS, legacyWidgetLayoutKey, parseWidgetLayout, widgetLayoutKey, type WidgetPlacement } from '~/utils/widgetLayout'
 import type {
   ActivityEventItem,
   ActivityEventV1,
@@ -545,7 +545,9 @@ const messages = ref<ChatMessage[]>([])
 const canvasWidgetId = ref('')
 const canvasWidgetConversation = ref('')
 const canvasWidget = ref<WidgetBlock | null>(null)
-const sideWidgets = ref<Array<{ block: WidgetBlock | null; instanceId: string; conversationId: string }>>([])
+type PlacedWidget = { block: WidgetBlock | null; instanceId: string; conversationId: string; size: 'compact' | 'normal' | 'wide'; height: 0 | 1 | 2 }
+const canvasWidgets = ref<PlacedWidget[]>([])
+const sideWidgets = ref<PlacedWidget[]>([])
 const mobileWidgetView = ref<'canvas' | 'side_panel'>('canvas')
 let widgetFocusReturn: HTMLElement | null = null
 const canvasArtifactProjectId = ref('')
@@ -564,35 +566,63 @@ async function authorizedWidgetBlock(id: string): Promise<WidgetBlock | null> {
 
 async function restoreWidgetLayout(projectId: string) {
   canvasWidget.value = null
+  canvasWidgets.value = []
   sideWidgets.value = []
-  const layout = import.meta.client && projectId ? parseWidgetLayout(localStorage.getItem(widgetLayoutKey(projectId))) : {}
-  canvasWidgetId.value = layout.canvas || ''
-  canvasWidgetConversation.value = layout.canvas_conversation || ''
+  const layout = import.meta.client && projectId ? parseWidgetLayout(localStorage.getItem(widgetLayoutKey(projectId)) || localStorage.getItem(legacyWidgetLayoutKey(projectId))) : {}
+  const savedCanvas = layout.canvas_widgets || []
+  canvasWidgetId.value = savedCanvas.at(-1)?.instance_id || ''
+  canvasWidgetConversation.value = savedCanvas.at(-1)?.conversation_id || ''
   const savedSide = layout.side_panels || []
   const [canvas, side] = await Promise.all([
-    canvasWidgetId.value ? authorizedWidgetBlock(canvasWidgetId.value) : Promise.resolve(null),
-    Promise.all(savedSide.map(async item => ({ instanceId: item.instance_id, conversationId: item.conversation_id || '', block: await authorizedWidgetBlock(item.instance_id) }))),
+    Promise.all(savedCanvas.map(async item => ({ instanceId: item.instance_id, conversationId: item.conversation_id || '', block: await authorizedWidgetBlock(item.instance_id), size: item.size || 'normal' as const, height: item.height || 0 as const }))),
+    Promise.all(savedSide.map(async item => ({ instanceId: item.instance_id, conversationId: item.conversation_id || '', block: await authorizedWidgetBlock(item.instance_id), size: item.size || 'normal' as const, height: item.height || 0 as const }))),
   ])
   if (activeProjectId.value !== projectId) return
-  canvasWidget.value = canvas
+  canvasWidgets.value = canvas
+  canvasWidget.value = canvas.at(-1)?.block || null
   sideWidgets.value = side
   mobileWidgetView.value = canvasWidgetId.value ? 'canvas' : 'side_panel'
+  if (import.meta.client && !localStorage.getItem(widgetLayoutKey(projectId)) && localStorage.getItem(legacyWidgetLayoutKey(projectId))) saveWidgetLayout()
 }
 
 function saveWidgetLayout() {
   if (!import.meta.client || !activeProjectId.value) return
-  localStorage.setItem(widgetLayoutKey(activeProjectId.value), JSON.stringify({ canvas: canvasWidgetId.value, canvas_conversation: canvasWidgetConversation.value, side_panels: sideWidgets.value.map(item => ({ instance_id: item.instanceId, conversation_id: item.conversationId })) }))
+  localStorage.setItem(widgetLayoutKey(activeProjectId.value), JSON.stringify({ canvas_widgets: canvasWidgets.value.map(item => ({ instance_id: item.instanceId, conversation_id: item.conversationId, size: item.size, height: item.height })), side_panels: sideWidgets.value.map(item => ({ instance_id: item.instanceId, conversation_id: item.conversationId, size: item.size, height: item.height })) }))
 }
 
 function clearPlacedWidget(placement: 'canvas' | 'side_panel') {
-  if (placement === 'canvas') { canvasWidgetId.value = ''; canvasWidget.value = null; canvasWidgetConversation.value = '' }
-  else sideWidgets.value = []
+  if (placement === 'canvas') { canvasWidgets.value = []; canvasWidgetId.value = ''; canvasWidget.value = null; canvasWidgetConversation.value = '' }
+  else { sideWidgets.value = []; mobileWidgetView.value = 'canvas' }
   saveWidgetLayout()
   void nextTick(() => { if (widgetFocusReturn?.isConnected) widgetFocusReturn.focus() })
 }
+function removeCanvasWidget(instanceId: string) {
+  canvasWidgets.value = canvasWidgets.value.filter(item => item.instanceId !== instanceId)
+  const current = canvasWidgets.value.at(-1)
+  canvasWidgetId.value = current?.instanceId || ''
+  canvasWidgetConversation.value = current?.conversationId || ''
+  canvasWidget.value = current?.block || null
+  saveWidgetLayout()
+}
+
+function reorderPlaced(placement: 'canvas' | 'side_panel', ids: string[]) {
+  const target = placement === 'canvas' ? canvasWidgets : sideWidgets
+  const byId = new Map(target.value.map(item => [item.instanceId, item]))
+  if (ids.length !== byId.size || ids.some(id => !byId.has(id))) return
+  target.value = ids.map(id => byId.get(id)!)
+  saveWidgetLayout()
+}
+function resizePlaced(placement: 'canvas' | 'side_panel', id: string, size: 'compact' | 'normal' | 'wide', height: 0 | 1 | 2) {
+  const target = placement === 'canvas' ? canvasWidgets : sideWidgets
+  target.value = target.value.map(item => item.instanceId === id ? { ...item, size, height } : item)
+  saveWidgetLayout()
+}
+const canvasTiles = computed(() => canvasWidgets.value.map(item => ({ id: item.instanceId, label: item.block?.label || 'Widget unavailable', size: item.size, height: item.height })))
+const sideTiles = computed(() => sideWidgets.value.map(item => ({ id: item.instanceId, label: item.block?.label || 'Widget unavailable', size: item.size, height: item.height })))
 
 function unpinSideWidget(instanceId: string) {
   sideWidgets.value = sideWidgets.value.filter(item => item.instanceId !== instanceId)
+  if (!sideWidgets.value.length) mobileWidgetView.value = 'canvas'
   saveWidgetLayout()
 }
 
@@ -600,8 +630,8 @@ async function placeWidget(block: WidgetBlock, placement: WidgetPlacement, sourc
   if (!activeProjectId.value) { toast.add({ title: 'Choose a project first', color: 'warning' }); return }
   if (placement === 'dashboard') { await pinChatWidget(block); return }
   if (placement === 'chat') {
-    const conversationId = canvasWidgetId.value === block.instance_id ? canvasWidgetConversation.value : sideWidgets.value.find(item => item.instanceId === block.instance_id)?.conversationId || ''
-    if (canvasWidgetId.value === block.instance_id) clearPlacedWidget('canvas')
+    const conversationId = canvasWidgets.value.find(item => item.instanceId === block.instance_id)?.conversationId || sideWidgets.value.find(item => item.instanceId === block.instance_id)?.conversationId || ''
+    if (canvasWidgets.value.some(item => item.instanceId === block.instance_id)) removeCanvasWidget(block.instance_id)
     unpinSideWidget(block.instance_id)
     saveWidgetLayout()
     if (conversationId && conversationId !== activeConversationId.value) await openConversation(conversationId)
@@ -612,8 +642,13 @@ async function placeWidget(block: WidgetBlock, placement: WidgetPlacement, sourc
   const authorized = await authorizedWidgetBlock(block.instance_id)
   if (!authorized) { toast.add({ title: 'Widget unavailable', description: 'The saved instance or connector cannot be reached.', color: 'error' }); return }
   if (document.activeElement instanceof HTMLElement) widgetFocusReturn = document.activeElement
-  const originConversation = sourceConversationId || (canvasWidgetId.value === block.instance_id ? canvasWidgetConversation.value : sideWidgets.value.find(item => item.instanceId === block.instance_id)?.conversationId || '')
+  const originConversation = sourceConversationId || (canvasWidgets.value.find(item => item.instanceId === block.instance_id)?.conversationId || sideWidgets.value.find(item => item.instanceId === block.instance_id)?.conversationId || '')
+  const previousPlacement = canvasWidgets.value.find(item => item.instanceId === block.instance_id) || sideWidgets.value.find(item => item.instanceId === block.instance_id)
   if (placement === 'canvas') {
+    if (!canvasWidgets.value.some(item => item.instanceId === block.instance_id)) {
+      if (canvasWidgets.value.length >= MAX_CANVAS_WIDGETS) { toast.add({ title: `Up to ${MAX_CANVAS_WIDGETS} widgets can be placed in Canvas`, color: 'warning' }); return }
+      canvasWidgets.value.push({ instanceId: block.instance_id, conversationId: originConversation, block: authorized, size: previousPlacement?.size || 'normal', height: previousPlacement?.height || 0 })
+    }
     mobileWidgetView.value = 'canvas'
     canvasWidgetId.value = block.instance_id
     canvasWidgetConversation.value = originConversation
@@ -624,14 +659,13 @@ async function placeWidget(block: WidgetBlock, placement: WidgetPlacement, sourc
     mobileWidgetView.value = 'side_panel'
     if (!sideWidgets.value.some(item => item.instanceId === block.instance_id)) {
       if (sideWidgets.value.length >= MAX_PINNED_SIDE_WIDGETS) { toast.add({ title: `Up to ${MAX_PINNED_SIDE_WIDGETS} widgets can be pinned right`, color: 'warning' }); return }
-      sideWidgets.value.push({ instanceId: block.instance_id, conversationId: originConversation, block: authorized })
+      sideWidgets.value.push({ instanceId: block.instance_id, conversationId: originConversation, block: authorized, size: previousPlacement?.size || 'normal', height: previousPlacement?.height || 0 })
     }
-    if (canvasWidgetId.value === block.instance_id) { canvasWidgetId.value = ''; canvasWidget.value = null; canvasWidgetConversation.value = '' }
+    if (canvasWidgets.value.some(item => item.instanceId === block.instance_id)) removeCanvasWidget(block.instance_id)
   }
   saveWidgetLayout()
 }
 watch(activeProjectId, id => { void restoreWidgetLayout(id) }, { immediate: true })
-onMounted(() => { if (activeProjectId.value) void restoreWidgetLayout(activeProjectId.value) })
 const checkpoints = ref<CompactionCheckpoint[]>([])
 function compactionSourceLabel(id: string): string {
   const message = messages.value.find(item => item.id === id)
@@ -5495,9 +5529,10 @@ onMounted(async () => {
 
     <!-- Project-scoped widget Canvas and pinned right-side widget. Instance IDs are
          restored through the authorized API before any widget data is mounted. -->
-    <aside v-if="canvasWidgetId && !artifactPanelOpen" class="hidden xl:flex w-[38%] min-w-[360px] max-w-[680px] shrink-0 flex-col min-h-0 overflow-hidden border-l border-muted bg-elevated/60" aria-label="Widget Canvas" @keydown.esc="clearPlacedWidget('canvas')">
+    <aside v-if="canvasWidgetId && !artifactPanelOpen" class="fixed inset-0 z-50 w-full min-h-0 flex-col overflow-hidden border-l border-muted bg-elevated xl:relative xl:inset-auto xl:z-auto xl:w-[38%] xl:min-w-[360px] xl:max-w-[680px] xl:shrink-0" :class="!isWideScreen && mobileWidgetView !== 'canvas' ? 'hidden xl:flex' : 'flex'" aria-label="Widget Canvas" @keydown.esc="clearPlacedWidget('canvas')">
       <div class="flex items-center justify-between gap-2 border-b border-muted px-3 py-2">
         <h2 class="font-semibold text-sm">Canvas · {{ canvasWidget?.label || 'Widget unavailable' }}</h2>
+        <UButton v-if="sideWidgets.length && !isWideScreen" size="xs" variant="soft" :label="`Show ${sideWidgets.length} pinned`" @click="mobileWidgetView = 'side_panel'" />
         <UButton size="xs" variant="ghost" icon="i-lucide-x" aria-label="Close widget Canvas" @click="clearPlacedWidget('canvas')" />
       </div>
       <div class="min-h-0 flex-1 overflow-y-auto p-3 space-y-3">
@@ -5505,23 +5540,23 @@ onMounted(async () => {
           <div class="flex items-center justify-between gap-2"><h3 class="text-xs font-medium">Current document · {{ canvasWidgetDocument.title }}</h3><UButton size="xs" variant="ghost" label="Open document" @click="toggleArtifactPanel" /></div>
           <textarea :value="canvasWidgetDocument.content" :aria-label="`Edit ${canvasWidgetDocument.title}`" rows="6" class="w-full rounded border border-default bg-default p-2 font-mono text-xs" @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value)" />
         </div>
-        <template v-if="canvasWidget"><WidgetsWidgetInstance :block="canvasWidget" size="wide" :canvas-document="canvasWidgetDocument" /><WidgetsWidgetPlacementBar placement="canvas" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(canvasWidget, $event)" @pin-dashboard="pinChatWidget(canvasWidget)" /></template>
-        <div v-else role="status" class="text-sm text-muted">This widget is unavailable. Reconnect its device and retry.<UButton size="xs" variant="ghost" label="Retry" @click="restoreWidgetLayout(activeProjectId)" /></div>
+        <WidgetsWidgetTileGrid :tiles="canvasTiles" narrow @reorder="reorderPlaced('canvas', $event)" @resize="(id, size, height) => resizePlaced('canvas', id, size, height)">
+          <template #default="{ tile }"><div v-for="item in canvasWidgets.filter(entry => entry.instanceId === tile.id)" :key="item.instanceId" class="space-y-2"><div class="flex items-center justify-between"><h3 class="truncate text-xs font-semibold">{{ item.block?.label || 'Widget unavailable' }}</h3><UButton size="xs" variant="ghost" icon="i-lucide-x" :aria-label="`Remove ${item.block?.label || 'widget'} from Canvas`" @click="removeCanvasWidget(item.instanceId)" /></div><template v-if="item.block"><WidgetsWidgetInstance :block="item.block" size="wide" :canvas-document="canvasWidgetDocument" /><WidgetsWidgetPlacementBar placement="canvas" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(item.block!, $event)" @pin-dashboard="pinChatWidget(item.block!)" /></template><div v-else role="status" class="text-sm text-muted">Widget unavailable. Reconnect its device and retry.</div></div></template>
+        </WidgetsWidgetTileGrid>
       </div>
     </aside>
-    <aside v-if="sideWidgets.length" class="hidden xl:flex w-[28%] min-w-[320px] max-w-[480px] shrink-0 flex-col min-h-0 overflow-hidden border-l border-muted bg-elevated/60" aria-label="Pinned widgets side panel">
-      <div class="flex items-center justify-between gap-2 border-b border-muted px-3 py-2"><h2 class="font-semibold text-sm">Pinned widgets <span class="text-muted">{{ sideWidgets.length }}</span></h2><UButton size="xs" variant="ghost" icon="i-lucide-panel-right-close" aria-label="Clear pinned widgets" @click="clearPlacedWidget('side_panel')" /></div>
+    <aside v-if="sideWidgets.length" class="fixed inset-0 z-50 w-full min-h-0 flex-col overflow-hidden border-l border-muted bg-elevated xl:relative xl:inset-auto xl:z-auto xl:w-[28%] xl:min-w-[320px] xl:max-w-[480px] xl:shrink-0" :class="!isWideScreen && (mobileWidgetView !== 'side_panel' && !!canvasWidgetId) ? 'hidden xl:flex' : 'flex'" aria-label="Pinned widgets side panel">
+      <div class="flex items-center justify-between gap-2 border-b border-muted px-3 py-2"><h2 class="font-semibold text-sm">Pinned widgets <span class="text-muted">{{ sideWidgets.length }}</span></h2><UButton v-if="canvasWidgetId && !isWideScreen" size="xs" variant="soft" label="Show Canvas" @click="mobileWidgetView = 'canvas'" /><UButton size="xs" variant="ghost" icon="i-lucide-panel-right-close" aria-label="Clear pinned widgets" @click="clearPlacedWidget('side_panel')" /></div>
       <div class="min-h-0 flex-1 overflow-y-auto p-3 space-y-3">
-        <section v-for="item in sideWidgets" :key="item.instanceId" class="rounded-xl border border-default bg-default/70 p-2 space-y-2">
+        <WidgetsWidgetTileGrid :tiles="sideTiles" narrow @reorder="reorderPlaced('side_panel', $event)" @resize="(id, size, height) => resizePlaced('side_panel', id, size, height)">
+          <template #default="{ tile }"><section v-for="item in sideWidgets.filter(entry => entry.instanceId === tile.id)" :key="item.instanceId" class="rounded-xl border border-default bg-default/70 p-2 space-y-2">
           <div class="flex items-center justify-between gap-2"><h3 class="truncate text-xs font-semibold">{{ item.block?.label || 'Widget unavailable' }}</h3><UButton size="xs" variant="ghost" icon="i-lucide-x" :aria-label="`Unpin ${item.block?.label || 'widget'}`" @click="unpinSideWidget(item.instanceId)" /></div>
           <template v-if="item.block"><WidgetsWidgetInstance :block="item.block" size="wide" /><WidgetsWidgetPlacementBar placement="side_panel" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(item.block!, $event)" @pin-dashboard="pinChatWidget(item.block!)" /></template>
           <div v-else role="status" class="text-sm text-muted">Widget unavailable. <UButton size="xs" variant="ghost" label="Retry" @click="restoreWidgetLayout(activeProjectId)" /></div>
-        </section>
+          </section></template>
+        </WidgetsWidgetTileGrid>
       </div>
     </aside>
-    <USlideover v-if="canvasWidgetId && !isWideScreen && !artifactPanelOpen && mobileWidgetView === 'canvas'" :open="true" side="right" title="Widget Canvas" @update:open="(v) => { if (!v) clearPlacedWidget('canvas') }"><template #body><div class="space-y-3 overflow-y-auto p-2"><UButton v-if="sideWidgets.length" size="xs" variant="soft" :label="`Show ${sideWidgets.length} pinned widgets`" @click="mobileWidgetView = 'side_panel'" /><div v-if="canvasWidgetDocument" class="space-y-2"><h3 class="text-xs font-medium">Current document · {{ canvasWidgetDocument.title }}</h3><textarea :value="canvasWidgetDocument.content" rows="6" :aria-label="`Edit ${canvasWidgetDocument.title}`" class="w-full rounded border border-default bg-default p-2 font-mono text-xs" @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value)" /></div><template v-if="canvasWidget"><WidgetsWidgetInstance :block="canvasWidget" size="wide" :canvas-document="canvasWidgetDocument" /><WidgetsWidgetPlacementBar placement="canvas" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(canvasWidget, $event)" @pin-dashboard="pinChatWidget(canvasWidget)" /></template><div v-else role="status">Widget unavailable. <UButton size="xs" label="Retry" @click="restoreWidgetLayout(activeProjectId)" /></div></div></template></USlideover>
-    <USlideover v-if="sideWidgets.length && !isWideScreen && !artifactPanelOpen && (mobileWidgetView === 'side_panel' || !canvasWidgetId)" :open="true" side="right" title="Pinned widgets" @update:open="(v) => { if (!v) mobileWidgetView = 'canvas' }"><template #body><div class="space-y-3 overflow-y-auto p-2"><UButton v-if="canvasWidgetId" size="xs" variant="soft" label="Show Widget Canvas" @click="mobileWidgetView = 'canvas'" /><section v-for="item in sideWidgets" :key="item.instanceId" class="space-y-2 rounded-xl border border-default p-2"><div class="flex items-center justify-between"><h3 class="text-xs font-semibold">{{ item.block?.label || 'Widget unavailable' }}</h3><UButton size="xs" variant="ghost" icon="i-lucide-x" :aria-label="`Unpin ${item.block?.label || 'widget'}`" @click="unpinSideWidget(item.instanceId)" /></div><template v-if="item.block"><WidgetsWidgetInstance :block="item.block" size="wide" /><WidgetsWidgetPlacementBar placement="side_panel" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(item.block!, $event)" @pin-dashboard="pinChatWidget(item.block!)" /></template><div v-else role="status">Widget unavailable. <UButton size="xs" label="Retry" @click="restoreWidgetLayout(activeProjectId)" /></div></section></div></template></USlideover>
-
     <!-- Docked Right-Hand Coding Workspace Panel (wide screens: xl+) -->
     <aside
       v-if="codingWorkspaceOpen && codingWorkspacePlacement === 'side'"

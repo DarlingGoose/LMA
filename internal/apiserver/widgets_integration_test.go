@@ -1371,6 +1371,53 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("save dashboard: %d %s", status, body)
 	}
+	tall := 2
+	withHeight := layout
+	withHeight.Widgets = append([]dashboardWidget(nil), layout.Widgets...)
+	withHeight.Widgets[0].Height = &tall
+	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, withHeight)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"height":2`)) {
+		t.Fatalf("save widget height: %d %s", status, body)
+	}
+	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"height":2`)) {
+		t.Fatalf("legacy dashboard save erased height: %d %s", status, body)
+	}
+	invalidHeight := 3
+	withHeight.Widgets[0].Height = &invalidHeight
+	status, _ = request(http.MethodPut, "/v1/widgets/dashboard", cookies, withHeight)
+	if status != http.StatusBadRequest {
+		t.Fatalf("invalid widget height status = %d", status)
+	}
+	withSystemTiles := layout
+	withSystemTiles.SystemTiles = []systemTile{{ID: "system:devices", Size: "wide", Height: 1}}
+	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, withSystemTiles)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"system:devices"`)) {
+		t.Fatalf("save Overview tile: %d %s", status, body)
+	}
+	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"system:devices"`)) {
+		t.Fatalf("legacy dashboard save erased Overview tiles: %d %s", status, body)
+	}
+	var savedLayout dashboardPayload
+	if err := json.Unmarshal(body, &savedLayout); err != nil || savedLayout.Revision == "" {
+		t.Fatalf("dashboard revision missing: %v %s", err, body)
+	}
+	layout.Revision = savedLayout.Revision
+	status, body = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
+	if status != http.StatusOK {
+		t.Fatalf("versioned dashboard save: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPut, "/v1/widgets/dashboard", cookies, layout)
+	if status != http.StatusConflict {
+		t.Fatalf("stale dashboard revision status = %d", status)
+	}
+	layout.Revision = ""
+	withSystemTiles.SystemTiles[0].ID = "system:unknown"
+	status, _ = request(http.MethodPut, "/v1/widgets/dashboard", cookies, withSystemTiles)
+	if status != http.StatusBadRequest {
+		t.Fatalf("unknown Overview tile status = %d", status)
+	}
 	instancePath := "/v1/widget-instances/" + searchBlock.InstanceID
 	status, body = request(http.MethodGet, instancePath, cookies, nil)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(`"state_version":1`)) || !bytes.Contains(body, []byte(`"state_schema"`)) {
@@ -1473,7 +1520,8 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 		t.Fatalf("other user dashboard status = %d", status)
 	}
 	var first, second struct {
-		ID string `json:"id"`
+		ID        string    `json:"id"`
+		UpdatedAt time.Time `json:"updated_at"`
 	}
 	for i, name := range []string{"Music", "Metrics"} {
 		status, body = request(http.MethodPost, "/v1/widgets/dashboards", cookies, map[string]any{"project_id": projectID, "name": name})
@@ -1493,6 +1541,10 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	status, body = request(http.MethodPut, namedPath, cookies, map[string]any{"project_id": projectID, "name": "Music renamed", "widgets": []dashboardWidget{{Block: block, Size: "normal"}}})
 	if status != http.StatusOK {
 		t.Fatalf("save named dashboard: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPut, namedPath, cookies, map[string]any{"project_id": projectID, "name": "stale change", "widgets": []dashboardWidget{{Block: block, Size: "normal"}}, "expected_updated_at": first.UpdatedAt.Format(time.RFC3339Nano)})
+	if status != http.StatusConflict {
+		t.Fatalf("stale named dashboard update status = %d", status)
 	}
 	status, body = request(http.MethodGet, namedPath, cookies, nil)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(block.InstanceID)) || !bytes.Contains(body, []byte("Music renamed")) {

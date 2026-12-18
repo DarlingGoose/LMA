@@ -25,7 +25,7 @@ export function useNamedWidgetDashboards() {
     return api.request<NamedDashboard>('/v1/widgets/dashboards/' + encodeURIComponent(id), { query: { project_id: projectId } })
   }
   async function save(dashboard: NamedDashboard) {
-    const result = await api.request<NamedDashboard>('/v1/widgets/dashboards/' + encodeURIComponent(dashboard.id), { method: 'PUT', query: { project_id: dashboard.project_id }, body: { project_id: dashboard.project_id, name: dashboard.name, widgets: dashboard.widgets } })
+    const result = await api.request<NamedDashboard>('/v1/widgets/dashboards/' + encodeURIComponent(dashboard.id), { method: 'PUT', query: { project_id: dashboard.project_id }, body: { project_id: dashboard.project_id, name: dashboard.name, widgets: dashboard.widgets, expected_updated_at: dashboard.updated_at } })
     await list(result.project_id)
     return result
   }

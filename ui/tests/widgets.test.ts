@@ -27,13 +27,13 @@ describe("widget placement references", () => {
     assert.notEqual(widgetLayoutKey("project-a"), widgetLayoutKey("project-b"));
     assert.deepEqual(
       parseWidgetLayout(JSON.stringify({ canvas: id, side_panel: "<script>" })),
-      { canvas: id },
+      { canvas: id, canvas_widgets: [{ instance_id: id }] },
     );
     assert.deepEqual(
       parseWidgetLayout(
         JSON.stringify({ canvas: id, canvas_conversation: id }),
       ),
-      { canvas: id, canvas_conversation: id },
+      { canvas: id, canvas_conversation: id, canvas_widgets: [{ instance_id: id, conversation_id: id }] },
     );
     assert.deepEqual(parseWidgetLayout("{bad"), {});
     assert.deepEqual(parseWidgetLayout("x".repeat(300)), {});
@@ -49,6 +49,9 @@ describe("widget placement references", () => {
     assert.deepEqual(parseWidgetLayout(JSON.stringify({ side_panels: [
       { instance_id: first }, { instance_id: second }, { instance_id: first }, { instance_id: "<script>" },
     ] })).side_panels, [{ instance_id: first }, { instance_id: second }]);
+    assert.deepEqual(parseWidgetLayout(JSON.stringify({ canvas_widgets: [
+      { instance_id: first, size: 'wide', height: 2 }, { instance_id: second, size: 'bad', height: 9 }, { instance_id: first },
+    ] })).canvas_widgets, [{ instance_id: first, size: 'wide', height: 2 }, { instance_id: second }]);
   });
 });
 

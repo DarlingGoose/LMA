@@ -11,6 +11,7 @@ const { pin: pinOverview } = useWidgetDashboard()
 const dashboard = ref<NamedDashboard | null>(null)
 const loading = ref(false)
 const busy = ref(false)
+const layoutReset = ref(0)
 const error = ref('')
 const nameDraft = ref('')
 const selectedWidget = ref('')
@@ -65,7 +66,7 @@ async function persist(widgets: DashboardWidget[], name = dashboard.value?.name)
     if (activeProjectId.value === current.project_id && String(route.params.id) === current.id) { dashboard.value = result; nameDraft.value = result.name }
     return true
   }
-  catch (reason) { error.value = extractApiError(reason).message; return false }
+  catch (reason) { error.value = extractApiError(reason).message; layoutReset.value++; return false }
   finally { busy.value = false }
 }
 function parameterSpec(item: DashboardWidget, key: string) {
@@ -91,6 +92,17 @@ async function moveWidget(index: number, direction: number) {
   if (target < 0 || target >= widgets.length) return
   ;[widgets[index], widgets[target]] = [widgets[target]!, widgets[index]!]
   await persist(widgets)
+}
+const widgetTiles = computed(() => dashboard.value?.widgets.map(item => ({ id: item.block.instance_id, label: item.block.label, size: item.size, height: item.height })) || [])
+function widgetIndex(id: string) { return dashboard.value?.widgets.findIndex(item => item.block.instance_id === id) ?? -1 }
+async function reorderWidgets(ids: string[]) {
+  if (!dashboard.value) return
+  const byId = new Map(dashboard.value.widgets.map(item => [item.block.instance_id, item]))
+  if (ids.length !== byId.size || ids.some(id => !byId.has(id))) return
+  await persist(ids.map(id => byId.get(id)!))
+}
+async function resizeWidget(id: string, size: DashboardWidget['size'], height: 0 | 1 | 2) {
+  if (dashboard.value) await persist(dashboard.value.widgets.map(item => item.block.instance_id === id ? { ...item, size, height } : item))
 }
 async function removeWidget(index: number) { if (dashboard.value) await persist(dashboard.value.widgets.filter((_, position) => position !== index)) }
 async function replaceWidget(index: number, key: string) {
@@ -146,14 +158,16 @@ async function transfer(index: number, move: boolean) {
         <UButton icon="i-lucide-plus" label="Add widget" :disabled="busy || !chosen || dashboard.widgets.length >= 24" @click="addWidget" />
       </section>
       <p v-if="!dashboard.widgets.length" class="text-sm text-muted">This dashboard is empty. Choose an installed widget above, or add one from chat or the plugin store.</p>
-      <div class="grid gap-4 lg:grid-cols-2">
-        <section v-for="(item, index) in dashboard.widgets" :key="item.block.instance_id" class="min-w-0 space-y-2" :class="item.size === 'wide' ? 'lg:col-span-2' : ''" :aria-label="item.block.label">
-          <div class="flex flex-wrap items-center gap-1"><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated disabled:opacity-40" :disabled="busy || index === 0" :aria-label="`Move ${item.block.label} earlier`" @click="moveWidget(index, -1)">↑</button><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated disabled:opacity-40" :disabled="busy || index === dashboard.widgets.length - 1" :aria-label="`Move ${item.block.label} later`" @click="moveWidget(index, 1)">↓</button><select :value="item.size" :disabled="busy" :aria-label="`Size of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(index, { size: ($event.target as HTMLSelectElement).value as DashboardWidget['size'] })"><option value="compact">Compact</option><option value="normal">Normal</option><option value="wide">Wide</option></select><select :value="item.block.mode" :disabled="busy" :aria-label="`Mode of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(index, { block: { ...item.block, mode: ($event.target as HTMLSelectElement).value as WidgetBlock['mode'], snapshot: undefined } })"><option value="live">Live</option><option value="snapshot">Snapshot</option></select><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated" :aria-label="`Refresh ${item.block.label}`" @click="refreshCounters[item.block.instance_id] = (refreshCounters[item.block.instance_id] || 0) + 1">Refresh</button><button type="button" class="ml-auto rounded px-2 py-1 text-xs text-error hover:bg-elevated" :disabled="busy" :aria-label="`Remove ${item.block.label}`" @click="removeWidget(index)">Remove</button></div>
-          <details class="text-xs text-muted"><summary class="cursor-pointer">Device and parameters</summary><select :value="`${item.block.connector_id}/${item.block.plugin_id}/${item.block.widget_id}@${item.block.revision}`" :disabled="busy" class="mt-2 w-full rounded border border-default bg-default p-1" @change="replaceWidget(index, ($event.target as HTMLSelectElement).value)"><option value="" disabled>Choose a replacement</option><option v-for="entry in catalog" :key="entry.key" :value="entry.key">{{ entry.definition.name }} · {{ entry.connectorName }}</option></select><div v-for="(value, key) in item.block.parameters" :key="key" class="mt-2"><label>{{ key }}<input :value="String(value)" :type="parameterSpec(item, String(key))?.type === 'integer' || parameterSpec(item, String(key))?.type === 'number' ? 'number' : 'text'" :min="parameterSpec(item, String(key))?.minimum" :max="parameterSpec(item, String(key))?.maximum" :step="parameterSpec(item, String(key))?.type === 'integer' ? 1 : 'any'" :disabled="busy" class="mt-1 w-full rounded border border-default bg-default p-1" @change="changeParameter(index, String(key), ($event.target as HTMLInputElement).value)"></label></div></details>
-          <div class="flex flex-wrap items-center gap-2 text-xs"><label>Destination <select v-model="destinations[item.block.instance_id]" class="rounded border border-default bg-default p-1"><option value="">Choose a dashboard</option><option value="overview">Overview</option><option v-for="target in items.filter(entry => entry.id !== dashboard?.id)" :key="target.id" :value="target.id">{{ target.name }}</option></select></label><UButton size="xs" color="neutral" variant="outline" label="Copy" :disabled="busy || !destinations[item.block.instance_id]" @click="transfer(index, false)" /><UButton size="xs" color="neutral" variant="outline" label="Move" :disabled="busy || !destinations[item.block.instance_id]" @click="transfer(index, true)" /></div>
+      <WidgetsWidgetTileGrid :tiles="widgetTiles" :busy="busy" :reset-generation="layoutReset" @reorder="reorderWidgets" @resize="resizeWidget">
+        <template #default="{ tile, index }">
+        <section v-for="item in dashboard.widgets.filter(entry => entry.block.instance_id === tile.id)" :key="item.block.instance_id" class="min-w-0 space-y-2" :aria-label="item.block.label">
+          <div class="flex flex-wrap items-center gap-1"><select :value="item.block.mode" :disabled="busy" :aria-label="`Mode of ${item.block.label}`" class="rounded border border-default bg-default p-1 text-xs" @change="editWidget(widgetIndex(tile.id), { block: { ...item.block, mode: ($event.target as HTMLSelectElement).value as WidgetBlock['mode'], snapshot: undefined } })"><option value="live">Live</option><option value="snapshot">Snapshot</option></select><button type="button" class="rounded px-2 py-1 text-xs hover:bg-elevated" :aria-label="`Refresh ${item.block.label}`" @click="refreshCounters[item.block.instance_id] = (refreshCounters[item.block.instance_id] || 0) + 1">Refresh</button><button type="button" class="ml-auto rounded px-2 py-1 text-xs text-error hover:bg-elevated" :disabled="busy" :aria-label="`Remove ${item.block.label}`" @click="removeWidget(widgetIndex(tile.id))">Remove</button></div>
+          <details class="text-xs text-muted"><summary class="cursor-pointer">Device and parameters</summary><select :value="`${item.block.connector_id}/${item.block.plugin_id}/${item.block.widget_id}@${item.block.revision}`" :disabled="busy" class="mt-2 w-full rounded border border-default bg-default p-1" @change="replaceWidget(widgetIndex(tile.id), ($event.target as HTMLSelectElement).value)"><option value="" disabled>Choose a replacement</option><option v-for="entry in catalog" :key="entry.key" :value="entry.key">{{ entry.definition.name }} · {{ entry.connectorName }}</option></select><div v-for="(value, key) in item.block.parameters" :key="key" class="mt-2"><label>{{ key }}<input :value="String(value)" :type="parameterSpec(item, String(key))?.type === 'integer' || parameterSpec(item, String(key))?.type === 'number' ? 'number' : 'text'" :min="parameterSpec(item, String(key))?.minimum" :max="parameterSpec(item, String(key))?.maximum" :step="parameterSpec(item, String(key))?.type === 'integer' ? 1 : 'any'" :disabled="busy" class="mt-1 w-full rounded border border-default bg-default p-1" @change="changeParameter(widgetIndex(tile.id), String(key), ($event.target as HTMLInputElement).value)"></label></div></details>
+          <div class="flex flex-wrap items-center gap-2 text-xs"><label>Destination <select v-model="destinations[item.block.instance_id]" class="rounded border border-default bg-default p-1"><option value="">Choose a dashboard</option><option value="overview">Overview</option><option v-for="target in items.filter(entry => entry.id !== dashboard?.id)" :key="target.id" :value="target.id">{{ target.name }}</option></select></label><UButton size="xs" color="neutral" variant="outline" label="Copy" :disabled="busy || !destinations[item.block.instance_id]" @click="transfer(widgetIndex(tile.id), false)" /><UButton size="xs" color="neutral" variant="outline" label="Move" :disabled="busy || !destinations[item.block.instance_id]" @click="transfer(widgetIndex(tile.id), true)" /></div>
           <WidgetsWidgetInstance :key="item.block.instance_id" :block="item.block" :size="item.size" :refresh-generation="refreshCounters[item.block.instance_id] || 0" />
         </section>
-      </div>
+        </template>
+      </WidgetsWidgetTileGrid>
     </template>
   </main>
 </template>
