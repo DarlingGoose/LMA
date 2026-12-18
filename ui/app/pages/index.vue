@@ -3177,6 +3177,12 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             if (!assistantMsg.widget_blocks) assistantMsg.widget_blocks = []
             if (!assistantMsg.widget_blocks.some(item => item.instance_id === block.instance_id)) assistantMsg.widget_blocks.push(block)
           }
+        } else if (ev.event === 'composed_ui') {
+          const block = payload.block as import('~/types/api').ComposedUIBlock | undefined
+          if (block?.id && Array.isArray(block.components)) {
+            if (!assistantMsg.composed_ui) assistantMsg.composed_ui = []
+            if (!assistantMsg.composed_ui.some(item => item.id === block.id)) assistantMsg.composed_ui.push(block)
+          }
         } else if (ev.event === 'plugin_suggestions') {
           const list = Array.isArray(payload.plugins) ? (payload.plugins as ChatPluginSuggestion[]) : []
           if (list.length > 0) {
@@ -3266,6 +3272,7 @@ async function sendMessage(content: string, opts?: { truncateFromMessageId?: str
             assistantMsg.content = String(payload.message.content)
           }
           if (Array.isArray(payload.message?.widget_blocks)) assistantMsg.widget_blocks = payload.message.widget_blocks as WidgetBlock[]
+          if (Array.isArray(payload.message?.composed_ui)) assistantMsg.composed_ui = payload.message.composed_ui as import('~/types/api').ComposedUIBlock[]
           assistantMsg.provisional = false
           if (payload.reliability || payload.message?.reliability) {
             assistantMsg.reliability = payload.reliability || payload.message.reliability
@@ -5076,6 +5083,7 @@ onMounted(async () => {
               <WidgetsWidgetInstance :block="block" size="normal" />
               <WidgetsWidgetPlacementBar placement="chat" :dashboard-destination="widgetDestination" :dashboards="widgetDashboards" @update:dashboard-destination="widgetDestination = $event" @place="placeWidget(block, $event, activeConversationId)" @pin-dashboard="pinChatWidget(block)" />
             </div>
+            <ComposedChatUI v-for="block in (msg.composed_ui || [])" :key="block.id" :block="block" class="mt-3" />
             <ReliabilityReportCard
               v-if="msg.role === 'assistant' && msg.reliability"
               :record="msg.reliability"

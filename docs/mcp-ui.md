@@ -1,5 +1,13 @@
 # MCP Apps and A2UI preview
 
+## Model-composed chat cards
+
+`lma_widgets__compose_ui` lets a model assemble a bounded chat card from trusted text and metric components plus exact widget references returned by `search_widgets`. The server validates every component, applies the normal widget parameter and authorization checks, stores the composition with the assistant message, and restores its widget instances when chat history is opened. Interactive controls remain inside the authorized widget runtime. The model cannot submit HTML, scripts, arbitrary component names, resource URLs, or tool calls as UI components.
+
+The compose tool is available with the ordinary widget tools and does not depend on `LMA_MCP_UI_ENABLED`. To smoke test it after deploying compatible API and frontend builds, ask: “Show my recently watched videos in a card with a short introduction and a remaining-time metric.” Confirm that the card survives a chat reload, that the video widget still requires the user's authorization, and that its playback controls work without another model call.
+
+This chat-card contract is an LMA bridge to dynamic composition, not the A2UI wire format. A2UI tool resources still use the gated preview below. A future step can translate these validated components to an A2UI surface once the action and data-model contracts are fully supported.
+
 Set `LMA_MCP_UI_ENABLED=1` on both the API and the connector to enable the UI preview. Keep the flag off on production connectors until the API and frontend builds containing this feature are deployed together. Existing MCP tools and widgets continue to work with the flag off.
 
 The connector advertises a tool's `_meta.ui.resourceUri` (`ui://`) and `_meta["org.a2ui/ui"].resourceUri` (`a2ui://`) to the API. The API exposes only an authorized tool's advertised UI resource through `POST /v1/mcp/servers/{serverId}/tools/{toolName}/ui`. Browser callers cannot supply arbitrary resource URIs. Caller credentials stay on the server and connector path. Tool policy, owner grants, project access, and connector trust still apply.

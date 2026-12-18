@@ -4,7 +4,7 @@ name: Cider Music
 description: Cider local HTTP API with a declarative player widget
 kind: http
 enabled: true
-base_url: http://localhost:10767/api/v2
+base_url: http://127.0.0.1:10767/api/v2
 headers:
   apptoken: "${CIDER_TOKEN}"
 tools:

@@ -84,7 +84,7 @@ func TestWidgetToolsSearchShowAndSnapshot(t *testing.T) {
 
 func TestWidgetInstanceToolsAreCompactAndDelegated(t *testing.T) {
 	definitions, tools := registerWidgetTools(nil, nil, nil)
-	if len(definitions) != 4 || tools[ToolListInstances].ToolName != "list_instances" || tools[ToolUseInstance].ToolName != "use_instance" {
+	if len(definitions) != 5 || tools[ToolListInstances].ToolName != "list_instances" || tools[ToolUseInstance].ToolName != "use_instance" || tools[ToolComposeUI].ToolName != "compose_ui" {
 		t.Fatalf("widget tool registration missing instance operations: %+v", tools)
 	}
 	called := false

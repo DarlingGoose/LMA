@@ -327,6 +327,13 @@ func (s *Service) HandleGetConversation(w http.ResponseWriter, r *http.Request) 
 			for _, block := range message.WidgetBlocks {
 				_ = s.WidgetRegister(r.Context(), userID, block)
 			}
+			for _, composed := range message.ComposedUI {
+				for _, component := range composed.Components {
+					if component.Widget != nil {
+						_ = s.WidgetRegister(r.Context(), userID, *component.Widget)
+					}
+				}
+			}
 		}
 	}
 	cps, err := backend.ListCheckpoints(r.Context(), projID, convID)
@@ -1364,7 +1371,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	ollamaTools, toolMap, pluginToolsRegistered = registerPluginTools(ollamaTools, toolMap, deniedTools, s.PluginStore != nil)
 	ollamaTools, toolMap = registerWidgetTools(ollamaTools, toolMap, deniedTools)
 	if _, canSearch := toolMap[ToolSearchWidgets]; canSearch && len(ollamaMessages) > 0 {
-		widgetHint := "Connected plugins may advertise interactive widgets. When the user asks to see a book cover, video, thumbnail, visual search result, recommendation, or player, use lma_widgets__search_widgets to discover an authorized widget, then lma_widgets__show_widget with its exact widget_ref and validated parameters. For a specific book or video, first use an available library search/read tool to get its real ID. For music playback, use the authorized Cider tool to play the requested item when available, then offer or show its player widget. Choose live mode for private media so the browser uses the authorized resource pipeline. Never fetch private media in the model sandbox, expose signed media URLs, or claim a widget was displayed unless show_widget succeeds. Widget buttons and playback controls work for the user without another model call."
+		widgetHint := "Connected plugins may advertise interactive widgets. When the user asks to see a book cover, video, thumbnail, visual search result, recommendation, or player, use lma_widgets__search_widgets to discover an authorized widget, then lma_widgets__show_widget with its exact widget_ref and validated parameters. For a specific book or video, first use an available library search/read tool to get its real ID. Use lma_widgets__compose_ui to arrange trusted text, metrics, and exact authorized widget references into one chat card when a combined view is useful. For music playback, use the authorized Cider tool to play the requested item when available, then offer or show its player widget. Choose live mode for private media so the browser uses the authorized resource pipeline. Never fetch private media in the model sandbox, expose signed media URLs, or claim a widget was displayed unless the display tool succeeds. Widget buttons and playback controls work for the user without another model call."
 		if ollamaMessages[0]["role"] == "system" {
 			cur, _ := ollamaMessages[0]["content"].(string)
 			ollamaMessages[0]["content"] = cur + "\n\n" + widgetHint
@@ -1520,7 +1527,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				"type": "function",
 				"function": map[string]any{
 					"name":        "lma_files__write",
-					"description": "Create or overwrite a text/markdown/json/csv file inside the user's connected writable sandboxed directory (e.g. 'notes/summary.md').",
+					"description": "Write a text/markdown/json/csv file inside the user's connected writable sandboxed directory. When updating existing work, list/search and read it first, then overwrite that same path. Create a new path only when the task needs a new file.",
 					"parameters": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -1691,6 +1698,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		evidenceLedger       = reliability.NewEvidenceLedger(projID, reliability.DefaultEvidenceLimits())
 		toolRecords          []datastore.ToolCallRecord
 		widgetBlocks         []datastore.WidgetBlock
+		composedUI           []datastore.ComposedUIBlock
 		pluginSuggestions    []json.RawMessage
 		pluginDrafts         []json.RawMessage
 		finalUsage           *datastore.TurnUsage
@@ -2183,6 +2191,10 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				if normalized, err := normalizeShowWidgetArguments(tc.Function.Arguments); err == nil {
 					tc.Function.Arguments = normalized
 				}
+			} else if tc.Function.Name == ToolComposeUI {
+				if normalized, err := normalizeComposeUIArguments(tc.Function.Arguments); err == nil {
+					tc.Function.Arguments = normalized
+				}
 			}
 			callID := uuid.NewString()
 			fnName, spec, loadedEntry, ok := resolveToolCall(tc.Function.Name, toolMap, lazyCatalog)
@@ -2515,7 +2527,16 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					ephemeralSkills: ephemeralSkills,
 				}, spec, tc.Function.Arguments)
 			} else if spec.ServerID == WidgetServerID {
-				if spec.ToolName == "show_widget" && len(widgetBlocks) >= 8 {
+				if spec.ToolName == "compose_ui" && len(composedUI) >= maxComposedBlocksTurn {
+					toolErr = errors.New("too many composed interfaces in one response")
+				} else if spec.ToolName == "compose_ui" {
+					var block *datastore.ComposedUIBlock
+					toolOut, block, toolErr = s.runComposeUI(turnCtx, r, userID, tc.Function.Arguments, proj.AllowedMCPServers)
+					if toolErr == nil && block != nil {
+						composedUI = append(composedUI, *block)
+						sendEvent("composed_ui", map[string]any{"block": block})
+					}
+				} else if spec.ToolName == "show_widget" && len(widgetBlocks) >= 8 {
 					toolErr = errors.New("too many widgets in one response")
 				} else {
 					var block *datastore.WidgetBlock
@@ -3023,6 +3044,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		Role:                  "assistant",
 		Content:               finalContent,
 		WidgetBlocks:          widgetBlocks,
+		ComposedUI:            composedUI,
 		PluginSuggestions:     pluginSuggestions,
 		PluginDrafts:          pluginDrafts,
 		Model:                 req.Model,

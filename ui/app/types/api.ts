@@ -628,6 +628,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'system' | 'tool'
   content: string
   widget_blocks?: import('./widgets').WidgetBlock[]
+  composed_ui?: ComposedUIBlock[]
   attachments?: AttachmentRef[]
   tool_calls?: ToolCallRecord[]
   activity_events?: ActivityEventV1[]
@@ -675,6 +676,18 @@ export interface ChatMessage {
   plugin_suggestions?: Array<{ query?: string; plugins: any[] }>
   plugin_drafts?: any[]
   created_at?: string
+}
+
+export interface ComposedUIBlock {
+  id: string
+  title: string
+  components: Array<{
+    type: 'text' | 'metric' | 'widget'
+    text?: string
+    label?: string
+    value?: string
+    widget?: import('./widgets').WidgetBlock
+  }>
 }
 
 export interface ActivityEventV1 {

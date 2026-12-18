@@ -222,6 +222,7 @@ type Message struct {
 	Role                  string              `json:"role"`
 	Content               string              `json:"content"`
 	WidgetBlocks          []WidgetBlock       `json:"widget_blocks,omitempty"`
+	ComposedUI            []ComposedUIBlock   `json:"composed_ui,omitempty"`
 	PluginSuggestions     []json.RawMessage   `json:"plugin_suggestions,omitempty"`
 	PluginDrafts          []json.RawMessage   `json:"plugin_drafts,omitempty"`
 	Attachments           []AttachmentRef     `json:"attachments,omitempty"`
@@ -251,6 +252,22 @@ type WidgetBlock struct {
 	Mode          string                          `json:"mode"`
 	Label         string                          `json:"label"`
 	Snapshot      map[string]WidgetSourceSnapshot `json:"snapshot,omitempty"`
+}
+
+// ComposedUIBlock is a bounded, server-validated chat layout. Interactive
+// content is an authorized WidgetBlock; the model cannot supply executable UI.
+type ComposedUIBlock struct {
+	ID         string                `json:"id"`
+	Title      string                `json:"title"`
+	Components []ComposedUIComponent `json:"components"`
+}
+
+type ComposedUIComponent struct {
+	Type   string       `json:"type"`
+	Text   string       `json:"text,omitempty"`
+	Label  string       `json:"label,omitempty"`
+	Value  string       `json:"value,omitempty"`
+	Widget *WidgetBlock `json:"widget,omitempty"`
 }
 
 type WidgetSourceSnapshot struct {

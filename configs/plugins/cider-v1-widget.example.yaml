@@ -5,7 +5,7 @@ description: Native Cider music playback controls
 kind: http
 enabled: true
 
-base_url: http://localhost:10767/api/v1
+base_url: http://127.0.0.1:10767/api/v1
 
 headers:
   apptoken: "${CIDER_TOKEN}"
