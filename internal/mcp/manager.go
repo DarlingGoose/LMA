@@ -54,6 +54,72 @@ type PromptGetResponse struct {
 	Result     GetPromptResult `json:"result"`
 }
 
+type UIResourceRequest struct {
+	ServerID string    `json:"server_id"`
+	ToolName string    `json:"tool_name"`
+	Format   string    `json:"format"`
+	Auth     *CallAuth `json:"auth,omitempty"`
+}
+
+type UIResourceResponse struct {
+	ServerID string `json:"server_id"`
+	ToolName string `json:"tool_name"`
+	Format   string `json:"format"`
+	URI      string `json:"uri"`
+	MIMEType string `json:"mime_type"`
+	Text     string `json:"text"`
+}
+
+const maxMCPUIResourceBytes = 512 << 10
+
+func (m *Manager) ReadUIResource(ctx context.Context, req UIResourceRequest) (UIResourceResponse, error) {
+	m.mu.RLock()
+	ms := m.servers[req.ServerID]
+	if ms == nil {
+		m.mu.RUnlock()
+		return UIResourceResponse{}, &tunnel.TunnelError{Code: tunnel.ErrCodeToolUnavailable, Message: "MCP server unavailable"}
+	}
+	tool, ok := ms.byName[req.ToolName]
+	client, cfg, declared := ms.client, ms.cfg, ms.declared
+	m.mu.RUnlock()
+	if !ok || !cfg.ToolAllowed(req.ToolName) || tool.InternalOnly || tool.UI == nil {
+		return UIResourceResponse{}, &tunnel.TunnelError{Code: tunnel.ErrCodeToolUnavailable, Message: "UI resource unavailable for tool"}
+	}
+	var uri, mime string
+	switch req.Format {
+	case "app":
+		uri, mime = tool.UI.AppResourceURI, "text/html;profile=mcp-app"
+	case "a2ui":
+		uri, mime = tool.UI.A2UIResourceURI, "application/a2ui+json"
+	default:
+		return UIResourceResponse{}, &tunnel.TunnelError{Code: tunnel.ErrCodeForbidden, Message: "unsupported UI format"}
+	}
+	if uri == "" {
+		return UIResourceResponse{}, &tunnel.TunnelError{Code: tunnel.ErrCodeToolUnavailable, Message: "UI resource unavailable for tool"}
+	}
+	if !client.Healthy() {
+		if !declared || req.Auth == nil || req.Auth.AccessToken == "" {
+			return UIResourceResponse{}, &tunnel.TunnelError{Code: tunnel.ErrCodeConnectionLost, Message: "MCP server unavailable"}
+		}
+		ephemeral := m.newClient(cfg)
+		if err := ephemeral.Start(withCallAuth(ctx, req.Auth)); err != nil {
+			_ = ephemeral.Close()
+			return UIResourceResponse{}, err
+		}
+		defer ephemeral.Close()
+		client = ephemeral
+	}
+	result, err := client.ReadUIResourceWithAuth(ctx, uri, req.Auth)
+	if err != nil {
+		return UIResourceResponse{}, err
+	}
+	entry := result.Contents[0]
+	if entry.MIMEType != mime || len(entry.Text) == 0 || len(entry.Text) > maxMCPUIResourceBytes {
+		return UIResourceResponse{}, &tunnel.TunnelError{Code: tunnel.ErrCodeUpstreamError, Message: "invalid or oversized MCP UI resource"}
+	}
+	return UIResourceResponse{ServerID: req.ServerID, ToolName: req.ToolName, Format: req.Format, URI: uri, MIMEType: mime, Text: entry.Text}, nil
+}
+
 type managedServer struct {
 	cfg      ServerConfig
 	client   *Client
@@ -620,6 +686,9 @@ func (m *Manager) Call(ctx context.Context, req CallRequest) (CallResponse, erro
 		}
 	}
 
+	if req.Sensitive {
+		ctx = WithSensitiveCall(ctx)
+	}
 	res, err := client.CallToolWithAuth(ctx, tool.Name, req.Arguments, req.Auth)
 	if err != nil {
 		return CallResponse{}, err

@@ -129,3 +129,30 @@ func TestMediaWidgetDiscoveryUsesAdvertisedPresentation(t *testing.T) {
 		t.Fatalf("show authorized video: %v", err)
 	}
 }
+
+func TestShowWidgetParametersAcceptObjectAndJSONString(t *testing.T) {
+	defs, _ := registerWidgetTools(nil, nil, nil)
+	var definition map[string]any
+	for _, def := range defs {
+		fn, _ := def["function"].(map[string]any)
+		if fn["name"] == ToolShowWidget {
+			definition = def
+			break
+		}
+	}
+	for _, raw := range []any{map[string]any{"id": "video-123"}, `{"id":"video-123"}`} {
+		args, err := normalizeShowWidgetArguments(map[string]any{"widget_ref": "device/library/video@4", "parameters": raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateToolArguments(definition, args); err != nil {
+			t.Fatalf("parameters %T rejected: %v", raw, err)
+		}
+		if args["parameters"].(map[string]any)["id"] != "video-123" {
+			t.Fatalf("parameters %T changed: %+v", raw, args)
+		}
+	}
+	if _, err := normalizeShowWidgetArguments(map[string]any{"parameters": `[]`}); err == nil {
+		t.Fatal("array parameters accepted")
+	}
+}

@@ -6,16 +6,15 @@ const emit = defineEmits<{ place: [placement: WidgetPlacement]; pinDashboard: []
 </script>
 
 <template>
-  <nav aria-label="Widget placement" class="flex flex-wrap items-center gap-2 text-xs">
-    <button v-if="placement !== 'canvas'" type="button" class="rounded border border-default px-2 py-1 hover:bg-elevated" @click="emit('place', 'canvas')">Open in Canvas</button>
-    <button v-if="placement !== 'side_panel'" type="button" class="rounded border border-default px-2 py-1 hover:bg-elevated" @click="emit('place', 'side_panel')">Pin right</button>
-    <button v-if="placement !== 'chat'" type="button" class="rounded border border-default px-2 py-1 hover:bg-elevated" @click="emit('place', 'chat')">Return to chat</button>
-    <label class="flex items-center gap-1">Pin to
-      <select :value="dashboardDestination" aria-label="Dashboard destination" class="rounded border border-default bg-default p-1" @change="emit('update:dashboardDestination', ($event.target as HTMLSelectElement).value)">
+  <nav aria-label="Widget placement" class="flex flex-wrap items-center gap-1.5 rounded-lg border border-default/60 bg-elevated/30 p-1.5 text-xs">
+    <UButton v-if="placement !== 'canvas'" size="xs" color="neutral" variant="ghost" icon="i-lucide-panel-right-open" label="Canvas" @click="emit('place', 'canvas')" />
+    <UButton v-if="placement !== 'side_panel'" size="xs" color="neutral" variant="ghost" icon="i-lucide-pin" label="Pin right" @click="emit('place', 'side_panel')" />
+    <UButton v-if="placement !== 'chat'" size="xs" color="neutral" variant="ghost" icon="i-lucide-message-circle" label="Chat" @click="emit('place', 'chat')" />
+    <span class="mx-0.5 h-4 w-px bg-default" aria-hidden="true" />
+      <select :value="dashboardDestination" aria-label="Dashboard destination" class="max-w-32 rounded-md border border-default bg-default px-2 py-1 text-xs text-default" @change="emit('update:dashboardDestination', ($event.target as HTMLSelectElement).value)">
         <option value="overview">Overview</option>
         <option v-for="target in dashboards" :key="target.id" :value="target.id">{{ target.name }}</option>
       </select>
-    </label>
-    <button type="button" class="rounded border border-default px-2 py-1 hover:bg-elevated" @click="emit('pinDashboard')">Pin dashboard</button>
+    <UButton size="xs" color="primary" variant="soft" icon="i-lucide-layout-dashboard" label="Add" aria-label="Add widget to dashboard" @click="emit('pinDashboard')" />
   </nav>
 </template>

@@ -45,6 +45,7 @@ type Service struct {
 	Workspaces               workspace.Store
 	Connectors               tunnel.Store
 	MCPStore                 mcp.Store
+	MCPUIEnabled             bool
 	OAuthResolver            *pluginoauth.Resolver
 	Files                    *files.Service
 	OpenCode                 *opencode.WorkspaceHTTPService
@@ -1690,12 +1691,15 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		evidenceLedger       = reliability.NewEvidenceLedger(projID, reliability.DefaultEvidenceLimits())
 		toolRecords          []datastore.ToolCallRecord
 		widgetBlocks         []datastore.WidgetBlock
+		pluginSuggestions    []json.RawMessage
+		pluginDrafts         []json.RawMessage
 		finalUsage           *datastore.TurnUsage
 		lastCompactionBudget *compaction.Budget
 		interrupted          bool
 		interruptWhy         string
 		emittedOutput        bool
 		toolLimitReached     bool
+		forceNoTools         bool
 		contextBudgetReached bool
 		sideEffectGuard      = routing.NewSideEffectGuard()
 		toolBudget           = NewToolCallBudget(0)
@@ -1762,6 +1766,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		// any later tool-free synthesis round.
 		if req.Reliability != nil && len(bytes.TrimSpace(req.Reliability.Schema)) > 0 && len(req.AllowedTools) == 0 {
 			toolsForRound = nil
+		}
+		if forceNoTools {
+			toolsForRound = nil
+			ollamaMessages = append(ollamaMessages, map[string]any{
+				"role": "system", "content": "A tool call was repeated with identical arguments. Answer from the results already available. Do not claim a draft was saved or a widget displayed unless its tool call succeeded.",
+			})
 		}
 		if !toolLedger.canRound() {
 			toolLedger.Exhausted = true
@@ -2169,6 +2179,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		}
 
 		for tcIdx, tc := range roundToolCalls {
+			if tc.Function.Name == ToolShowWidget {
+				if normalized, err := normalizeShowWidgetArguments(tc.Function.Arguments); err == nil {
+					tc.Function.Arguments = normalized
+				}
+			}
 			callID := uuid.NewString()
 			fnName, spec, loadedEntry, ok := resolveToolCall(tc.Function.Name, toolMap, lazyCatalog)
 			if loadedEntry != nil {
@@ -2203,6 +2218,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 			// Loop detector: if the model repeats the exact same tool + arguments, short-circuit with guidance.
 			if toolBudget.CheckRepeat(fnName, tc.Function.Arguments) {
+				forceNoTools = true
 				toolLedger.recordResult("", fmt.Sprintf("You already called %s with identical arguments in this turn. Use the previous result above or try different parameters.", fnName), true, 0, activeModel)
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
@@ -2513,6 +2529,18 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				var pluginEv *pluginToolEvent
 				toolOut, pluginEv, _, toolErr = s.invokePluginTool(turnCtx, userID, userSkills, spec, tc.Function.Arguments)
 				if toolErr == nil && pluginEv != nil {
+					if encoded, err := json.Marshal(pluginEv.Payload); err == nil {
+						switch pluginEv.Event {
+						case "plugin_suggestions":
+							pluginSuggestions = append(pluginSuggestions, encoded)
+						case "plugin_draft":
+							if draft, ok := pluginEv.Payload["draft"]; ok {
+								if raw, err := json.Marshal(draft); err == nil {
+									pluginDrafts = append(pluginDrafts, raw)
+								}
+							}
+						}
+					}
 					sendEvent(pluginEv.Event, pluginEv.Payload)
 				}
 			} else if spec.ServerID == "lma_files" && spec.ToolName == "download_image" && s.Files != nil {
@@ -2837,6 +2865,13 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				} else {
 					boundedToolOut = modelOnlyToolResult(toolOut)
 				}
+				uiFormat := s.mcpUIFormat(turnCtx, spec)
+				if uiFormat != "" && artifactID == "" && !unsaved && backend != nil {
+					artifactID = saveMCPUIResult(turnCtx, backend, projID, conv.ID, callID, resultStatus, toolOut, toolResultOriginForCall(spec, tc.Function.Arguments))
+				}
+				if artifactID == "" {
+					uiFormat = ""
+				}
 				visibleToolOut := fitVisibleToolResult(spec.ServerID, spec.ToolName, boundedToolOut, artifactID, inlineAllowance, activeModel)
 				if isHistoryPage && counter.Count(FormatUntrustedToolResult(spec.ServerID, spec.ToolName, boundedToolOut)) > inlineAllowance {
 					visibleToolOut = fitVisibleToolResult(spec.ServerID, spec.ToolName, "Requested history page exceeds the remaining context or tool-output budget. Retry with a smaller byte_limit, preview_bytes, limit, or fewer messages.", "", inlineAllowance, activeModel)
@@ -2858,6 +2893,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				rec := datastore.ToolCallRecord{
 					CallID:      callID,
 					ArtifactID:  artifactID,
+					UIFormat:    uiFormat,
 					ServerID:    spec.ServerID,
 					ToolName:    spec.ToolName,
 					ConnectorID: spec.ConnectorID,
@@ -2875,6 +2911,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					"duration_ms":  durMS,
 					"summary":      summaryPreview,
 					"artifact_id":  artifactID,
+					"ui_format":    uiFormat,
 					"application_status": func() string {
 						if code := reportedExitCode(toolOut); code != nil && *code != 0 {
 							return "failed"
@@ -2986,6 +3023,8 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		Role:                  "assistant",
 		Content:               finalContent,
 		WidgetBlocks:          widgetBlocks,
+		PluginSuggestions:     pluginSuggestions,
+		PluginDrafts:          pluginDrafts,
 		Model:                 req.Model,
 		ConnectorID:           req.ConnectorID,
 		InstructionRevisionID: instRevID,
@@ -3474,7 +3513,7 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 				tools, _ = s.MCPStore.ListServerTools(ctx, srv.ConnectorID, srv.ServerID)
 			}
 			for _, t := range tools {
-				if t.InternalOnly || t.Name != spec.ToolName {
+				if t.InternalOnly || t.AppOnly || t.Name != spec.ToolName {
 					continue
 				}
 				saved, err := s.MCPStore.GetToolPolicy(ctx, srv.ConnectorID, srv.ServerID, t.Name)
@@ -3580,7 +3619,7 @@ func (s *Service) resolveAllowedMCPTools(ctx context.Context, userID, activeConn
 // has the MCP server's default Allow behavior. Server and grant confirmations
 // remain mandatory regardless of the chat setting.
 func discoveredMCPPolicy(followSaved bool, saved *mcp.ToolPolicy, tool mcp.RegisteredTool, grantConfirm bool) (policy, reason string, alwaysConfirm, include bool) {
-	if tool.InternalOnly {
+	if tool.InternalOnly || tool.AppOnly {
 		return "", "internal-only tool", false, false
 	}
 	if saved != nil && !saved.Allowed {
@@ -3821,7 +3860,7 @@ func (s *Service) invokeMCPTool(ctx context.Context, actor authz.Principal, spec
 			)
 		}
 
-		if liveTool == nil || liveTool.InternalOnly {
+		if liveTool == nil || liveTool.InternalOnly || liveTool.AppOnly {
 			return "", errors.New(
 				"tool is no longer available for chat execution",
 			)

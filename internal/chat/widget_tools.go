@@ -90,6 +90,29 @@ func registerWidgetTools(defs []map[string]any, byName map[string]allowedToolSpe
 	return defs, byName
 }
 
+// Some model adapters encode a nested tool argument as a JSON string. Accept
+// that form only when it decodes to an object, then validate against the same
+// declared widget schema as a native object.
+func normalizeShowWidgetArguments(args map[string]any) (map[string]any, error) {
+	raw, ok := args["parameters"].(string)
+	if !ok {
+		return args, nil
+	}
+	if len(raw) > 16<<10 {
+		return nil, errors.New("widget parameters exceed limit")
+	}
+	var params map[string]any
+	if err := json.Unmarshal([]byte(raw), &params); err != nil || params == nil {
+		return nil, errors.New("widget parameters must be a JSON object")
+	}
+	normalized := make(map[string]any, len(args))
+	for key, value := range args {
+		normalized[key] = value
+	}
+	normalized["parameters"] = params
+	return normalized, nil
+}
+
 func (s *Service) availableWidgets(ctx context.Context, userID string) ([]widgetCandidate, error) {
 	if s.Connectors.DB == nil {
 		return nil, nil
@@ -216,7 +239,10 @@ func (s *Service) runWidgetToolWithCandidates(ctx context.Context, request *http
 		if chosen == nil {
 			return "", nil, errors.New("widget not found or no longer authorized; search again")
 		}
-		params, _ := args["parameters"].(map[string]any)
+		params, ok := args["parameters"].(map[string]any)
+		if args["parameters"] != nil && !ok {
+			return "", nil, errors.New("widget parameters must be a JSON object")
+		}
 		normalized, err := plugins.ValidateWidgetParameters(chosen.Definition, params)
 		if err != nil {
 			return "", nil, err

@@ -17,8 +17,11 @@
     "typecheck": "nuxt typecheck"
   },
   "dependencies": {
+    "@a2ui/lit": "^0.17.1",
+    "@a2ui/web_core": "^0.18.0",
     "@iconify-json/lucide": "^1.2.92",
     "@iconify-json/mdi": "^1.2.3",
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
     "@nuxt/ui": "^4.4.0",
     "hls.js": "^1.7.5",
     "marked": "^15.0.7",

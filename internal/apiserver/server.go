@@ -533,6 +533,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		Estimator: cfg.ModelEstimator,
 	}
 	mcpSvc := mcp.Service{
+		UIEnabled:  os.Getenv("LMA_MCP_UI_ENABLED") == "1",
 		Store:      mcpStore,
 		Connectors: tunnel.Store{DB: db},
 		Hub:        hub,
@@ -701,6 +702,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		return nil, err
 	}
 	chatSvc := &chat.Service{
+		MCPUIEnabled:         os.Getenv("LMA_MCP_UI_ENABLED") == "1",
 		ContextBudgetChars:   chatBudgets.contextBudgetChars,
 		KeepRecentMessages:   chatBudgets.keepRecentMessages,
 		MemoryRecallLimit:    chatBudgets.memoryRecallLimit,
@@ -1027,6 +1029,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/mcp/audit", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleListAudit},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/policy", Methods: []string{http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: mcpSvc.HandleSetToolPolicy},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/call", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleCallTool},
+		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/tools/{toolName}/ui", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleReadToolUI},
 		&mserve.Endpoint{Path: "/v1/mcp/servers/{serverId}/prompts/{promptName}", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Public: true}, Handler: mcpSvc.HandleGetPrompt},
 		&mserve.Endpoint{Path: "/v1/integrations/oauth", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleList},
 		&mserve.Endpoint{Path: "/v1/integrations/credentials", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: pluginOAuthSvc.HandleListStaticCredentials},

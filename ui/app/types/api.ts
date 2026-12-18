@@ -214,11 +214,13 @@ export interface ModelPullPreflight {
 export interface MCPToolRecord {
   name: string
   description: string
+  ui?: { app_resource_uri?: string; a2ui_resource_uri?: string }
   input_schema?: Record<string, unknown>
   allowed?: boolean
   require_confirmation?: boolean
   read_only_hint?: boolean
   destructive_hint?: boolean
+  app_only?: boolean
   policy?: {
     mode: 'allow' | 'ask' | 'deny'
   }
@@ -390,6 +392,8 @@ export interface AttachmentRef {
 export interface ToolCallRecord {
   id?: string
   call_id?: string
+  artifact_id?: string
+  ui_format?: 'a2ui' | 'app'
   server_id: string
   tool_name: string
   connector_id?: string

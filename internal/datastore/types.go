@@ -36,6 +36,7 @@ type AttachmentRef struct {
 type ToolCallRecord struct {
 	CallID      string `json:"call_id"`
 	ArtifactID  string `json:"artifact_id,omitempty"`
+	UIFormat    string `json:"ui_format,omitempty"`
 	ServerID    string `json:"server_id"`
 	ToolName    string `json:"tool_name"`
 	ConnectorID string `json:"connector_id"`
@@ -221,6 +222,8 @@ type Message struct {
 	Role                  string              `json:"role"`
 	Content               string              `json:"content"`
 	WidgetBlocks          []WidgetBlock       `json:"widget_blocks,omitempty"`
+	PluginSuggestions     []json.RawMessage   `json:"plugin_suggestions,omitempty"`
+	PluginDrafts          []json.RawMessage   `json:"plugin_drafts,omitempty"`
 	Attachments           []AttachmentRef     `json:"attachments,omitempty"`
 	Model                 string              `json:"model,omitempty"`
 	ConnectorID           string              `json:"connector_id,omitempty"`

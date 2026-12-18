@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, test } from "node:test";
 import assert from "node:assert/strict";
 import {
   chartBars,
@@ -37,6 +37,18 @@ describe("widget placement references", () => {
     );
     assert.deepEqual(parseWidgetLayout("{bad"), {});
     assert.deepEqual(parseWidgetLayout("x".repeat(300)), {});
+  });
+
+  it("restores multiple pinned widgets and migrates a previous single pin", () => {
+    const first = "3c03dfa7-6d52-4517-af29-f54094a64b2f";
+    const second = "2c782efd-07f6-421d-853e-cfa380e51747";
+    assert.deepEqual(parseWidgetLayout(JSON.stringify({ side_panel: first })), {
+      side_panel: first,
+      side_panels: [{ instance_id: first }],
+    });
+    assert.deepEqual(parseWidgetLayout(JSON.stringify({ side_panels: [
+      { instance_id: first }, { instance_id: second }, { instance_id: first }, { instance_id: "<script>" },
+    ] })).side_panels, [{ instance_id: first }, { instance_id: second }]);
   });
 });
 

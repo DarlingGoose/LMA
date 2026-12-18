@@ -265,6 +265,15 @@ type MCPToolSummary struct {
 	ReadOnlyHint        bool            `json:"read_only_hint,omitempty"`
 	DestructiveHint     bool            `json:"destructive_hint,omitempty"`
 	InternalOnly        bool            `yaml:"internal_only,omitempty" json:"internal_only,omitempty"`
+	AppOnly             bool            `json:"app_only,omitempty"`
+	UI                  *MCPUIReference `json:"ui,omitempty"`
+}
+
+// MCPUIReference contains only validated, server-scoped UI resource pointers.
+// Never forward arbitrary tool _meta fields through connector catalogs.
+type MCPUIReference struct {
+	AppResourceURI  string `json:"app_resource_uri,omitempty"`
+	A2UIResourceURI string `json:"a2ui_resource_uri,omitempty"`
 }
 
 // MCPAuthMetadata advertises non-secret OAuth2 requirements for an MCP server or
