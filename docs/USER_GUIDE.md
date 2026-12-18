@@ -38,8 +38,16 @@ The user service starts when that user logs in. If it must start at machine boot
 
 ## 5. Chat, Routing, Sharing, & Retention
 
+### Live widgets and dashboards
+
+- Ask Chat to **show an installed widget** with a specific item, for example “Show my recently watched videos in a live widget” or “Show the details and player for this video.” Chat searches the widgets advertised by your connected, authorized plugins, validates parameters, and displays the selected widget in the conversation. Its controls call the authorized widget runtime without another model turn.
+- Ask Chat to **compose a card** when you want text or metrics beside existing widgets, for example “Make a card with my recently watched videos and a short introduction.” Chat can combine trusted card components and installed widget references. It cannot create arbitrary new executable widget code or install a plugin from a chat prompt.
+- Open **Installed** (`/widgets`) to browse available plugin widgets. Use **Overview** (`/overview`) to add widgets to the current project's overview, or **My dashboards** (`/dashboards`) to create and open named dashboards. A widget shown in chat remains in that conversation; saving one to a dashboard is a separate placement action. A disconnected or unauthorized plugin may not appear as an addable widget.
+- On Overview or a named dashboard, use **Add a widget** to choose an installed definition. Open a tile's management header to change its mode, parameters, device, or dashboard placement. Use **Arrange widgets** to reorder or resize tiles.
+
 - **Model & Connector Routing**: Pin a specific connector/model or select `Auto (best permitted)` for verified-digest capacity fallback. Use **Divided work** for multi-model sequential/parallel roles with provenance.
 - **Queued Follow-Ups**: Keep typing while a reply streams to enqueue ordered follow-ups; pause, resume, edit, reorder, or clear at any time.
+- **Tool activity**: Open the activity badge on an assistant reply to see each tool's identity, duration, call ID, safe input field names, and a failure category. A short result preview appears when one was already saved with the chat message; larger stored outputs can be opened from the same panel. Activity history does not store raw argument values, credentials, signed URLs, or arbitrary upstream error text. Older conversations may have only the tool name and outcome.
 - **Sharing**: Share selected connector capabilities in **Settings → Sharing & Apps**, or share exact conversations/memories (hosted or local live view).
 - **External Apps**: Register and authorize OAuth + PKCE apps (such as `jpn-learning`) with per-app model allowlists, daily runtime budgets, and independent custom-instruction visibility.
 - **Retention & Deletion**: Configure separate chat and memory retention periods and run bulk purges in **Settings → Storage & Retention**.

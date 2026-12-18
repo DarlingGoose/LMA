@@ -1591,7 +1591,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 	for alias, spec := range toolMap {
 		retrievalTools[alias] = spec
 	}
-	ollamaTools, toolMap, lazyCatalog = PrepareToolCatalog(ollamaTools, toolMap, discDefs, discMap, req.Content, modelCtxTokens)
+	ollamaTools, toolMap, lazyCatalog = PrepareToolCatalog(ollamaTools, toolMap, discDefs, discMap, req.Content, modelCtxTokens, recentToolSelectionContext(history))
 	if s.OpenCode != nil && req.OpenCodeSession != nil && strings.TrimSpace(req.OpenCodeSession.SessionID) != "" {
 		ollamaTools, toolMap = registerOpenCodeTools(ollamaTools, toolMap, *req.OpenCodeSession)
 		if lazyCatalog != nil {
@@ -2187,13 +2187,18 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		}
 
 		for tcIdx, tc := range roundToolCalls {
+			var normalizationErr error
 			if tc.Function.Name == ToolShowWidget {
 				if normalized, err := normalizeShowWidgetArguments(tc.Function.Arguments); err == nil {
 					tc.Function.Arguments = normalized
+				} else {
+					normalizationErr = err
 				}
 			} else if tc.Function.Name == ToolComposeUI {
 				if normalized, err := normalizeComposeUIArguments(tc.Function.Arguments); err == nil {
 					tc.Function.Arguments = normalized
+				} else {
+					normalizationErr = err
 				}
 			}
 			callID := uuid.NewString()
@@ -2212,7 +2217,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					Error:    "tool not granted to this chat",
 				}
 				toolRecords = append(toolRecords, rec)
-				sendEvent("tool_failed", map[string]any{"call_id": callID, "tool_name": tc.Function.Name, "error": rec.Error})
+				sendEvent("tool_failed", map[string]any{"call_id": callID, "tool_name": tc.Function.Name, "error": rec.Error, "argument_fields": activityArgumentFields(tc.Function.Arguments)})
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
 					"content": FormatUntrustedToolResult("unknown", tc.Function.Name, "error: tool not permitted"),
@@ -2241,7 +2246,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 			// Pre-dispatch argument validation against the tool's declared JSON schema.
 			// Invalid arguments never execute or trigger approval prompts.
-			if argErr := ValidateToolArguments(findToolDefinition(ollamaTools, fnName), tc.Function.Arguments); argErr != nil {
+			argErr := normalizationErr
+			if argErr == nil {
+				argErr = ValidateToolArguments(findToolDefinition(ollamaTools, fnName), tc.Function.Arguments)
+			}
+			if argErr != nil {
 				toolLedger.recordResult("", FormatUntrustedToolResult(spec.ServerID, spec.ToolName, "error: "+argErr.Error()), true, 0, activeModel)
 				evidenceLedger.RecordFailedCall(reliability.FailedToolCall{
 					CallID:      callID,
@@ -2260,11 +2269,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				}
 				toolRecords = append(toolRecords, rec)
 				sendEvent("tool_failed", map[string]any{
-					"call_id":      callID,
-					"server_id":    spec.ServerID,
-					"tool_name":    spec.ToolName,
-					"connector_id": spec.ConnectorID,
-					"error":        argErr.Error(),
+					"call_id":         callID,
+					"server_id":       spec.ServerID,
+					"tool_name":       spec.ToolName,
+					"connector_id":    spec.ConnectorID,
+					"error":           argErr.Error(),
+					"argument_fields": activityArgumentFields(tc.Function.Arguments),
 				})
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
@@ -2389,10 +2399,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 			sendEvent("status", map[string]any{"state": "calling_tool", "tool_name": spec.ToolName, "server_id": spec.ServerID})
 			sendEvent("tool_started", map[string]any{
-				"call_id":      callID,
-				"server_id":    spec.ServerID,
-				"tool_name":    spec.ToolName,
-				"connector_id": spec.ConnectorID,
+				"call_id":         callID,
+				"server_id":       spec.ServerID,
+				"tool_name":       spec.ToolName,
+				"connector_id":    spec.ConnectorID,
+				"argument_fields": activityArgumentFields(tc.Function.Arguments),
 			})
 			sendEvent("tool_execution_stats", map[string]any{"stats": toolLedger.ToolExecutionStats})
 			start := time.Now()

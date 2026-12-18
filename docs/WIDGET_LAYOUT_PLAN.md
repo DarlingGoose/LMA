@@ -6,11 +6,11 @@ Make widget placement feel like arranging apps on a phone: enter layout mode, dr
 
 This work follows the R08 production gate. Real book covers, video playback, refresh stability, and resource request counts must be verified against the deployed stack before the new layout is released.
 
-## Current state and constraints
+## Baseline before the layout implementation
 
-- Overview and named dashboards store ordered `widgets` arrays. Each item has a stable `instance_id` and a `compact | normal | wide` size. They render a fixed two-column CSS grid and use arrow buttons for reorder.
-- Overview's Devices, Workspaces, Configuration, and Recent Conversations cards sit in a separate fixed grid. They need stable built-in tile IDs if they become movable.
-- Canvas stores one widget ID; the pinned panel stores up to eight ordered widget IDs. Both layouts are browser-local and project scoped. Desktop and mobile use separate widget markup, so a view transition can remount a player.
+- Overview and named dashboards stored ordered `widgets` arrays. Each item had a stable `instance_id` and a `compact | normal | wide` size. They rendered a fixed two-column CSS grid and used arrow buttons for reorder.
+- Overview's Devices, Workspaces, Configuration, and Recent Conversations cards sat in a separate fixed grid. They needed stable built-in tile IDs to become movable.
+- Canvas stored one widget ID; the pinned panel stored up to eight ordered widget IDs. Both layouts were browser-local and project scoped. Desktop and mobile used separate widget markup, so a view transition could remount a player.
 - The dashboard API validates widget ownership, revision, parameters, mode, and snapshots. Layout changes must preserve those checks and never accept browser-supplied source data.
 
 ## Interaction design

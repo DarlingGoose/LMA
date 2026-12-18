@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -31,6 +32,24 @@ func TestComposeUIUsesAuthorizedWidgetsAndRejectsUnsafeShapes(t *testing.T) {
 	}
 	if _, _, err := svc.runComposeUIWithCandidates(context.Background(), httptest.NewRequest("POST", "/", nil), []widgetCandidate{candidate}, valid); err != nil {
 		t.Fatalf("JSON string parameters rejected: %v", err)
+	}
+	encodedComponents, err := json.Marshal(valid["components"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	stringComponents := map[string]any{"title": "Watch next", "components": string(encodedComponents)}
+	normalized, err = normalizeComposeUIArguments(stringComponents)
+	if err != nil {
+		t.Fatalf("JSON string components rejected: %v", err)
+	}
+	if err := ValidateToolArguments(findToolDefinition(definitions, ToolComposeUI), normalized); err != nil {
+		t.Fatalf("normalized components rejected by schema: %v", err)
+	}
+	if out, block, err := svc.runComposeUIWithCandidates(context.Background(), httptest.NewRequest("POST", "/", nil), []widgetCandidate{candidate}, normalized); err != nil || block == nil || !strings.Contains(out, `"displayed":true`) {
+		t.Fatalf("normalized composition did not display: %s %+v %v", out, block, err)
+	}
+	if _, err := normalizeComposeUIArguments(map[string]any{"title": "Watch", "components": "Card text"}); err == nil || !strings.Contains(err.Error(), "JSON array") {
+		t.Fatalf("malformed components did not return actionable error: %v", err)
 	}
 	for _, bad := range []map[string]any{
 		{"title": "Watch", "components": []any{map[string]any{"type": "widget", "widget_ref": "other/library/video@4", "parameters": map[string]any{"id": "video-123"}}}},

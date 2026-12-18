@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/DarlingGoose/lma/internal/reliability"
 )
@@ -235,6 +236,20 @@ func (c *LazyToolCatalog) Lookup(alias string) (LazyToolEntry, bool) {
 // SelectInitialTools keeps only a few relevant schemas in a small model's
 // prompt. Every other authorized tool remains reachable through find_tools.
 func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec, prompt string, contextTokens int) ([]map[string]any, map[string]allowedToolSpec) {
+	return selectInitialToolsWithContext(defs, specs, prompt, "", contextTokens)
+}
+
+func needsPriorToolContext(prompt string) bool {
+	for _, term := range strings.FieldsFunc(strings.ToLower(prompt), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		switch term {
+		case "it", "that", "this", "those", "these", "same", "again", "continue", "previous", "earlier":
+			return true
+		}
+	}
+	return false
+}
+
+func selectInitialToolsWithContext(defs []map[string]any, specs map[string]allowedToolSpec, prompt, prior string, contextTokens int) ([]map[string]any, map[string]allowedToolSpec) {
 	limit := 4
 	if contextTokens <= 4096 {
 		limit = 2
@@ -260,6 +275,11 @@ func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec,
 	baseScores := make(map[string]float64, len(rankedHits))
 	for _, hit := range rankedHits {
 		baseScores[hit.alias] = hit.score
+	}
+	if prior != "" && needsPriorToolContext(prompt) {
+		for _, hit := range catalog.index.search(prior, nil) {
+			baseScores[hit.alias] += hit.score * 0.3
+		}
 	}
 	type ranked struct {
 		def   map[string]any
@@ -309,7 +329,7 @@ func SelectInitialTools(defs []map[string]any, specs map[string]allowedToolSpec,
 
 // PrepareToolCatalog advertises a compact direct set plus permanent discovery
 // for all authorized tools, including MCP tools not pre-enabled in this chat.
-func PrepareToolCatalog(directDefs []map[string]any, directSpecs map[string]allowedToolSpec, discoverableDefs []map[string]any, discoverableSpecs map[string]allowedToolSpec, prompt string, contextTokens int) ([]map[string]any, map[string]allowedToolSpec, *LazyToolCatalog) {
+func PrepareToolCatalog(directDefs []map[string]any, directSpecs map[string]allowedToolSpec, discoverableDefs []map[string]any, discoverableSpecs map[string]allowedToolSpec, prompt string, contextTokens int, priorContext ...string) ([]map[string]any, map[string]allowedToolSpec, *LazyToolCatalog) {
 	allDefs := append(append([]map[string]any(nil), directDefs...), discoverableDefs...)
 	if len(allDefs) == 0 {
 		return directDefs, directSpecs, nil
@@ -325,7 +345,11 @@ func PrepareToolCatalog(directDefs []map[string]any, directSpecs map[string]allo
 	if contextTokens <= 0 {
 		contextTokens = 4096
 	}
-	selected, selectedSpecs := SelectInitialTools(allDefs, allSpecs, prompt, contextTokens)
+	prior := ""
+	if len(priorContext) > 0 {
+		prior = priorContext[0]
+	}
+	selected, selectedSpecs := selectInitialToolsWithContext(allDefs, allSpecs, prompt, prior, contextTokens)
 	// Tool outputs can be offloaded at any point in a turn. Keep their scoped
 	// reader callable even when the initial prompt did not mention artifacts.
 	if spec, ok := allSpecs[ToolReadToolResult]; ok && selectedSpecs[ToolReadToolResult].ToolName == "" {

@@ -1,6 +1,6 @@
 # R08 implementation report (pre-deployment)
 
-Date: 2026-12-17. Status: P0 fixes prepared and locally tested; production acceptance is pending deployment and authenticated smoke tests.
+Initial report: 2026-12-17. The findings and production status in the first sections describe that point in time; later changes appear in the dated follow-up sections below. Authenticated production acceptance, including post-fix media delivery and request counts, remains unverified in this report.
 
 ## Findings and changes
 

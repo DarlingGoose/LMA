@@ -77,6 +77,9 @@ export function activityRows(events: ActivityEventV1[]): ActivityEventItem[] {
       existing.duration_ms = typeof event.payload?.duration_ms === 'number' ? event.payload.duration_ms : existing.duration_ms
       existing.outcome = event.state
       existing.artifact_id = typeof event.payload?.artifact_id === 'string' ? event.payload.artifact_id : existing.artifact_id
+      existing.argument_fields = typeof event.payload?.argument_fields === 'string' ? event.payload.argument_fields : existing.argument_fields
+      existing.failure_code = typeof event.payload?.failure_code === 'string' ? event.payload.failure_code : existing.failure_code
+      existing.transport_status = typeof event.payload?.transport_status === 'string' ? event.payload.transport_status : existing.transport_status
     } else {
       const row: ActivityEventItem = {
         id: key, operation_id: event.operation_id, seq: event.activity_seq,
@@ -89,6 +92,9 @@ export function activityRows(events: ActivityEventV1[]): ActivityEventItem[] {
         duration_ms: typeof event.payload?.duration_ms === 'number' ? event.payload.duration_ms : undefined,
         outcome: event.state,
         artifact_id: typeof event.payload?.artifact_id === 'string' ? event.payload.artifact_id : undefined,
+        argument_fields: typeof event.payload?.argument_fields === 'string' ? event.payload.argument_fields : undefined,
+        failure_code: typeof event.payload?.failure_code === 'string' ? event.payload.failure_code : undefined,
+        transport_status: typeof event.payload?.transport_status === 'string' ? event.payload.transport_status : undefined,
       }
       byId.set(key, row)
       rows.push(row)

@@ -177,3 +177,22 @@ func TestActivityEventSandboxAndMetricsOmitOutput(t *testing.T) {
 		t.Fatal("unknown context usage was invented")
 	}
 }
+
+func TestToolActivityKeepsSafeFieldsAndFailureCategory(t *testing.T) {
+	fields := activityArgumentFields(map[string]any{"video_id": "abc", "password": "secret", "count": 2})
+	if fields != "count, video_id" {
+		t.Fatalf("unexpected argument fields: %q", fields)
+	}
+	ev, ok := makeActivityEvent("turn-1", "tool_failed", map[string]any{
+		"call_id": "call-1", "server_id": "library", "tool_name": "playback",
+		"argument_fields": fields, "error": "502 bad gateway https://private.example?token=secret",
+		"transport_status": "failed",
+	}, 1, time.Now())
+	if !ok || ev.Payload["failure_code"] != "unavailable" || ev.Payload["argument_fields"] != fields || ev.Payload["transport_status"] != "failed" {
+		t.Fatalf("missing safe diagnostics: %+v", ev)
+	}
+	encoded := fmt.Sprint(ev.Payload)
+	if strings.Contains(encoded, "secret") || strings.Contains(encoded, "private.example") {
+		t.Fatalf("private error leaked into activity: %s", encoded)
+	}
+}

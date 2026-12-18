@@ -1,6 +1,6 @@
 # Third-party reuse and license audit
 
-Checked 2026-12-04 against the local source trees and available upstream license pages. This is an inventory for implementation and release review. Recheck licenses at the exact versions used for each release.
+Initial license findings were checked 2026-12-04 against local source trees and available upstream license pages. Dependency use below was updated 2026-12-18 from `go.mod` and `ui/package.json`; this is not a fresh license audit. Recheck licenses at the exact versions used for each release.
 
 | Project | Finding | LMA use |
 | --- | --- | --- |
@@ -13,10 +13,10 @@ Checked 2026-12-04 against the local source trees and available upstream license
 | pflag | BSD-3-Clause in installed module's `LICENSE`. | Transitive CLI dependency; retain notice in binary release materials. |
 | mousetrap | Apache-2.0 in installed module's `LICENSE`. | Transitive CLI dependency; retain notice in release materials. |
 | Viper 1.21.0 | MIT in installed module's `LICENSE`. | Server config dependency; retain notice when distributed. |
-| Nuxt | [MIT license](https://github.com/nuxt/nuxt/blob/main/LICENSE); not yet imported. | Planned UI dependency; retain notice when added. |
-| Nuxt UI v4 | [MIT license](https://github.com/nuxt/ui/blob/v4/README.md); not yet imported. | Planned UI dependency; retain notice when added. |
+| Nuxt | [MIT license](https://github.com/nuxt/nuxt/blob/main/LICENSE); `ui/package.json` declares Nuxt 4.3.1 or newer within major version 4. | Active UI dependency; retain notice in releases. |
+| Nuxt UI v4 | [MIT license](https://github.com/nuxt/ui/blob/v4/README.md); `ui/package.json` declares Nuxt UI 4.4.0 or newer within major version 4. | Active UI dependency; retain notice in releases. |
 | Ollama | External process and HTTP API; not bundled. | Verify license and distribution terms only if bundling Ollama binaries or assets. |
-| MCP | Protocol implementation not selected. | Review license of the selected SDK and exact version before use. |
+| MCP | LMA implements MCP integration in `internal/mcp` and declares the MCP Apps frontend package in `ui/package.json`. | Review the licenses of actual bundled MCP dependencies and exact versions before release. |
 
 The `jpn-learning` tunnel and theme files were inspected to write the task plan, but no code or CSS from those files is present in LMA. The three DarlingGoose library license gaps and the reference application's empty license remain release gates. An explicit grant from the copyright holder or newly licensed upstream releases will resolve them.
 

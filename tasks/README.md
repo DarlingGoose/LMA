@@ -1,18 +1,18 @@
 # LMA task board
 
-Status triaged against this checkout on 2026-12-13. A task belongs in [`completed/`](../completed/README.md) after its acceptance evidence is recorded and no required check is explicitly pending. Historical completion notes are retained as recorded; this pass did not rerun their tests. Partial code or a passing build alone does not close a task. The Markdown files are the working record; ZIP archives are source snapshots, not a second board.
+Status last triaged against the checkout on 2026-12-13; this index has not been fully re-triaged since. A task belongs in [`completed/`](../completed/README.md) after its acceptance evidence is recorded and no required check is explicitly pending. Historical completion notes are retained as recorded; this pass did not rerun their tests. Partial code or a passing build alone does not close a task. The Markdown files are the working record; ZIP archives are source snapshots, not a second board.
 
 | Workstream | Status | Next open work |
 | --- | --- | --- |
 | [Platform, PLT-01–11](#generic-plugin-and-widget-platform) | 11 complete | PLT-11 plugin SDK, packaging and conformance is recorded complete. |
 | [Activity, ACT-01–06](lma-activity-tasks/README.md) | 2 complete, 4 planned | ACT-01 durable activity events and ACT-02 compact panel complete; progress terminal and inspector remain. |
 | [Widgets, WGT-01–11](lma-widget-tasks/README.md) | 11 complete | WGT-11 video/PDF viewers and provider search are complete. |
-| [Onboarding, ONB-01–08](lma-onboarding-tasks/README.md) | 7 recorded complete, 1 verification pending | ONB-08 rendered-browser and screen-reader checks. |
-| [Kubernetes connector, K8S-01–09](lma-k8s-connector-tasks/README.md) | 0 complete, 9 planned | K8S-01 capability contract. |
+| Onboarding, ONB-01–08 | 7 recorded complete, 1 verification pending | ONB-08 rendered-browser and screen-reader checks; its task file is absent from this checkout. |
+| Kubernetes connector, K8S-01–09 | 0 complete, 9 planned | K8S-01 capability contract; the task files are absent from this checkout. |
 | [Workflow fixes, WFX-01–04](lma-workflow-fix-tasks/README.md) | 0 complete, 4 planned | WFX-01 durable approvals and mutations. |
 | [Reliability follow-ups, REL-01–04](lma-reliability-tasks/README.md) | 0 complete, 4 planned | REL-01 typed verification errors. Earlier reliability work is recorded in `completed/`. |
-| [Tool result delivery](tool-resultsfix.md) | In progress | Finish retrieval/projection and the Cider regression matrix before closing. |
-| [Agent workflows](../completed/README.md) | AGT-01–28 recorded in `completed/` | New gaps belong in new tasks; the old [source plan](lma-agent-workflow-tasks/README.md) is retained for context. |
+| Tool result delivery | In progress as of the last triage | Finish retrieval/projection and the Cider regression matrix before closing; the task file is absent from this checkout. |
+| [Agent workflows](../completed/README.md) | AGT-01–28 recorded in `completed/` | New gaps belong in new tasks; the old source plan is absent from this checkout. |
 
 ## Generic plugin and widget platform
 

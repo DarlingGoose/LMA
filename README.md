@@ -37,7 +37,7 @@ LMA connects these pieces without requiring the model itself to be trusted with 
 | **Files and execution** | Confined local file roots, audited file operations, optional isolated Go/Python execution | File access and code execution are separate permissions. Execution is disabled by default. |
 | **Reliability and context** | Evidence ledgers, citation/tool-receipt checks, optional semantic verification and repair, multiple compaction strategies | Verification is configurable and defaults **Off**; passing checks does **not** prove factual truth. |
 | **Agents and Work** | Workflow contracts, planning, scheduling, templates, coding/review integrations, artifact handling | Production runtime still has documented gaps for durable approvals, external mutations, local Work storage and multi-pod recovery. |
-| **Widgets** | Declarative widget contracts/rendering, chat and dashboard integration, user dashboards | Streaming/event sources, component packages, installation validation and richer media support remain in progress or planned. |
+| **Widgets** | Declarative widget contracts, chat and dashboard rendering, event sources, component packages, installation validation, media nodes, and shared dashboard/Canvas/pinned layouts | Authenticated production media and layout acceptance checks remain open; MCP Apps and A2UI support is a gated preview. |
 
 For the exact boundary between delivered code and outstanding acceptance tests, see the [completed task index](completed/README.md) and [current task board](tasks/README.md).
 
