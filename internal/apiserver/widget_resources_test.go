@@ -32,6 +32,22 @@ func TestWidgetResourceSingleVideoSnapshotCompatibility(t *testing.T) {
 	}
 }
 
+func TestWidgetResourceNestedBookResolver(t *testing.T) {
+	resource := plugins.WidgetResource{Path: "book", ItemKey: "book_id", Resolver: &plugins.WidgetResourceResolver{Tool: "resolve_media_resource"}}
+	value, err := resolveWidgetResourcePath(map[string]any{
+		"book": map[string]any{"book_id": "book-1", "book_name": "Example"},
+	}, resource)
+	rows, ok := value.([]any)
+	if err != nil || !ok || len(rows) != 1 || rows[0].(map[string]any)["book_id"] != "book-1" {
+		t.Fatalf("nested book snapshot: value=%#v err=%v", value, err)
+	}
+	if _, err := resolveWidgetResourcePath(map[string]any{
+		"book": map[string]any{"book_name": "Example"},
+	}, resource); err == nil {
+		t.Fatal("accepted book without an authorization item key")
+	}
+}
+
 func TestWidgetResourcePinnedDNSRedirectMIMEAndSize(t *testing.T) {
 	png := []byte{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 0, 0, 0, 0}
 	mode := "ok"
