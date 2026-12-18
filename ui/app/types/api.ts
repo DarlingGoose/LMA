@@ -397,7 +397,7 @@ export interface ToolCallRecord {
   server_id: string
   tool_name: string
   connector_id?: string
-  status: 'started' | 'finished' | 'failed'
+  status: 'started' | 'finished' | 'partial' | 'failed'
   summary?: string
   duration_ms?: number
 }
@@ -883,6 +883,9 @@ export interface ActivityEventItem {
   duration_ms?: number
   outcome?: string
   artifact_id?: string
+  argument_fields?: string
+  failure_code?: string
+  transport_status?: string
   turn_outcome?: string
 }
 

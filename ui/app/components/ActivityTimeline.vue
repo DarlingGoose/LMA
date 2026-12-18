@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import type { ActivityEventItem } from '~/types/api'
+import type { ActivityEventItem, ToolCallRecord } from '~/types/api'
 import { groupActivity } from '~/utils/activity'
 
-const props = defineProps<{ events: ActivityEventItem[]; streaming?: boolean; compact?: boolean; conversationId?: string; projectId?: string }>()
+const props = defineProps<{ events: ActivityEventItem[]; toolCalls?: ToolCallRecord[]; streaming?: boolean; compact?: boolean; conversationId?: string; projectId?: string }>()
 const api = useApi()
 const expanded = ref(false)
 const openGroups = ref(new Set<string>())
@@ -84,6 +84,26 @@ function duration(ms?: number): string {
   if (ms === undefined || ms < 0) return ''
   return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`
 }
+const failureLabels: Record<string, string> = {
+  authorization: 'Authorization or approval was denied',
+  invalid_arguments: 'Tool arguments did not match the required schema',
+  timeout: 'The tool timed out',
+  rate_limited: 'The service rate limit was reached',
+  not_found: 'The requested item or tool was not found',
+  unavailable: 'The connector or upstream service was unavailable',
+  tool_error: 'The tool reported an error',
+}
+function failureReason(call: ActivityEventItem): string {
+  if (call.outcome === 'rejected') return 'The call was rejected or approval was denied.'
+  if (call.status !== 'failed') return ''
+  return failureLabels[call.failure_code || ''] || 'The tool failed; no detailed reason was retained.'
+}
+function resultPreview(call: ActivityEventItem): string {
+  const record = props.toolCalls?.find(item => item.call_id === call.operation_id)
+  const summary = record?.status === 'finished' || record?.status === 'partial' ? record.summary?.trim() : ''
+  if (!summary || /https?:\/\/|bearer\s|(?:token|secret|password|credential|api[_-]?key)\s*[:=]/i.test(summary)) return ''
+  return summary
+}
 </script>
 
 <template>
@@ -117,13 +137,16 @@ function duration(ms?: number): string {
         <div v-if="openGroups.has(group.id)" class="max-h-64 space-y-1 overflow-y-auto border-t border-muted/70 p-2">
           <div v-for="(call, index) in group.calls" :key="call.id" class="min-w-0 rounded bg-elevated/60 px-2 py-1.5">
             <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span class="font-mono text-muted">{{ group.kind === 'tools' ? `#${index + 1}` : '' }}</span>
+              <span class="font-medium text-highlighted">{{ group.kind === 'tools' ? `Call ${index + 1}` : call.label }}</span>
               <span :class="call.status === 'failed' ? call.outcome === 'rejected' ? 'text-warning' : 'text-error' : call.status === 'running' ? 'text-primary' : 'text-muted'">{{ callStatus(call) }}</span>
               <span v-if="duration(call.duration_ms)" class="text-muted">{{ duration(call.duration_ms) }}</span>
-              <span v-if="call.operation_id" class="min-w-0 truncate font-mono text-[10px] text-dimmed" :title="call.operation_id">{{ call.operation_id }}</span>
             </div>
-            <p v-if="group.kind === 'tools'" class="mt-0.5 text-[11px] text-muted">Arguments and inline result are not retained in activity history.</p>
-            <p v-if="call.detail" class="mt-0.5 break-words text-[11px] text-muted">{{ call.detail }}</p>
+            <p v-if="group.kind === 'tools' && call.argument_fields" class="mt-1 break-words text-[11px] text-muted">Inputs: {{ call.argument_fields }} <span class="text-dimmed">(values hidden)</span></p>
+            <p v-if="group.kind === 'tools' && !call.argument_fields" class="mt-1 text-[11px] text-dimmed">Input values are not stored in activity history.</p>
+            <p v-if="failureReason(call)" class="mt-1 break-words text-[11px] text-error">{{ failureReason(call) }}<span v-if="call.transport_status === 'failed'"> · Transport failed</span></p>
+            <p v-if="resultPreview(call)" class="mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-words rounded bg-default p-2 text-[11px] text-muted">{{ resultPreview(call) }}</p>
+            <p v-if="call.operation_id" class="mt-1 truncate font-mono text-[10px] text-dimmed" :title="call.operation_id">Call ID: {{ call.operation_id }}</p>
+            <p v-if="group.kind !== 'tools' && call.detail" class="mt-0.5 break-words text-[11px] text-muted">{{ call.detail }}</p>
             <button v-if="call.artifact_id && conversationId" type="button" class="mt-1 text-[11px] text-primary underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-primary" :aria-expanded="openOutputs.has(call.id)" @click="toggleOutput(call)">{{ openOutputs.has(call.id) ? 'Hide stored output' : 'Load stored output' }}</button>
             <div v-if="openOutputs.has(call.id)" class="mt-1">
               <span v-if="loadingOutput.has(call.id)" class="text-muted">Loading…</span>

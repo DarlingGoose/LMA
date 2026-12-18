@@ -47,6 +47,7 @@ The user service starts when that user logs in. If it must start at machine boot
 
 - **Model & Connector Routing**: Pin a specific connector/model or select `Auto (best permitted)` for verified-digest capacity fallback. Use **Divided work** for multi-model sequential/parallel roles with provenance.
 - **Queued Follow-Ups**: Keep typing while a reply streams to enqueue ordered follow-ups; pause, resume, edit, reorder, or clear at any time.
+- **Tool activity**: Open the activity badge on an assistant reply to see each tool's identity, duration, call ID, safe input field names, and a failure category. A short result preview appears when one was already saved with the chat message; larger stored outputs can be opened from the same panel. Activity history does not store raw argument values, credentials, signed URLs, or arbitrary upstream error text. Older conversations may have only the tool name and outcome.
 - **Sharing**: Share selected connector capabilities in **Settings → Sharing & Apps**, or share exact conversations/memories (hosted or local live view).
 - **External Apps**: Register and authorize OAuth + PKCE apps (such as `jpn-learning`) with per-app model allowlists, daily runtime budgets, and independent custom-instruction visibility.
 - **Retention & Deletion**: Configure separate chat and memory retention periods and run bulk purges in **Settings → Storage & Retention**.

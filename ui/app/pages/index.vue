@@ -5147,6 +5147,7 @@ onMounted(async () => {
             <ActivityTimeline
               v-if="msg.role === 'assistant' && (msg.activity_events?.length || msg.tool_calls?.length || msg.interrupted || msgIdx === messages.length - 1)"
               :events="displayActivity(msg, msgIdx === messages.length - 1)"
+              :tool-calls="msg.tool_calls"
               :streaming="streaming && msgIdx === messages.length - 1"
               :compact="!msg.content"
               :conversation-id="activeConversationId || undefined"

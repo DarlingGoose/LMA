@@ -2212,7 +2212,7 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 					Error:    "tool not granted to this chat",
 				}
 				toolRecords = append(toolRecords, rec)
-				sendEvent("tool_failed", map[string]any{"call_id": callID, "tool_name": tc.Function.Name, "error": rec.Error})
+				sendEvent("tool_failed", map[string]any{"call_id": callID, "tool_name": tc.Function.Name, "error": rec.Error, "argument_fields": activityArgumentFields(tc.Function.Arguments)})
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
 					"content": FormatUntrustedToolResult("unknown", tc.Function.Name, "error: tool not permitted"),
@@ -2260,11 +2260,12 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 				}
 				toolRecords = append(toolRecords, rec)
 				sendEvent("tool_failed", map[string]any{
-					"call_id":      callID,
-					"server_id":    spec.ServerID,
-					"tool_name":    spec.ToolName,
-					"connector_id": spec.ConnectorID,
-					"error":        argErr.Error(),
+					"call_id":         callID,
+					"server_id":       spec.ServerID,
+					"tool_name":       spec.ToolName,
+					"connector_id":    spec.ConnectorID,
+					"error":           argErr.Error(),
+					"argument_fields": activityArgumentFields(tc.Function.Arguments),
 				})
 				ollamaMessages = append(ollamaMessages, map[string]any{
 					"role":    "tool",
@@ -2389,10 +2390,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 			sendEvent("status", map[string]any{"state": "calling_tool", "tool_name": spec.ToolName, "server_id": spec.ServerID})
 			sendEvent("tool_started", map[string]any{
-				"call_id":      callID,
-				"server_id":    spec.ServerID,
-				"tool_name":    spec.ToolName,
-				"connector_id": spec.ConnectorID,
+				"call_id":         callID,
+				"server_id":       spec.ServerID,
+				"tool_name":       spec.ToolName,
+				"connector_id":    spec.ConnectorID,
+				"argument_fields": activityArgumentFields(tc.Function.Arguments),
 			})
 			sendEvent("tool_execution_stats", map[string]any{"stats": toolLedger.ToolExecutionStats})
 			start := time.Now()

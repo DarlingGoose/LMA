@@ -36,6 +36,13 @@ assert.equal(twelve.length, 12)
 assert.equal(twelve[0].duration_ms, 120)
 assert.equal(twelve[0].artifact_id, 'artifact-one')
 assert.equal(twelve[0].turn_outcome, 'succeeded')
+const diagnosticRows = activityRows([
+  { ...started, payload: { ...base.payload, argument_fields: 'count, video_id' } },
+  { ...finished, state: 'failed', payload: { ...base.payload, failure_code: 'unavailable', transport_status: 'failed' } },
+])
+assert.equal(diagnosticRows[0].argument_fields, 'count, video_id')
+assert.equal(diagnosticRows[0].failure_code, 'unavailable')
+assert.equal(diagnosticRows[0].transport_status, 'failed')
 const grouped = groupActivity(twelve)
 assert.equal(grouped.length, 1)
 assert.equal(grouped[0].calls.length, 12)

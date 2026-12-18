@@ -10,7 +10,7 @@ import (
 )
 
 // activityEventV1 is a metadata-only companion to the existing chat SSE events.
-// It deliberately excludes tool arguments, output, and arbitrary error strings.
+// It deliberately excludes tool argument values, output, and arbitrary error strings.
 type activityEventV1 = datastore.ActivityEvent
 
 const maxPersistedActivityEvents = 512
@@ -91,6 +91,48 @@ func boundedActivityName(v any) string {
 	return s
 }
 
+// activityFailureCode reduces an untrusted tool error to a fixed diagnostic.
+// Never persist raw error text: upstream errors can contain credentials or URLs.
+func activityFailureCode(v any) string {
+	s, _ := v.(string)
+	s = strings.ToLower(s)
+	switch {
+	case strings.Contains(s, "denied"), strings.Contains(s, "not granted"), strings.Contains(s, "forbidden"), strings.Contains(s, "unauthorized"), strings.Contains(s, "oauth"), strings.Contains(s, "credential"), strings.Contains(s, "401"), strings.Contains(s, "403"):
+		return "authorization"
+	case strings.Contains(s, "invalid"), strings.Contains(s, "required"), strings.Contains(s, "schema"), strings.Contains(s, "argument"), strings.Contains(s, "parameter"), strings.Contains(s, "must be"), strings.Contains(s, "missing"):
+		return "invalid_arguments"
+	case strings.Contains(s, "timeout"), strings.Contains(s, "deadline"):
+		return "timeout"
+	case strings.Contains(s, "rate limit"), strings.Contains(s, "429"):
+		return "rate_limited"
+	case strings.Contains(s, "not found"), strings.Contains(s, "404"):
+		return "not_found"
+	case strings.Contains(s, "unavailable"), strings.Contains(s, "offline"), strings.Contains(s, "connect"), strings.Contains(s, "bad gateway"), strings.Contains(s, "502"), strings.Contains(s, "503"):
+		return "unavailable"
+	default:
+		return "tool_error"
+	}
+}
+
+func activityArgumentFields(args map[string]any) string {
+	if len(args) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(args))
+	for key := range args {
+		lower := strings.ToLower(key)
+		if len(key) > 32 || strings.ContainsAny(key, " \t\r\n:/") || strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password") || strings.Contains(lower, "credential") || strings.Contains(lower, "authorization") || strings.Contains(lower, "cookie") || strings.Contains(lower, "api_key") {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if len(keys) > 8 {
+		keys = keys[:8]
+	}
+	return strings.Join(keys, ", ")
+}
+
 // makeActivityEvent translates only known lifecycle metadata. Unknown events,
 // including text deltas and plugin payloads, have no activity companion.
 func makeActivityEvent(turnID, event string, payload map[string]any, seq int, now time.Time) (activityEventV1, bool) {
@@ -123,6 +165,9 @@ func makeActivityEvent(turnID, event string, payload map[string]any, seq int, no
 			"tool_name":    boundedActivityName(payload["tool_name"]),
 			"connector_id": boundedActivityName(payload["connector_id"]),
 		}
+		if fields := boundedActivityName(payload["argument_fields"]); fields != "" {
+			a.Payload["argument_fields"] = fields
+		}
 		if status := boundedActivityName(payload["transport_status"]); status == "succeeded" || status == "failed" || status == "not_attempted" || status == "not_applicable" {
 			a.Payload["transport_status"] = status
 		}
@@ -145,9 +190,11 @@ func makeActivityEvent(turnID, event string, payload map[string]any, seq int, no
 			if payload["application_status"] == "failed" {
 				a.State = "failed"
 				a.Payload["application_status"] = "failed"
+				a.Payload["failure_code"] = "tool_error"
 			}
 		case "tool_failed":
 			a.State = "failed"
+			a.Payload["failure_code"] = activityFailureCode(payload["error"])
 			if payload["rejected"] == true {
 				a.State = "rejected"
 			}
