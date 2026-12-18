@@ -335,7 +335,7 @@ func TestCiderV1WidgetExampleManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.BaseURL != "http://localhost:10767/api/v1" || len(p.Widgets) != 1 || p.Widgets[0].Root.Type != "column" {
+	if p.BaseURL != "http://127.0.0.1:10767/api/v1" || len(p.Widgets) != 1 || p.Widgets[0].Root.Type != "column" {
 		t.Fatalf("unexpected Cider v1 example: %+v", p)
 	}
 }
