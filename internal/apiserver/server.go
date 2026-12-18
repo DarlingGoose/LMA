@@ -993,6 +993,7 @@ func Build(ctx context.Context, cfg Config) (*Runtime, error) {
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/sources/{sourceId}/artifacts/{artifactId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleArtifact},
 		&mserve.Endpoint{Path: "/v1/widgets/{connectorId}/{pluginId}/{widgetId}/assets/{digest}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleAsset},
 		&mserve.Endpoint{Path: "/v1/widgets/dashboard", Methods: []string{http.MethodGet, http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.Handle},
+		&mserve.Endpoint{Path: "/v1/widgets/workspace-layout", Methods: []string{http.MethodGet, http.MethodPut}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetDashboardSvc.HandleWorkspaceLayout},
 		&mserve.Endpoint{Path: "/v1/widget-instances", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleInstanceCollection},
 		&mserve.Endpoint{Path: "/v1/widget-instances/{instanceId}", Methods: []string{http.MethodGet}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleInstance},
 		&mserve.Endpoint{Path: "/v1/widget-instances/{instanceId}/state", Methods: []string{http.MethodPost}, Access: mserve.AccessPolicy{Authenticated: true}, Handler: widgetSvc.HandleInstanceState},

@@ -1427,6 +1427,49 @@ func TestWidgetRoutesThroughMCPAndAudit(t *testing.T) {
 	if status != http.StatusNotFound {
 		t.Fatalf("other user widget instance status = %d", status)
 	}
+	workspacePath := "/v1/widgets/workspace-layout?project_id=" + projectID
+	status, body = request(http.MethodGet, workspacePath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"canvas_widgets":[]`)) {
+		t.Fatalf("empty workspace layout: %d %s", status, body)
+	}
+	workspaceLayout := workspaceWidgetLayout{ProjectID: projectID, CanvasWidgets: []workspaceWidgetTile{{InstanceID: searchBlock.InstanceID, Size: "normal", Height: 1}}, SidePanels: []workspaceWidgetTile{}}
+	status, body = request(http.MethodPut, "/v1/widgets/workspace-layout", cookies, workspaceLayout)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(searchBlock.InstanceID)) {
+		t.Fatalf("save workspace layout: %d %s", status, body)
+	}
+	var savedWorkspace workspaceWidgetLayout
+	if err := json.Unmarshal(body, &savedWorkspace); err != nil || savedWorkspace.Revision == "" {
+		t.Fatalf("workspace layout revision missing: %v %s", err, body)
+	}
+	status, body = request(http.MethodGet, workspacePath, cookies, nil)
+	if status != http.StatusOK || !bytes.Contains(body, []byte(`"height":1`)) {
+		t.Fatalf("reload workspace layout: %d %s", status, body)
+	}
+	status, _ = request(http.MethodGet, workspacePath, otherCookies, nil)
+	if status != http.StatusForbidden {
+		t.Fatalf("cross-user workspace layout status = %d", status)
+	}
+	workspaceLayout.Revision = savedWorkspace.Revision
+	workspaceLayout.SidePanels = []workspaceWidgetTile{{InstanceID: searchBlock.InstanceID, Size: "normal"}}
+	status, _ = request(http.MethodPut, "/v1/widgets/workspace-layout", cookies, workspaceLayout)
+	if status != http.StatusBadRequest {
+		t.Fatalf("duplicate workspace widget status = %d", status)
+	}
+	workspaceLayout.SidePanels = []workspaceWidgetTile{}
+	workspaceLayout.CanvasWidgets[0].InstanceID = uuid.NewString()
+	status, _ = request(http.MethodPut, "/v1/widgets/workspace-layout", cookies, workspaceLayout)
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown workspace widget status = %d", status)
+	}
+	workspaceLayout.CanvasWidgets[0].InstanceID = searchBlock.InstanceID
+	status, body = request(http.MethodPut, "/v1/widgets/workspace-layout", cookies, workspaceLayout)
+	if status != http.StatusOK {
+		t.Fatalf("versioned workspace save: %d %s", status, body)
+	}
+	status, _ = request(http.MethodPut, "/v1/widgets/workspace-layout", cookies, workspaceLayout)
+	if status != http.StatusConflict {
+		t.Fatalf("stale workspace layout status = %d", status)
+	}
 	status, body = request(http.MethodGet, "/v1/widget-instances?limit=6", cookies, nil)
 	if status != http.StatusOK || !bytes.Contains(body, []byte(searchBlock.InstanceID)) {
 		t.Fatalf("discover instances: %d %s", status, body)

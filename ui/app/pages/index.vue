@@ -6,7 +6,7 @@ import type { SlashCommandItem } from '~/components/ChatComposer.vue'
 import type { ChatPluginSuggestion } from '~/components/PluginSuggestionCard.vue'
 import type { ChatPluginDraft, EphemeralSkillPayload } from '~/components/PluginDraftCard.vue'
 import type { WidgetBlock } from '~/types/widgets'
-import { MAX_CANVAS_WIDGETS, MAX_PINNED_SIDE_WIDGETS, legacyWidgetLayoutKey, parseWidgetLayout, widgetLayoutKey, type WidgetPlacement } from '~/utils/widgetLayout'
+import { MAX_CANVAS_WIDGETS, MAX_PINNED_SIDE_WIDGETS, legacyWidgetLayoutKey, parseWidgetLayout, widgetLayoutDirtyKey, widgetLayoutKey, type WidgetLayout, type WidgetLayoutEntry, type WidgetPlacement } from '~/utils/widgetLayout'
 import type {
   ActivityEventItem,
   ActivityEventV1,
@@ -548,6 +548,13 @@ const canvasWidget = ref<WidgetBlock | null>(null)
 type PlacedWidget = { block: WidgetBlock | null; instanceId: string; conversationId: string; size: 'compact' | 'normal' | 'wide'; height: 0 | 1 | 2 }
 const canvasWidgets = ref<PlacedWidget[]>([])
 const sideWidgets = ref<PlacedWidget[]>([])
+type RemoteWidgetLayout = { project_id: string; canvas_widgets: WidgetLayoutEntry[]; side_panels: WidgetLayoutEntry[]; revision?: string }
+const workspaceLayoutRevision = ref('')
+const workspaceLayoutAvailable = ref(false)
+const workspaceLayoutError = ref('')
+let workspaceLayoutGeneration = 0
+let workspaceLayoutMutationGeneration = 0
+let workspaceSaveQueue = Promise.resolve()
 const mobileWidgetView = ref<'canvas' | 'side_panel'>('canvas')
 let widgetFocusReturn: HTMLElement | null = null
 const canvasArtifactProjectId = ref('')
@@ -565,10 +572,33 @@ async function authorizedWidgetBlock(id: string): Promise<WidgetBlock | null> {
 }
 
 async function restoreWidgetLayout(projectId: string) {
+  const startedGeneration = ++workspaceLayoutGeneration
+  const startedMutation = workspaceLayoutMutationGeneration
   canvasWidget.value = null
   canvasWidgets.value = []
   sideWidgets.value = []
-  const layout = import.meta.client && projectId ? parseWidgetLayout(localStorage.getItem(widgetLayoutKey(projectId)) || localStorage.getItem(legacyWidgetLayoutKey(projectId))) : {}
+  const local = import.meta.client && projectId ? parseWidgetLayout(localStorage.getItem(widgetLayoutKey(projectId)) || localStorage.getItem(legacyWidgetLayoutKey(projectId))) : {}
+  const locallyUnsynced = import.meta.client && projectId && localStorage.getItem(widgetLayoutDirtyKey(projectId)) === '1'
+  let layout: WidgetLayout = local
+  workspaceLayoutRevision.value = ''
+  workspaceLayoutAvailable.value = false
+  workspaceLayoutError.value = ''
+  if (projectId) {
+    try {
+      const remote = await api.request<RemoteWidgetLayout>('/v1/widgets/workspace-layout', { query: { project_id: projectId } })
+      if (activeProjectId.value !== projectId || workspaceLayoutGeneration !== startedGeneration) return
+      workspaceLayoutAvailable.value = true
+      workspaceLayoutRevision.value = remote.revision || ''
+      if (workspaceLayoutMutationGeneration !== startedMutation) { saveWidgetLayout(); return }
+      if (remote.revision && locallyUnsynced) {
+        workspaceLayoutAvailable.value = false
+        workspaceLayoutError.value = 'This device has unsynced widget placement. Choose Sync this layout to use it on all devices.'
+      } else if (remote.revision || (!local.canvas_widgets?.length && !local.side_panels?.length)) layout = remote
+    } catch {
+      if (activeProjectId.value !== projectId || workspaceLayoutGeneration !== startedGeneration) return
+      workspaceLayoutError.value = 'Widget placement is saved on this device only until the workspace layout API is available.'
+    }
+  }
   const savedCanvas = layout.canvas_widgets || []
   canvasWidgetId.value = savedCanvas.at(-1)?.instance_id || ''
   canvasWidgetConversation.value = savedCanvas.at(-1)?.conversation_id || ''
@@ -577,17 +607,55 @@ async function restoreWidgetLayout(projectId: string) {
     Promise.all(savedCanvas.map(async item => ({ instanceId: item.instance_id, conversationId: item.conversation_id || '', block: await authorizedWidgetBlock(item.instance_id), size: item.size || 'normal' as const, height: item.height || 0 as const }))),
     Promise.all(savedSide.map(async item => ({ instanceId: item.instance_id, conversationId: item.conversation_id || '', block: await authorizedWidgetBlock(item.instance_id), size: item.size || 'normal' as const, height: item.height || 0 as const }))),
   ])
-  if (activeProjectId.value !== projectId) return
+  if (activeProjectId.value !== projectId || workspaceLayoutGeneration !== startedGeneration || workspaceLayoutMutationGeneration !== startedMutation) return
   canvasWidgets.value = canvas
   canvasWidget.value = canvas.at(-1)?.block || null
   sideWidgets.value = side
   mobileWidgetView.value = canvasWidgetId.value ? 'canvas' : 'side_panel'
-  if (import.meta.client && !localStorage.getItem(widgetLayoutKey(projectId)) && localStorage.getItem(legacyWidgetLayoutKey(projectId))) saveWidgetLayout()
+  if (import.meta.client && layout !== local) {
+    localStorage.setItem(widgetLayoutKey(projectId), JSON.stringify({ canvas_widgets: layout.canvas_widgets || [], side_panels: layout.side_panels || [] }))
+    localStorage.removeItem(widgetLayoutDirtyKey(projectId))
+  }
+  if (workspaceLayoutAvailable.value && !workspaceLayoutRevision.value && (canvas.length || side.length)) saveWidgetLayout()
+  else if (import.meta.client && !localStorage.getItem(widgetLayoutKey(projectId)) && localStorage.getItem(legacyWidgetLayoutKey(projectId))) saveWidgetLayout()
 }
 
+function currentWorkspaceLayout(projectId: string): RemoteWidgetLayout {
+  return { project_id: projectId, canvas_widgets: canvasWidgets.value.map(item => ({ instance_id: item.instanceId, conversation_id: item.conversationId, size: item.size, height: item.height })), side_panels: sideWidgets.value.map(item => ({ instance_id: item.instanceId, conversation_id: item.conversationId, size: item.size, height: item.height })) }
+}
 function saveWidgetLayout() {
   if (!import.meta.client || !activeProjectId.value) return
-  localStorage.setItem(widgetLayoutKey(activeProjectId.value), JSON.stringify({ canvas_widgets: canvasWidgets.value.map(item => ({ instance_id: item.instanceId, conversation_id: item.conversationId, size: item.size, height: item.height })), side_panels: sideWidgets.value.map(item => ({ instance_id: item.instanceId, conversation_id: item.conversationId, size: item.size, height: item.height })) }))
+  workspaceLayoutMutationGeneration++
+  const projectId = activeProjectId.value
+  const layout = currentWorkspaceLayout(projectId)
+  localStorage.setItem(widgetLayoutKey(projectId), JSON.stringify(layout))
+  localStorage.setItem(widgetLayoutDirtyKey(projectId), '1')
+  if (!workspaceLayoutAvailable.value) return
+  workspaceSaveQueue = workspaceSaveQueue.then(async () => {
+    if (activeProjectId.value !== projectId || !workspaceLayoutAvailable.value) return
+    try {
+      const saved = await api.request<RemoteWidgetLayout>('/v1/widgets/workspace-layout', { method: 'PUT', body: { ...layout, revision: workspaceLayoutRevision.value } })
+      if (activeProjectId.value === projectId) {
+        workspaceLayoutRevision.value = saved.revision || ''
+        workspaceLayoutError.value = ''
+        if (JSON.stringify(currentWorkspaceLayout(projectId)) === JSON.stringify(layout)) localStorage.removeItem(widgetLayoutDirtyKey(projectId))
+      }
+    } catch (reason) {
+      if (activeProjectId.value !== projectId) return
+      workspaceLayoutAvailable.value = false
+      workspaceLayoutError.value = extractApiError(reason).message || 'Widget placement could not sync. It remains saved on this device.'
+    }
+  })
+}
+async function retryWorkspaceLayoutSync() {
+  if (!activeProjectId.value) return
+  try {
+    const remote = await api.request<RemoteWidgetLayout>('/v1/widgets/workspace-layout', { query: { project_id: activeProjectId.value } })
+    workspaceLayoutRevision.value = remote.revision || ''
+    workspaceLayoutAvailable.value = true
+    workspaceLayoutError.value = ''
+    saveWidgetLayout()
+  } catch (reason) { workspaceLayoutError.value = extractApiError(reason).message }
 }
 
 function clearPlacedWidget(placement: 'canvas' | 'side_panel') {
@@ -5536,6 +5604,7 @@ onMounted(async () => {
         <UButton size="xs" variant="ghost" icon="i-lucide-x" aria-label="Close widget Canvas" @click="clearPlacedWidget('canvas')" />
       </div>
       <div class="min-h-0 flex-1 overflow-y-auto p-3 space-y-3">
+        <div v-if="workspaceLayoutError" role="status" class="rounded border border-warning/40 p-2 text-xs text-muted">{{ workspaceLayoutError }} <UButton size="xs" variant="ghost" label="Sync this layout" @click="retryWorkspaceLayoutSync" /></div>
         <div v-if="canvasWidgetDocument" class="rounded border border-default p-2 space-y-2">
           <div class="flex items-center justify-between gap-2"><h3 class="text-xs font-medium">Current document · {{ canvasWidgetDocument.title }}</h3><UButton size="xs" variant="ghost" label="Open document" @click="toggleArtifactPanel" /></div>
           <textarea :value="canvasWidgetDocument.content" :aria-label="`Edit ${canvasWidgetDocument.title}`" rows="6" class="w-full rounded border border-default bg-default p-2 font-mono text-xs" @input="updateArtifactContent(($event.target as HTMLTextAreaElement).value)" />
@@ -5548,6 +5617,7 @@ onMounted(async () => {
     <aside v-if="sideWidgets.length" class="fixed inset-0 z-50 w-full min-h-0 flex-col overflow-hidden border-l border-muted bg-elevated xl:relative xl:inset-auto xl:z-auto xl:w-[28%] xl:min-w-[320px] xl:max-w-[480px] xl:shrink-0" :class="!isWideScreen && (mobileWidgetView !== 'side_panel' && !!canvasWidgetId) ? 'hidden xl:flex' : 'flex'" aria-label="Pinned widgets side panel">
       <div class="flex items-center justify-between gap-2 border-b border-muted px-3 py-2"><h2 class="font-semibold text-sm">Pinned widgets <span class="text-muted">{{ sideWidgets.length }}</span></h2><UButton v-if="canvasWidgetId && !isWideScreen" size="xs" variant="soft" label="Show Canvas" @click="mobileWidgetView = 'canvas'" /><UButton size="xs" variant="ghost" icon="i-lucide-panel-right-close" aria-label="Clear pinned widgets" @click="clearPlacedWidget('side_panel')" /></div>
       <div class="min-h-0 flex-1 overflow-y-auto p-3 space-y-3">
+        <div v-if="workspaceLayoutError" role="status" class="rounded border border-warning/40 p-2 text-xs text-muted">{{ workspaceLayoutError }} <UButton size="xs" variant="ghost" label="Sync this layout" @click="retryWorkspaceLayoutSync" /></div>
         <WidgetsWidgetTileGrid :tiles="sideTiles" narrow @reorder="reorderPlaced('side_panel', $event)" @resize="(id, size, height) => resizePlaced('side_panel', id, size, height)">
           <template #default="{ tile }"><section v-for="item in sideWidgets.filter(entry => entry.instanceId === tile.id)" :key="item.instanceId" class="rounded-xl border border-default bg-default/70 p-2 space-y-2">
           <div class="flex items-center justify-between gap-2"><h3 class="truncate text-xs font-semibold">{{ item.block?.label || 'Widget unavailable' }}</h3><UButton size="xs" variant="ghost" icon="i-lucide-x" :aria-label="`Unpin ${item.block?.label || 'widget'}`" @click="unpinSideWidget(item.instanceId)" /></div>

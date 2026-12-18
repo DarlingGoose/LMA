@@ -43,8 +43,8 @@ This work follows the R08 production gate. Real book covers, video playback, ref
 
 - The shared `WidgetTileGrid` is wired into Overview, named dashboards, Canvas, and the pinned panel. It supports pointer drag, touch long press, keyboard reorder, and bounded width and height controls. The Overview built-in cards have reserved tile IDs.
 - Dashboard layouts store height and Overview tile order in the existing dashboard record. Named and Overview dashboard saves include revision checks. Older clients preserve the new height and built-in tile fields when they omit them.
-- Canvas accepts multiple widgets. Canvas and pinned placements use a versioned browser layout with migration from the previous single-widget format. The responsive chat view keeps one mounted widget surface instead of switching between duplicate desktop and mobile markup.
-- Remaining before release: server-backed Canvas and pinned layout sync, explicit Save/Cancel and Reset controls, container-aware width layouts, real media continuity and private resource count checks, two-tab browser coverage, and deployed production verification. These are open work, not release claims.
+- Canvas accepts multiple widgets. Canvas and pinned placements use a versioned browser layout with migration from the previous single-widget format. They now also sync through an owner/project workspace layout API with revision checks and a local fallback. An unsynced local layout remains available and requires an explicit Sync action before replacing a different server layout. The responsive chat view keeps one mounted widget surface instead of switching between duplicate desktop and mobile markup.
+- Remaining before release: explicit Save/Cancel and Reset controls, container-aware width layouts, real media continuity and private resource count checks, two-tab browser coverage, and deployed production verification. These are open work, not release claims.
 
 ## Acceptance checks
 

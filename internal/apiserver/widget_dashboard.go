@@ -54,6 +54,13 @@ func migrateWidgetDashboards(ctx context.Context, db *sql.DB) error {
   name VARCHAR(80) NOT NULL, layout_json MEDIUMTEXT NOT NULL, updated_at DATETIME(6) NOT NULL,
   INDEX idx_named_widget_dashboards_owner (user_id, project_id, updated_at)
  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS lma_widget_workspace_layouts (
+  user_id VARCHAR(36) NOT NULL, project_id CHAR(36) NOT NULL, layout_json MEDIUMTEXT NOT NULL,
+  updated_at DATETIME(6) NOT NULL, PRIMARY KEY(user_id, project_id)
+ ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
 	return err
 }
 func (s widgetDashboardService) actor(w http.ResponseWriter, r *http.Request) (string, bool) {

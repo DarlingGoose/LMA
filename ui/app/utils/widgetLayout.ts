@@ -10,6 +10,7 @@ const instanceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 export function widgetLayoutKey(projectId: string): string {
   return `lma-widget-layout:v2:${projectId}`
 }
+export function widgetLayoutDirtyKey(projectId: string): string { return `lma-widget-layout:v2:dirty:${projectId}` }
 export function legacyWidgetLayoutKey(projectId: string): string { return `lma-widget-layout:v1:${projectId}` }
 
 function parseEntries(value: unknown, limit: number): WidgetLayoutEntry[] {
