@@ -2187,13 +2187,18 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 		}
 
 		for tcIdx, tc := range roundToolCalls {
+			var normalizationErr error
 			if tc.Function.Name == ToolShowWidget {
 				if normalized, err := normalizeShowWidgetArguments(tc.Function.Arguments); err == nil {
 					tc.Function.Arguments = normalized
+				} else {
+					normalizationErr = err
 				}
 			} else if tc.Function.Name == ToolComposeUI {
 				if normalized, err := normalizeComposeUIArguments(tc.Function.Arguments); err == nil {
 					tc.Function.Arguments = normalized
+				} else {
+					normalizationErr = err
 				}
 			}
 			callID := uuid.NewString()
@@ -2241,7 +2246,11 @@ func (s *Service) handleStreamTurn(w http.ResponseWriter, r *http.Request, userI
 
 			// Pre-dispatch argument validation against the tool's declared JSON schema.
 			// Invalid arguments never execute or trigger approval prompts.
-			if argErr := ValidateToolArguments(findToolDefinition(ollamaTools, fnName), tc.Function.Arguments); argErr != nil {
+			argErr := normalizationErr
+			if argErr == nil {
+				argErr = ValidateToolArguments(findToolDefinition(ollamaTools, fnName), tc.Function.Arguments)
+			}
+			if argErr != nil {
 				toolLedger.recordResult("", FormatUntrustedToolResult(spec.ServerID, spec.ToolName, "error: "+argErr.Error()), true, 0, activeModel)
 				evidenceLedger.RecordFailedCall(reliability.FailedToolCall{
 					CallID:      callID,

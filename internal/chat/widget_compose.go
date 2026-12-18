@@ -25,7 +25,16 @@ const (
 func normalizeComposeUIArguments(args map[string]any) (map[string]any, error) {
 	entries, ok := args["components"].([]any)
 	if !ok {
-		return args, nil
+		if raw, isString := args["components"].(string); isString {
+			if len(raw) > maxComposedInputBytes {
+				return nil, errors.New("components exceed size limit")
+			}
+			if err := json.Unmarshal([]byte(raw), &entries); err != nil || entries == nil {
+				return nil, errors.New("components must be a JSON array of text, metric, or widget objects")
+			}
+		} else {
+			return args, nil
+		}
 	}
 	normalized := make(map[string]any, len(args))
 	for key, value := range args {
